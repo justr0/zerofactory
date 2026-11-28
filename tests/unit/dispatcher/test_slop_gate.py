@@ -494,6 +494,51 @@ def test_javascript_braced_callback_and_arrow_in_title_are_scoped(tmp_path: Path
     )
 
 
+def test_javascript_timeout_and_named_callbacks_are_scanned(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path, ui_test="afterEach(() => { expect(true).toBe(true); });\n"
+    )
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text(
+        "function namedCallback() {\n"
+        "  readValue();\n"
+        "}\n"
+        'test("callback with timeout", () => {\n'
+        "  readValue();\n"
+        "}, 1000);\n"
+        'test(\n  "named callback",\n  namedCallback,\n  1000\n);\n'
+        + test_file.read_text()
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/ui.test.js", 4), ("tests/ui.test.js", 7)],
+        "add timed and named assertion-free callbacks",
+    )
+
+
+def test_javascript_assertion_like_identifier_is_not_an_assertion(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path, ui_test="afterEach(() => { expect(true).toBe(true); });\n"
+    )
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text(
+        'test("identifier only", () => {\n'
+        "  const assertionCount = 1;\n"
+        "  value.calledSomething();\n"
+        "});\n"
+        'test("real expectation", () => {\n'
+        "  expect(readValue()).toBe(true);\n"
+        "});\n" + test_file.read_text()
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/ui.test.js", 1)],
+        "distinguish assertion-like names from expectation calls",
+    )
+
+
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_new.py"
@@ -570,6 +615,25 @@ def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
         repo,
         [("tests/test_new.py", 1), ("tests/test_new.py", 4)],
         "add bom test with assertion-like label",
+    )
+
+
+def test_python_serialization_call_is_not_an_assertion_but_playwright_expect_is(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_serialization_only(value):\n"
+        "    value.to_json()\n"
+        "    value.assertion_count()\n\n"
+        "def test_playwright_expect(page):\n"
+        "    expect(page.get_by_text('Ready')).to_be_visible()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 1)],
+        "distinguish serialization calls from Playwright expectations",
     )
 
 
