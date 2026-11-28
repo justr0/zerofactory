@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import time
 from collections.abc import Iterator
@@ -378,7 +379,9 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         "Anti-slop rules: (1) Only file tasks backed by concrete evidence — verified dead code, "
         "real bugs, duplicate logic, or net-LOC-reducing simplifications (never cosmetic or "
         "speculative rewrites). (2) Cite exact file/line references and the Ponytail rung. "
-        "(3) Queue newly filed tasks in `todo` assigned to `zf-builder` "
+        f'(3) Create tasks on this scanned board with `hermes zerofactory create "<title>" '
+        f"--status todo --assignee zf-builder --board={shlex.quote(board_slug)}`; "
+        "do not rely on the default board. Queue newly filed tasks in `todo` assigned to `zf-builder` "
         "(`--status todo --assignee zf-builder`) so the dispatcher can pick them up "
         "(respecting the board's `idle_scan_max_todo` cap)."
     )
