@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -57,22 +58,32 @@ def _task_comments_context(task_id: str, role: str, heading: str) -> str:
 
 
 def build_worker_command(
-    prompt: str, task_id: str, workspace: str, role: str
+    prompt: str,
+    task_id: str,
+    workspace: str,
+    role: str,
+    prompt_file: str | Path,
 ) -> list[str] | None:
-    """Build the external adapter argv, or None to use the native Hermes runner."""
+    """Build adapter argv; prompt placeholders expand to the prompt file path."""
     executable = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
     if not executable:
         return None
     try:
         args = json.loads(
-            os.environ.get("ZEROFACTORY_WORKER_ARGS", '["--prompt", "{prompt}"]')
+            os.environ.get(
+                "ZEROFACTORY_WORKER_ARGS",
+                '["--prompt-file", "{prompt_file}"]',
+            )
         )
     except json.JSONDecodeError as exc:
         raise ValueError("ZEROFACTORY_WORKER_ARGS must be valid JSON") from exc
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
         raise ValueError("ZEROFACTORY_WORKER_ARGS must be a JSON array of strings")
     placeholders = {
-        "prompt": prompt,
+        # ``{prompt}`` remains a legacy alias, but prompt text is never embedded
+        # in argv. Both names now resolve to the UTF-8 prompt file path.
+        "prompt": str(prompt_file),
+        "prompt_file": str(prompt_file),
         "task_id": task_id,
         "workspace": workspace,
         "role": role,
@@ -81,7 +92,7 @@ def build_worker_command(
         executable,
         *(
             re.sub(
-                r"\{(prompt|task_id|workspace|role)\}",
+                r"\{(prompt_file|prompt|task_id|workspace|role)\}",
                 lambda match: placeholders[match.group(1)],
                 arg,
             )
@@ -795,17 +806,11 @@ def spawn_agent_worker(
     # prompt, so an earlier token.
     prompt = with_execution_token(prompt, execution_id)
 
-    cmd = build_worker_command(prompt, task_id, str(workdir), assignee)
-    if cmd is None:
-        hermes_bin = resolve_hermes_bin()
-        cmd = [hermes_bin, "-p", assignee]
-        if is_unattended_approvals_enabled():
-            cmd.extend(["--yolo", "--accept-hooks"])
-        cmd.extend(["--cli", "chat", "-q", prompt])
-
     log_dir = get_hermes_home() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file_path = log_dir / f"worker_{task_id}.log"
+    prompt_file_path = log_dir / f"worker_{task_id}.prompt"
+    prompt_bytes = len(prompt.encode("utf-8"))
 
     env = build_minimal_child_env(
         {
@@ -822,25 +827,45 @@ def spawn_agent_worker(
     proc = None
     try:
         cleanup_process_artifacts(task_id)
+        prompt_fd = os.open(
+            prompt_file_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
+            prompt_file.write(prompt)
+
+        cmd = build_worker_command(
+            prompt, task_id, str(workdir), assignee, prompt_file_path
+        )
+        if cmd is None:
+            hermes_bin = resolve_hermes_bin()
+            cmd = [hermes_bin, "-p", assignee]
+            if is_unattended_approvals_enabled():
+                cmd.extend(["--yolo", "--accept-hooks"])
+            cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
+
         exit_prefix = log_dir / f"worker_{task_id}"
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix)
 
-        log_f = open(log_file_path, "ab")
-        try:
-            os.utime(log_file_path, None)
-        except Exception:
-            pass
-        spawn_time = time.time()
-        proc = subprocess.Popen(
-            wrapped_cmd,
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=env,
-            **detached_popen_kwargs(),
-        )
-        log_f.close()
+        with (
+            open(log_file_path, "ab") as log_f,
+            prompt_file_path.open("rb") as prompt_f,
+        ):
+            try:
+                os.utime(log_file_path, None)
+            except Exception:
+                pass
+            spawn_time = time.time()
+            proc = subprocess.Popen(
+                wrapped_cmd,
+                cwd=str(workdir),
+                stdin=prompt_f,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=env,
+                **detached_popen_kwargs(),
+            )
         _active_workers[task_id] = proc
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",
@@ -903,7 +928,28 @@ def spawn_agent_worker(
         return proc.pid, session_id
     except Exception as e:
         steps.end("error", f"{type(e).__name__}: {e}")
-        _log.error("Failed to spawn %s worker for task %s: %s", assignee, task_id, e)
+        if proc is None:
+            try:
+                prompt_file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(e, OSError) and e.errno in (
+            errno.E2BIG,
+            errno.EINVAL,
+            errno.ENOENT,
+        ):
+            _log.error(
+                "Deterministic spawn failure for %s worker task %s "
+                "(prompt_bytes=%d): %s",
+                assignee,
+                task_id,
+                prompt_bytes,
+                e,
+            )
+        else:
+            _log.error(
+                "Failed to spawn %s worker for task %s: %s", assignee, task_id, e
+            )
         if proc is None:
             raise
         return None, None

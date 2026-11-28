@@ -407,7 +407,7 @@ def test_get_process_exit_code_crashed(tmp_path):
 
 
 def test_cleanup_process_artifacts(tmp_path):
-    """Verify cleanup_process_artifacts removes both .exit and .exit.tmp."""
+    """Verify cleanup removes worker exit markers and the prompt file."""
     task_id = "task-cleanup-123"
     exit_file = tmp_path / f"worker_{task_id}.exit"
     tmp_file = tmp_path / f"worker_{task_id}.exit.tmp"
@@ -422,10 +422,12 @@ def test_cleanup_process_artifacts(tmp_path):
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / f"worker_{task_id}.exit").write_text("0")
         (logs_dir / f"worker_{task_id}.exit.tmp").write_text("0")
+        (logs_dir / f"worker_{task_id}.prompt").write_text("task prompt")
 
         cleanup_process_artifacts(task_id)
         assert not (logs_dir / f"worker_{task_id}.exit").exists()
         assert not (logs_dir / f"worker_{task_id}.exit.tmp").exists()
+        assert not (logs_dir / f"worker_{task_id}.prompt").exists()
 
 
 def test_terminate_task_worker_stops_real_wrapped_worker_and_cleans_artifacts(

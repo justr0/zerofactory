@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import sqlite3
 
@@ -642,16 +643,70 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 repo_alias=repo_alias,
                             )
                         except Exception as e:
-                            _log.error(
-                                "Failed to spawn agent worker for %s: %s", task_id, e
-                            )
-                            revert_status = (
-                                "triage" if task_orig_status == "triage" else "todo"
-                            )
-                            cursor.execute(
-                                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                                (revert_status, now, task_id),
-                            )
+                            if isinstance(e, OSError) and e.errno in (
+                                errno.E2BIG,
+                                errno.EINVAL,
+                                errno.ENOENT,
+                            ):
+                                retries = int(meta.get("spawn_failure_retries", 0)) + 1
+                                max_retries = max(1, _disp.get_max_worker_retries())
+                                meta["spawn_failure_retries"] = retries
+                                meta["last_spawn_failure"] = {
+                                    "errno": e.errno,
+                                    "error": str(e)[:500],
+                                    "failed_at": now,
+                                }
+                                meta.pop("worker_execution_id", None)
+                                meta.pop("spawning_at", None)
+                                if retries >= max_retries:
+                                    reason = (
+                                        "Deterministic worker spawn failure after "
+                                        f"{retries} attempts (limit {max_retries}): {e}"
+                                    )
+                                    meta["blocked_reason"] = reason
+                                    meta["blocked_reason_type"] = "stuck"
+                                    meta["permanently_blocked"] = True
+                                    transition_task(
+                                        conn,
+                                        task_id,
+                                        "blocked",
+                                        target_assignee="human",
+                                        blocked_reason=reason,
+                                        metadata_patch=meta,
+                                        actor="dispatcher",
+                                        comment=f"Blocked: {reason}",
+                                    )
+                                else:
+                                    _log.warning(
+                                        "Deterministic worker spawn failure for task %s "
+                                        "(%d/%d); retrying: %s",
+                                        task_id,
+                                        retries,
+                                        max_retries,
+                                        e,
+                                    )
+                                    transition_task(
+                                        conn,
+                                        task_id,
+                                        "triage"
+                                        if task_orig_status == "triage"
+                                        else "todo",
+                                        metadata_patch=meta,
+                                        actor="dispatcher",
+                                    )
+                            else:
+                                _log.error(
+                                    "Failed to spawn agent worker for %s: %s",
+                                    task_id,
+                                    e,
+                                )
+                                revert_status = (
+                                    "triage" if task_orig_status == "triage" else "todo"
+                                )
+                                cursor.execute(
+                                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                                    (revert_status, now, task_id),
+                                )
                             conn.commit()
                             continue
 

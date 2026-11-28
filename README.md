@@ -129,16 +129,20 @@ clients remain supported, so this is a browser CSRF boundary, not authentication
 GitHub issue sync is POST-only (`/boards/{slug}/sync-gh-issues`); the legacy GET
 form is no longer available.
 
-Workers default to Hermes. To use an external foreground worker, set
+Workers default to Hermes. Prompts are written to a private UTF-8 file under
+`$HERMES_HOME/logs/worker_<task_id>.prompt` and supplied on stdin; Hermes reads
+the file with `--query-file`, so prompt size is not constrained by command-line
+argument limits. To use an external foreground worker, set
 `ZEROFACTORY_WORKER_COMMAND` to its executable and `ZEROFACTORY_WORKER_ARGS` to a
-JSON argv array. Supported placeholders are `{prompt}`, `{task_id}`, `{workspace}`
-and `{role}`; the process exit status remains the completion signal and Zero Factory
-retains worktree, SQLite, timeout, reaping and recovery ownership. For example,
-configure an Oh-my-pi executable as `ZEROFACTORY_WORKER_COMMAND=omp` and supply the
-arguments supported by the installed OMP version, e.g.
-`ZEROFACTORY_WORKER_ARGS='["--prompt", "{prompt}"]'`. This adapter contract does not
-assume OMP-specific session APIs; the executable must run in the foreground and
-accept the configured arguments.
+JSON argv array. Supported placeholders are `{prompt_file}`, `{prompt}`,
+`{task_id}`, `{workspace}` and `{role}`. Prefer `{prompt_file}`; `{prompt}` remains
+as a legacy alias but now expands to the prompt file path, never the prompt text.
+The file is also available through the worker's stdin. For example, configure a
+worker that supports a prompt-file option with
+`ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]'`. The process exit
+status remains the completion signal and Zero Factory retains worktree, SQLite,
+timeout, reaping and recovery ownership; the adapter contract does not assume
+worker-specific session APIs.
 
 ---
 

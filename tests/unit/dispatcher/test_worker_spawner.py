@@ -27,6 +27,11 @@ TRIAGE_COMMENT_HEADINGS = [
 ]
 
 
+def _prompt_from_command(cmd: list[str]) -> str:
+    """Read the prompt payload referenced by a native Hermes worker command."""
+    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+
+
 def _spawn_triage_prompt(
     tmp_path: Path,
     role: str,
@@ -94,9 +99,7 @@ def _spawn_triage_prompt(
                 {"specification": "Draft specification", "revision_count": 1}
             ),
         )
-        prompt = mock_popen.call_args.args[0][
-            mock_popen.call_args.args[0].index("-q") + 1
-        ]
+        prompt = _prompt_from_command(mock_popen.call_args.args[0])
     return prompt, debug_log
 
 
@@ -172,6 +175,109 @@ def test_spawn_agent_worker_skip_env():
         )
         assert pid is None
         assert sess is None
+
+
+def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeypatch):
+    """A 300 KB prompt reaches the worker through its prompt file and stdin."""
+    large_description = "x" * 300_000
+    hermes_home = tmp_path / "hermes"
+    received: dict[str, bytes | list[str]] = {}
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+
+    def fake_popen(cmd, **kwargs):
+        received["cmd"] = cmd
+        received["stdin"] = kwargs["stdin"].read()
+        proc = MagicMock()
+        proc.pid = 777
+        proc.poll.return_value = None
+        return proc
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+        ),
+        patch.object(worker_spawner, "cleanup_process_artifacts"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        pid, _session = spawn_agent_worker(
+            task_id="large-prompt",
+            title="Large task",
+            description=large_description,
+            priority="P1",
+            assignee="zf-builder",
+            workspace_path=str(tmp_path),
+            branch_name="task/large-prompt",
+        )
+
+    assert pid == 777
+    cmd = received["cmd"]
+    assert isinstance(cmd, list)
+    assert all(large_description not in arg for arg in cmd)
+    prompt_path = Path(cmd[cmd.index("--query-file") + 1])
+    full_prompt = prompt_path.read_text(encoding="utf-8")
+    assert all(full_prompt not in arg for arg in cmd)
+    assert large_description in full_prompt
+    stdin_payload = received["stdin"]
+    assert isinstance(stdin_payload, bytes)
+    assert large_description.encode("utf-8") in stdin_payload
+    assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypatch):
+    """E2BIG diagnostics include the rendered prompt size in one error log."""
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+        ),
+        patch.object(worker_spawner, "cleanup_process_artifacts"),
+        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch("subprocess.Popen", side_effect=OSError(7, "Argument list too long")),
+        patch.object(worker_spawner._log, "error") as error_log,
+    ):
+        with pytest.raises(OSError):
+            spawn_agent_worker(
+                task_id="e2big",
+                title="Large task",
+                description="large text",
+                priority="P1",
+                assignee="zf-builder",
+                workspace_path=str(tmp_path),
+                branch_name="task/e2big",
+            )
+
+    error_log.assert_called_once()
+    assert "prompt_bytes=%d" in error_log.call_args.args[0]
+    assert error_log.call_args.args[3] > len("large text")
 
 
 def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
@@ -270,9 +376,10 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 "zf-reviewer",
                 "--cli",
                 "chat",
-                "-q",
-                prompt,
+                "--query-file",
+                str(hermes_home / "logs" / "worker_zf-mine.prompt"),
             ]
+            assert _prompt_from_command(native_cmd) == prompt
             exit_prefix = hermes_home / "logs" / "worker_zf-mine"
             cmd = args[0]
             if windows:
@@ -391,7 +498,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
             )
 
         assert pid == 42424
-        return mock_popen.call_args[0][0][-1]
+        return _prompt_from_command(mock_popen.call_args[0][0])
 
 
 def test_spawn_builder_precommit_failure_goal():
@@ -469,7 +576,7 @@ def _spawn_builder_with_comments(
                 metadata=json.dumps(metadata or {}),
             )
 
-        return mock_popen.call_args[0][0][-1]
+        return _prompt_from_command(mock_popen.call_args[0][0])
 
 
 PRIOR_FINDINGS = [
@@ -613,7 +720,7 @@ def test_spawn_agent_worker_orchestrator_grill_with_docs():
         assert mock_popen.called
         args, kwargs = mock_popen.call_args
         cmd = args[0]
-        prompt = cmd[-1]
+        prompt = _prompt_from_command(cmd)
 
         assert "Grill-with-Docs Triage Protocol" in prompt
         assert "stateless workers, stateful substrate" in prompt
@@ -661,7 +768,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
         assert pid == 54321
         assert mock_popen.called
         args, _ = mock_popen.call_args
-        prompt = args[0][-1]
+        prompt = _prompt_from_command(args[0])
 
         assert "Repository: api-gw" in prompt
         assert "SYSTEM ARCHITECTURE & MULTI-REPO TOPOLOGY" in prompt

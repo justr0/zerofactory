@@ -6,6 +6,7 @@ send the task back to the builder when a human has to authorise the merge.
 """
 
 import sqlite3
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -60,7 +61,7 @@ def _reviewer_prompt(
             metadata=__import__("json").dumps(metadata or {}),
         )
     cmd = mock_popen.call_args[0][0]
-    return cmd[cmd.index("-q") + 1]
+    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
 
 
 def test_header_is_the_only_round_count(tmp_path, monkeypatch):

@@ -137,6 +137,8 @@ def transition_task(
         meta.pop("last_worker_failure", None)
         meta.pop("permanently_blocked", None)
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
         meta.pop("conflict_retries", None)
         meta.pop("precommit_retries", None)
         if target_status != "blocked":
@@ -154,6 +156,8 @@ def transition_task(
     if current_status == "blocked" and target_status != "blocked":
         new_blocked_reason = None
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
         meta.pop("last_worker_failure", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("permanently_blocked", None)

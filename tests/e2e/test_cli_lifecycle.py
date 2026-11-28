@@ -173,7 +173,8 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             launched[-1][1:] = [kwargs["env"], kwargs["cwd"]]
             # Hermes starts the worker session: a sessions row, and the submitted
             # prompt persisted as its first user message.
-            prompt = next(arg for arg in argv if HEADER_INSTRUCTION in arg)
+            prompt_path = Path(argv[argv.index("--query-file") + 1])
+            prompt = prompt_path.read_text(encoding="utf-8")
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
                     "INSERT INTO sessions VALUES (?, ?, '', ?)",
@@ -225,7 +226,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             token = tracked()[1]["worker_execution_id"]
             self.assertEqual(env["ZEROFACTORY_WORKER_EXECUTION_ID"], token)
             # The header sits above the untouched task body, as the parser expects.
-            prompt = next(arg for arg in cmd if HEADER_INSTRUCTION in arg)
+            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
+                encoding="utf-8"
+            )
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token

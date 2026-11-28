@@ -2442,7 +2442,8 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
             branch_name=f"task/{task_id}",
             metadata=json.dumps({}),
         )
-    return mock_popen.call_args[0][0][-1]
+    cmd = mock_popen.call_args[0][0]
+    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

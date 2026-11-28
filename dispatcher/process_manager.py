@@ -213,9 +213,13 @@ def get_exit_file_path(task_id: str) -> Path:
 
 
 def cleanup_process_artifacts(task_id: str) -> None:
-    """Unlink lingering .exit and .exit.tmp files for task_id."""
+    """Unlink lingering worker exit markers and prompt files for task_id."""
     logs_dir = get_hermes_home() / "logs"
-    for name in (f"worker_{task_id}.exit", f"worker_{task_id}.exit.tmp"):
+    for name in (
+        f"worker_{task_id}.exit",
+        f"worker_{task_id}.exit.tmp",
+        f"worker_{task_id}.prompt",
+    ):
         p = logs_dir / name
         try:
             if p.exists():
