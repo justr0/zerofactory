@@ -68,6 +68,8 @@ class TestTaskRecovery(unittest.TestCase):
                 "blocked_reason": "Deterministic precommit failed 3 times",
                 "precommit_retries": 3,
                 "worker_failure_retries": 2,
+                "spawn_failure_retries": 3,
+                "last_spawn_failure": {"errno": 7, "error": "Argument list too long"},
                 "permanently_blocked": True,
                 "awaiting_pr": True,
                 "last_precommit_error": "AssertionError: expected 1 got 2",
@@ -102,10 +104,13 @@ class TestTaskRecovery(unittest.TestCase):
             saved_meta = json.loads(row["metadata"])
             self.assertNotIn("precommit_retries", saved_meta)
             self.assertNotIn("worker_failure_retries", saved_meta)
+            self.assertNotIn("spawn_failure_retries", saved_meta)
+            self.assertNotIn("last_spawn_failure", saved_meta)
             self.assertNotIn("permanently_blocked", saved_meta)
             self.assertNotIn("awaiting_pr", saved_meta)
             self.assertEqual(saved_meta.get("orchestrator_recovery_count"), 1)
             self.assertEqual(saved_meta.get("recovered_by"), "zf-orchestrator")
+            self.assertIsNone(row["blocked_reason"])
 
             # Verify guidance comment was posted
             comments = conn.execute(

@@ -362,7 +362,8 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
             assert sess == "sess-mine"
             assert mock_popen.called
             args, kwargs = mock_popen.call_args
-            prompt = mock_build_command.call_args.args[0]
+            prompt_file_path = hermes_home / "logs" / "worker_zf-mine.prompt"
+            prompt = prompt_file_path.read_text(encoding="utf-8")
             # The prompt is the other half of the handoff token (worker_handoff): a
             # worker's shell commands never see the env injected below.
             assert prompt.splitlines()[:2] == [
@@ -382,6 +383,8 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
             assert _prompt_from_command(native_cmd) == prompt
             exit_prefix = hermes_home / "logs" / "worker_zf-mine"
             cmd = args[0]
+            assert all(prompt not in arg for arg in cmd)
+            assert kwargs["stdin"].name == str(prompt_file_path)
             if windows:
                 assert cmd == [
                     sys.executable,

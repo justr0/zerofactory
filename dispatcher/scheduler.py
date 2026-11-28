@@ -56,6 +56,32 @@ from .process_manager import is_pid_alive
 from .state_machine import transition_task
 
 
+def _begin_spawn_failure_update(
+    conn: sqlite3.Connection, task_id: str, assignee: str, execution_id: str
+) -> dict[str, Any] | None:
+    """Lock and verify the failed spawn still owns its running task claim."""
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        conn.rollback()
+        return None
+    status, current_assignee, raw_meta = row
+    try:
+        current_meta = json.loads(raw_meta or "{}")
+    except (TypeError, ValueError):
+        current_meta = {}
+    if (
+        status != "running"
+        or current_assignee != assignee
+        or current_meta.get("worker_execution_id") != execution_id
+    ):
+        conn.rollback()
+        return None
+    return current_meta
+
+
 def _count_running_agent_tasks(cursor: sqlite3.Cursor) -> int:
     """Count running tasks in agent stages, excluding deterministic packaging."""
     rows = cursor.execute(
@@ -643,6 +669,15 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 repo_alias=repo_alias,
                             )
                         except Exception as e:
+                            current_meta = _begin_spawn_failure_update(
+                                conn,
+                                task_id,
+                                assignee,
+                                str(meta["worker_execution_id"]),
+                            )
+                            if current_meta is None:
+                                continue
+                            meta = current_meta
                             if isinstance(e, OSError) and e.errno in (
                                 errno.E2BIG,
                                 errno.EINVAL,
@@ -656,8 +691,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     "error": str(e)[:500],
                                     "failed_at": now,
                                 }
-                                meta.pop("worker_execution_id", None)
-                                meta.pop("spawning_at", None)
+                                meta["spawning_at"] = None
                                 if retries >= max_retries:
                                     reason = (
                                         "Deterministic worker spawn failure after "
@@ -703,11 +737,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 revert_status = (
                                     "triage" if task_orig_status == "triage" else "todo"
                                 )
-                                cursor.execute(
-                                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                                    (revert_status, now, task_id),
+                                transition_task(
+                                    conn,
+                                    task_id,
+                                    revert_status,
+                                    metadata_patch={"spawning_at": None},
+                                    actor="dispatcher",
                                 )
-                            conn.commit()
                             continue
 
                         if pid and _spawned_worker_is_stale(cursor, task_id, assignee):

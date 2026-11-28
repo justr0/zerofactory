@@ -2292,7 +2292,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					title: "3. Operator Rescue & HITL Gate",
 					badge: "Human Column",
 					badgeColor: "bg-purple-950 border-purple-500/70 text-purple-200",
-					desc: "Post-recovery failures or external blockers escalate to Human (blocked). Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to re-dispatch."
+					desc: "Deterministic worker spawn errors (E2BIG, EINVAL, ENOENT) retry up to 3 times, then park the task in Human (blocked) instead of retrying each cycle. Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to clear the retry budget and re-dispatch."
 				}
 			].map((tier, idx) => React.createElement("div", {
 				key: idx,

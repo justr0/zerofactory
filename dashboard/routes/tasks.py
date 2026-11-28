@@ -1947,10 +1947,12 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
 
         # Clear failure flags and counters
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
         meta.pop("precommit_retries", None)
         meta.pop("conflict_retries", None)
         meta.pop("packaging_retries", None)
         meta.pop("last_worker_failure", None)
+        meta.pop("last_spawn_failure", None)
         meta.pop("last_precommit_error", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)
@@ -1988,8 +1990,14 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
 
         target_status = "todo"
         assignee = "zf-builder"
+        blocked_reason_update = (
+            ", blocked_reason = NULL"
+            if "blocked_reason"
+            in {row[1] for row in cursor.execute("PRAGMA table_info(tasks)")}
+            else ""
+        )
         cursor.execute(
-            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
+            f"UPDATE tasks SET status = ?, assignee = ?{blocked_reason_update}, metadata = ?, updated_at = ? WHERE id = ?",
             (target_status, assignee, json.dumps(meta), now, task_id),
         )
         conn.commit()

@@ -58,7 +58,6 @@ def _task_comments_context(task_id: str, role: str, heading: str) -> str:
 
 
 def build_worker_command(
-    prompt: str,
     task_id: str,
     workspace: str,
     role: str,
@@ -835,9 +834,7 @@ def spawn_agent_worker(
         with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
             prompt_file.write(prompt)
 
-        cmd = build_worker_command(
-            prompt, task_id, str(workdir), assignee, prompt_file_path
-        )
+        cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         if cmd is None:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]

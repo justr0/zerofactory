@@ -266,7 +266,7 @@ Zero Factory implements a **Session-per-Handoff (Stateless Workers, Stateful Sub
 ### How Sessions Work Across Handoffs
 
 1. **Initial Implementation (`zf-builder`)**:
-   - The dispatcher provisions an isolated Git worktree and executes `hermes -p zf-builder --cli --accept-hooks chat -q <prompt>` (adding `--yolo` only when `allow_unattended_approvals` is explicitly enabled in Settings).
+   - The dispatcher provisions an isolated Git worktree, writes the UTF-8 prompt to a private file, and executes `hermes -p zf-builder --cli --accept-hooks chat --query-file <prompt-file>` with the same prompt on stdin (adding `--yolo` only when `allow_unattended_approvals` is explicitly enabled in Settings). Deterministic spawn errors (E2BIG, EINVAL, or ENOENT) count toward the 3-attempt limit and park the task in Human / blocked; `hermes zerofactory recover <task_id>` resets that budget and re-dispatches it.
    - Hermes initializes a dedicated session recorded in `~/.hermes/profiles/zf-builder/state.db` and tracked in task metadata (`metadata["sessions"]`).
 2. **Review Handoff (`zf-reviewer`)**:
    - When implementation finishes, the dispatcher terminates the builder process (`SIGTERM`/`SIGKILL`), commits the branch, opens a GitHub Pull Request, and routes the ticket to `zf-reviewer`.
