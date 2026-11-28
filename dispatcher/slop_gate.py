@@ -70,9 +70,10 @@ _RE_EXCEPT_HEADER = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
-_RE_PY_BLOCK_BOUNDARY = re.compile(r"^(\s*)(?:(?:async\s+)?def\s+|class\s+)")
 _RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(")
-_RE_JS_BLOCK_BOUNDARY = re.compile(r"^(\s*)(?:it|test|describe)\s*\(")
+_RE_JS_CALLBACK_OPEN = re.compile(
+    r"(?:=>|function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\))\s*\{", re.DOTALL
+)
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"
     r"|\bexpect\s*\(|\.to(?:Be|Equal|Throw|Have|Match|Contain)\b"
@@ -231,6 +232,61 @@ def _test_body_status(
     lines: list[str], start_index: int, indent: int, is_python: bool
 ) -> tuple[bool, bool]:
     """Return whether the test has a body and an assertion in its post-image."""
+    if not is_python:
+        source = "\n".join(lines[start_index:])
+        callback_m = _RE_JS_CALLBACK_OPEN.search(source)
+        if not callback_m:
+            return False, False
+        open_brace = callback_m.end() - 1
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        line_comment = False
+        block_comment = False
+        close_brace = len(source)
+        index = open_brace
+        while index < len(source):
+            char = source[index]
+            next_char = source[index + 1] if index + 1 < len(source) else ""
+            if line_comment:
+                if char == "\n":
+                    line_comment = False
+            elif block_comment:
+                if char == "*" and next_char == "/":
+                    block_comment = False
+                    index += 1
+            elif quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char == "/" and next_char == "/":
+                line_comment = True
+                index += 1
+            elif char == "/" and next_char == "*":
+                block_comment = True
+                index += 1
+            elif char in ("'", '"', "`"):
+                quote = char
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    close_brace = index
+                    break
+            index += 1
+
+        body_lines = source[open_brace + 1 : close_brace].splitlines()
+        has_assert = any(
+            _RE_ASSERTION.search(content)
+            for content in body_lines
+            if content.strip() and not content.lstrip().startswith(("//", "/*", "*"))
+        )
+        return True, has_assert
+
     has_body = False
     has_assert = False
     for index in range(start_index, len(lines)):
@@ -240,13 +296,8 @@ def _test_body_status(
             continue
         if index > start_index:
             curr_indent = len(content) - len(content.lstrip())
-            if is_python:
-                if curr_indent <= indent and not stripped.startswith((")", "]", "}")):
-                    break
-            else:
-                boundary_m = _RE_JS_BLOCK_BOUNDARY.match(content)
-                if boundary_m and len(boundary_m.group(1)) <= indent:
-                    break
+            if curr_indent <= indent and not stripped.startswith((")", "]", "}")):
+                break
         if index == start_index:
             if _RE_ASSERTION.search(content):
                 has_body = True
@@ -626,7 +677,22 @@ def analyze_workspace_diff(
                         raw_bytes = fp.read_bytes()
                         if b"\x00" in raw_bytes[:1024]:
                             continue
-                        text = raw_bytes.decode("utf-8", errors="replace")
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        report.errors.append(
+                            SlopFinding(
+                                rule="diff_inspection_failed",
+                                severity="error",
+                                file=rel,
+                                line=0,
+                                snippet=type(exc).__name__,
+                                message=f"Unable to decode workspace file as UTF-8: {exc}",
+                            )
+                        )
+                        files_seen.add(rel)
+                        if is_test_file(rel):
+                            test_files_seen.add(rel)
+                        continue
                     except Exception:
                         continue
                     files_seen.add(rel)
@@ -670,12 +736,30 @@ def analyze_workspace_diff(
             and any(test_definition_pattern.match(line) for _, line in lines_with_nums)
         ):
             try:
-                post_image_lines = (
-                    (workspace_path / rel_path)
-                    .read_text(encoding="utf-8", errors="replace")
-                    .splitlines()
-                )
-            except OSError as exc:
+                if include_working_tree:
+                    post_image_bytes = (workspace_path / rel_path).read_bytes()
+                else:
+                    source_res = subprocess.run(
+                        ["git", "show", f"HEAD:{rel_path}"],
+                        cwd=str(workspace_path),
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    if source_res.returncode != 0:
+                        stderr = source_res.stderr.decode(
+                            "utf-8", errors="replace"
+                        ).strip()
+                        raise RuntimeError(
+                            f"git show HEAD:{rel_path} exited {source_res.returncode}: {stderr}"
+                        )
+                    post_image_bytes = source_res.stdout
+                post_image_lines = post_image_bytes.decode("utf-8").splitlines()
+            except (
+                OSError,
+                UnicodeDecodeError,
+                subprocess.SubprocessError,
+                RuntimeError,
+            ) as exc:
                 report.errors.append(
                     SlopFinding(
                         rule="diff_inspection_failed",

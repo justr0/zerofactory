@@ -48,6 +48,16 @@ def _init_repo(tmp_path: Path) -> Path:
     return repo
 
 
+def _commit_changes(repo: Path, message: str) -> None:
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+
 def test_file_classifiers():
     assert is_test_file("tests/unit/test_foo.py")
     assert is_test_file("src/utils.test.ts")
@@ -271,13 +281,7 @@ def test_modified_existing_test_with_unchanged_assertions_is_not_assertion_free(
             if finding.rule == "assertion_free_test"
         ]
         if include_working_tree:
-            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-            subprocess.run(
-                ["git", "commit", "-m", "modify existing test"],
-                cwd=str(repo),
-                check=True,
-                capture_output=True,
-            )
+            _commit_changes(repo, "modify existing test")
 
 
 def test_new_test_without_assertions_is_assertion_free(tmp_path: Path):
@@ -295,13 +299,7 @@ def test_new_test_without_assertions_is_assertion_free(tmp_path: Path):
     assert [(finding.file, finding.line) for finding in findings] == [
         ("tests/test_new.py", 1)
     ]
-    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "add assertion-free test"],
-        cwd=str(repo),
-        check=True,
-        capture_output=True,
-    )
+    _commit_changes(repo, "add assertion-free test")
     committed_report = analyze_workspace_diff(
         repo, target_branch="main", include_working_tree=False
     )
@@ -324,13 +322,7 @@ def test_new_test_with_assertions_is_not_assertion_free(tmp_path: Path):
     assert not [
         finding for finding in report.errors if finding.rule == "assertion_free_test"
     ]
-    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "add test with assertion"],
-        cwd=str(repo),
-        check=True,
-        capture_output=True,
-    )
+    _commit_changes(repo, "add test with assertion")
     committed_report = analyze_workspace_diff(
         repo, target_branch="main", include_working_tree=False
     )
@@ -362,26 +354,14 @@ def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
             if finding.rule == "assertion_free_test"
         ] == [("tests/test_app.py", expected_line)]
         if include_working_tree:
-            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-            subprocess.run(
-                ["git", "commit", "-m", "add same-name test in another class"],
-                cwd=str(repo),
-                check=True,
-                capture_output=True,
-            )
+            _commit_changes(repo, "add same-name test in another class")
 
 
 def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "ui.test.js"
     test_file.write_text('test("existing test", () => { expect(true).toBe(true); });\n')
-    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "add existing javascript test"],
-        cwd=str(repo),
-        check=True,
-        capture_output=True,
-    )
+    _commit_changes(repo, "add existing javascript test")
 
     test_file.write_text(
         test_file.read_text()
@@ -405,13 +385,74 @@ def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
             if finding.rule == "assertion_free_test"
         ] == [("tests/ui.test.js", expected_line)]
         if include_working_tree:
-            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-            subprocess.run(
-                ["git", "commit", "-m", "add test with multiline title"],
-                cwd=str(repo),
-                check=True,
-                capture_output=True,
-            )
+            _commit_changes(repo, "add test with multiline title")
+
+
+def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text("afterEach(() => { expect(true).toBe(true); });\n")
+    _commit_changes(repo, "add javascript hook")
+
+    test_file.write_text(
+        'test("new assertion-free test", () => {\n'
+        "  const value = 1;\n"
+        "});\n" + test_file.read_text()
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/ui.test.js", 1)]
+        if include_working_tree:
+            _commit_changes(repo, "add assertion-free javascript test")
+
+
+def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_text("def test_no_assert():\n    result = 1 + 1\n")
+    _commit_changes(repo, "add assertion-free test")
+
+    test_file.write_text(test_file.read_text() + "    assert result == 2\n")
+    dirty_report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+    assert not [
+        finding
+        for finding in dirty_report.errors
+        if finding.rule == "assertion_free_test"
+    ]
+
+    committed_report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+    assert [
+        (finding.file, finding.line)
+        for finding in committed_report.errors
+        if finding.rule == "assertion_free_test"
+    ] == [("tests/test_new.py", 1)]
+
+
+def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_invalid.py").write_bytes(
+        b'def test_invalid():\n    value = "bad" \xff\n'
+    )
+
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+    assert [
+        (finding.rule, finding.file)
+        for finding in report.errors
+        if finding.rule == "diff_inspection_failed"
+    ] == [("diff_inspection_failed", "tests/test_invalid.py")]
 
 
 def test_assertion_free_finding_uses_post_image_line_with_context(
