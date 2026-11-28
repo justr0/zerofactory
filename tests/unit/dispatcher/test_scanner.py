@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import dispatcher
 import dispatcher.config
+import pytest
 import settings
 from dispatcher import scanner
 from dispatcher.config import _active_scanners
@@ -366,10 +367,11 @@ def test_spawn_board_scanner_ignores_reused_pid_file(tmp_path, monkeypatch):
         _active_scanners.clear()
 
 
+@pytest.mark.parametrize("board_slug", ["team board", "team-board"])
 def test_spawn_board_scanner_quotes_target_board_in_generated_prompt(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, board_slug
 ):
-    """A space-containing board slug remains one explicit CLI argument."""
+    """Generated queue options preserve the explicit board as one CLI argument."""
     _active_scanners.clear()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     proc = MagicMock()
@@ -396,19 +398,22 @@ def test_spawn_board_scanner_quotes_target_board_in_generated_prompt(
             ),
             patch.object(scanner.subprocess, "Popen", return_value=proc) as mock_popen,
         ):
-            scanner.spawn_board_scanner("team board", tmp_path)
+            scanner.spawn_board_scanner(board_slug, tmp_path)
 
         command = mock_popen.call_args.args[0]
         prompt = command[command.index("-q") + 1]
         create_example = prompt.split("`hermes zerofactory create ", 1)[1].split(
             "`", 1
         )[0]
-        argv = shlex.split("hermes zerofactory create " + create_example)
-
-        assert argv.count("--board=team board") == 1
-        assert "--board" not in argv
-        assert argv[argv.index("--status") + 1] == "todo"
-        assert argv[argv.index("--assignee") + 1] == "zf-builder"
+        queue_options = create_example.split('"<title>" ', 1)[1]
+        assert shlex.split(queue_options) == [
+            "--board",
+            board_slug,
+            "--status",
+            "todo",
+            "--assignee",
+            "zf-builder",
+        ]
         assert "respecting the board's `idle_scan_max_todo` cap" in prompt
 
         soul = (

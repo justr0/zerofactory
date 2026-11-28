@@ -380,7 +380,7 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         "real bugs, duplicate logic, or net-LOC-reducing simplifications (never cosmetic or "
         "speculative rewrites). (2) Cite exact file/line references and the Ponytail rung. "
         f'(3) Create tasks on this scanned board with `hermes zerofactory create "<title>" '
-        f"--status todo --assignee zf-builder --board={shlex.quote(board_slug)}`; "
+        f"--board {shlex.quote(board_slug)} --status todo --assignee zf-builder`; "
         "do not rely on the default board. Queue newly filed tasks in `todo` assigned to `zf-builder` "
         "(`--status todo --assignee zf-builder`) so the dispatcher can pick them up "
         "(respecting the board's `idle_scan_max_todo` cap)."
