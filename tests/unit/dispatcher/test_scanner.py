@@ -456,6 +456,7 @@ def test_spawn_board_scanner_prompt_targets_scanned_board(tmp_path, monkeypatch)
     _active_scanners.clear()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     proc = MagicMock(pid=515151)
+    board_slug = "team board"
 
     try:
         with (
@@ -479,11 +480,11 @@ def test_spawn_board_scanner_prompt_targets_scanned_board(tmp_path, monkeypatch)
             ),
             patch.object(scanner.subprocess, "Popen", return_value=proc) as mock_popen,
         ):
-            assert scanner.spawn_board_scanner("board-b", tmp_path) == proc.pid
+            assert scanner.spawn_board_scanner(board_slug, tmp_path) == proc.pid
 
         command = mock_popen.call_args.args[0]
         prompt = command[command.index("-q") + 1]
-        assert "--board board-b --status todo --assignee zf-builder" in prompt
+        assert "--board 'team board' --status todo --assignee zf-builder" in prompt
     finally:
         _active_scanners.clear()
 
