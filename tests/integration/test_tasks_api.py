@@ -521,13 +521,19 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
         },
     ).json()["id"]
 
-    # Human closes the task -> terminal: no awaiting_pr flag set
+    # Closing without a PR requires an explicit human decision.
     res = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
         json={"status": "done", "actor": "user"},
     )
+    assert res.status_code == 400
+    res = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "done", "actor": "user", "no_pr": True},
+    )
     assert res.status_code == 200
     assert _metadata(task_id).get("awaiting_pr") is None
+    assert _metadata(task_id)["no_pr_decision"]["actor"] == "user"
 
     # Revive, then let the builder report completion -> PR packaging may proceed
     api_client.post(
@@ -535,6 +541,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
         json={"status": "todo", "actor": "user"},
     )
     assert _metadata(task_id).get("awaiting_pr") is None
+    assert _metadata(task_id).get("no_pr_decision") is None
 
     with get_db_conn() as conn:
         conn.execute(
@@ -774,7 +781,7 @@ def test_stale_agent_completion_cannot_clobber_parked_state(
     # Terminal 'done' is also protected: a late completion cannot resurrect it.
     api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "user"},
+        json={"status": "done", "actor": "user", "no_pr": True},
     )
     late_res = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",

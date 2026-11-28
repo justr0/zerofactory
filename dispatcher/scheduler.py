@@ -746,7 +746,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
                     try:
                         cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, repo_alias, tags, description FROM tasks
+                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, repo_alias, tags, description, worker_pid FROM tasks
                             WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
                                OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
                                OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
@@ -754,7 +754,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         """)
                     except sqlite3.OperationalError:
                         cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, NULL as repo_alias, NULL as tags, description FROM tasks
+                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, NULL as repo_alias, NULL as tags, description, NULL as worker_pid FROM tasks
                             WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
                                OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
                                OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
@@ -798,6 +798,24 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             meta = json.loads(raw_meta or "{}")
                         except Exception:
                             pass
+
+                        worker_pid = meta.get("worker_pid") or row["worker_pid"]
+                        try:
+                            worker_pid = int(worker_pid) if worker_pid else None
+                        except (TypeError, ValueError):
+                            worker_pid = None
+                        if (
+                            status == "running"
+                            and worker_pid
+                            and is_pid_alive(worker_pid)
+                        ):
+                            log_step_state(
+                                "package",
+                                task_id,
+                                "deferred",
+                                f"worker still active (pid={worker_pid}); packaging waits for worker exit",
+                            )
+                            continue
 
                         repo_for_task: Path | None = None
                         if not workspace_path or not Path(workspace_path).exists():
@@ -2691,6 +2709,22 @@ def _poll_pr_and_route_review(
         return False
 
 
+def _worker_log_tail(task_id: str, max_chars: int = 4000) -> str:
+    """Return a bounded tail of the worker log for blocked-task context."""
+    try:
+        import dispatcher as _disp
+
+        log_path = _disp._worker_log_path(task_id)
+        if not log_path.is_file():
+            return "(worker log unavailable)"
+        with log_path.open("rb") as log_file:
+            log_file.seek(max(0, log_path.stat().st_size - max_chars * 4))
+            output = log_file.read().decode("utf-8", errors="replace").strip()
+        return output[-max_chars:] or "(worker log was empty)"
+    except OSError as exc:
+        return f"(could not read worker log: {exc})"
+
+
 def _handle_packaging_failure(
     cursor: sqlite3.Cursor,
     conn: sqlite3.Connection,
@@ -2758,7 +2792,8 @@ def _package_and_open_pr(
 
     Returns True when a PR was opened/synced and the task was routed to the
     reviewer. On failure the task is left in place and the next cycle retries
-    idempotently. "No commits between" completes the task as done.
+    idempotently. A branch with no commits is retried once, then blocked for
+    human review rather than treated as successful completion.
     """
     import dispatcher as _disp
 
@@ -3311,6 +3346,16 @@ def _package_and_open_pr(
             phantom = int((meta or {}).get("no_commit_retries") or 0)
             if phantom < 1:
                 meta["no_commit_retries"] = phantom + 1
+                for key in (
+                    "awaiting_pr",
+                    "packaging_retries",
+                    "last_packaging_error",
+                    "worker_pid",
+                    "session_id",
+                    "started_at",
+                    "worker_execution_id",
+                ):
+                    meta.pop(key, None)
                 steps.end(
                     "fail", "no commits between branch and main; retrying builder"
                 )
@@ -3319,37 +3364,44 @@ def _package_and_open_pr(
                     task_id,
                 )
                 _disp.stop_task_worker(task_id, cursor)
-                _disp._remove_worktree(workspace_path, repo_path)
                 cursor.execute(
-                    "UPDATE tasks SET workspace_path = NULL, status = 'todo', assignee = 'zf-builder', metadata = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET status = 'todo', assignee = 'zf-builder', worker_pid = NULL, started_at = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(meta), now, task_id),
                 )
                 cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_retry', 'Worker exited with no commits on the task branch (possible signal interruption); re-dispatching builder once before completing as no-op.', ?)",
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_retry', 'Worker exited with no commits on the task branch; re-dispatching builder once with packaging state cleared.', ?)",
                     (task_id, now),
                 )
                 conn.commit()
                 return False
             steps.end("skip", "no commits between branch and main")
-            _log.info(
-                "Task %s has no commits between main and branch after retry; completing task without PR.",
-                task_id,
+            reason = "No commits between branch and main after the builder retry."
+            meta["blocked_reason"] = reason
+            meta["blocked_reason_type"] = "no-commits"
+            meta.pop("awaiting_pr", None)
+            meta.pop("packaging_retries", None)
+            meta.pop("last_packaging_error", None)
+            worker_output = _worker_log_tail(task_id)
+            comment = (
+                f"{reason} Task moved to blocked for human review; the worktree was retained.\n\n"
+                f"Last worker output:\n{worker_output}"
             )
-            _disp.stop_task_worker(task_id, cursor)
-            _disp._remove_worktree(workspace_path, repo_path)
+            _log.warning(
+                "Task %s blocked after retrying packaging with no commits", task_id
+            )
             cursor.execute(
-                "UPDATE tasks SET workspace_path = NULL, status = 'done', updated_at = ? WHERE id = ?",
-                (now, task_id),
+                "UPDATE tasks SET status = 'blocked', assignee = 'human', worker_pid = NULL, started_at = NULL, blocked_reason = ?, metadata = ?, updated_at = ? WHERE id = ?",
+                (reason, json.dumps(meta), now, task_id),
             )
-            if had_conflict:
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_resolved', 'Merge conflicts resolved cleanly with main branch', ?)",
-                    (task_id, now),
-                )
             cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'completed_no_diff', 'No commits between branch and main; task marked done', ?)",
-                (task_id, now),
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'dispatcher', ?, ?)",
+                (task_id, comment, now),
             )
+            cursor.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_blocked', ?, ?)",
+                (task_id, reason, now),
+            )
+            conn.commit()
         else:
             steps.end("fail", f"git command failed: {err_msg[:200]}")
             _log.warning("Task %s commit/PR command failed: %s", task_id, err_msg)

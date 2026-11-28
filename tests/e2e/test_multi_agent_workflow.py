@@ -476,7 +476,7 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
         self.assertEqual(get_task(t_child)["task"]["status"], "blocked")
 
         # Mark parent as done
-        move_task(t_parent, TaskMove(status="done", actor="user"))
+        move_task(t_parent, TaskMove(status="done", actor="user", no_pr=True))
 
         # Next dispatch automatically unblocks child
         res = dispatcher.run_dispatch_cycle(self.db_path)
@@ -511,7 +511,7 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
         self.assertTrue(worktree_path.exists())
 
         # Human closes the task manually while the worktree still exists
-        move_task(task_id, TaskMove(status="done", actor="user"))
+        move_task(task_id, TaskMove(status="done", actor="user", no_pr=True))
         self.assertEqual(get_task(task_id)["task"]["status"], "done")
 
         # Even with git/gh fully functional, the task must stay done

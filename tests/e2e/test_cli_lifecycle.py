@@ -456,6 +456,15 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(r[1], "zf-builder")
             self.assertEqual(r[2], "P0")
 
+        out_no_pr = self._run_cli(["move", task_id, "done", "--no-pr"])
+        self.assertIn(f"Moved task {task_id} to done", out_no_pr)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            self.assertEqual(row[0], "done")
+            self.assertIn('"no_pr_decision"', row[1])
+
         # 9. Check stats
         out_stats = self._run_cli(["stats"])
         self.assertIn("Zero Factory Kanban Statistics", out_stats)

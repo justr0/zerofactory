@@ -168,6 +168,24 @@ def spawn_agent_worker(
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
+    if not worker_command:
+        try:
+            from profile_manager import ensure_plugin_symlinks
+            from paths import get_hermes_profiles_root
+
+            ensure_plugin_symlinks()
+            plugin_link = (
+                get_hermes_profiles_root() / assignee / "plugins" / "zerofactory"
+            )
+            if not (plugin_link / "plugin.yaml").is_file():
+                raise RuntimeError(
+                    f"Zero Factory plugin is not available to {assignee} at {plugin_link}"
+                )
+        except Exception as exc:
+            steps.end("error", f"Hermes plugin resolution failed: {exc}")
+            raise RuntimeError(
+                f"Cannot launch {assignee}: repair its Hermes plugin link with `hermes zerofactory setup`"
+            ) from exc
 
     if assignee in ("zf-builder", "zf-reviewer") and not os.environ.get(
         "ZEROFACTORY_SKIP_GIT"
@@ -782,6 +800,17 @@ def spawn_agent_worker(
                 f"{review_comments_prompt}"
                 f"{goal_instructions}"
             )
+
+    if assignee == "zf-builder":
+        prompt += (
+            "\n\nBUILDER HANDOFF STATUS CONTRACT:\n"
+            "Hermes commands such as `hermes zerofactory move` resolve through the active "
+            "worker profile's configured plugin at `$HERMES_HOME/profiles/zf-builder/plugins/zerofactory`; "
+            "they do not load from a `.hermes/` directory in this task worktree. If any handoff "
+            "command fails, do not claim completion. End your final response with exactly one "
+            "machine-readable line: `ZF_WORKER_STATUS: BLOCKED - <brief reason>`. For a successful "
+            "implementation handoff, end with `ZF_WORKER_STATUS: COMPLETE`.\n"
+        )
 
     from paths import get_hermes_home
 

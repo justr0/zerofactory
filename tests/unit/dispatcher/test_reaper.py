@@ -757,6 +757,50 @@ def test_reap_active_workers_exit0_clears_worker_pid(tmp_path: Path):
     assert saved_meta.get("worker_failure_retries") in (None, 0)
 
 
+def test_builder_exit0_with_blocked_final_status_is_parked(tmp_path: Path, monkeypatch):
+    """A builder's machine-readable blocked final line must not enter packaging."""
+    import dispatcher.reaper as reaper_module
+
+    now = 5000
+    conn = _spawn_grace_conn(
+        "t-blocked-final",
+        {
+            "worker_pid": 4242,
+            "session_id": "sess-blocked",
+            "started_at": now - 60,
+            "sessions": [{"session_id": "sess-blocked", "status": "ongoing"}],
+        },
+        now,
+    )
+    log_path = tmp_path / "worker.log"
+    log_path.write_text(
+        "Blocked pending approval.\nZF_WORKER_STATUS: BLOCKED - protected file approval required\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reaper_module, "_worker_log_path", lambda _task_id: log_path)
+
+    proc = MagicMock()
+    proc.pid = 4242
+    proc.poll.return_value = 0
+    _active_workers["t-blocked-final"] = proc
+    try:
+        assert reap_active_workers(conn.cursor(), now=now) == 1
+    finally:
+        _active_workers.pop("t-blocked-final", None)
+
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = 't-blocked-final'"
+    ).fetchone()
+    assert (row["status"], row["assignee"]) == ("blocked", "human")
+    metadata = json.loads(row["metadata"])
+    assert metadata["blocked_reason_type"] == "human-gate"
+    assert "awaiting_pr" not in metadata
+    comment = conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = 't-blocked-final'"
+    ).fetchone()[0]
+    assert "protected file approval required" in comment
+
+
 def test_reaper_does_not_reap_awaiting_pr_stale_pid(tmp_path: Path):
     """A running task in the deterministic packaging phase (awaiting_pr) that
     still carries a stale worker_pid is left alone: no worker_lost activity,

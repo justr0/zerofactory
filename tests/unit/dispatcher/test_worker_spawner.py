@@ -27,6 +27,14 @@ TRIAGE_COMMENT_HEADINGS = [
 ]
 
 
+def _prepare_profile_plugin(hermes_home: Path, role: str) -> None:
+    plugins_dir = hermes_home / "profiles" / role / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    (plugins_dir / "zerofactory").symlink_to(
+        Path(__file__).resolve().parents[3], target_is_directory=True
+    )
+
+
 def _spawn_triage_prompt(
     tmp_path: Path,
     role: str,
@@ -59,6 +67,8 @@ def _spawn_triage_prompt(
         digest_board_architecture_context=lambda *args, **kwargs: "",
         digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
     )
+    hermes_home = tmp_path / "hermes"
+    _prepare_profile_plugin(hermes_home, role)
     with (
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
@@ -72,7 +82,8 @@ def _spawn_triage_prompt(
         ),
         patch.object(worker_spawner, "cleanup_process_artifacts"),
         patch.object(worker_spawner._log, "debug") as debug_log,
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("profile_manager.ensure_plugin_symlinks"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}, clear=False),
         patch.dict(worker_spawner._active_workers),
@@ -179,6 +190,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
     tmp_ws = tmp_path / "workspace"
     tmp_ws.mkdir()
     hermes_home = tmp_path / "hermes"
+    _prepare_profile_plugin(hermes_home, "zf-reviewer")
 
     for windows in (False, True):
         db_path = tmp_path / f"profile-state-{windows}.db"
@@ -232,6 +244,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 worker_spawner, "is_unattended_approvals_enabled", return_value=False
             ),
             patch("paths.get_hermes_home", return_value=hermes_home),
+            patch("profile_manager.ensure_plugin_symlinks"),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {}, clear=False),
         ):

@@ -1029,6 +1029,9 @@ def move_task(task_id: str, req: TaskMove):
             pass
 
         meta_updated = False
+        if req.no_pr:
+            meta["no_pr_decision"] = {"actor": req.actor or "user", "at": now}
+            meta_updated = True
         if req.status == "human":
             req.status = (
                 "triage"
@@ -1059,6 +1062,23 @@ def move_task(task_id: str, req: TaskMove):
         # close tasks terminally; any open PR/remote branch is archived via
         # 'close_pr' so GitHub matches the board.
         wants_packaging = is_agent_actor and not is_orchestrator_actor
+        if req.no_pr and (
+            req.status != "done" or is_agent_actor or bool(curr["pr_url"])
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="--no-pr is only valid for a human closing a task without a PR",
+            )
+        if (
+            req.status == "done"
+            and not wants_packaging
+            and not curr["pr_url"]
+            and not req.no_pr
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Closing a task without a PR requires the explicit --no-pr decision",
+            )
         # A worker from an earlier stage of this task (never terminated, or still
         # finishing after a re-route) must not pull the task back: a builder's
         # late "done" report or a reviewer's late "block" call is stale once the
@@ -1206,6 +1226,9 @@ def move_task(task_id: str, req: TaskMove):
             meta.pop("awaiting_pr", None)
             meta.pop("close_pr", None)
             meta_updated = True
+        if req.status != "done" and "no_pr_decision" in meta:
+            meta.pop("no_pr_decision", None)
+            meta_updated = True
 
         if req.status == "blocked" and req.reason:
             # The pair: free text for humans, canonical code for deterministic
@@ -1287,13 +1310,18 @@ def move_task(task_id: str, req: TaskMove):
 
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
+                metadata_patch = meta
+                if req.status != "done":
+                    # transition_task merges metadata patches; send a tombstone so
+                    # a prior explicit no-PR decision is removed when the task revives.
+                    metadata_patch = {**meta, "no_pr_decision": None}
                 transition_task(
                     conn,
                     task_id,
                     new_status,
                     target_assignee=resolved_assignee,
                     blocked_reason=req.reason if req.status == "blocked" else None,
-                    metadata_patch=meta,
+                    metadata_patch=metadata_patch,
                     actor=req.actor or "user",
                 )
             else:
@@ -1348,6 +1376,20 @@ def move_task(task_id: str, req: TaskMove):
                     _log.debug(
                         "Auto-record memory from move_task reason failed: %s", _mem_err
                     )
+
+        if req.no_pr:
+            no_pr_comment = "Human explicitly closed this task without a PR (--no-pr)."
+            cursor.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                (task_id, req.actor or "user", no_pr_comment, now),
+            )
+            log_activity(
+                conn,
+                task_id,
+                req.actor or "user",
+                "no_pr_decision",
+                no_pr_comment,
+            )
 
         conn.commit()
         if should_stop_worker:
