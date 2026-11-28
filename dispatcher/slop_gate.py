@@ -72,8 +72,10 @@ _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
 _RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(")
-_RE_JS_TEST_CLOSE = re.compile(r"^\s*(?:\}\s*)?\)\s*[,;]?\s*$")
-_RE_JS_INLINE_TEST_CLOSE = re.compile(r"\}\s*\)\s*[,;]?\s*$|\)\s*;?\s*$")
+_RE_JS_TEST_CLOSE = re.compile(r"^\s*(?:\}\s*)?\)\s*[,;]?\s*(?://.*|/\*.*\*/)?$")
+_RE_JS_INLINE_TEST_CLOSE = re.compile(
+    r"\}\s*\)\s*[,;]?\s*(?://.*|/\*.*\*/)?$|\)\s*;?\s*(?://.*|/\*.*\*/)?$"
+)
 _RE_JS_CALLBACK = re.compile(r"=>|\bfunction\b")
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"

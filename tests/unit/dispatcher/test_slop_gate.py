@@ -439,6 +439,40 @@ def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
             _commit_changes(repo, "add assertion-free javascript test")
 
 
+def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "ui.test.js"
+    hook = "afterEach(() => { expect(true).toBe(true); });\n"
+    test_file.write_text(hook)
+    _commit_changes(repo, "add javascript assertion hook")
+
+    test_file.write_text(
+        "test(\n"
+        "  `multiline expression test`,\n"
+        "  () => readValue(\n"
+        "    /{/,\n"
+        "  ),\n"
+        "); // end expression test\n"
+        'test("braced regex test", () => {\n'
+        "  const pattern = /{/;\n"
+        "}); // end braced test\n" + hook
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/ui.test.js", 1), ("tests/ui.test.js", 7)]
+        if include_working_tree:
+            _commit_changes(repo, "add javascript tests with regex literals")
+
+
 def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "ui.test.js"
