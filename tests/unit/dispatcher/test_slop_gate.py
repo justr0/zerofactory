@@ -60,6 +60,22 @@ def _commit_changes(repo: Path, message: str) -> None:
     )
 
 
+def assert_test_findings_in_both_modes(
+    repo: Path, expected: list[tuple[str, int]], message: str
+) -> None:
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == expected
+        if include_working_tree:
+            _commit_changes(repo, message)
+
+
 def test_file_classifiers():
     assert is_test_file("tests/unit/test_foo.py")
     assert is_test_file("src/utils.test.ts")
@@ -273,17 +289,7 @@ def test_modified_existing_test_with_unchanged_assertions_is_not_assertion_free(
         )
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert not [
-            finding
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ]
-        if include_working_tree:
-            _commit_changes(repo, "modify existing test")
+    assert_test_findings_in_both_modes(repo, [], "modify existing test")
 
 
 def test_modified_existing_test_with_multiline_signature_is_not_assertion_free(
@@ -299,17 +305,7 @@ def test_modified_existing_test_with_multiline_signature_is_not_assertion_free(
         )
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert not [
-            finding
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ]
-        if include_working_tree:
-            _commit_changes(repo, "modify test with multiline signature")
+    assert_test_findings_in_both_modes(repo, [], "modify test with multiline signature")
 
 
 def test_new_test_without_assertions_is_assertion_free(tmp_path: Path):
@@ -318,24 +314,9 @@ def test_new_test_without_assertions_is_assertion_free(tmp_path: Path):
         "def test_no_assert():\n    result = 1 + 1\n"
     )
 
-    report = analyze_workspace_diff(
-        repo, target_branch="main", include_working_tree=True
+    assert_test_findings_in_both_modes(
+        repo, [("tests/test_new.py", 1)], "add assertion-free test"
     )
-    findings = [
-        finding for finding in report.errors if finding.rule == "assertion_free_test"
-    ]
-    assert [(finding.file, finding.line) for finding in findings] == [
-        ("tests/test_new.py", 1)
-    ]
-    _commit_changes(repo, "add assertion-free test")
-    committed_report = analyze_workspace_diff(
-        repo, target_branch="main", include_working_tree=False
-    )
-    assert [
-        (finding.file, finding.line)
-        for finding in committed_report.errors
-        if finding.rule == "assertion_free_test"
-    ] == [("tests/test_new.py", 1)]
 
 
 def test_new_test_with_assertions_is_not_assertion_free(tmp_path: Path):
@@ -344,21 +325,7 @@ def test_new_test_with_assertions_is_not_assertion_free(tmp_path: Path):
         "def test_with_assert():\n    assert 1 + 1 == 2\n"
     )
 
-    report = analyze_workspace_diff(
-        repo, target_branch="main", include_working_tree=True
-    )
-    assert not [
-        finding for finding in report.errors if finding.rule == "assertion_free_test"
-    ]
-    _commit_changes(repo, "add test with assertion")
-    committed_report = analyze_workspace_diff(
-        repo, target_branch="main", include_working_tree=False
-    )
-    assert not [
-        finding
-        for finding in committed_report.errors
-        if finding.rule == "assertion_free_test"
-    ]
+    assert_test_findings_in_both_modes(repo, [], "add test with assertion")
 
 
 def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
@@ -372,17 +339,11 @@ def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
     )
     expected_line = len(test_file.read_text().splitlines()) - 1
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/test_app.py", expected_line)]
-        if include_working_tree:
-            _commit_changes(repo, "add same-name test in another class")
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_app.py", expected_line)],
+        "add same-name test in another class",
+    )
 
 
 def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
@@ -403,17 +364,9 @@ def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
     )
     expected_line = 2
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", expected_line)]
-        if include_working_tree:
-            _commit_changes(repo, "add test with multiline title")
+    assert_test_findings_in_both_modes(
+        repo, [("tests/ui.test.js", expected_line)], "add test with multiline title"
+    )
 
 
 def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
@@ -427,17 +380,9 @@ def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
         "});\n" + test_file.read_text()
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", 1)]
-        if include_working_tree:
-            _commit_changes(repo, "add assertion-free javascript test")
+    assert_test_findings_in_both_modes(
+        repo, [("tests/ui.test.js", 1)], "add assertion-free javascript test"
+    )
 
 
 def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments(
@@ -450,26 +395,21 @@ def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments
     test_file.write_text(
         "test(\n"
         "  `multiline expression test`,\n"
-        "  () => readValue(\n"
-        "    /{/,\n"
-        "  ),\n"
+        "  () => {\n"
+        '    if (true) /{}/.test("text"); else /}/.test("text");\n'
+        "    readValue();\n"
+        "  },\n"
         "); // end expression test\n"
         'test("braced regex test", () => {\n'
-        "  const pattern = /{/;\n"
+        "  const pattern = /}/;\n"
         "}); // end braced test\n" + hook
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", 1), ("tests/ui.test.js", 7)]
-        if include_working_tree:
-            _commit_changes(repo, "add javascript tests with regex literals")
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/ui.test.js", 1), ("tests/ui.test.js", 8)],
+        "add javascript tests with regex literals",
+    )
 
 
 def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Path):
@@ -506,17 +446,9 @@ def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Pat
         + 1
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", expected_line)]
-        if include_working_tree:
-            _commit_changes(repo, "add scoped javascript tests")
+    assert_test_findings_in_both_modes(
+        repo, [("tests/ui.test.js", expected_line)], "add scoped javascript tests"
+    )
 
 
 def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: Path):
@@ -526,17 +458,9 @@ def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: P
 
     test_file.write_text('test("reads value", () =>\n  readValue());\n' + hook)
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", 1)]
-        if include_working_tree:
-            _commit_changes(repo, "add expression-bodied assertion-free test")
+    assert_test_findings_in_both_modes(
+        repo, [("tests/ui.test.js", 1)], "add expression-bodied assertion-free test"
+    )
 
 
 def test_javascript_braced_callback_and_arrow_in_title_are_scoped(tmp_path: Path):
@@ -549,20 +473,25 @@ def test_javascript_braced_callback_and_arrow_in_title_are_scoped(tmp_path: Path
         "  readValue(); });\n"
         'test("parses a => b, c", () => {\n'
         "  expect(true).toBe(true);\n"
-        "});\n" + hook
+        "});\n"
+        'test("function defaults", function (value = {}) {\n'
+        "  expect(value).toEqual({});\n"
+        "});\n"
+        "test(`nested ${`template ${title}`}`, () => {\n"
+        "  readValue();\n"
+        "});\n"
+        'test("template assertion", () => {\n'
+        "  const value = `result ${expect(true).toBe(true)}`;\n"
+        "});\n"
+        'test("function callback with arrow", function () { const callback = () => {}; '
+        "expect(true).toBe(true); });\n" + hook
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/ui.test.js", 1)]
-        if include_working_tree:
-            _commit_changes(repo, "add scoped JavaScript callback tests")
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/ui.test.js", 1), ("tests/ui.test.js", 10)],
+        "add scoped JavaScript callback tests",
+    )
 
 
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
@@ -598,6 +527,9 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
     )
     (repo / "notes.txt").write_bytes(b"unrelated non-UTF-8 note: \xff")
     (repo / "legacy.py").write_bytes(b"# coding: latin-1\n# caf\xe9\nbreakpoint()\n")
+    (repo / "bom.py").write_bytes(
+        b"\xef\xbb\xbf# coding: utf-8\n# valid BOM source\nbreakpoint()\n"
+    )
 
     report = analyze_workspace_diff(
         repo, target_branch="main", include_working_tree=True
@@ -611,8 +543,11 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         (finding.rule, finding.file, finding.line)
         for finding in report.errors
         if finding.rule == "debug_leftover"
-    ] == [("debug_leftover", "legacy.py", 3)]
-    assert report.prod_code_lines_added == 3
+    ] == [
+        ("debug_leftover", "bom.py", 3),
+        ("debug_leftover", "legacy.py", 3),
+    ]
+    assert report.prod_code_lines_added == 6
 
 
 def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
@@ -625,21 +560,17 @@ def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
             "\ufeffdef test_bom_without_assert():\n"
             "    value = 1\n\n"
             "def test_label_assert(label='assert'):\n"
-            "    value = 1\n"
+            "    value = 1\n\n"
+            "def test_playwright_expect(page):\n"
+            "    expect(page.get_by_text('Ready')).to_be_visible()\n"
         ).encode("utf-8")
     )
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/test_new.py", 1), ("tests/test_new.py", 4)]
-        if include_working_tree:
-            _commit_changes(repo, "add bom test with assertion-like label")
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 1), ("tests/test_new.py", 4)],
+        "add bom test with assertion-like label",
+    )
 
 
 def test_unicode_separator_does_not_change_git_line_numbers(tmp_path: Path):
@@ -653,17 +584,9 @@ def test_unicode_separator_does_not_change_git_line_numbers(tmp_path: Path):
     )
     expected_line = test_file.read_text().split("\n").index("def test_no_assert():") + 1
 
-    for include_working_tree in (True, False):
-        report = analyze_workspace_diff(
-            repo, target_branch="main", include_working_tree=include_working_tree
-        )
-        assert [
-            (finding.file, finding.line)
-            for finding in report.errors
-            if finding.rule == "assertion_free_test"
-        ] == [("tests/test_app.py", expected_line)]
-        if include_working_tree:
-            _commit_changes(repo, "add test after unicode separator")
+    assert_test_findings_in_both_modes(
+        repo, [("tests/test_app.py", expected_line)], "add test after unicode separator"
+    )
 
 
 def test_assertion_free_finding_uses_post_image_line_with_context(

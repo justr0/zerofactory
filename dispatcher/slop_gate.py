@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from bisect import bisect_right
 import fnmatch
 import os
 import re
@@ -71,8 +72,6 @@ _RE_EXCEPT_HEADER = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
-_RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(")
-_RE_JS_CALLBACK = re.compile(r"=>|\bfunction\b")
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"
     r"|\bexpect\s*\(|\.to(?:Be|Equal|Throw|Have|Match|Contain)\b"
@@ -249,14 +248,21 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
                     break
                 if isinstance(body_node, ast.Call):
                     func = body_node.func
-                    if isinstance(func, ast.Name) and func.id.startswith("assert_"):
+                    if isinstance(func, ast.Name) and (
+                        func.id.startswith("assert_") or func.id in {"expect", "should"}
+                    ):
                         has_assertion = True
                         break
                     if isinstance(func, ast.Attribute):
-                        if func.attr.startswith("assert") or (
-                            func.attr in {"raises", "warns", "deprecated_call", "fail"}
-                            and isinstance(func.value, ast.Name)
-                            and func.value.id == "pytest"
+                        if (
+                            func.attr.startswith("assert")
+                            or (
+                                func.attr
+                                in {"raises", "warns", "deprecated_call", "fail"}
+                                and isinstance(func.value, ast.Name)
+                                and func.value.id == "pytest"
+                            )
+                            or func.attr.startswith("to_")
                         ):
                             has_assertion = True
                             break
@@ -266,15 +272,23 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
     return statuses
 
 
-def _js_expression_end(source: str, start: int) -> int:
-    """Find the end of an expression-bodied JS callback, skipping literals/comments."""
-    closing: list[str] = []
-    index = start
-    can_start_regex = True
+@dataclass(frozen=True)
+class _JSToken:
+    kind: str
+    value: str
+    line: int
+    offset: int
+
+
+def _lex_javascript(source: str) -> list[_JSToken]:
+    """Tokenize enough JavaScript syntax to bound test callbacks safely."""
+    tokens: list[_JSToken] = []
+    line_starts = [0] + [i + 1 for i, char in enumerate(source) if char == "\n"]
     regex_prefixes = {
         "await",
         "case",
         "delete",
+        "else",
         "in",
         "instanceof",
         "new",
@@ -285,117 +299,296 @@ def _js_expression_end(source: str, start: int) -> int:
         "void",
         "yield",
     }
-    while index < len(source):
-        char = source[index]
-        if char in "'\"`":
-            quote = char
-            index += 1
-            while index < len(source):
-                if source[index] == "\\":
-                    index += 2
-                elif source[index] == quote:
-                    index += 1
-                    break
-                else:
-                    index += 1
-            can_start_regex = False
-            continue
-        if source.startswith("//", index):
-            newline = source.find("\n", index + 2)
-            if newline < 0:
-                return len(source)
-            index = newline + 1
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            if end < 0:
-                return len(source)
-            index = end + 2
-            continue
-        if char == "/" and can_start_regex:
-            index += 1
-            in_character_class = False
-            while index < len(source):
-                if source[index] == "\\":
-                    index += 2
-                elif source[index] == "[":
-                    in_character_class = True
-                    index += 1
-                elif source[index] == "]":
-                    in_character_class = False
-                    index += 1
-                elif source[index] == "/" and not in_character_class:
-                    index += 1
-                    while index < len(source) and source[index].isalpha():
-                        index += 1
-                    break
-                else:
-                    index += 1
-            can_start_regex = False
-            continue
-        if char in "([{":
-            closing.append({"(": ")", "[": "]", "{": "}"}[char])
-            can_start_regex = True
-        elif char in ")]}" and closing:
-            if char == closing[-1]:
-                closing.pop()
-            can_start_regex = False
-        elif not closing and char in ",);":
-            return index
-        elif char in ",:=!?&|+-*%^~<>":
-            can_start_regex = True
-        elif char.isalpha() or char in "_$":
-            word_start = index
-            while index + 1 < len(source) and (
-                source[index + 1].isalnum() or source[index + 1] in "_$"
-            ):
-                index += 1
-            can_start_regex = source[word_start : index + 1] in regex_prefixes
-        elif not char.isspace() and not char.isdigit() and char != ".":
-            can_start_regex = False
-        elif char.isdigit():
-            can_start_regex = False
+    control_parens = {"catch", "for", "if", "switch", "while", "with"}
+    operators = (
+        "===",
+        "!==",
+        ">>>",
+        "**=",
+        "=>",
+        "==",
+        "!=",
+        "<=",
+        ">=",
+        "&&",
+        "||",
+        "??",
+        "?.",
+        "++",
+        "--",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "**",
+        "<<",
+        ">>",
+        "&=",
+        "|=",
+        "^=",
+    )
+
+    def emit(kind: str, value: str, offset: int) -> None:
+        tokens.append(_JSToken(kind, value, bisect_right(line_starts, offset), offset))
+
+    def scan_template(index: int) -> int:
+        segment_start = index
         index += 1
-    return len(source)
+        while index < len(source):
+            if source[index] == "\\":
+                index += 2
+            elif source[index] == "`":
+                emit("string", "", segment_start)
+                return index + 1
+            elif source.startswith("${", index):
+                emit("string", "", segment_start)
+                emit("punct", "{", index)
+                index = scan_code(index + 2, interpolation=True)
+                emit("punct", "}", index - 1)
+                segment_start = index
+            else:
+                index += 1
+        emit("string", "", segment_start)
+        return index
+
+    def scan_code(index: int, interpolation: bool = False) -> int:
+        brace_depth = 0
+        parens: list[bool] = []
+        can_start_regex = True
+        while index < len(source):
+            char = source[index]
+            if char.isspace():
+                index += 1
+                continue
+            if source.startswith("//", index):
+                newline = source.find("\n", index + 2)
+                if newline < 0:
+                    return len(source)
+                index = newline + 1
+                continue
+            if source.startswith("/*", index):
+                end = source.find("*/", index + 2)
+                index = len(source) if end < 0 else end + 2
+                continue
+            if char in "'\"":
+                quote = char
+                start = index
+                index += 1
+                while index < len(source):
+                    if source[index] == "\\":
+                        index += 2
+                    elif source[index] == quote:
+                        index += 1
+                        break
+                    else:
+                        index += 1
+                emit("string", "", start)
+                can_start_regex = False
+                continue
+            if char == "`":
+                index = scan_template(index)
+                can_start_regex = False
+                continue
+            if char == "/" and can_start_regex:
+                start = index
+                index += 1
+                in_class = False
+                while index < len(source) and source[index] != "\n":
+                    if source[index] == "\\":
+                        index += 2
+                    elif source[index] == "[":
+                        in_class = True
+                        index += 1
+                    elif source[index] == "]":
+                        in_class = False
+                        index += 1
+                    elif source[index] == "/" and not in_class:
+                        index += 1
+                        while index < len(source) and source[index].isalpha():
+                            index += 1
+                        break
+                    else:
+                        index += 1
+                emit("regex", "", start)
+                can_start_regex = False
+                continue
+            if char == "}" and interpolation:
+                if brace_depth == 0:
+                    return index + 1
+                brace_depth -= 1
+            if char.isalpha() or char in "_$":
+                start = index
+                index += 1
+                while index < len(source) and (
+                    source[index].isalnum() or source[index] in "_$"
+                ):
+                    index += 1
+                value = source[start:index]
+                emit("identifier", value, start)
+                can_start_regex = value in regex_prefixes
+                continue
+
+            operator = next(
+                (op for op in operators if source.startswith(op, index)), None
+            )
+            value = operator or char
+            start = index
+            index += len(value)
+            previous = tokens[-1].value if tokens else ""
+            if value == "(":
+                parens.append(previous in control_parens)
+            elif value == ")":
+                can_start_regex = parens.pop() if parens else False
+                emit("punct", value, start)
+                continue
+            elif value == "{" and interpolation:
+                brace_depth += 1
+            emit("punct", value, start)
+            if value == "(":
+                can_start_regex = True
+            elif value in {
+                ")",
+                "]",
+                "}",
+                ".",
+                "++",
+                "--",
+            }:
+                can_start_regex = False
+            elif value in {
+                "(",
+                "[",
+                "{",
+                ",",
+                ";",
+                ":",
+                "=",
+                "=>",
+                "!",
+                "?",
+                "&",
+                "|",
+                "+",
+                "-",
+                "*",
+                "%",
+                "^",
+                "~",
+                "<",
+                ">",
+                "/",
+            }:
+                can_start_regex = True
+            else:
+                can_start_regex = False
+        return index
+
+    scan_code(0)
+    return tokens
 
 
-def _js_test_body_status(lines: list[str], start_index: int) -> tuple[bool, bool]:
-    """Return whether a JS test callback body and assertion exist in the post-image."""
-    source = "\n".join(lines)
-    start = sum(len(line) + 1 for line in lines[:start_index])
-    call_open = source.find("(", start)
-    if call_open < 0:
-        return False, False
+def _javascript_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
+    """Map JS test-call lines to callback-body and assertion status."""
+    tokens = _lex_javascript("\n".join(lines))
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    closing = {")": "(", "]": "[", "}": "{"}
+    for index, token in enumerate(tokens):
+        if token.kind != "punct":
+            continue
+        if token.value in {"(", "[", "{"}:
+            stack.append(index)
+        elif (
+            token.value in closing
+            and stack
+            and tokens[stack[-1]].value == closing[token.value]
+        ):
+            opening = stack.pop()
+            pairs[opening] = index
+            pairs[index] = opening
 
-    first_arg_start = call_open + 1
-    while first_arg_start < len(source) and source[first_arg_start].isspace():
-        first_arg_start += 1
-    first_arg_end = _js_expression_end(source, first_arg_start)
-    if first_arg_end >= len(source) or source[first_arg_end] != ",":
-        return False, False
+    statuses: dict[int, tuple[bool, bool]] = {}
+    for index, token in enumerate(tokens[:-1]):
+        if token.kind != "identifier" or token.value not in {"it", "test", "xit"}:
+            continue
+        open_call = index + 1
+        if tokens[open_call].value != "(" or open_call not in pairs:
+            continue
+        close_call = pairs[open_call]
+        callback_start = open_call + 1
+        cursor = callback_start
+        while cursor < close_call:
+            if tokens[cursor].value in {"(", "[", "{"} and cursor in pairs:
+                cursor = pairs[cursor] + 1
+                continue
+            if tokens[cursor].value == ",":
+                if cursor + 1 < close_call:
+                    callback_start = cursor + 1
+            cursor += 1
 
-    callback_start = first_arg_end + 1
-    while callback_start < len(source) and source[callback_start].isspace():
-        callback_start += 1
-    callback = _RE_JS_CALLBACK.search(source, callback_start)
-    if callback is None:
-        return False, False
-
-    callback_token = source[callback.start() : callback.end()]
-    if callback_token == "=>":
-        body_start = callback.end()
-    else:
-        body_start = source.find("{", callback.end())
-        if body_start < 0:
-            return False, False
-
-    while body_start < len(source) and source[body_start].isspace():
-        body_start += 1
-    if body_start >= len(source):
-        return False, False
-
-    body_end = _js_expression_end(source, body_start)
-    return True, bool(_RE_ASSERTION.search(source[body_start:body_end]))
+        callback_end = close_call
+        arrow = None
+        cursor = callback_start
+        while cursor < callback_end:
+            if tokens[cursor].value in {"(", "[", "{"} and cursor in pairs:
+                cursor = pairs[cursor] + 1
+                continue
+            if tokens[cursor].value == "=>":
+                arrow = cursor
+                break
+            cursor += 1
+        body_start: int | None = None
+        body_end = callback_end
+        if arrow is not None:
+            body_start = arrow + 1
+            if (
+                body_start < callback_end
+                and tokens[body_start].value == "{"
+                and body_start in pairs
+            ):
+                body_end = pairs[body_start]
+                body_start += 1
+        else:
+            function = next(
+                (
+                    pos
+                    for pos in range(callback_start, callback_end)
+                    if tokens[pos].value == "function"
+                ),
+                None,
+            )
+            if function is not None:
+                params = next(
+                    (
+                        pos
+                        for pos in range(function + 1, callback_end)
+                        if tokens[pos].value == "(" and pos in pairs
+                    ),
+                    None,
+                )
+                if params is not None:
+                    body = pairs[params] + 1
+                    if (
+                        body < callback_end
+                        and tokens[body].value == "{"
+                        and body in pairs
+                    ):
+                        body_start = body + 1
+                        body_end = pairs[body]
+        if body_start is None:
+            continue
+        has_assertion = any(
+            item.kind == "identifier"
+            and (
+                item.value.startswith("assert")
+                or item.value in {"expect", "should"}
+                or item.value.startswith("called")
+            )
+            for item in tokens[body_start:body_end]
+        )
+        statuses[token.line] = (True, has_assertion)
+    return statuses
 
 
 def _split_git_lines(text: str) -> list[str]:
@@ -484,6 +677,11 @@ def _scan_added_lines(
         if test_file and is_python and post_image_lines is not None
         else {}
     )
+    javascript_test_statuses = (
+        _javascript_test_statuses(post_image_lines)
+        if test_file and is_js_ts and post_image_lines is not None
+        else {}
+    )
     prev_was_except = False
     prev_line_num = -1
 
@@ -521,22 +719,23 @@ def _scan_added_lines(
                 if is_python and line_num == 1
                 else content
             )
-            test_def_m = (
-                _RE_PY_TEST_DEF.match(candidate_content)
-                if is_python
-                else (_RE_JS_TEST_DEF.match(candidate_content) if is_js_ts else None)
-            )
-            if test_def_m:
-                if is_python:
-                    has_body, has_assert = python_test_statuses.get(
-                        line_num, (False, False)
+            if is_python and _RE_PY_TEST_DEF.match(candidate_content):
+                has_body, has_assert = python_test_statuses.get(
+                    line_num, (False, False)
+                )
+                if has_body and not has_assert:
+                    report.errors.append(
+                        SlopFinding(
+                            rule="assertion_free_test",
+                            severity="error",
+                            file=rel_path,
+                            line=line_num,
+                            snippet=stripped[:120],
+                            message="Newly added test function contains no assertions; add behavioural assertions.",
+                        )
                     )
-                elif post_image_lines is not None:
-                    has_body, has_assert = _js_test_body_status(
-                        post_image_lines, line_num - 1
-                    )
-                else:
-                    has_body, has_assert = False, False
+            elif is_js_ts and line_num in javascript_test_statuses:
+                has_body, has_assert = javascript_test_statuses[line_num]
                 if has_body and not has_assert:
                     report.errors.append(
                         SlopFinding(
@@ -838,26 +1037,15 @@ def analyze_workspace_diff(
 
     for rel_path, lines_with_nums in added_by_file.items():
         suffix = Path(rel_path).suffix.lower()
-        test_definition_pattern = (
-            _RE_PY_TEST_DEF
-            if suffix == ".py"
-            else _RE_JS_TEST_DEF
-            if suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
-            else None
-        )
-        post_image_lines = None
-        if (
-            is_test_file(rel_path)
-            and test_definition_pattern is not None
-            and any(
-                test_definition_pattern.match(
-                    line.removeprefix("\ufeff")
-                    if suffix == ".py" and line_num == 1
-                    else line
-                )
-                for line_num, line in lines_with_nums
+        has_added_python_test = suffix == ".py" and any(
+            _RE_PY_TEST_DEF.match(
+                line.removeprefix("\ufeff") if line_num == 1 else line
             )
-        ):
+            for line_num, line in lines_with_nums
+        )
+        is_javascript_test = suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+        post_image_lines = None
+        if is_test_file(rel_path) and (has_added_python_test or is_javascript_test):
             try:
                 if include_working_tree:
                     post_image_bytes = (workspace_path / rel_path).read_bytes()
