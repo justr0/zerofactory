@@ -3,8 +3,10 @@
 import contextlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -240,58 +242,36 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses POSIX executable mode bits")
-def test_worker_executable_validation_uses_child_path_and_cwd(tmp_path):
-    """Resolve PATH entries and relative commands from the worker's actual cwd."""
-    cwd = tmp_path / "worker-cwd"
-    cwd.mkdir()
-    child_bin = cwd / "child-bin"
-    child_bin.mkdir()
-
-    from_path = child_bin / "adapter"
-    from_path.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-    from_path.chmod(0o700)
-    assert (
-        worker_spawner._validate_worker_executable(
-            ["adapter"], cwd, {"PATH": "child-bin"}
-        )
-        is None
+def test_worker_wrapper_accepts_execute_only_binary_and_normal_127_exit(tmp_path):
+    """An execute-only binary launches, while a real 127 exit is not an exec error."""
+    source = shutil.which("true")
+    assert source is not None
+    execute_only = tmp_path / "execute-only"
+    shutil.copyfile(source, execute_only)
+    execute_only.chmod(0o100)
+    prefix = tmp_path / "execute-only-worker"
+    result = subprocess.run(
+        process_manager.build_shell_wrapper([str(execute_only)], prefix),
+        check=False,
     )
+    assert result.returncode == 0
+    assert json.loads(Path(f"{prefix}.spawn").read_text(encoding="utf-8")) == {
+        "started": True
+    }
 
-    from_cwd = cwd / "local-adapter"
-    from_cwd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    from_cwd.chmod(0o700)
-    assert (
-        worker_spawner._validate_worker_executable(
-            ["./local-adapter"], cwd, {"PATH": ""}
+    for exit_code in (126, 127):
+        exits_with_code = tmp_path / f"exits-{exit_code}"
+        exits_with_code.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="utf-8")
+        exits_with_code.chmod(0o700)
+        prefix = tmp_path / f"exit-{exit_code}-worker"
+        result = subprocess.run(
+            process_manager.build_shell_wrapper([str(exits_with_code)], prefix),
+            check=False,
         )
-        is None
-    )
-
-    missing_interpreter = tmp_path / "missing-interpreter"
-    broken_shebang = cwd / "broken-adapter"
-    broken_shebang.write_text(f"#!{missing_interpreter}\nexit 0\n", encoding="utf-8")
-    broken_shebang.chmod(0o700)
-    wrapped = process_manager.build_shell_wrapper(
-        [str(broken_shebang)], tmp_path / "broken-worker"
-    )
-    wrapper_result = worker_spawner.subprocess.run(
-        wrapped, cwd=cwd, capture_output=True, check=False
-    )
-    assert wrapper_result.returncode == 126
-    with pytest.raises(FileNotFoundError) as error:
-        worker_spawner._validate_worker_executable(
-            [str(broken_shebang)], cwd, {"PATH": ""}
-        )
-    assert error.value.errno == 2
-
-    non_executable = cwd / "non-executable"
-    non_executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    non_executable.chmod(0o600)
-    with pytest.raises(PermissionError) as error:
-        worker_spawner._validate_worker_executable(
-            [str(non_executable)], cwd, {"PATH": ""}
-        )
-    assert error.value.errno == 13
+        assert result.returncode == exit_code
+        assert json.loads(Path(f"{prefix}.spawn").read_text(encoding="utf-8")) == {
+            "started": True
+        }
 
 
 def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypatch):
@@ -454,9 +434,12 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                     native_cmd, exit_prefix
                 )
                 assert cmd == expected_wrapper
-                assert cmd[:2] == ["sh", "-c"]
-                assert cmd[3:5] == ["zf-runner", str(exit_prefix)]
-                assert cmd[5:] == native_cmd
+                assert cmd == [
+                    sys.executable,
+                    str(Path(process_manager.__file__).with_name("_worker_wrapper.py")),
+                    str(exit_prefix),
+                    *native_cmd,
+                ]
                 expected_isolation = {"start_new_session": True}
 
             env = kwargs.get("env", {})

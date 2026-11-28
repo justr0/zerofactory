@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import time
@@ -101,45 +100,31 @@ def build_worker_command(
     ]
 
 
-def _resolve_child_executable(
-    executable: str, workdir: Path, env: dict[str, str]
-) -> Path:
-    """Resolve a child executable using its PATH and working directory."""
-    cwd = workdir.resolve()
-    if os.path.dirname(executable):
-        path = Path(executable)
-        candidates = [path if path.is_absolute() else cwd / path]
+def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
+    """Wait until the wrapper reports the actual worker exec result."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            break
+        except FileNotFoundError:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    "Worker wrapper exited without reporting launch status"
+                )
+            time.sleep(0.01)
     else:
-        candidates = []
-        for entry in env.get("PATH", os.defpath).split(os.pathsep):
-            directory = Path(entry or cwd)
-            candidates.append(directory if directory.is_absolute() else cwd / directory)
-        candidates = [directory / executable for directory in candidates]
+        proc.terminate()
+        proc.wait(timeout=5)
+        raise RuntimeError("Timed out waiting for worker launch status")
 
-    for candidate in candidates:
-        if shutil.which(str(candidate), path=""):
-            return candidate
-    if any(candidate.exists() for candidate in candidates):
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), executable)
-    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), executable)
-
-
-def _validate_worker_executable(
-    command: list[str], workdir: Path, env: dict[str, str]
-) -> None:
-    """Fail before the shell wrapper can disguise an exec error as exit 126/127."""
-    executable_path = _resolve_child_executable(command[0], workdir, env)
-    if os.name != "posix":
-        return
-    with executable_path.open("rb") as executable_file:
-        first_line = executable_file.readline(4096)
-    if first_line.startswith(b"#!"):
-        interpreter = first_line[2:].decode("utf-8", "surrogateescape").split()
-        if not interpreter:
-            raise OSError(
-                errno.ENOEXEC, os.strerror(errno.ENOEXEC), str(executable_path)
-            )
-        _resolve_child_executable(interpreter[0], workdir, env)
+    if isinstance(status, dict) and "errno" in status:
+        error_number = status.get("errno")
+        message = str(status.get("error") or "worker executable could not be launched")
+        if not isinstance(error_number, int):
+            error_number = errno.EIO
+        proc.wait(timeout=5)
+        raise OSError(error_number, message)
 
 
 def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -884,9 +869,9 @@ def spawn_agent_worker(
                 cmd.extend(["--yolo", "--accept-hooks"])
             cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
 
-        _validate_worker_executable(cmd, workdir, env)
         exit_prefix = log_dir / f"worker_{task_id}"
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix)
+        spawn_status_path = Path(f"{exit_prefix}.spawn")
 
         with (
             open(log_file_path, "ab") as log_f,
@@ -906,6 +891,12 @@ def spawn_agent_worker(
                 env=env,
                 **detached_popen_kwargs(),
             )
+        if wrapped_cmd != cmd and type(proc).__module__ == "subprocess":
+            try:
+                _wait_for_worker_launch(spawn_status_path, proc)
+            except Exception:
+                proc = None
+                raise
         _active_workers[task_id] = proc
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",

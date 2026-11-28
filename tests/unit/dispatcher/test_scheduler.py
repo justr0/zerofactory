@@ -629,19 +629,30 @@ def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path)
         "initial_status",
         "initial_assignee",
         "initial_metadata",
+        "initial_pr_url",
         "recovered_status",
         "recovered_assignee",
         "recovered_stage",
     ),
     [
-        ("todo", "zf-builder", "{}", "todo", "zf-builder", "building"),
+        ("todo", "zf-builder", "{}", "", "todo", "zf-builder", "building"),
         (
             "triage",
             "zf-orchestrator",
             '{"egm": true}',
+            "",
             "triage",
             "zf-orchestrator",
             "spec_draft",
+        ),
+        (
+            "todo",
+            "zf-reviewer",
+            '{"review_round": 1, "commit_review_count": 1}',
+            "https://github.com/org/repo/pull/1",
+            "todo",
+            "zf-reviewer",
+            "review",
         ),
     ],
 )
@@ -651,6 +662,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     initial_status: str,
     initial_assignee: str,
     initial_metadata: str,
+    initial_pr_url: str,
     recovered_status: str,
     recovered_assignee: str,
     recovered_stage: str,
@@ -664,8 +676,15 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         conn.execute(
             "INSERT INTO tasks "
             + _TASK_COLS
-            + " VALUES ('t-spawn-e2big', 'Large prompt', '', ?, ?, 'P0', ?, '[]', '', '', '', 'b1', '', '', ?, ?)",
-            (initial_status, initial_assignee, initial_metadata, now, now),
+            + " VALUES ('t-spawn-e2big', 'Large prompt', '', ?, ?, 'P0', ?, '[]', '', '', '', 'b1', '', ?, ?, ?)",
+            (
+                initial_status,
+                initial_assignee,
+                initial_metadata,
+                initial_pr_url,
+                now,
+                now,
+            ),
         )
         conn.commit()
 
@@ -727,6 +746,9 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             assert "spawn_failure_retries" not in recovered_meta
             assert "last_spawn_failure" not in recovered_meta
             assert "spawn_failure_origin" not in recovered_meta
+            if initial_assignee == "zf-reviewer":
+                assert recovered_meta["review_round"] == 1
+                assert recovered_meta["commit_review_count"] == 1
             from paths import derive_task_stage
 
             assert (
@@ -763,6 +785,18 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             ),
         ),
         pytest.param(
+            "missing-shebang-interpreter-crlf",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX CRLF shebang behavior"
+            ),
+        ),
+        pytest.param(
+            "missing-shebang",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX executable behavior"
+            ),
+        ),
+        pytest.param(
             "not-executable",
             marks=pytest.mark.skipif(
                 os.name != "posix", reason="POSIX executable bits"
@@ -770,10 +804,13 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         ),
     ],
 )
-def test_external_worker_exec_failures_are_bounded_before_wrapper_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_kind: str
+def test_external_worker_exec_failures_are_bounded_at_real_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_kind: str,
+    caplog: pytest.LogCaptureFixture,
 ):
-    """Missing, unlaunchable, or broken-shebang adapters use bounded retries."""
+    """Actual exec failures use bounded retries and log the rendered prompt size."""
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
@@ -806,6 +843,17 @@ def test_external_worker_exec_failures_are_bounded_before_wrapper_launch(
             f"#!{tmp_path / 'missing-interpreter'}\nexit 0\n", encoding="utf-8"
         )
         worker_command.chmod(0o700)
+    elif worker_kind == "missing-shebang-interpreter-crlf":
+        worker_command = tmp_path / "crlf-shebang-adapter"
+        worker_command.write_bytes(
+            f"#!{tmp_path / 'missing-interpreter'}\r\nexit 0\n".encode()
+        )
+        worker_command.chmod(0o700)
+    elif worker_kind == "missing-shebang":
+        worker_command = tmp_path / "no-shebang-adapter"
+        worker_command.write_text("exit 0\n", encoding="utf-8")
+        worker_command.chmod(0o700)
+        expected_errno = 8
     elif worker_kind == "not-executable":
         worker_command = tmp_path / "non-executable-adapter"
         worker_command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -824,7 +872,6 @@ def test_external_worker_exec_failures_are_bounded_before_wrapper_launch(
         patch.object(dispatcher, "spawn_agent_worker", spawn),
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch.object(worker_spawner.subprocess, "Popen") as wrapped_popen,
         patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch.dict(
             os.environ,
@@ -858,7 +905,13 @@ def test_external_worker_exec_failures_are_bounded_before_wrapper_launch(
         assert run_dispatch_cycle(db_path)["ok"] is True
 
     assert spawn.call_count == 3
-    wrapped_popen.assert_not_called()
+    failure_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "Deterministic spawn failure" in record.getMessage()
+    ]
+    assert len(failure_logs) == 3
+    assert all("prompt_bytes=" in message for message in failure_logs)
 
 
 @pytest.mark.parametrize("spawn_errno", [7, 5])

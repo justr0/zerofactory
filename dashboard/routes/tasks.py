@@ -1949,6 +1949,12 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         restore_spawn_route = isinstance(spawn_failure_origin, dict) and isinstance(
             meta.get("last_spawn_failure"), dict
         )
+        resume_reviewer_pr = (
+            restore_spawn_route
+            and isinstance(spawn_failure_origin, dict)
+            and spawn_failure_origin.get("assignee") == "zf-reviewer"
+            and bool(task.get("pr_url"))
+        )
 
         # Clear failure flags and counters
         meta.pop("worker_failure_retries", None)
@@ -1964,8 +1970,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)
-        meta.pop("review_round", None)
-        meta.pop("commit_review_count", None)
+        if not resume_reviewer_pr:
+            meta.pop("review_round", None)
+            meta.pop("commit_review_count", None)
         meta.pop("awaiting_pr", None)
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now

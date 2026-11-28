@@ -92,6 +92,30 @@ def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
     assert int((tmp_path / "worker.exit").read_text()) == 0
 
 
+def test_worker_wrapper_passes_large_stdin_payload_to_adapter(tmp_path):
+    """The actual adapter receives the complete large prompt through stdin."""
+    payload = b"prompt-data-" * 25_000
+    prefix = tmp_path / "worker"
+    result = subprocess.run(
+        build_shell_wrapper(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+            ],
+            prefix,
+        ),
+        input=payload,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+
+    assert result.stdout == payload
+    assert json.loads((tmp_path / "worker.spawn").read_text()) == {"started": True}
+    assert (tmp_path / "worker.exit").read_text() == "0"
+
+
 def test_external_worker_command_rejects_invalid_args(monkeypatch):
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", "omp")
     monkeypatch.setenv("ZEROFACTORY_WORKER_ARGS", "{}")

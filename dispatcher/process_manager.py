@@ -190,19 +190,12 @@ def _pid_is_ancestor(pid: int) -> bool:
 def build_shell_wrapper(cmd: list[str], exit_prefix: Path | str) -> list[str]:
     """Wrap command so an integer exit code is written atomically to ``<exit_prefix>.exit`` on exit.
 
-    POSIX runs a shell script with an EXIT trap. Windows runs the ``_worker_wrapper.py`` helper
-    next to this module, because there is no POSIX shell there to trap signals.
+    The helper launches the actual worker and reports OS launch errors separately
+    from its exit status, so a worker that exits 126/127 is not mistaken for an
+    exec failure.
     """
-    if IS_WINDOWS:
-        wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
-        return [sys.executable, str(wrapper_py), str(exit_prefix)] + cmd
-    script = (
-        'prefix="$1"; shift; '
-        'trap "rc=\\$?; printf \\"%d\\n\\" \\"\\$rc\\" > \\"${prefix}.exit.tmp\\" && '
-        'mv \\"${prefix}.exit.tmp\\" \\"${prefix}.exit\\"; exit \\$rc" EXIT INT TERM; '
-        '"$@"'
-    )
-    return ["sh", "-c", script, "zf-runner", str(exit_prefix)] + cmd
+    wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
+    return [sys.executable, str(wrapper_py), str(exit_prefix)] + cmd
 
 
 def get_exit_file_path(task_id: str) -> Path:
@@ -213,11 +206,13 @@ def get_exit_file_path(task_id: str) -> Path:
 
 
 def cleanup_process_artifacts(task_id: str) -> None:
-    """Unlink lingering worker exit markers and prompt files for task_id."""
+    """Unlink lingering worker markers and prompt files for task_id."""
     logs_dir = get_hermes_home() / "logs"
     for name in (
         f"worker_{task_id}.exit",
         f"worker_{task_id}.exit.tmp",
+        f"worker_{task_id}.spawn",
+        f"worker_{task_id}.spawn.tmp",
         f"worker_{task_id}.prompt",
     ):
         p = logs_dir / name

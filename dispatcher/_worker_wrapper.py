@@ -1,17 +1,17 @@
-"""Windows-safe replacement for the POSIX ``sh`` exit-code wrapper.
+"""Cross-platform worker launcher and exit-code wrapper.
 
-Runs the wrapped command, then atomically writes the integer exit code to
-``<prefix>.exit`` (via ``.exit.tmp`` + replace) so the dispatcher's ``.exit``
-file protocol stays identical across platforms. If the wrapper itself is
-hard-killed, no ``.exit`` file appears and the reaper classifies the task as
-CRASHED — same contract as a POSIX SIGKILL.
+Reports the worker's actual OS launch error through ``<prefix>.spawn`` before
+waiting for it, then atomically writes its exit code to ``<prefix>.exit``.
+Normal worker exits 126/127 therefore remain distinct from exec failures.
 
 Usage: python _worker_wrapper.py <exit_prefix> <cmd...>
 """
 
 from __future__ import annotations
 
+import json
 import os
+import errno
 import subprocess
 import sys
 
@@ -20,9 +20,21 @@ def main() -> int:
     prefix = sys.argv[1]
     cmd = sys.argv[2:]
     try:
-        rc = subprocess.call(cmd)
-    except Exception:
-        rc = 127
+        worker = subprocess.Popen(cmd)
+    except OSError as exc:
+        status = {"errno": exc.errno, "error": str(exc)}
+        rc = 126 if exc.errno in (errno.EACCES, errno.ENOEXEC) else 127
+    else:
+        status = {"started": True}
+        rc = worker.wait()
+    status_path = f"{prefix}.spawn"
+    status_tmp = f"{status_path}.tmp"
+    try:
+        with open(status_tmp, "w", encoding="utf-8") as f:
+            json.dump(status, f)
+        os.replace(status_tmp, status_path)
+    except OSError:
+        pass
     tmp = f"{prefix}.exit.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:

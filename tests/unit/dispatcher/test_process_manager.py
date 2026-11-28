@@ -272,20 +272,14 @@ def test_stop_task_worker_falls_back_to_db_metadata():
 
 
 def test_build_shell_wrapper():
-    """Verify build_shell_wrapper sets up POSIX script, shift, and exit code trapping."""
+    """The wrapper uses the Python launcher on every platform."""
     cmd = ["hermes", "-p", "zf-builder", "chat"]
     exit_prefix = "/tmp/test_exit"
-    with patch("dispatcher.process_manager.IS_WINDOWS", False):
-        wrapped = build_shell_wrapper(cmd, exit_prefix)
-
-    assert wrapped[0] == "sh"
-    assert wrapped[1] == "-c"
-    assert 'prefix="$1"; shift;' in wrapped[2]
-    assert "printf" in wrapped[2]
-    assert "${prefix}.exit" in wrapped[2]
-    assert wrapped[3] == "zf-runner"
-    assert wrapped[4] == exit_prefix
-    assert wrapped[5:] == cmd
+    wrapped = build_shell_wrapper(cmd, exit_prefix)
+    module_path = sys.modules["dispatcher.process_manager"].__file__
+    assert module_path is not None
+    wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
+    assert wrapped == [sys.executable, str(wrapper_py), exit_prefix, *cmd]
 
 
 def test_build_shell_wrapper_windows():
@@ -422,11 +416,15 @@ def test_cleanup_process_artifacts(tmp_path):
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / f"worker_{task_id}.exit").write_text("0")
         (logs_dir / f"worker_{task_id}.exit.tmp").write_text("0")
+        (logs_dir / f"worker_{task_id}.spawn").write_text('{"started":true}')
+        (logs_dir / f"worker_{task_id}.spawn.tmp").write_text('{"started":true}')
         (logs_dir / f"worker_{task_id}.prompt").write_text("task prompt")
 
         cleanup_process_artifacts(task_id)
         assert not (logs_dir / f"worker_{task_id}.exit").exists()
         assert not (logs_dir / f"worker_{task_id}.exit.tmp").exists()
+        assert not (logs_dir / f"worker_{task_id}.spawn").exists()
+        assert not (logs_dir / f"worker_{task_id}.spawn.tmp").exists()
         assert not (logs_dir / f"worker_{task_id}.prompt").exists()
 
 
