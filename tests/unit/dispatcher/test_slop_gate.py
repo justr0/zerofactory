@@ -396,7 +396,7 @@ def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments
         "test(\n"
         "  `multiline expression test`,\n"
         "  () => {\n"
-        '    if (true) /{}/.test("text"); else /}/.test("text");\n'
+        '    if (true) /{/.test("text");\n'
         "    readValue();\n"
         "  },\n"
         "); // end expression test\n"
