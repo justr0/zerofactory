@@ -101,11 +101,10 @@ def build_worker_command(
     ]
 
 
-def _validate_worker_executable(
-    command: list[str], workdir: Path, env: dict[str, str]
-) -> None:
-    """Fail before the shell wrapper can disguise a missing worker as exit 127."""
-    executable = command[0]
+def _resolve_child_executable(
+    executable: str, workdir: Path, env: dict[str, str]
+) -> Path:
+    """Resolve a child executable using its PATH and working directory."""
     cwd = workdir.resolve()
     if os.path.dirname(executable):
         path = Path(executable)
@@ -117,8 +116,30 @@ def _validate_worker_executable(
             candidates.append(directory if directory.is_absolute() else cwd / directory)
         candidates = [directory / executable for directory in candidates]
 
-    if not any(shutil.which(str(candidate), path="") for candidate in candidates):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), executable)
+    for candidate in candidates:
+        if shutil.which(str(candidate), path=""):
+            return candidate
+    if any(candidate.exists() for candidate in candidates):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), executable)
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), executable)
+
+
+def _validate_worker_executable(
+    command: list[str], workdir: Path, env: dict[str, str]
+) -> None:
+    """Fail before the shell wrapper can disguise an exec error as exit 126/127."""
+    executable_path = _resolve_child_executable(command[0], workdir, env)
+    if os.name != "posix":
+        return
+    with executable_path.open("rb") as executable_file:
+        first_line = executable_file.readline(4096)
+    if first_line.startswith(b"#!"):
+        interpreter = first_line[2:].decode("utf-8", "surrogateescape").split()
+        if not interpreter:
+            raise OSError(
+                errno.ENOEXEC, os.strerror(errno.ENOEXEC), str(executable_path)
+            )
+        _resolve_child_executable(interpreter[0], workdir, env)
 
 
 def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -955,6 +976,8 @@ def spawn_agent_worker(
         if isinstance(e, OSError) and e.errno in (
             errno.E2BIG,
             errno.EINVAL,
+            errno.EACCES,
+            errno.ENOEXEC,
             errno.ENOENT,
         ):
             _log.error(

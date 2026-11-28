@@ -624,7 +624,38 @@ def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path)
         )
 
 
-def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Path):
+@pytest.mark.parametrize(
+    (
+        "initial_status",
+        "initial_assignee",
+        "initial_metadata",
+        "recovered_status",
+        "recovered_assignee",
+        "recovered_stage",
+    ),
+    [
+        ("todo", "zf-builder", "{}", "todo", "zf-builder", "building"),
+        (
+            "triage",
+            "zf-orchestrator",
+            '{"egm": true}',
+            "triage",
+            "zf-orchestrator",
+            "spec_draft",
+        ),
+    ],
+)
+@pytest.mark.parametrize("spawn_errno", [7, 13])
+def test_deterministic_worker_spawn_failures_block_until_recovered(
+    tmp_path: Path,
+    initial_status: str,
+    initial_assignee: str,
+    initial_metadata: str,
+    recovered_status: str,
+    recovered_assignee: str,
+    recovered_stage: str,
+    spawn_errno: int,
+):
     """Repeated permanent exec failures park the task instead of hot retrying."""
     db_path = tmp_path / "spawn-e2big.db"
     _init_test_db(db_path)
@@ -633,8 +664,8 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
         conn.execute(
             "INSERT INTO tasks "
             + _TASK_COLS
-            + " VALUES ('t-spawn-e2big', 'Large prompt', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', '', '', 'b1', '', '', ?, ?)",
-            (now, now),
+            + " VALUES ('t-spawn-e2big', 'Large prompt', '', ?, ?, 'P0', ?, '[]', '', '', '', 'b1', '', '', ?, ?)",
+            (initial_status, initial_assignee, initial_metadata, now, now),
         )
         conn.commit()
 
@@ -642,7 +673,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
     from dashboard.models import TaskRecoverRequest
     from dashboard.routes.tasks import recover_task
 
-    spawn = MagicMock(side_effect=OSError(7, "Argument list too long"))
+    spawn = MagicMock(side_effect=OSError(spawn_errno, "deterministic spawn failure"))
     with (
         patch.object(
             dispatcher,
@@ -677,14 +708,15 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
         assert "3 attempts" in row["blocked_reason"]
         meta = json.loads(row["metadata"])
         assert meta["spawn_failure_retries"] == 3
-        assert meta["last_spawn_failure"]["errno"] == 7
+        assert meta["last_spawn_failure"]["errno"] == spawn_errno
         assert spawn.call_count == 3
 
         assert run_dispatch_cycle(db_path)["ok"] is True
         assert spawn.call_count == 3
 
         recovered = recover_task("t-spawn-e2big", TaskRecoverRequest(actor="human"))
-        assert recovered["status"] == "todo"
+        assert recovered["status"] == recovered_status
+        assert recovered["assignee"] == recovered_assignee
         with sqlite3.connect(str(db_path)) as conn:
             conn.row_factory = sqlite3.Row
             recovered_row = conn.execute(
@@ -694,6 +726,17 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
             recovered_meta = json.loads(recovered_row["metadata"])
             assert "spawn_failure_retries" not in recovered_meta
             assert "last_spawn_failure" not in recovered_meta
+            assert "spawn_failure_origin" not in recovered_meta
+            from paths import derive_task_stage
+
+            assert (
+                derive_task_stage(
+                    recovered_status,
+                    recovered_assignee,
+                    metadata=recovered_meta,
+                )
+                == recovered_stage
+            )
 
         for _ in range(3):
             assert run_dispatch_cycle(db_path)["ok"] is True
@@ -709,10 +752,28 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
         assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
 
 
-def test_missing_external_worker_is_bounded_before_wrapper_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "worker_kind",
+    [
+        "missing",
+        pytest.param(
+            "missing-shebang-interpreter",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX shebang behavior"
+            ),
+        ),
+        pytest.param(
+            "not-executable",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX executable bits"
+            ),
+        ),
+    ],
+)
+def test_external_worker_exec_failures_are_bounded_before_wrapper_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_kind: str
 ):
-    """A missing adapter executable follows ENOENT retries, not worker-exit recovery."""
+    """Missing, unlaunchable, or broken-shebang adapters use bounded retries."""
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
@@ -737,6 +798,19 @@ def test_missing_external_worker_is_bounded_before_wrapper_launch(
         check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
     )
     spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
+    worker_command = tmp_path / "does-not-exist"
+    expected_errno = 2
+    if worker_kind == "missing-shebang-interpreter":
+        worker_command = tmp_path / "broken-shebang-adapter"
+        worker_command.write_text(
+            f"#!{tmp_path / 'missing-interpreter'}\nexit 0\n", encoding="utf-8"
+        )
+        worker_command.chmod(0o700)
+    elif worker_kind == "not-executable":
+        worker_command = tmp_path / "non-executable-adapter"
+        worker_command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        worker_command.chmod(0o600)
+        expected_errno = 13
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     with (
         patch.object(
@@ -750,6 +824,7 @@ def test_missing_external_worker_is_bounded_before_wrapper_launch(
         patch.object(dispatcher, "spawn_agent_worker", spawn),
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(worker_spawner.subprocess, "Popen") as wrapped_popen,
         patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch.dict(
             os.environ,
@@ -758,7 +833,7 @@ def test_missing_external_worker_is_bounded_before_wrapper_launch(
                 "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
                 "ZEROFACTORY_DB": str(db_path),
                 "ZEROFACTORY_SKIP_DISPATCHER": "1",
-                "ZEROFACTORY_WORKER_COMMAND": str(tmp_path / "does-not-exist"),
+                "ZEROFACTORY_WORKER_COMMAND": str(worker_command),
                 "ZEROFACTORY_WORKER_ARGS": '["--prompt-file", "{prompt_file}"]',
             },
         ),
@@ -777,12 +852,13 @@ def test_missing_external_worker_is_bounded_before_wrapper_launch(
         assert "3 attempts" in row["blocked_reason"]
         metadata = json.loads(row["metadata"])
         assert metadata["spawn_failure_retries"] == 3
-        assert metadata["last_spawn_failure"]["errno"] == 2
+        assert metadata["last_spawn_failure"]["errno"] == expected_errno
         assert "orchestrator_recovery_count" not in metadata
 
         assert run_dispatch_cycle(db_path)["ok"] is True
 
     assert spawn.call_count == 3
+    wrapped_popen.assert_not_called()
 
 
 @pytest.mark.parametrize("spawn_errno", [7, 5])

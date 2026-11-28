@@ -681,8 +681,18 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             if isinstance(e, OSError) and e.errno in (
                                 errno.E2BIG,
                                 errno.EINVAL,
+                                errno.EACCES,
+                                errno.ENOEXEC,
                                 errno.ENOENT,
                             ):
+                                if not isinstance(
+                                    meta.get("spawn_failure_origin"), dict
+                                ):
+                                    meta["spawn_failure_origin"] = {
+                                        "status": task_orig_status,
+                                        "assignee": assignee,
+                                        "triage_phase": meta.get("triage_phase"),
+                                    }
                                 retries = int(meta.get("spawn_failure_retries", 0)) + 1
                                 max_retries = max(1, _disp.get_max_worker_retries())
                                 meta["spawn_failure_retries"] = retries

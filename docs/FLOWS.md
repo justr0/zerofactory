@@ -329,7 +329,7 @@ flowchart TD
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
   `running > 900s && no log activity > 900s` (`DEFAULT_INACTIVITY_TIMEOUT_SECONDS`).
 - Retry budget: `DEFAULT_MAX_WORKER_RETRIES = 3` per task, then `permanently_blocked` (human only).
-- Deterministic worker exec errors (`E2BIG`, `EINVAL`, `ENOENT`) consume the same retry budget and park the task as blocked after the limit instead of being retried every dispatch cycle.
+- Deterministic worker exec errors (`E2BIG`, `EINVAL`, `EACCES`, `ENOEXEC`, `ENOENT`), including missing shebang interpreters, consume the same retry budget and park the task as blocked after the limit instead of being retried every dispatch cycle. Public recovery clears that budget and restores the stage and assignee that failed to spawn.
 
 ---
 

@@ -1945,6 +1945,11 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 )
             meta["orchestrator_recovery_count"] = recovery_count + 1
 
+        spawn_failure_origin = meta.get("spawn_failure_origin")
+        restore_spawn_route = isinstance(spawn_failure_origin, dict) and isinstance(
+            meta.get("last_spawn_failure"), dict
+        )
+
         # Clear failure flags and counters
         meta.pop("worker_failure_retries", None)
         meta.pop("spawn_failure_retries", None)
@@ -1962,18 +1967,46 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("review_round", None)
         meta.pop("commit_review_count", None)
         meta.pop("awaiting_pr", None)
-        meta.pop("triage_phase", None)
+        meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor
+
+        target_status = "todo"
+        assignee = "zf-builder"
+        if restore_spawn_route and isinstance(spawn_failure_origin, dict):
+            origin_status = spawn_failure_origin.get("status")
+            origin_assignee = spawn_failure_origin.get("assignee")
+            origin_phase = spawn_failure_origin.get("triage_phase")
+            if origin_status in ("todo", "triage") and isinstance(origin_assignee, str):
+                candidate_assignee = resolve_status_assignee(
+                    origin_status,
+                    target_assignee=origin_assignee,
+                    triage_phase=origin_phase
+                    if isinstance(origin_phase, str)
+                    else None,
+                )
+                if candidate_assignee == origin_assignee:
+                    target_status = origin_status
+                    assignee = candidate_assignee
+                    if isinstance(origin_phase, str) and origin_phase:
+                        meta["triage_phase"] = origin_phase
+                    else:
+                        meta.pop("triage_phase", None)
+                else:
+                    meta.pop("triage_phase", None)
+            else:
+                meta.pop("triage_phase", None)
+        else:
+            meta.pop("triage_phase", None)
 
         if req.guidance and req.guidance.strip():
             meta["orchestrator_guidance"] = req.guidance.strip()
             comment_body = (
-                f"🔄 **[Task Recovery]** Task recovered to **Todo** by `{actor}`.\n\n"
-                f"**Guidance / Instructions for zf-builder:**\n{req.guidance.strip()}"
+                f"🔄 **[Task Recovery]** Task recovered to **{target_status.title()}** by `{actor}`.\n\n"
+                f"**Guidance / Instructions for {assignee}:**\n{req.guidance.strip()}"
             )
         else:
-            comment_body = f"🔄 **[Task Recovery]** Task recovered to **Todo** by `{actor}`. Failure counters reset."
+            comment_body = f"🔄 **[Task Recovery]** Task recovered to **{target_status.title()}** by `{actor}`. Failure counters reset."
 
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -1985,11 +2018,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             task_id,
             actor,
             "recover_task",
-            f"Task recovered to todo by {actor} (orchestrator_recovery_count={meta.get('orchestrator_recovery_count', 0)})",
+            f"Task recovered to {target_status} for {assignee} by {actor} (orchestrator_recovery_count={meta.get('orchestrator_recovery_count', 0)})",
         )
 
-        target_status = "todo"
-        assignee = "zf-builder"
         blocked_reason_update = (
             ", blocked_reason = NULL"
             if "blocked_reason"
@@ -2014,7 +2045,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         "assignee": assignee,
         "comment_id": comment_id,
         "orchestrator_recovery_count": meta.get("orchestrator_recovery_count", 0),
-        "message": f"Task '{task_id}' successfully recovered to todo.",
+        "message": f"Task '{task_id}' successfully recovered to {target_status}.",
     }
 
 

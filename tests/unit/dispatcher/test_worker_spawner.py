@@ -248,7 +248,7 @@ def test_worker_executable_validation_uses_child_path_and_cwd(tmp_path):
     child_bin.mkdir()
 
     from_path = child_bin / "adapter"
-    from_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    from_path.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
     from_path.chmod(0o700)
     assert (
         worker_spawner._validate_worker_executable(
@@ -266,6 +266,32 @@ def test_worker_executable_validation_uses_child_path_and_cwd(tmp_path):
         )
         is None
     )
+
+    missing_interpreter = tmp_path / "missing-interpreter"
+    broken_shebang = cwd / "broken-adapter"
+    broken_shebang.write_text(f"#!{missing_interpreter}\nexit 0\n", encoding="utf-8")
+    broken_shebang.chmod(0o700)
+    wrapped = process_manager.build_shell_wrapper(
+        [str(broken_shebang)], tmp_path / "broken-worker"
+    )
+    wrapper_result = worker_spawner.subprocess.run(
+        wrapped, cwd=cwd, capture_output=True, check=False
+    )
+    assert wrapper_result.returncode == 126
+    with pytest.raises(FileNotFoundError) as error:
+        worker_spawner._validate_worker_executable(
+            [str(broken_shebang)], cwd, {"PATH": ""}
+        )
+    assert error.value.errno == 2
+
+    non_executable = cwd / "non-executable"
+    non_executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    non_executable.chmod(0o600)
+    with pytest.raises(PermissionError) as error:
+        worker_spawner._validate_worker_executable(
+            [str(non_executable)], cwd, {"PATH": ""}
+        )
+    assert error.value.errno == 13
 
 
 def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypatch):
