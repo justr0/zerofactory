@@ -72,10 +72,6 @@ _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
 _RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(")
-_RE_JS_TEST_CLOSE = re.compile(r"^\s*(?:\}\s*)?\)\s*[,;]?\s*(?://.*|/\*.*\*/)?$")
-_RE_JS_INLINE_TEST_CLOSE = re.compile(
-    r"\}\s*\)\s*[,;]?\s*(?://.*|/\*.*\*/)?$|\)\s*;?\s*(?://.*|/\*.*\*/)?$"
-)
 _RE_JS_CALLBACK = re.compile(r"=>|\bfunction\b")
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"
@@ -367,36 +363,39 @@ def _js_test_body_status(lines: list[str], start_index: int) -> tuple[bool, bool
     """Return whether a JS test callback body and assertion exist in the post-image."""
     source = "\n".join(lines)
     start = sum(len(line) + 1 for line in lines[:start_index])
-    callback = _RE_JS_CALLBACK.search(source, start)
-    if callback and source[callback.start() : callback.end()] == "=>":
-        body_start = callback.end()
-        while body_start < len(source) and source[body_start].isspace():
-            body_start += 1
-        if body_start < len(source) and source[body_start] != "{":
-            body_end = _js_expression_end(source, body_start)
-            return True, bool(_RE_ASSERTION.search(source[body_start:body_end]))
+    call_open = source.find("(", start)
+    if call_open < 0:
+        return False, False
 
-    start_indent = len(lines[start_index]) - len(lines[start_index].lstrip())
-    callback_started = False
-    for index in range(start_index, len(lines)):
-        content = lines[index]
-        stripped = content.lstrip()
-        if stripped.startswith(("//", "/*", "*")):
-            continue
-        callback_started = callback_started or bool(_RE_JS_CALLBACK.search(content))
-        if callback_started and _RE_ASSERTION.search(content):
-            return True, True
-        indent = len(content) - len(stripped)
-        if callback_started and (
-            (index == start_index and _RE_JS_INLINE_TEST_CLOSE.search(content))
-            or (
-                index > start_index
-                and indent <= start_indent
-                and _RE_JS_TEST_CLOSE.match(content)
-            )
-        ):
-            break
-    return True, False
+    first_arg_start = call_open + 1
+    while first_arg_start < len(source) and source[first_arg_start].isspace():
+        first_arg_start += 1
+    first_arg_end = _js_expression_end(source, first_arg_start)
+    if first_arg_end >= len(source) or source[first_arg_end] != ",":
+        return False, False
+
+    callback_start = first_arg_end + 1
+    while callback_start < len(source) and source[callback_start].isspace():
+        callback_start += 1
+    callback = _RE_JS_CALLBACK.search(source, callback_start)
+    if callback is None:
+        return False, False
+
+    callback_token = source[callback.start() : callback.end()]
+    if callback_token == "=>":
+        body_start = callback.end()
+    else:
+        body_start = source.find("{", callback.end())
+        if body_start < 0:
+            return False, False
+
+    while body_start < len(source) and source[body_start].isspace():
+        body_start += 1
+    if body_start >= len(source):
+        return False, False
+
+    body_end = _js_expression_end(source, body_start)
+    return True, bool(_RE_ASSERTION.search(source[body_start:body_end]))
 
 
 def _split_git_lines(text: str) -> list[str]:
@@ -517,10 +516,15 @@ def _scan_added_lines(
             if has_assert_on_line:
                 assert_count += 1
 
+            candidate_content = (
+                content.removeprefix("\ufeff")
+                if is_python and line_num == 1
+                else content
+            )
             test_def_m = (
-                _RE_PY_TEST_DEF.match(content)
+                _RE_PY_TEST_DEF.match(candidate_content)
                 if is_python
-                else (_RE_JS_TEST_DEF.match(content) if is_js_ts else None)
+                else (_RE_JS_TEST_DEF.match(candidate_content) if is_js_ts else None)
             )
             if test_def_m:
                 if is_python:
@@ -785,7 +789,11 @@ def analyze_workspace_diff(
                         raw_bytes = fp.read_bytes()
                         if b"\x00" in raw_bytes[:1024]:
                             continue
-                        text = raw_bytes.decode("utf-8")
+                        is_test_source = is_test_file(rel) and _is_code_file(rel)
+                        text = raw_bytes.decode(
+                            "utf-8",
+                            errors="strict" if is_test_source else "replace",
+                        )
                     except UnicodeDecodeError as exc:
                         if is_test_file(rel) and _is_code_file(rel):
                             report.errors.append(
@@ -841,7 +849,14 @@ def analyze_workspace_diff(
         if (
             is_test_file(rel_path)
             and test_definition_pattern is not None
-            and any(test_definition_pattern.match(line) for _, line in lines_with_nums)
+            and any(
+                test_definition_pattern.match(
+                    line.removeprefix("\ufeff")
+                    if suffix == ".py" and line_num == 1
+                    else line
+                )
+                for line_num, line in lines_with_nums
+            )
         ):
             try:
                 if include_working_tree:

@@ -15,7 +15,7 @@ from dispatcher.slop_gate import (
 )
 
 
-def _init_repo(tmp_path: Path) -> Path:
+def _init_repo(tmp_path: Path, ui_test: str | None = None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(
@@ -32,6 +32,8 @@ def _init_repo(tmp_path: Path) -> Path:
     (repo / "tests" / "test_app.py").write_text(
         "def test_greet():\n" + "".join(f"    assert {i} == {i}\n" for i in range(12))
     )
+    if ui_test is not None:
+        (repo / "tests" / "ui.test.js").write_text(ui_test)
     subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
     subprocess.run(
         ["git", "commit", "-m", "initial"],
@@ -415,10 +417,9 @@ def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
 
 
 def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
-    repo = _init_repo(tmp_path)
+    hook = "afterEach(() => { expect(true).toBe(true); });\n"
+    repo = _init_repo(tmp_path, ui_test=hook)
     test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text("afterEach(() => { expect(true).toBe(true); });\n")
-    _commit_changes(repo, "add javascript hook")
 
     test_file.write_text(
         'test("new assertion-free test", () => {\n'
@@ -442,11 +443,9 @@ def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
 def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments(
     tmp_path: Path,
 ):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "ui.test.js"
     hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    test_file.write_text(hook)
-    _commit_changes(repo, "add javascript assertion hook")
+    repo = _init_repo(tmp_path, ui_test=hook)
+    test_file = repo / "tests" / "ui.test.js"
 
     test_file.write_text(
         "test(\n"
@@ -474,15 +473,14 @@ def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments
 
 
 def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Path):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text(
+    base_tests = (
         'test("modified test", () => {\n'
         "  expect(true).toBe(true);\n"
         "});\n"
         "afterEach(() => { expect(true).toBe(true); });\n"
     )
-    _commit_changes(repo, "add javascript hook")
+    repo = _init_repo(tmp_path, ui_test=base_tests)
+    test_file = repo / "tests" / "ui.test.js"
 
     test_file.write_text(
         "test(\n"
@@ -522,11 +520,9 @@ def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Pat
 
 
 def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: Path):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "ui.test.js"
     hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    test_file.write_text(hook)
-    _commit_changes(repo, "add javascript assertion hook")
+    repo = _init_repo(tmp_path, ui_test=hook)
+    test_file = repo / "tests" / "ui.test.js"
 
     test_file.write_text('test("reads value", () =>\n  readValue());\n' + hook)
 
@@ -541,6 +537,32 @@ def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: P
         ] == [("tests/ui.test.js", 1)]
         if include_working_tree:
             _commit_changes(repo, "add expression-bodied assertion-free test")
+
+
+def test_javascript_braced_callback_and_arrow_in_title_are_scoped(tmp_path: Path):
+    hook = "afterEach(() => { expect(true).toBe(true); });\n"
+    repo = _init_repo(tmp_path, ui_test=hook)
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text(
+        'test("reads value", () => {\n'
+        "  setupValue();\n"
+        "  readValue(); });\n"
+        'test("parses a => b, c", () => {\n'
+        "  expect(true).toBe(true);\n"
+        "});\n" + hook
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/ui.test.js", 1)]
+        if include_working_tree:
+            _commit_changes(repo, "add scoped JavaScript callback tests")
 
 
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
@@ -575,6 +597,7 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         b'def test_invalid():\n    value = "bad" \xff\n'
     )
     (repo / "notes.txt").write_bytes(b"unrelated non-UTF-8 note: \xff")
+    (repo / "legacy.py").write_bytes(b"# coding: latin-1\n# caf\xe9\nbreakpoint()\n")
 
     report = analyze_workspace_diff(
         repo, target_branch="main", include_working_tree=True
@@ -584,6 +607,12 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         for finding in report.errors
         if finding.rule == "diff_inspection_failed"
     ] == [("diff_inspection_failed", "tests/test_invalid.py")]
+    assert [
+        (finding.rule, finding.file, finding.line)
+        for finding in report.errors
+        if finding.rule == "debug_leftover"
+    ] == [("debug_leftover", "legacy.py", 3)]
+    assert report.prod_code_lines_added == 3
 
 
 def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
@@ -593,8 +622,7 @@ def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
     test_file = repo / "tests" / "test_new.py"
     test_file.write_bytes(
         (
-            "\ufeff# UTF-8 BOM must not prevent parsing\n"
-            "def test_bom_without_assert():\n"
+            "\ufeffdef test_bom_without_assert():\n"
             "    value = 1\n\n"
             "def test_label_assert(label='assert'):\n"
             "    value = 1\n"
@@ -609,7 +637,7 @@ def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
             (finding.file, finding.line)
             for finding in report.errors
             if finding.rule == "assertion_free_test"
-        ] == [("tests/test_new.py", 2), ("tests/test_new.py", 5)]
+        ] == [("tests/test_new.py", 1), ("tests/test_new.py", 4)]
         if include_working_tree:
             _commit_changes(repo, "add bom test with assertion-like label")
 
