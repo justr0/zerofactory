@@ -539,6 +539,26 @@ def test_javascript_assertion_like_identifier_is_not_an_assertion(tmp_path: Path
     )
 
 
+def test_modified_javascript_test_with_unchanged_assertion_is_not_flagged(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        ui_test="test(title, () => {\n  expect(true).toBe(true);\n});\n",
+    )
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text(
+        "test(title, async () => {\n"
+        "  await prepare();\n"
+        "  expect(true).toBe(true);\n"
+        "});\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "modify javascript test with unchanged assertion"
+    )
+
+
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_new.py"
@@ -626,13 +646,15 @@ def test_python_serialization_call_is_not_an_assertion_but_playwright_expect_is(
         "def test_serialization_only(value):\n"
         "    value.to_json()\n"
         "    value.assertion_count()\n\n"
+        "def test_predicate_only():\n"
+        "    should()\n\n"
         "def test_playwright_expect(page):\n"
         "    expect(page.get_by_text('Ready')).to_be_visible()\n"
     )
 
     assert_test_findings_in_both_modes(
         repo,
-        [("tests/test_new.py", 1)],
+        [("tests/test_new.py", 1), ("tests/test_new.py", 5)],
         "distinguish serialization calls from Playwright expectations",
     )
 
