@@ -67,7 +67,7 @@ def _spawn_triage_prompt(
     with (
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes"),
+        patch.object(worker_spawner, "resolve_hermes_bin", return_value=sys.executable),
         patch.object(
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
@@ -234,8 +234,38 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     assert large_description in full_prompt
     stdin_payload = received["stdin"]
     assert isinstance(stdin_payload, bytes)
-    assert large_description.encode("utf-8") in stdin_payload
-    assert prompt_path.stat().st_mode & 0o777 == 0o600
+    assert stdin_payload == prompt_path.read_bytes()
+    if os.name == "posix":
+        assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX executable mode bits")
+def test_worker_executable_validation_uses_child_path_and_cwd(tmp_path):
+    """Resolve PATH entries and relative commands from the worker's actual cwd."""
+    cwd = tmp_path / "worker-cwd"
+    cwd.mkdir()
+    child_bin = cwd / "child-bin"
+    child_bin.mkdir()
+
+    from_path = child_bin / "adapter"
+    from_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    from_path.chmod(0o700)
+    assert (
+        worker_spawner._validate_worker_executable(
+            ["adapter"], cwd, {"PATH": "child-bin"}
+        )
+        is None
+    )
+
+    from_cwd = cwd / "local-adapter"
+    from_cwd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    from_cwd.chmod(0o700)
+    assert (
+        worker_spawner._validate_worker_executable(
+            ["./local-adapter"], cwd, {"PATH": ""}
+        )
+        is None
+    )
 
 
 def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypatch):
@@ -332,7 +362,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 "dispatcher.worker_spawner.build_worker_command", return_value=None
             ) as mock_build_command,
             patch.object(
-                worker_spawner, "resolve_hermes_bin", return_value="hermes-test"
+                worker_spawner, "resolve_hermes_bin", return_value=sys.executable
             ),
             patch.object(
                 worker_spawner, "is_unattended_approvals_enabled", return_value=False
@@ -372,7 +402,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 execution_token_line("exec-current"),
             ]
             native_cmd = [
-                "hermes-test",
+                sys.executable,
                 "-p",
                 "zf-reviewer",
                 "--cli",

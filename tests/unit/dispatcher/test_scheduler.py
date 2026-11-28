@@ -6,6 +6,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -706,6 +707,82 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(tmp_path: Pat
         assert row["status"] == "blocked"
         assert "3 attempts" in row["blocked_reason"]
         assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
+
+
+def test_missing_external_worker_is_bounded_before_wrapper_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A missing adapter executable follows ENOENT retries, not worker-exit recovery."""
+    db_path = tmp_path / "missing-worker.db"
+    _init_test_db(db_path)
+    workspace = _task_workspace(tmp_path, "t-missing-worker")
+    now = 1000
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO tasks "
+            + _TASK_COLS
+            + " VALUES ('t-missing-worker', 'Missing adapter', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', ?, '', 'b1', '', '', ?, ?)",
+            (str(workspace), now, now),
+        )
+        conn.commit()
+
+    import dispatcher
+    import dispatcher.worker_spawner as worker_spawner
+
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        is_task_automerge_enabled=lambda *args, **kwargs: False,
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    with (
+        patch.object(
+            dispatcher,
+            "get_dispatcher_lock_path",
+            return_value=tmp_path / "dispatcher.lock",
+        ),
+        patch.object(dispatcher, "reap_active_workers", return_value=0),
+        patch.object(dispatcher, "reap_active_scanners"),
+        patch.object(dispatcher, "clean_stale_git_locks"),
+        patch.object(dispatcher, "spawn_agent_worker", spawn),
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch.dict(
+            os.environ,
+            {
+                "ZEROFACTORY_SKIP_GIT": "1",
+                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
+                "ZEROFACTORY_DB": str(db_path),
+                "ZEROFACTORY_SKIP_DISPATCHER": "1",
+                "ZEROFACTORY_WORKER_COMMAND": str(tmp_path / "does-not-exist"),
+                "ZEROFACTORY_WORKER_ARGS": '["--prompt-file", "{prompt_file}"]',
+            },
+        ),
+    ):
+        for _ in range(3):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT status, assignee, blocked_reason, metadata "
+                "FROM tasks WHERE id = 't-missing-worker'"
+            ).fetchone()
+        assert row["status"] == "blocked"
+        assert row["assignee"] == "human"
+        assert "3 attempts" in row["blocked_reason"]
+        metadata = json.loads(row["metadata"])
+        assert metadata["spawn_failure_retries"] == 3
+        assert metadata["last_spawn_failure"]["errno"] == 2
+        assert "orchestrator_recovery_count" not in metadata
+
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert spawn.call_count == 3
 
 
 @pytest.mark.parametrize("spawn_errno", [7, 5])

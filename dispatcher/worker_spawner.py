@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -98,6 +99,26 @@ def build_worker_command(
             for arg in args
         ),
     ]
+
+
+def _validate_worker_executable(
+    command: list[str], workdir: Path, env: dict[str, str]
+) -> None:
+    """Fail before the shell wrapper can disguise a missing worker as exit 127."""
+    executable = command[0]
+    cwd = workdir.resolve()
+    if os.path.dirname(executable):
+        path = Path(executable)
+        candidates = [path if path.is_absolute() else cwd / path]
+    else:
+        candidates = []
+        for entry in env.get("PATH", os.defpath).split(os.pathsep):
+            directory = Path(entry or cwd)
+            candidates.append(directory if directory.is_absolute() else cwd / directory)
+        candidates = [directory / executable for directory in candidates]
+
+    if not any(shutil.which(str(candidate), path="") for candidate in candidates):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), executable)
 
 
 def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -842,6 +863,7 @@ def spawn_agent_worker(
                 cmd.extend(["--yolo", "--accept-hooks"])
             cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
 
+        _validate_worker_executable(cmd, workdir, env)
         exit_prefix = log_dir / f"worker_{task_id}"
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix)
 
