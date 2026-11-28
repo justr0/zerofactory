@@ -521,6 +521,28 @@ def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Pat
             _commit_changes(repo, "add scoped javascript tests")
 
 
+def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "ui.test.js"
+    hook = "afterEach(() => { expect(true).toBe(true); });\n"
+    test_file.write_text(hook)
+    _commit_changes(repo, "add javascript assertion hook")
+
+    test_file.write_text('test("reads value", () =>\n  readValue());\n' + hook)
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/ui.test.js", 1)]
+        if include_working_tree:
+            _commit_changes(repo, "add expression-bodied assertion-free test")
+
+
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_new.py"
@@ -562,6 +584,34 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         for finding in report.errors
         if finding.rule == "diff_inspection_failed"
     ] == [("diff_inspection_failed", "tests/test_invalid.py")]
+
+
+def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_bytes(
+        (
+            "\ufeff# UTF-8 BOM must not prevent parsing\n"
+            "def test_bom_without_assert():\n"
+            "    value = 1\n\n"
+            "def test_label_assert(label='assert'):\n"
+            "    value = 1\n"
+        ).encode("utf-8")
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/test_new.py", 2), ("tests/test_new.py", 5)]
+        if include_working_tree:
+            _commit_changes(repo, "add bom test with assertion-like label")
 
 
 def test_unicode_separator_does_not_change_git_line_numbers(tmp_path: Path):

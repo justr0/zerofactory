@@ -231,37 +231,150 @@ def is_dependency_file(rel_path: str) -> bool:
     return name.startswith("requirements") and name.endswith(".txt")
 
 
-def _test_body_status(
-    lines: list[str], start_index: int, is_python: bool
-) -> tuple[bool, bool]:
-    """Return whether a test body and assertion exist in its post-image."""
-    if is_python:
-        try:
-            tree = ast.parse("\n".join(lines))
-        except SyntaxError:
-            return False, False
+def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
+    """Parse a test file once and map test-definition lines to body/assertion status."""
+    source = "\n".join(lines).removeprefix("\ufeff")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
 
-        test_def = next(
-            (
-                node
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.lineno == start_index + 1
-                and node.name.startswith("test_")
-            ),
-            None,
-        )
-        if test_def is None:
-            return False, False
+    statuses: dict[int, tuple[bool, bool]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) or not node.name.startswith("test_"):
+            continue
+        has_assertion = False
+        for statement in node.body:
+            for body_node in ast.walk(statement):
+                if isinstance(body_node, ast.Assert):
+                    has_assertion = True
+                    break
+                if isinstance(body_node, ast.Call):
+                    func = body_node.func
+                    if isinstance(func, ast.Name) and func.id.startswith("assert_"):
+                        has_assertion = True
+                        break
+                    if isinstance(func, ast.Attribute):
+                        if func.attr.startswith("assert") or (
+                            func.attr in {"raises", "warns", "deprecated_call", "fail"}
+                            and isinstance(func.value, ast.Name)
+                            and func.value.id == "pytest"
+                        ):
+                            has_assertion = True
+                            break
+            if has_assertion:
+                break
+        statuses[node.lineno] = (bool(node.body), has_assertion)
+    return statuses
 
-        end_line = test_def.end_lineno or test_def.lineno
-        body_lines = lines[test_def.lineno - 1 : end_line]
-        has_assert = any(
-            _RE_ASSERTION.search(content)
-            for content in body_lines
-            if content.strip() and not content.lstrip().startswith("#")
-        )
-        return bool(test_def.body), has_assert
+
+def _js_expression_end(source: str, start: int) -> int:
+    """Find the end of an expression-bodied JS callback, skipping literals/comments."""
+    closing: list[str] = []
+    index = start
+    can_start_regex = True
+    regex_prefixes = {
+        "await",
+        "case",
+        "delete",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+    while index < len(source):
+        char = source[index]
+        if char in "'\"`":
+            quote = char
+            index += 1
+            while index < len(source):
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == quote:
+                    index += 1
+                    break
+                else:
+                    index += 1
+            can_start_regex = False
+            continue
+        if source.startswith("//", index):
+            newline = source.find("\n", index + 2)
+            if newline < 0:
+                return len(source)
+            index = newline + 1
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                return len(source)
+            index = end + 2
+            continue
+        if char == "/" and can_start_regex:
+            index += 1
+            in_character_class = False
+            while index < len(source):
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == "[":
+                    in_character_class = True
+                    index += 1
+                elif source[index] == "]":
+                    in_character_class = False
+                    index += 1
+                elif source[index] == "/" and not in_character_class:
+                    index += 1
+                    while index < len(source) and source[index].isalpha():
+                        index += 1
+                    break
+                else:
+                    index += 1
+            can_start_regex = False
+            continue
+        if char in "([{":
+            closing.append({"(": ")", "[": "]", "{": "}"}[char])
+            can_start_regex = True
+        elif char in ")]}" and closing:
+            if char == closing[-1]:
+                closing.pop()
+            can_start_regex = False
+        elif not closing and char in ",);":
+            return index
+        elif char in ",:=!?&|+-*%^~<>":
+            can_start_regex = True
+        elif char.isalpha() or char in "_$":
+            word_start = index
+            while index + 1 < len(source) and (
+                source[index + 1].isalnum() or source[index + 1] in "_$"
+            ):
+                index += 1
+            can_start_regex = source[word_start : index + 1] in regex_prefixes
+        elif not char.isspace() and not char.isdigit() and char != ".":
+            can_start_regex = False
+        elif char.isdigit():
+            can_start_regex = False
+        index += 1
+    return len(source)
+
+
+def _js_test_body_status(lines: list[str], start_index: int) -> tuple[bool, bool]:
+    """Return whether a JS test callback body and assertion exist in the post-image."""
+    source = "\n".join(lines)
+    start = sum(len(line) + 1 for line in lines[:start_index])
+    callback = _RE_JS_CALLBACK.search(source, start)
+    if callback and source[callback.start() : callback.end()] == "=>":
+        body_start = callback.end()
+        while body_start < len(source) and source[body_start].isspace():
+            body_start += 1
+        if body_start < len(source) and source[body_start] != "{":
+            body_end = _js_expression_end(source, body_start)
+            return True, bool(_RE_ASSERTION.search(source[body_start:body_end]))
 
     start_indent = len(lines[start_index]) - len(lines[start_index].lstrip())
     callback_started = False
@@ -367,6 +480,11 @@ def _scan_added_lines(
     suffix = Path(rel_path).suffix.lower()
     is_python = suffix == ".py"
     is_js_ts = suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+    python_test_statuses = (
+        _python_test_statuses(post_image_lines)
+        if test_file and is_python and post_image_lines is not None
+        else {}
+    )
     prev_was_except = False
     prev_line_num = -1
 
@@ -405,9 +523,13 @@ def _scan_added_lines(
                 else (_RE_JS_TEST_DEF.match(content) if is_js_ts else None)
             )
             if test_def_m:
-                if post_image_lines is not None:
-                    has_body, has_assert = _test_body_status(
-                        post_image_lines, line_num - 1, is_python
+                if is_python:
+                    has_body, has_assert = python_test_statuses.get(
+                        line_num, (False, False)
+                    )
+                elif post_image_lines is not None:
+                    has_body, has_assert = _js_test_body_status(
+                        post_image_lines, line_num - 1
                     )
                 else:
                     has_body, has_assert = False, False
