@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
 import re
@@ -71,9 +72,9 @@ _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
 _RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(")
-_RE_JS_CALLBACK_OPEN = re.compile(
-    r"(?:=>|function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\))\s*\{", re.DOTALL
-)
+_RE_JS_TEST_CLOSE = re.compile(r"^\s*(?:\}\s*)?\)\s*[,;]?\s*$")
+_RE_JS_INLINE_TEST_CLOSE = re.compile(r"\}\s*\)\s*[,;]?\s*$|\)\s*;?\s*$")
+_RE_JS_CALLBACK = re.compile(r"=>|\bfunction\b")
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"
     r"|\bexpect\s*\(|\.to(?:Be|Equal|Throw|Have|Match|Contain)\b"
@@ -229,84 +230,68 @@ def is_dependency_file(rel_path: str) -> bool:
 
 
 def _test_body_status(
-    lines: list[str], start_index: int, indent: int, is_python: bool
+    lines: list[str], start_index: int, is_python: bool
 ) -> tuple[bool, bool]:
-    """Return whether the test has a body and an assertion in its post-image."""
-    if not is_python:
-        source = "\n".join(lines[start_index:])
-        callback_m = _RE_JS_CALLBACK_OPEN.search(source)
-        if not callback_m:
+    """Return whether a test body and assertion exist in its post-image."""
+    if is_python:
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
             return False, False
-        open_brace = callback_m.end() - 1
-        depth = 0
-        quote: str | None = None
-        escaped = False
-        line_comment = False
-        block_comment = False
-        close_brace = len(source)
-        index = open_brace
-        while index < len(source):
-            char = source[index]
-            next_char = source[index + 1] if index + 1 < len(source) else ""
-            if line_comment:
-                if char == "\n":
-                    line_comment = False
-            elif block_comment:
-                if char == "*" and next_char == "/":
-                    block_comment = False
-                    index += 1
-            elif quote:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == quote:
-                    quote = None
-            elif char == "/" and next_char == "/":
-                line_comment = True
-                index += 1
-            elif char == "/" and next_char == "*":
-                block_comment = True
-                index += 1
-            elif char in ("'", '"', "`"):
-                quote = char
-            elif char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    close_brace = index
-                    break
-            index += 1
 
-        body_lines = source[open_brace + 1 : close_brace].splitlines()
+        test_def = next(
+            (
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.lineno == start_index + 1
+                and node.name.startswith("test_")
+            ),
+            None,
+        )
+        if test_def is None:
+            return False, False
+
+        end_line = test_def.end_lineno or test_def.lineno
+        body_lines = lines[test_def.lineno - 1 : end_line]
         has_assert = any(
             _RE_ASSERTION.search(content)
             for content in body_lines
-            if content.strip() and not content.lstrip().startswith(("//", "/*", "*"))
+            if content.strip() and not content.lstrip().startswith("#")
         )
-        return True, has_assert
+        return bool(test_def.body), has_assert
 
-    has_body = False
-    has_assert = False
+    start_indent = len(lines[start_index]) - len(lines[start_index].lstrip())
+    callback_started = False
     for index in range(start_index, len(lines)):
         content = lines[index]
-        stripped = content.strip()
-        if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+        stripped = content.lstrip()
+        if stripped.startswith(("//", "/*", "*")):
             continue
-        if index > start_index:
-            curr_indent = len(content) - len(content.lstrip())
-            if curr_indent <= indent and not stripped.startswith((")", "]", "}")):
-                break
-        if index == start_index:
-            if _RE_ASSERTION.search(content):
-                has_body = True
-                has_assert = True
-            continue
-        has_body = True
-        if _RE_ASSERTION.search(content):
-            has_assert = True
-    return has_body, has_assert
+        callback_started = callback_started or bool(_RE_JS_CALLBACK.search(content))
+        if callback_started and _RE_ASSERTION.search(content):
+            return True, True
+        indent = len(content) - len(stripped)
+        if callback_started and (
+            (index == start_index and _RE_JS_INLINE_TEST_CLOSE.search(content))
+            or (
+                index > start_index
+                and indent <= start_indent
+                and _RE_JS_TEST_CLOSE.match(content)
+            )
+        ):
+            break
+    return True, False
+
+
+def _split_git_lines(text: str) -> list[str]:
+    """Split LF-delimited Git/source text without treating Unicode separators as new lines."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 def _is_code_file(rel_path: str) -> bool:
@@ -420,22 +405,21 @@ def _scan_added_lines(
             if test_def_m:
                 if post_image_lines is not None:
                     has_body, has_assert = _test_body_status(
-                        post_image_lines,
-                        line_num - 1,
-                        len(test_def_m.group(1)),
-                        is_python,
+                        post_image_lines, line_num - 1, is_python
                     )
-                    if has_body and not has_assert:
-                        report.errors.append(
-                            SlopFinding(
-                                rule="assertion_free_test",
-                                severity="error",
-                                file=rel_path,
-                                line=line_num,
-                                snippet=stripped[:120],
-                                message="Newly added test function contains no assertions; add behavioural assertions.",
-                            )
+                else:
+                    has_body, has_assert = False, False
+                if has_body and not has_assert:
+                    report.errors.append(
+                        SlopFinding(
+                            rule="assertion_free_test",
+                            severity="error",
+                            file=rel_path,
+                            line=line_num,
+                            snippet=stripped[:120],
+                            message="Newly added test function contains no assertions; add behavioural assertions.",
                         )
+                    )
 
         if mock_count >= 4 and mock_count > assert_count:
             report.warnings.append(
@@ -602,7 +586,7 @@ def analyze_workspace_diff(
     current_file: str | None = None
     current_line = 0
 
-    for raw_line in raw_diff.splitlines():
+    for raw_line in _split_git_lines(raw_diff):
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
             if target == "/dev/null":
@@ -679,18 +663,18 @@ def analyze_workspace_diff(
                             continue
                         text = raw_bytes.decode("utf-8")
                     except UnicodeDecodeError as exc:
-                        report.errors.append(
-                            SlopFinding(
-                                rule="diff_inspection_failed",
-                                severity="error",
-                                file=rel,
-                                line=0,
-                                snippet=type(exc).__name__,
-                                message=f"Unable to decode workspace file as UTF-8: {exc}",
+                        if is_test_file(rel) and _is_code_file(rel):
+                            report.errors.append(
+                                SlopFinding(
+                                    rule="diff_inspection_failed",
+                                    severity="error",
+                                    file=rel,
+                                    line=0,
+                                    snippet=type(exc).__name__,
+                                    message=f"Unable to decode workspace file as UTF-8: {exc}",
+                                )
                             )
-                        )
-                        files_seen.add(rel)
-                        if is_test_file(rel):
+                            files_seen.add(rel)
                             test_files_seen.add(rel)
                         continue
                     except Exception:
@@ -704,7 +688,7 @@ def analyze_workspace_diff(
                         prod_code_files_seen.add(rel)
                     if is_dependency_file(rel):
                         dep_files_seen.add(rel)
-                    file_lines = text.splitlines()
+                    file_lines = _split_git_lines(text)
                     report.added_lines += len(file_lines)
                     if is_tf:
                         report.test_lines_added += len(file_lines)
@@ -753,7 +737,7 @@ def analyze_workspace_diff(
                             f"git show HEAD:{rel_path} exited {source_res.returncode}: {stderr}"
                         )
                     post_image_bytes = source_res.stdout
-                post_image_lines = post_image_bytes.decode("utf-8").splitlines()
+                post_image_lines = _split_git_lines(post_image_bytes.decode("utf-8"))
             except (
                 OSError,
                 UnicodeDecodeError,

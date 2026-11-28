@@ -284,6 +284,32 @@ def test_modified_existing_test_with_unchanged_assertions_is_not_assertion_free(
             _commit_changes(repo, "modify existing test")
 
 
+def test_modified_existing_test_with_multiline_signature_is_not_assertion_free(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text().replace(
+            "def test_greet():\n",
+            "def test_greet(\nvalue: int = 1,\n):\n    result = value\n",
+            1,
+        )
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert not [
+            finding
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ]
+        if include_working_tree:
+            _commit_changes(repo, "modify test with multiline signature")
+
+
 def test_new_test_without_assertions_is_assertion_free(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(
@@ -413,6 +439,54 @@ def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
             _commit_changes(repo, "add assertion-free javascript test")
 
 
+def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "ui.test.js"
+    test_file.write_text(
+        'test("modified test", () => {\n'
+        "  expect(true).toBe(true);\n"
+        "});\n"
+        "afterEach(() => { expect(true).toBe(true); });\n"
+    )
+    _commit_changes(repo, "add javascript hook")
+
+    test_file.write_text(
+        "test(\n"
+        '  "modified test",\n'
+        "  () => {\n"
+        "    const value = true;\n"
+        "    expect(value).toBe(true);\n"
+        "  },\n"
+        ");\n"
+        "test(\n"
+        "  `multiline assertion test`,\n"
+        "  () =>\n"
+        "    expect(true).toBe(true),\n"
+        ");\n"
+        'test("regex without assertion", () => {\n'
+        "  const pattern = /{/;\n"
+        "});\n" + test_file.read_text()
+    )
+    expected_line = (
+        test_file.read_text()
+        .split("\n")
+        .index('test("regex without assertion", () => {')
+        + 1
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/ui.test.js", expected_line)]
+        if include_working_tree:
+            _commit_changes(repo, "add scoped javascript tests")
+
+
 def test_committed_analysis_reads_test_source_from_head(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_new.py"
@@ -444,6 +518,7 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
     (repo / "tests" / "test_invalid.py").write_bytes(
         b'def test_invalid():\n    value = "bad" \xff\n'
     )
+    (repo / "notes.txt").write_bytes(b"unrelated non-UTF-8 note: \xff")
 
     report = analyze_workspace_diff(
         repo, target_branch="main", include_working_tree=True
@@ -453,6 +528,30 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         for finding in report.errors
         if finding.rule == "diff_inspection_failed"
     ] == [("diff_inspection_failed", "tests/test_invalid.py")]
+
+
+def test_unicode_separator_does_not_change_git_line_numbers(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text()
+        + "# U+2028 is not a Git line break: \u2028 keep this on one line\n"
+        + "def test_no_assert():\n"
+        + "    result = 1 + 1\n"
+    )
+    expected_line = test_file.read_text().split("\n").index("def test_no_assert():") + 1
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ] == [("tests/test_app.py", expected_line)]
+        if include_working_tree:
+            _commit_changes(repo, "add test after unicode separator")
 
 
 def test_assertion_free_finding_uses_post_image_line_with_context(
