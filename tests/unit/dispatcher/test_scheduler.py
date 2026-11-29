@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -124,6 +125,44 @@ def _task_workspace(root: Path, task_id: str) -> Path:
     workspace = root / "b1" / "worktrees" / task_id / "repo"
     workspace.mkdir(parents=True, exist_ok=True)
     return workspace
+
+
+def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
+    import dispatcher
+
+    stack = ExitStack()
+    for target, name in (
+        (dispatcher, "reap_active_workers"),
+        (dispatcher, "reap_active_scanners"),
+        (dispatcher, "clean_stale_git_locks"),
+    ):
+        stack.enter_context(patch.object(target, name, return_value=0))
+    stack.enter_context(
+        patch.object(
+            dispatcher,
+            "get_dispatcher_lock_path",
+            return_value=root / "dispatcher.lock",
+        )
+    )
+    stack.enter_context(patch.object(dispatcher, "spawn_agent_worker", spawn))
+    child_env = {
+        "ZEROFACTORY_SKIP_GIT": "1",
+        "ZEROFACTORY_SKIP_WORKER_SPAWN": "",
+        "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
+        "ZEROFACTORY_DB": str(db_path),
+        "ZEROFACTORY_SKIP_DISPATCHER": "1",
+        **env,
+    }
+    stack.enter_context(patch.dict(os.environ, child_env))
+    return stack
+
+
+def _read_task(db_path: Path, task_id: str) -> dict:
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        return dict(
+            conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        )
 
 
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
@@ -669,7 +708,6 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     recovered_stage: str,
     spawn_errno: int,
 ):
-    """Repeated permanent exec failures park the task instead of hot retrying."""
     db_path = tmp_path / "spawn-e2big.db"
     _init_test_db(db_path)
     now = 1000
@@ -689,90 +727,79 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         )
         conn.commit()
 
-    import dispatcher
-    from dashboard.models import TaskRecoverRequest
-    from dashboard.routes.tasks import recover_task
+    from dashboard.models import TaskRecoverRequest, TaskUpdate
+    from dashboard.routes.tasks import recover_task, update_task
 
     spawn = MagicMock(side_effect=OSError(spawn_errno, "deterministic spawn failure"))
-    with (
-        patch.object(
-            dispatcher,
-            "get_dispatcher_lock_path",
-            return_value=tmp_path / "dispatcher.lock",
-        ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "reap_active_scanners"),
-        patch.object(dispatcher, "clean_stale_git_locks"),
-        patch.object(dispatcher, "spawn_agent_worker", spawn),
-        patch.dict(
-            os.environ,
-            {
-                "ZEROFACTORY_SKIP_GIT": "1",
-                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
-                "ZEROFACTORY_DB": str(db_path),
-                "ZEROFACTORY_SKIP_DISPATCHER": "1",
-            },
-        ),
-    ):
-        for _ in range(3):
+    reroute = initial_assignee == "zf-builder"
+    with _dispatch_context(db_path, tmp_path, spawn):
+        for _ in range(1 if reroute else 3):
             assert run_dispatch_cycle(db_path)["ok"] is True
+        if reroute:
+            update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
+            meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
+            assert (
+                not {
+                    "spawn_failure_retries",
+                    "last_spawn_failure",
+                    "spawn_failure_origin",
+                }
+                & meta.keys()
+            )
+            recovered_status, recovered_assignee, recovered_stage = (
+                "todo",
+                "zf-goldfish",
+                "spec_audit",
+            )
+            for _ in range(3):
+                assert run_dispatch_cycle(db_path)["ok"] is True
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, assignee, blocked_reason, metadata "
-                "FROM tasks WHERE id = 't-spawn-e2big'"
-            ).fetchone()
+        row = _read_task(db_path, "t-spawn-e2big")
         assert row["status"] == "blocked"
         assert row["assignee"] == "human"
         assert "3 attempts" in row["blocked_reason"]
         meta = json.loads(row["metadata"])
         assert meta["spawn_failure_retries"] == 3
         assert meta["last_spawn_failure"]["errno"] == spawn_errno
-        assert spawn.call_count == 3
+        assert spawn.call_count == 3 + int(reroute)
 
         assert run_dispatch_cycle(db_path)["ok"] is True
-        assert spawn.call_count == 3
+        assert spawn.call_count == 3 + int(reroute)
 
         recovered = recover_task("t-spawn-e2big", TaskRecoverRequest(actor="human"))
         assert recovered["status"] == recovered_status
         assert recovered["assignee"] == recovered_assignee
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            recovered_row = conn.execute(
-                "SELECT blocked_reason, metadata FROM tasks WHERE id = 't-spawn-e2big'"
-            ).fetchone()
-            assert recovered_row["blocked_reason"] is None
-            recovered_meta = json.loads(recovered_row["metadata"])
-            assert "spawn_failure_retries" not in recovered_meta
-            assert "last_spawn_failure" not in recovered_meta
-            assert "spawn_failure_origin" not in recovered_meta
-            if initial_assignee == "zf-reviewer":
-                assert recovered_meta["review_round"] == 1
-                assert recovered_meta["commit_review_count"] == 1
-            from paths import derive_task_stage
+        recovered_row = _read_task(db_path, "t-spawn-e2big")
+        assert recovered_row["blocked_reason"] is None
+        recovered_meta = json.loads(recovered_row["metadata"])
+        assert (
+            not {
+                "spawn_failure_retries",
+                "last_spawn_failure",
+                "spawn_failure_origin",
+            }
+            & recovered_meta.keys()
+        )
+        if initial_assignee == "zf-reviewer":
+            assert recovered_meta["review_round"] == 1
+            assert recovered_meta["commit_review_count"] == 1
+        from paths import derive_task_stage
 
-            assert (
-                derive_task_stage(
-                    recovered_status,
-                    recovered_assignee,
-                    metadata=recovered_meta,
-                )
-                == recovered_stage
+        assert (
+            derive_task_stage(
+                recovered_status, recovered_assignee, metadata=recovered_meta
             )
+            == recovered_stage
+        )
 
         for _ in range(3):
             assert run_dispatch_cycle(db_path)["ok"] is True
 
-    assert spawn.call_count == 6
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT status, blocked_reason, metadata FROM tasks WHERE id = 't-spawn-e2big'"
-        ).fetchone()
-        assert row["status"] == "blocked"
-        assert "3 attempts" in row["blocked_reason"]
-        assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
+    assert spawn.call_count == (7 if reroute else 6)
+    row = _read_task(db_path, "t-spawn-e2big")
+    assert row["status"] == "blocked"
+    assert "3 attempts" in row["blocked_reason"]
+    assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
 
 
 @pytest.mark.parametrize(
@@ -795,7 +822,6 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     worker_kind: str,
     caplog: pytest.LogCaptureFixture,
 ):
-    """Actual exec failures use bounded retries and log the rendered prompt size."""
     if os.name != "posix" and worker_kind in {
         "missing-shebang-interpreter",
         "missing-shebang-interpreter-crlf",
@@ -887,51 +913,33 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         monkeypatch.setattr(Path, "open", fail_prompt_stdin_open)
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     with (
-        patch.object(
-            dispatcher,
-            "get_dispatcher_lock_path",
-            return_value=tmp_path / "dispatcher.lock",
+        _dispatch_context(
+            db_path,
+            tmp_path,
+            spawn,
+            ZEROFACTORY_WORKER_COMMAND=str(worker_command),
+            ZEROFACTORY_WORKER_ARGS=(
+                '["-c", "pass"]'
+                if worker_kind
+                in (
+                    "launch-ack-failure",
+                    "prompt-file-failure",
+                    "log-file-failure",
+                    "prompt-stdin-open-failure",
+                )
+                else '["--prompt-file", "{prompt_file}"]'
+            ),
         ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "reap_active_scanners"),
-        patch.object(dispatcher, "clean_stale_git_locks"),
         patch.dict(worker_spawner._active_workers, clear=True),
-        patch.object(dispatcher, "spawn_agent_worker", spawn),
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
-        patch.dict(
-            os.environ,
-            {
-                "ZEROFACTORY_SKIP_GIT": "1",
-                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
-                "ZEROFACTORY_DB": str(db_path),
-                "ZEROFACTORY_SKIP_DISPATCHER": "1",
-                "ZEROFACTORY_WORKER_COMMAND": str(worker_command),
-                "ZEROFACTORY_WORKER_ARGS": (
-                    '["-c", "pass"]'
-                    if worker_kind
-                    in (
-                        "launch-ack-failure",
-                        "prompt-file-failure",
-                        "log-file-failure",
-                        "prompt-stdin-open-failure",
-                    )
-                    else '["--prompt-file", "{prompt_file}"]'
-                ),
-            },
-        ),
     ):
         for _ in range(3):
             assert run_dispatch_cycle(db_path)["ok"] is True
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, assignee, blocked_reason, metadata "
-                "FROM tasks WHERE id = 't-missing-worker'"
-            ).fetchone()
+        row = _read_task(db_path, "t-missing-worker")
         assert row["status"] == "blocked"
         assert row["assignee"] == "human"
         assert "3 attempts" in row["blocked_reason"]
@@ -979,91 +987,9 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         ).read_text(encoding="utf-8")
 
 
-def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
-    """Public reassignment resets spawn retries and recovery restores that role."""
-    db_path = tmp_path / "spawn-reroute-recovery.db"
-    _init_test_db(db_path)
-    now = 1000
-    task_id = "t-rerouted-spawn"
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES (?, 'Rerouted task', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', '', '', 'b1', '', '', ?, ?)",
-            (task_id, now, now),
-        )
-        conn.commit()
-
-    import dispatcher
-    from dashboard.models import TaskRecoverRequest, TaskUpdate
-    from dashboard.routes.tasks import recover_task, update_task
-
-    spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
-    with (
-        patch.object(
-            dispatcher,
-            "get_dispatcher_lock_path",
-            return_value=tmp_path / "dispatcher.lock",
-        ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "reap_active_scanners"),
-        patch.object(dispatcher, "clean_stale_git_locks"),
-        patch.object(dispatcher, "spawn_agent_worker", spawn),
-        patch.dict(
-            os.environ,
-            {
-                "ZEROFACTORY_SKIP_GIT": "1",
-                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
-                "ZEROFACTORY_DB": str(db_path),
-                "ZEROFACTORY_SKIP_DISPATCHER": "1",
-            },
-        ),
-    ):
-        assert run_dispatch_cycle(db_path)["ok"] is True
-        update_task(task_id, TaskUpdate(assignee="zf-goldfish"))
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-        rerouted_meta = json.loads(row["metadata"])
-        assert "spawn_failure_retries" not in rerouted_meta
-        assert "last_spawn_failure" not in rerouted_meta
-        assert "spawn_failure_origin" not in rerouted_meta
-        for _ in range(3):
-            assert run_dispatch_cycle(db_path)["ok"] is True
-
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-        assert row["status"] == "blocked"
-        assert json.loads(row["metadata"])["spawn_failure_origin"] == {
-            "status": "todo",
-            "assignee": "zf-goldfish",
-            "triage_phase": "goldfish_auditing",
-        }
-
-        recovered = recover_task(task_id, TaskRecoverRequest(actor="human"))
-        assert recovered["status"] == "todo"
-        assert recovered["assignee"] == "zf-goldfish"
-
-    assert spawn.call_count == 4
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-    assert row["status"] == "todo"
-    assert row["assignee"] == "zf-goldfish"
-    assert "spawn_failure_origin" not in json.loads(row["metadata"])
-
-
 def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
     tmp_path: Path,
 ):
-    """A recovered reviewer that launches successfully follows normal recovery routing."""
     db_path = tmp_path / "successful-spawn-clears-failure.db"
     _init_test_db(db_path)
     now = int(time.time())
@@ -1077,7 +1003,6 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
         )
         conn.commit()
 
-    import dispatcher
     from dashboard.models import TaskRecoverRequest
     from dashboard.routes.tasks import recover_task
     from dispatcher.config import _active_workers
@@ -1091,24 +1016,7 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
         ]
     )
     with (
-        patch.object(
-            dispatcher,
-            "get_dispatcher_lock_path",
-            return_value=tmp_path / "dispatcher.lock",
-        ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "reap_active_scanners"),
-        patch.object(dispatcher, "clean_stale_git_locks"),
-        patch.object(dispatcher, "spawn_agent_worker", spawn),
-        patch.dict(
-            os.environ,
-            {
-                "ZEROFACTORY_SKIP_GIT": "1",
-                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
-                "ZEROFACTORY_DB": str(db_path),
-                "ZEROFACTORY_SKIP_DISPATCHER": "1",
-            },
-        ),
+        _dispatch_context(db_path, tmp_path, spawn),
         patch.dict(_active_workers, clear=True),
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
@@ -1160,7 +1068,6 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
 def test_late_spawn_failure_does_not_overwrite_operator_park(
     tmp_path: Path, spawn_errno: int
 ):
-    """Both deterministic and generic spawn failures respect operator decisions."""
     db_path = tmp_path / "spawn-operator-park.db"
     _init_test_db(db_path)
     now = 1000
@@ -1173,7 +1080,6 @@ def test_late_spawn_failure_does_not_overwrite_operator_park(
         )
         conn.commit()
 
-    import dispatcher
     from dispatcher.state_machine import transition_task
 
     def park_while_spawning(*_args, **_kwargs):
@@ -1189,29 +1095,11 @@ def test_late_spawn_failure_does_not_overwrite_operator_park(
         raise OSError(spawn_errno, "spawn failed")
 
     spawn = MagicMock(side_effect=park_while_spawning)
-    with (
-        patch.object(
-            dispatcher,
-            "get_dispatcher_lock_path",
-            return_value=tmp_path / "dispatcher.lock",
-        ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "reap_active_scanners"),
-        patch.object(dispatcher, "clean_stale_git_locks"),
-        patch.object(dispatcher, "spawn_agent_worker", spawn),
-        patch.dict(
-            os.environ,
-            {"ZEROFACTORY_SKIP_GIT": "1", "ZEROFACTORY_MAX_WORKER_RETRIES": "3"},
-        ),
-    ):
+    with _dispatch_context(db_path, tmp_path, spawn):
         assert run_dispatch_cycle(db_path)["ok"] is True
 
     spawn.assert_called_once()
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT status, assignee, blocked_reason FROM tasks WHERE id = 't-operator-park'"
-        ).fetchone()
+    row = _read_task(db_path, "t-operator-park")
     assert row["status"] == "blocked"
     assert row["assignee"] == "human"
     assert row["blocked_reason"] == "Operator pause"

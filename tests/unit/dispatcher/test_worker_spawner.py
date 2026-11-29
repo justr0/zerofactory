@@ -181,7 +181,6 @@ def test_spawn_agent_worker_skip_env():
 
 
 def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeypatch):
-    """A 300 KB prompt reaches the worker through its prompt file and stdin."""
     large_description = "x" * 300_000
     hermes_home = tmp_path / "hermes"
     received: dict[str, bytes | list[str]] = {}
@@ -246,7 +245,6 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
 def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
     tmp_path, monkeypatch
 ):
-    """The wrapper acknowledges exec before waiting and stop kills its worker tree."""
     hermes_home = tmp_path / "hermes"
     ready = tmp_path / "worker-ready"
     release = tmp_path / "worker-release"

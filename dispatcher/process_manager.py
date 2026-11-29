@@ -192,9 +192,18 @@ def build_shell_wrapper(
 ) -> list[str]:
     """Wrap command so an integer exit code is written atomically to ``<exit_prefix>.exit`` on exit.
 
-    When ``report_launch`` is true, the helper reports OS launch errors separately
-    from the exit status. Task workers use this handshake; scanners do not need it.
+    POSIX callers without launch reporting retain the shell wrapper's signal
+    behavior. Task workers use the Python helper for the launch-status handshake.
     """
+    if not IS_WINDOWS and not report_launch:
+        script = (
+            'prefix="$1"; shift; '
+            'trap "rc=\\$?; printf \\"%d\\n\\" \\"\\$rc\\" > \\"${prefix}.exit.tmp\\" && '
+            'mv \\"${prefix}.exit.tmp\\" \\"${prefix}.exit\\"; exit \\$rc" EXIT INT TERM; '
+            '"$@"'
+        )
+        return ["sh", "-c", script, "zf-runner", str(exit_prefix)] + cmd
+
     wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
     launch_flag = ["--report-launch"] if report_launch else []
     return [sys.executable, str(wrapper_py), str(exit_prefix), *launch_flag, *cmd]

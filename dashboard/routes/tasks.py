@@ -1233,6 +1233,15 @@ def move_task(task_id: str, req: TaskMove):
             meta_updated = True
 
         if req.status == "blocked" and req.reason:
+            if req.reason != meta.get("blocked_reason"):
+                for key in (
+                    "spawn_failure_retries",
+                    "last_spawn_failure",
+                    "spawn_failure_origin",
+                ):
+                    if key in meta:
+                        meta.pop(key)
+                        meta_updated = True
             # The pair: free text for humans, canonical code for deterministic
             # routing (agents emit one of BLOCKED_REASON_TYPES verbatim via
             # `block --reason <code>`; other prose classifies as human-gate).
@@ -1956,8 +1965,17 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta["orchestrator_recovery_count"] = recovery_count + 1
 
         spawn_failure_origin = meta.get("spawn_failure_origin")
-        restore_spawn_route = isinstance(spawn_failure_origin, dict) and isinstance(
-            meta.get("last_spawn_failure"), dict
+        current_spawn_failure_park = (
+            task.get("status") == "blocked"
+            and meta.get("blocked_reason_type") == "stuck"
+            and str(meta.get("blocked_reason") or "").startswith(
+                "Deterministic worker spawn failure after "
+            )
+        )
+        restore_spawn_route = (
+            current_spawn_failure_park
+            and isinstance(spawn_failure_origin, dict)
+            and isinstance(meta.get("last_spawn_failure"), dict)
         )
         resume_reviewer_pr = (
             restore_spawn_route

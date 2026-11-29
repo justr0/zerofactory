@@ -52,6 +52,9 @@ class TestTaskRecovery(unittest.TestCase):
 
     def test_recover_task_happy_path(self):
         """Orchestrator recovers a stuck task to todo, resets counters, and injects guidance."""
+        from dashboard.models import TaskMove
+        from dashboard.routes.tasks import move_task
+
         # 1. Create a task with failure counters and permanently_blocked
         req = TaskCreate(
             title="Stuck Precommit Task",
@@ -65,11 +68,16 @@ class TestTaskRecovery(unittest.TestCase):
         with sqlite3.connect(str(self.db_path)) as conn:
             meta = {
                 "blocked_reason_type": "stuck",
-                "blocked_reason": "Deterministic precommit failed 3 times",
+                "blocked_reason": "Deterministic worker spawn failure after 3 attempts (limit 3)",
                 "precommit_retries": 3,
                 "worker_failure_retries": 2,
                 "spawn_failure_retries": 3,
                 "last_spawn_failure": {"errno": 7, "error": "Argument list too long"},
+                "spawn_failure_origin": {
+                    "status": "todo",
+                    "assignee": "zf-reviewer",
+                    "triage_phase": "review",
+                },
                 "permanently_blocked": True,
                 "awaiting_pr": True,
                 "last_precommit_error": "AssertionError: expected 1 got 2",
@@ -79,6 +87,12 @@ class TestTaskRecovery(unittest.TestCase):
                 (json.dumps(meta), task_id),
             )
             conn.commit()
+
+        moved = move_task(
+            task_id,
+            TaskMove(status="blocked", actor="user", reason="Operator pause"),
+        )
+        self.assertTrue(moved["ok"])
 
         # 2. Recover as zf-orchestrator
         res = recover_task(
@@ -106,6 +120,7 @@ class TestTaskRecovery(unittest.TestCase):
             self.assertNotIn("worker_failure_retries", saved_meta)
             self.assertNotIn("spawn_failure_retries", saved_meta)
             self.assertNotIn("last_spawn_failure", saved_meta)
+            self.assertNotIn("spawn_failure_origin", saved_meta)
             self.assertNotIn("permanently_blocked", saved_meta)
             self.assertNotIn("awaiting_pr", saved_meta)
             self.assertEqual(saved_meta.get("orchestrator_recovery_count"), 1)
@@ -116,9 +131,10 @@ class TestTaskRecovery(unittest.TestCase):
             comments = conn.execute(
                 "SELECT * FROM task_comments WHERE task_id = ?", (task_id,)
             ).fetchall()
-            self.assertEqual(len(comments), 1)
-            self.assertIn("Task Recovery", comments[0]["body"])
-            self.assertIn("test_auth.py", comments[0]["body"])
+            bodies = "\n".join(comment["body"] for comment in comments)
+            self.assertEqual(len(comments), 2)
+            self.assertIn("Task Recovery", bodies)
+            self.assertIn("test_auth.py", bodies)
 
     def test_recover_task_guardrail_exceeded(self):
         """Second autonomous recovery attempt by zf-orchestrator is rejected."""

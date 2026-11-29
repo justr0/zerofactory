@@ -314,14 +314,34 @@ def test_stop_task_worker_falls_back_to_db_metadata():
 
 
 def test_build_shell_wrapper():
-    """The wrapper uses the Python launcher on every platform."""
+    """Legacy POSIX callers keep the shell wrapper; Windows uses the helper."""
     cmd = ["hermes", "-p", "zf-builder", "chat"]
     exit_prefix = "/tmp/test_exit"
     wrapped = build_shell_wrapper(cmd, exit_prefix)
     module_path = sys.modules["dispatcher.process_manager"].__file__
     assert module_path is not None
+    if os.name == "nt":
+        wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
+        assert wrapped == [sys.executable, str(wrapper_py), exit_prefix, *cmd]
+    else:
+        assert wrapped[0:2] == ["sh", "-c"]
+        assert wrapped[3:] == ["zf-runner", exit_prefix, *cmd]
+
+
+def test_build_shell_wrapper_reports_launch_with_python_helper():
+    cmd = ["hermes", "-p", "zf-builder", "chat"]
+    with patch("dispatcher.process_manager.IS_WINDOWS", False):
+        wrapped = build_shell_wrapper(cmd, "/tmp/task", report_launch=True)
+    module_path = sys.modules["dispatcher.process_manager"].__file__
+    assert module_path is not None
     wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
-    assert wrapped == [sys.executable, str(wrapper_py), exit_prefix, *cmd]
+    assert wrapped == [
+        sys.executable,
+        str(wrapper_py),
+        "/tmp/task",
+        "--report-launch",
+        *cmd,
+    ]
 
 
 def test_build_shell_wrapper_windows():
