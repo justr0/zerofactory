@@ -686,15 +686,30 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 _log.warning("stop_task_worker failed for %s: %s", task_id, e)
         else:
             wpid = meta.get("worker_pid")
-            if wpid:
+            try:
+                wpid_num = int(wpid) if wpid is not None else None
+            except (TypeError, ValueError):
+                wpid_num = None
+            # os.killpg(1, sig) == kill(-1, sig): a broadcast to every process
+            # the caller may signal. killpg(0, sig) signals the caller's own
+            # process group. A stale or placeholder worker_pid (0/1/negative)
+            # must be rejected outright, before any probe or signal.
+            if wpid_num is None or wpid_num <= 1:
+                wpid_num = None
+            else:
+                try:
+                    os.kill(wpid_num, 0)
+                except OSError:
+                    wpid_num = None  # dead or unsignalable: never signal
+            if wpid_num is not None:
                 try:
                     if IS_WINDOWS:
-                        kill_tree(int(wpid))
+                        kill_tree(wpid_num)
                     else:
-                        os.killpg(int(wpid), 15)
+                        os.killpg(wpid_num, 15)
                 except Exception:
                     try:
-                        os.kill(int(wpid), 15)
+                        os.kill(wpid_num, 15)
                     except Exception:
                         pass
 

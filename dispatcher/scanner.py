@@ -35,6 +35,7 @@ from .process_manager import (
     get_exit_file_path,
     get_process_exit_code,
     is_pid_alive,
+    is_signal_safe_target,
     process_matches_identity,
     terminate_process_group,
 )
@@ -171,8 +172,10 @@ def kill_board_scanner(board_slug: str) -> bool:
     pid_matched_identity = False
     if pid is not None:
         try:
-            if is_pid_alive(pid) and process_matches_identity(
-                pid, f"scanner_{board_slug}"
+            if (
+                is_signal_safe_target(pid)
+                and is_pid_alive(pid)
+                and process_matches_identity(pid, f"scanner_{board_slug}")
             ):
                 pid_matched_identity = True
                 try:
