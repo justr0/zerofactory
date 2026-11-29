@@ -232,9 +232,18 @@ def transition_task(
             meta.pop("triage_phase", None)
     elif target_status == "blocked" and meta.get("triage_phase") == "recovery":
         meta.pop("triage_phase", None)
-        meta["orchestrator_recovery_count"] = max(
-            1, int(meta.get("orchestrator_recovery_count", 0))
+        spawn_budget_park = (
+            actor == "dispatcher"
+            and str(blocked_reason or meta.get("blocked_reason") or "").startswith(
+                "Deterministic worker spawn failure after "
+            )
+            and isinstance(metadata_patch, dict)
+            and isinstance(metadata_patch.get("last_spawn_failure"), dict)
         )
+        if not spawn_budget_park:
+            meta["orchestrator_recovery_count"] = max(
+                1, int(meta.get("orchestrator_recovery_count", 0))
+            )
     now = int(time.time())
 
     try:

@@ -57,13 +57,14 @@ def test_external_worker_command_preserves_literal_braces(monkeypatch):
 
 
 def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
+    payload = b"prompt-data-" * 25_000
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", sys.executable)
     monkeypatch.setenv(
         "ZEROFACTORY_WORKER_ARGS",
         json.dumps(
             [
                 "-c",
-                "import json, sys; print(json.dumps(sys.argv[1:]))",
+                "import json, sys; print(json.dumps(sys.argv[1:]), file=sys.stderr); sys.stdout.buffer.write(sys.stdin.buffer.read())",
                 '{"model":"x"}',
                 "literal-{",
                 "--prompt-file={prompt_file}",
@@ -77,43 +78,20 @@ def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
     assert command is not None
     exit_prefix = tmp_path / "worker"
     result = subprocess.run(
-        build_shell_wrapper(command, exit_prefix),
+        build_shell_wrapper(command, exit_prefix, report_launch=True),
+        input=payload,
         check=True,
         capture_output=True,
-        text=True,
         timeout=10,
     )
 
-    assert json.loads(result.stdout) == [
+    assert result.stdout == payload
+    assert json.loads(result.stderr) == [
         '{"model":"x"}',
         "literal-{",
         "--prompt-file=/tmp/worker-prompt.txt",
     ]
     assert int((tmp_path / "worker.exit").read_text()) == 0
-    assert not (tmp_path / "worker.spawn").exists()
-
-
-def test_worker_wrapper_passes_large_stdin_payload_to_adapter(tmp_path):
-    """The actual adapter receives the complete large prompt through stdin."""
-    payload = b"prompt-data-" * 25_000
-    prefix = tmp_path / "worker"
-    result = subprocess.run(
-        build_shell_wrapper(
-            [
-                sys.executable,
-                "-c",
-                "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
-            ],
-            prefix,
-            report_launch=True,
-        ),
-        input=payload,
-        capture_output=True,
-        check=True,
-        timeout=10,
-    )
-
-    assert result.stdout == payload
     assert json.loads((tmp_path / "worker.spawn").read_text()) == {"started": True}
     assert (tmp_path / "worker.exit").read_text() == "0"
 

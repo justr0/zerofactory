@@ -1994,7 +1994,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("conflict_retries", None)
         meta.pop("packaging_retries", None)
         meta.pop("last_worker_failure", None)
-        meta.pop("last_spawn_failure", None)
+        if not restore_spawn_route:
+            meta.pop("last_spawn_failure", None)
         meta.pop("last_precommit_error", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)

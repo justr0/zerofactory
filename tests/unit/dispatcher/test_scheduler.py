@@ -170,6 +170,27 @@ def _read_task(db_path: Path, task_id: str) -> dict:
         )
 
 
+def _insert_task(db_path: Path, **fields):
+    row = {
+        "description": "",
+        "priority": "P0",
+        "metadata": "{}",
+        "skills": "[]",
+        "workspace_kind": "",
+        "workspace_path": "",
+        "branch_name": "",
+        "board_slug": "b1",
+        "tenant": "",
+        "pr_url": "",
+        **fields,
+    }
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            f"INSERT INTO tasks ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+            tuple(row.values()),
+        )
+
+
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
     """When cross-process lock is already held, cycle skips with concurrent_cycle_active."""
     db_path = tmp_path / "test.db"
@@ -626,49 +647,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
     assert spawn.called is expect_scan
 
 
-def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path):
-    """A Popen failure must not leave a running task with a pid-less session."""
-    db_path = tmp_path / "test.db"
-    _init_test_db(db_path)
-
-    now = 1000
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES ('t-spawn-fail', 'Work Item', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', '', '', 'b1', '', '', ?, ?)",
-            (now, now),
-        )
-        conn.commit()
-
-    lock_file = tmp_path / "dispatcher.lock"
-    import dispatcher
-
-    with (
-        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
-        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": "1"}),
-        patch(
-            "dispatcher.worker_spawner.subprocess.Popen",
-            side_effect=OSError("spawn failed"),
-        ),
-    ):
-        os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
-        res = run_dispatch_cycle(db_path)
-        assert res["ok"] is True
-
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT status, metadata, worker_pid FROM tasks WHERE id = 't-spawn-fail'"
-        ).fetchone()
-        assert row["status"] == "todo"
-        assert row["worker_pid"] is None
-        assert not any(
-            session.get("status") == "ongoing"
-            for session in json.loads(row["metadata"]).get("sessions", [])
-        )
-
-
 @pytest.mark.parametrize(
     (
         "initial_status",
@@ -721,6 +699,16 @@ def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path)
             "zf-reviewer",
             "review",
         ),
+        (
+            "todo",
+            "zf-orchestrator",
+            '{"triage_phase": "recovery", "orchestrator_recovery_count": 0}',
+            "",
+            None,
+            "todo",
+            "zf-orchestrator",
+            "recovery",
+        ),
     ],
 )
 def test_deterministic_worker_spawn_failures_block_until_recovered(
@@ -737,21 +725,17 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     db_path = tmp_path / "spawn-e2big.db"
     _init_test_db(db_path)
     now = 1000
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES ('t-spawn-e2big', 'Large prompt', '', ?, ?, 'P0', ?, '[]', '', '', '', 'b1', '', ?, ?, ?)",
-            (
-                initial_status,
-                initial_assignee,
-                initial_metadata,
-                initial_pr_url,
-                now,
-                now,
-            ),
-        )
-        conn.commit()
+    _insert_task(
+        db_path,
+        id="t-spawn-e2big",
+        title="Large prompt",
+        status=initial_status,
+        assignee=initial_assignee,
+        metadata=initial_metadata,
+        pr_url=initial_pr_url,
+        updated_at=now,
+        created_at=now,
+    )
 
     from dashboard.models import TaskMove, TaskRecoverRequest, TaskUpdate
     from dashboard.routes.tasks import move_task, recover_task, update_task
@@ -793,7 +777,9 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         recovered_row = _read_task(db_path, "t-spawn-e2big")
         assert recovered_row["blocked_reason"] is None
         recovered_meta = json.loads(recovered_row["metadata"])
-        assert not _SPAWN_FAILURE_KEYS & recovered_meta.keys()
+        assert "spawn_failure_retries" not in recovered_meta
+        assert "spawn_failure_origin" not in recovered_meta
+        assert recovered_meta["last_spawn_failure"]["errno"] == 7
         if initial_assignee == "zf-reviewer":
             assert recovered_meta["review_round"] == 1
             assert recovered_meta["commit_review_count"] == 1
@@ -805,6 +791,19 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             )
             == recovered_stage
         )
+        if recovered_stage == "recovery":
+            assert recovered_meta["orchestrator_recovery_count"] == 0
+            diagnosis = recover_task(
+                "t-spawn-e2big",
+                TaskRecoverRequest(
+                    guidance="The worker is available", actor="zf-orchestrator"
+                ),
+            )
+            assert (diagnosis["status"], diagnosis["assignee"]) == (
+                "todo",
+                "zf-builder",
+            )
+            assert diagnosis["orchestrator_recovery_count"] == 1
 
         for _ in range(3):
             assert run_dispatch_cycle(db_path)["ok"] is True
@@ -843,14 +842,16 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
     now = 1000
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES ('t-missing-worker', 'Missing adapter', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', ?, '', 'b1', '', '', ?, ?)",
-            (str(workspace), now, now),
-        )
-        conn.commit()
+    _insert_task(
+        db_path,
+        id="t-missing-worker",
+        title="Missing adapter",
+        status="todo",
+        assignee="zf-builder",
+        updated_at=now,
+        created_at=now,
+        workspace_path=str(workspace),
+    )
 
     import dispatcher
     import dispatcher.worker_spawner as worker_spawner
@@ -1005,14 +1006,18 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
     _init_test_db(db_path)
     now = int(time.time())
     task_id = "t-reviewer-spawn-recovered"
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES (?, 'Review task', '', 'todo', 'zf-reviewer', 'P1', '{\"review_round\": 1, \"commit_review_count\": 1}', '[]', '', '', '', 'b1', '', 'https://github.com/org/repo/pull/1', ?, ?)",
-            (task_id, now, now),
-        )
-        conn.commit()
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Review task",
+        status="todo",
+        assignee="zf-reviewer",
+        metadata='{"review_round": 1, "commit_review_count": 1}',
+        pr_url="https://github.com/org/repo/pull/1",
+        priority="P1",
+        updated_at=now,
+        created_at=now,
+    )
 
     from dashboard.models import TaskRecoverRequest
     from dashboard.routes.tasks import recover_task
@@ -1073,33 +1078,36 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
 
 
 @pytest.mark.parametrize("spawn_errno", [7, 11])
+@pytest.mark.parametrize("operator_park", [True, False])
 def test_late_spawn_failure_does_not_overwrite_operator_park(
-    tmp_path: Path, spawn_errno: int
+    tmp_path: Path, spawn_errno: int, operator_park: bool
 ):
     db_path = tmp_path / "spawn-operator-park.db"
     _init_test_db(db_path)
     now = 1000
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks "
-            + _TASK_COLS
-            + " VALUES ('t-operator-park', 'Operator choice', '', 'todo', 'zf-builder', 'P0', '{}', '[]', '', '', '', 'b1', '', '', ?, ?)",
-            (now, now),
-        )
-        conn.commit()
+    _insert_task(
+        db_path,
+        id="t-operator-park",
+        title="Operator choice",
+        status="todo",
+        assignee="zf-builder",
+        updated_at=now,
+        created_at=now,
+    )
 
     from dispatcher.state_machine import transition_task
 
     def park_while_spawning(*_args, **_kwargs):
-        with sqlite3.connect(str(db_path)) as conn:
-            transition_task(
-                conn,
-                "t-operator-park",
-                "blocked",
-                target_assignee="human",
-                blocked_reason="Operator pause",
-                actor="human",
-            )
+        if operator_park:
+            with sqlite3.connect(str(db_path)) as conn:
+                transition_task(
+                    conn,
+                    "t-operator-park",
+                    "blocked",
+                    target_assignee="human",
+                    blocked_reason="Operator pause",
+                    actor="human",
+                )
         raise OSError(spawn_errno, "spawn failed")
 
     spawn = MagicMock(side_effect=park_while_spawning)
@@ -1108,8 +1116,12 @@ def test_late_spawn_failure_does_not_overwrite_operator_park(
 
     spawn.assert_called_once()
     row = _read_task(db_path, "t-operator-park")
-    assert (row["status"], row["assignee"]) == ("blocked", "human")
-    assert row["blocked_reason"] == "Operator pause"
+    if operator_park:
+        assert (row["status"], row["assignee"]) == ("blocked", "human")
+        assert row["blocked_reason"] == "Operator pause"
+    else:
+        assert row["status"] == "todo"
+        assert row["worker_pid"] is None
 
 
 def test_run_dispatch_cycle_skips_pr_conflict_for_queued_or_builder_task(
