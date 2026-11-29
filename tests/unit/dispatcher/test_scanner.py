@@ -1,9 +1,12 @@
 """Unit tests for dispatcher.scanner.reap_active_scanners."""
 
+import shlex
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import dispatcher
 import dispatcher.config
+import pytest
 import settings
 from dispatcher import scanner
 from dispatcher.config import _active_scanners
@@ -412,6 +415,67 @@ def test_spawn_board_scanner_ignores_reused_pid_file(tmp_path, monkeypatch):
         assert pid == 515151
         mock_popen.assert_called_once()
         assert (logs_dir / "scanner_board-a.pid").read_text() == "515151"
+    finally:
+        _active_scanners.clear()
+
+
+@pytest.mark.parametrize("board_slug", ["team board", "team-board"])
+def test_spawn_board_scanner_quotes_target_board_in_generated_prompt(
+    tmp_path, monkeypatch, board_slug
+):
+    """Generated queue options preserve the explicit board as one CLI argument."""
+    _active_scanners.clear()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    proc = MagicMock()
+    proc.pid = 515151
+
+    try:
+        with (
+            patch.dict(
+                scanner.os.environ,
+                {
+                    "ZEROFACTORY_SKIP_WORKER_SPAWN": "",
+                    "ZEROFACTORY_SKIP_SCANNER_SPAWN": "",
+                },
+            ),
+            patch.object(
+                scanner,
+                "get_scanner_cron_config",
+                return_value={"scan_on_idle": True},
+            ),
+            patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
+            patch.object(scanner, "sync_repo_main"),
+            patch.object(
+                scanner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+            ),
+            patch.object(scanner.subprocess, "Popen", return_value=proc) as mock_popen,
+        ):
+            scanner.spawn_board_scanner(board_slug, tmp_path)
+
+        command = mock_popen.call_args.args[0]
+        prompt = command[command.index("-q") + 1]
+        create_example = prompt.split("`hermes zerofactory create ", 1)[1].split(
+            "`", 1
+        )[0]
+        queue_options = create_example.split('"<title>" ', 1)[1]
+        assert shlex.split(queue_options) == [
+            "--board",
+            board_slug,
+            "--status",
+            "todo",
+            "--assignee",
+            "zf-builder",
+        ]
+        assert "respecting the board's `idle_scan_max_todo` cap" in prompt
+
+        soul = (
+            Path(__file__).resolve().parents[3]
+            / "templates"
+            / "zf-orchestrator"
+            / "SOUL.md"
+        ).read_text()
+        assert "hermes zerofactory create" in soul
+        assert "--status todo --assignee zf-builder" in soul
     finally:
         _active_scanners.clear()
 
