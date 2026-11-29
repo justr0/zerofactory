@@ -15,7 +15,7 @@ from dispatcher.slop_gate import (
 )
 
 
-def _init_repo(tmp_path: Path, ui_test: str | None = None) -> Path:
+def _init_repo(tmp_path: Path, base_test_source: str | None = None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(
@@ -30,10 +30,11 @@ def _init_repo(tmp_path: Path, ui_test: str | None = None) -> Path:
     (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_app.py").write_text(
-        "def test_greet():\n" + "".join(f"    assert {i} == {i}\n" for i in range(12))
+        base_test_source
+        if base_test_source is not None
+        else "def test_greet():\n"
+        + "".join(f"    assert {i} == {i}\n" for i in range(12))
     )
-    if ui_test is not None:
-        (repo / "tests" / "ui.test.js").write_text(ui_test)
     subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
     subprocess.run(
         ["git", "commit", "-m", "initial"],
@@ -241,7 +242,7 @@ def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     )
     # Also add an assertion-free JS test
     (repo / "tests" / "ui.test.js").write_text(
-        'test("don\'t render without crashing", () => {\n'
+        'test("renders without crashing", () => {\n'
         "  const el = document.createElement('div');\n"
         "});\n"
     )
@@ -346,6 +347,51 @@ def test_assertion_in_unused_nested_helper_does_not_satisfy_test(tmp_path: Path)
     )
 
 
+def test_directly_called_local_assertion_helper_satisfies_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_calls_helper():\n"
+        "    def check_result(value):\n"
+        "        assert value == 2\n"
+        "    check_result(1 + 1)\n\n"
+        "def test_unused_helper():\n"
+        "    def unused_helper():\n"
+        "        assert False\n"
+        "    value = 1\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 6)],
+        "count only a directly called local assertion helper",
+    )
+
+
+def test_modified_test_can_keep_assertion_in_called_local_helper(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def test_greet():\n"
+            "    def check_result(value):\n"
+            "        assert value == 'hi'\n"
+            "    check_result('hi')\n"
+        ),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(\n"
+        "    value: str = 'hi',\n"
+        "):\n"
+        "    def check_result(value):\n"
+        "        assert value == 'hi'\n"
+        "    check_result(value)\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "modify test signature and call but retain helper assertion"
+    )
+
+
 def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_app.py"
@@ -417,6 +463,10 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
     (repo / "tests" / "test_invalid.py").write_bytes(
         b'def test_invalid():\n    value = "bad" \xff\n'
     )
+    (repo / "tests" / "test_latin.py").write_bytes(
+        b"# coding: latin-1\n# caf\xe9\n\ndef test_latin_source():\n"
+        b"    assert 'caf\xe9' == 'caf\xe9'\n"
+    )
     (repo / "notes.txt").write_bytes(b"unrelated non-UTF-8 note: \xff")
     (repo / "legacy.py").write_bytes(b"# coding: latin-1\n# caf\xe9\nbreakpoint()\n")
     (repo / "bom.py").write_bytes(
@@ -440,6 +490,36 @@ def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path: Path):
         ("debug_leftover", "legacy.py", 3),
     ]
     assert report.prod_code_lines_added == 6
+
+
+def test_latin1_test_source_is_supported_when_untracked_and_committed(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_latin.py"
+    test_file.write_bytes(
+        b"# coding: latin-1\n# caf\xe9\n\ndef test_latin_source():\n"
+        b"    assert 'caf\xe9' == 'caf\xe9'\n"
+    )
+
+    working_report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+    assert not [
+        finding
+        for finding in working_report.errors
+        if finding.rule in {"diff_inspection_failed", "assertion_free_test"}
+    ]
+
+    _commit_changes(repo, "add Latin-1 test source")
+    committed_report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+    assert not [
+        finding
+        for finding in committed_report.errors
+        if finding.file == "tests/test_latin.py"
+    ]
 
 
 def test_python_bom_and_assert_string_do_not_hide_assertion_free_tests(

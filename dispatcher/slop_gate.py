@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import io
 import os
 import re
 import subprocess
+import tokenize
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -236,30 +239,24 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
         return {}
 
     statuses: dict[int, tuple[bool, bool]] = {}
-    for node in ast.walk(tree):
-        if not isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef)
-        ) or not node.name.startswith("test_"):
-            continue
-        has_assertion = False
-        pending: list[ast.AST] = list(node.body)
+
+    def has_assertion(nodes: Iterable[ast.AST]) -> bool:
+        pending = list(nodes)
         while pending:
             body_node = pending.pop()
             if isinstance(
                 body_node,
-                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
             ):
                 continue
             if isinstance(body_node, ast.Assert):
-                has_assertion = True
-                break
+                return True
             if isinstance(body_node, ast.Call):
                 func = body_node.func
                 if isinstance(func, ast.Name) and (
                     func.id.startswith("assert_") or func.id == "expect"
                 ):
-                    has_assertion = True
-                    break
+                    return True
                 if isinstance(func, ast.Attribute) and (
                     func.attr == "assert"
                     or func.attr.startswith("assert_")
@@ -274,10 +271,39 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
                         and func.value.id == "pytest"
                     )
                 ):
-                    has_assertion = True
-                    break
+                    return True
             pending.extend(ast.iter_child_nodes(body_node))
-        statuses[node.lineno] = (bool(node.body), has_assertion)
+        return False
+
+    for node in ast.walk(tree):
+        if not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) or not node.name.startswith("test_"):
+            continue
+        helper_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        called_names: set[str] = set()
+        pending: list[ast.AST] = list(node.body)
+        while pending:
+            body_node = pending.pop()
+            if isinstance(
+                body_node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            ):
+                if isinstance(body_node, ast.ClassDef):
+                    continue
+                helper_defs[body_node.name] = body_node
+                continue
+            if isinstance(body_node, ast.Lambda):
+                continue
+            if isinstance(body_node, ast.Call):
+                if isinstance(body_node.func, ast.Name):
+                    called_names.add(body_node.func.id)
+            pending.extend(ast.iter_child_nodes(body_node))
+        has_test_assertion = has_assertion(node.body) or any(
+            name in called_names and has_assertion(helper.body)
+            for name, helper in helper_defs.items()
+        )
+        statuses[node.lineno] = (bool(node.body), has_test_assertion)
     return statuses
 
 
@@ -289,6 +315,14 @@ def _split_git_lines(text: str) -> list[str]:
     if lines[-1] == "":
         lines.pop()
     return lines
+
+
+def _decode_test_source(raw_bytes: bytes, rel_path: str) -> str:
+    """Decode test source, honoring Python encoding cookies and UTF-8 BOMs."""
+    encoding = "utf-8"
+    if Path(rel_path).suffix.lower() == ".py":
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
+    return raw_bytes.decode(encoding)
 
 
 def _is_code_file(rel_path: str) -> bool:
@@ -593,6 +627,7 @@ def analyze_workspace_diff(
             cwd=str(workspace_path),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=15,
         )
         if res.returncode == 0:
@@ -706,11 +741,12 @@ def analyze_workspace_diff(
                         if b"\x00" in raw_bytes[:1024]:
                             continue
                         is_test_source = is_test_file(rel) and _is_code_file(rel)
-                        text = raw_bytes.decode(
-                            "utf-8",
-                            errors="strict" if is_test_source else "replace",
+                        text = (
+                            _decode_test_source(raw_bytes, rel)
+                            if is_test_source
+                            else raw_bytes.decode("utf-8", errors="replace")
                         )
-                    except UnicodeDecodeError as exc:
+                    except (UnicodeDecodeError, SyntaxError) as exc:
                         if is_test_file(rel) and _is_code_file(rel):
                             report.errors.append(
                                 SlopFinding(
@@ -719,7 +755,7 @@ def analyze_workspace_diff(
                                     file=rel,
                                     line=0,
                                     snippet=type(exc).__name__,
-                                    message=f"Unable to decode workspace file as UTF-8: {exc}",
+                                    message=f"Unable to decode workspace test source: {exc}",
                                 )
                             )
                             files_seen.add(rel)
@@ -780,10 +816,13 @@ def analyze_workspace_diff(
                             f"git show HEAD:{rel_path} exited {source_res.returncode}: {stderr}"
                         )
                     post_image_bytes = source_res.stdout
-                post_image_lines = _split_git_lines(post_image_bytes.decode("utf-8"))
+                post_image_lines = _split_git_lines(
+                    _decode_test_source(post_image_bytes, rel_path)
+                )
             except (
                 OSError,
                 UnicodeDecodeError,
+                SyntaxError,
                 subprocess.SubprocessError,
                 RuntimeError,
             ) as exc:
