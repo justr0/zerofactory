@@ -389,6 +389,30 @@ def test_two_hop_called_local_assertion_helper_satisfies_test(tmp_path: Path):
     )
 
 
+def test_three_hop_called_local_assertion_helper_satisfies_new_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_calls_exercise_case():\n"
+        "    def arrange():\n"
+        "        exercise_case()\n"
+        "    def exercise_case():\n"
+        "        check_result()\n"
+        "    def check_result():\n"
+        "        assert 1 + 1 == 2\n"
+        "    arrange()\n\n"
+        "def test_unused_helper_does_not_count():\n"
+        "    def unused_helper():\n"
+        "        assert False\n"
+        "    value = 1\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 10)],
+        "follow only locally called helper chains of a new test",
+    )
+
+
 def test_modified_test_can_keep_assertion_in_called_local_helper(tmp_path: Path):
     repo = _init_repo(
         tmp_path,
@@ -411,6 +435,40 @@ def test_modified_test_can_keep_assertion_in_called_local_helper(tmp_path: Path)
 
     assert_test_findings_in_both_modes(
         repo, [], "modify test signature and call but retain helper assertion"
+    )
+
+
+def test_modified_test_uses_merge_base_definition_identity(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def test_greet():\n"
+            "    def arrange():\n"
+            "        exercise()\n"
+            "    def exercise():\n"
+            "        check()\n"
+            "    def check():\n"
+            "        assert True\n"
+            "    arrange()\n"
+        ),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(\n"
+        "    value: str = 'hi',\n"
+        "):\n"
+        "    result = value\n"
+        "    def arrange():\n"
+        "        exercise()\n"
+        "    def exercise():\n"
+        "        check()\n"
+        "    def check():\n"
+        "        assert True\n"
+        "    arrange()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "changed existing test signature with unchanged helper assertion"
     )
 
 
@@ -539,6 +597,49 @@ def test_tracked_body_only_invalid_test_source_fails_in_both_modes(tmp_path: Pat
         ) == ["tests/test_app.py", "tests/ui.test.js"]
         if include_working_tree:
             _commit_changes(repo, "add malformed bytes to existing test bodies")
+
+
+def test_tracked_invalid_production_source_fails_in_both_modes(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    app_file = repo / "app.py"
+    app_file.write_bytes(app_file.read_bytes() + b"# malformed \xff\n")
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo,
+            target_branch="main",
+            include_working_tree=include_working_tree,
+        )
+        assert [
+            (finding.rule, finding.file)
+            for finding in report.errors
+            if finding.rule == "diff_inspection_failed"
+        ] == [("diff_inspection_failed", "app.py")]
+        if include_working_tree:
+            _commit_changes(repo, "add invalid byte to production source")
+
+
+def test_new_test_with_invalid_syntax_fails_inspection_in_both_modes(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_invalid.py").write_text(
+        "def test_no_assert():\n    result = 1\ndef unfinished(:\n"
+    )
+
+    for include_working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo,
+            target_branch="main",
+            include_working_tree=include_working_tree,
+        )
+        assert [
+            (finding.rule, finding.file)
+            for finding in report.errors
+            if finding.rule == "diff_inspection_failed"
+        ] == [("diff_inspection_failed", "tests/test_invalid.py")]
+        if include_working_tree:
+            _commit_changes(repo, "add syntactically invalid test source")
 
 
 def test_latin1_test_source_is_supported_when_untracked_and_committed(
