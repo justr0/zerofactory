@@ -187,15 +187,17 @@ def _pid_is_ancestor(pid: int) -> bool:
     return False
 
 
-def build_shell_wrapper(cmd: list[str], exit_prefix: Path | str) -> list[str]:
+def build_shell_wrapper(
+    cmd: list[str], exit_prefix: Path | str, *, report_launch: bool = False
+) -> list[str]:
     """Wrap command so an integer exit code is written atomically to ``<exit_prefix>.exit`` on exit.
 
-    The helper launches the actual worker and reports OS launch errors separately
-    from its exit status, so a worker that exits 126/127 is not mistaken for an
-    exec failure.
+    When ``report_launch`` is true, the helper reports OS launch errors separately
+    from the exit status. Task workers use this handshake; scanners do not need it.
     """
     wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
-    return [sys.executable, str(wrapper_py), str(exit_prefix)] + cmd
+    launch_flag = ["--report-launch"] if report_launch else []
+    return [sys.executable, str(wrapper_py), str(exit_prefix), *launch_flag, *cmd]
 
 
 def get_exit_file_path(task_id: str) -> Path:

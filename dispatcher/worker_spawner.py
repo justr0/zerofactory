@@ -104,6 +104,16 @@ def build_worker_command(
     ]
 
 
+def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
+    try:
+        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        prompt_fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
+            prompt_file.write(prompt)
+    except OSError as exc:
+        raise OSError(errno.EIO, str(exc)) from exc
+
+
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     """Wait until the wrapper reports the actual worker exec result."""
     deadline = time.monotonic() + 5
@@ -853,7 +863,6 @@ def spawn_agent_worker(
     prompt = with_execution_token(prompt, execution_id)
 
     log_dir = get_hermes_home() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
     log_file_path = log_dir / f"worker_{task_id}.log"
     prompt_file_path = log_dir / f"worker_{task_id}.prompt"
     prompt_bytes = len(prompt.encode("utf-8"))
@@ -873,13 +882,7 @@ def spawn_agent_worker(
     proc = None
     try:
         cleanup_process_artifacts(task_id)
-        prompt_fd = os.open(
-            prompt_file_path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            0o600,
-        )
-        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
-            prompt_file.write(prompt)
+        _write_prompt_file(prompt_file_path, prompt)
 
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         if cmd is None:
@@ -890,7 +893,7 @@ def spawn_agent_worker(
             cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
 
         exit_prefix = log_dir / f"worker_{task_id}"
-        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix)
+        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
         spawn_status_path = Path(f"{exit_prefix}.spawn")
 
         with (

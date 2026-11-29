@@ -159,10 +159,11 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         launch_marker = "zf-e2e-worker-launch"
         starting = {"session": None}
 
-        def worker_launch_marker(cmd, exit_prefix):
+        def worker_launch_marker(cmd, exit_prefix, *, report_launch=False):
             """Stand-in for the platform wrapper: every launch family — POSIX shell
             script, Windows helper, external adapter — passes here with the unwrapped
             worker argv, and only the marker reaches Popen."""
+            assert report_launch
             launched.append([list(cmd), None, None])
             return [launch_marker, *cmd]
 

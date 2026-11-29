@@ -90,6 +90,7 @@ def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
         "--prompt-file=/tmp/worker-prompt.txt",
     ]
     assert int((tmp_path / "worker.exit").read_text()) == 0
+    assert not (tmp_path / "worker.spawn").exists()
 
 
 def test_worker_wrapper_passes_large_stdin_payload_to_adapter(tmp_path):
@@ -104,6 +105,7 @@ def test_worker_wrapper_passes_large_stdin_payload_to_adapter(tmp_path):
                 "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
             ],
             prefix,
+            report_launch=True,
         ),
         input=payload,
         capture_output=True,

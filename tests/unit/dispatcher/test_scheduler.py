@@ -779,31 +779,12 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     "worker_kind",
     [
         "missing",
-        pytest.param(
-            "missing-shebang-interpreter",
-            marks=pytest.mark.skipif(
-                os.name != "posix", reason="POSIX shebang behavior"
-            ),
-        ),
-        pytest.param(
-            "missing-shebang-interpreter-crlf",
-            marks=pytest.mark.skipif(
-                os.name != "posix", reason="POSIX CRLF shebang behavior"
-            ),
-        ),
-        pytest.param(
-            "missing-shebang",
-            marks=pytest.mark.skipif(
-                os.name != "posix", reason="POSIX executable behavior"
-            ),
-        ),
+        "missing-shebang-interpreter",
+        "missing-shebang-interpreter-crlf",
+        "missing-shebang",
+        "prompt-file-failure",
         "launch-ack-failure",
-        pytest.param(
-            "not-executable",
-            marks=pytest.mark.skipif(
-                os.name != "posix", reason="POSIX executable bits"
-            ),
-        ),
+        "not-executable",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -813,6 +794,13 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     caplog: pytest.LogCaptureFixture,
 ):
     """Actual exec failures use bounded retries and log the rendered prompt size."""
+    if os.name != "posix" and worker_kind in {
+        "missing-shebang-interpreter",
+        "missing-shebang-interpreter-crlf",
+        "missing-shebang",
+        "not-executable",
+    }:
+        pytest.skip("POSIX executable behavior")
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
@@ -842,7 +830,11 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     hermes_home = tmp_path / "hermes"
     logs = hermes_home / "logs"
     logs.mkdir(parents=True)
-    if worker_kind == "launch-ack-failure":
+    if worker_kind == "prompt-file-failure":
+        worker_command = Path(sys.executable)
+        expected_errno = 5
+        (logs / "worker_t-missing-worker.prompt").mkdir()
+    elif worker_kind == "launch-ack-failure":
         worker_command = Path(sys.executable)
         expected_errno = 5
         (logs / "worker_t-missing-worker.spawn.tmp").mkdir()
@@ -878,6 +870,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         patch.object(dispatcher, "reap_active_workers", return_value=0),
         patch.object(dispatcher, "reap_active_scanners"),
         patch.object(dispatcher, "clean_stale_git_locks"),
+        patch.dict(worker_spawner._active_workers, clear=True),
         patch.object(dispatcher, "spawn_agent_worker", spawn),
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
@@ -893,7 +886,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
                 "ZEROFACTORY_WORKER_COMMAND": str(worker_command),
                 "ZEROFACTORY_WORKER_ARGS": (
                     '["-c", "pass"]'
-                    if worker_kind == "launch-ack-failure"
+                    if worker_kind in ("launch-ack-failure", "prompt-file-failure")
                     else '["--prompt-file", "{prompt_file}"]'
                 ),
             },
@@ -918,7 +911,18 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
 
         assert run_dispatch_cycle(db_path)["ok"] is True
 
-    assert spawn.call_count == 3
+        if worker_kind == "prompt-file-failure":
+            from dashboard.models import TaskRecoverRequest
+            from dashboard.routes.tasks import recover_task
+
+            recovered = recover_task(
+                "t-missing-worker", TaskRecoverRequest(actor="human")
+            )
+            assert recovered["status"] == "todo"
+            (logs / "worker_t-missing-worker.prompt").rmdir()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert spawn.call_count == (4 if worker_kind == "prompt-file-failure" else 3)
     failure_logs = [
         record.getMessage()
         for record in caplog.records

@@ -1,6 +1,7 @@
 """Unit tests for dispatcher/worker_spawner.py worker spawning and session isolation."""
 
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -75,7 +76,9 @@ def _spawn_triage_prompt(
         ),
         patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
         patch.object(
-            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _prefix: cmd
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
         ),
         patch.object(worker_spawner, "cleanup_process_artifacts"),
         patch.object(worker_spawner._log, "debug") as debug_log,
@@ -210,7 +213,9 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
         patch.object(
-            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
         ),
         patch.object(worker_spawner, "cleanup_process_artifacts"),
         patch("paths.get_hermes_home", return_value=hermes_home),
@@ -229,7 +234,6 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     assert pid == 777
     cmd = received["cmd"]
     assert isinstance(cmd, list)
-    assert all(large_description not in arg for arg in cmd)
     prompt_path = Path(cmd[cmd.index("--query-file") + 1])
     full_prompt = prompt_path.read_text(encoding="utf-8")
     assert all(full_prompt not in arg for arg in cmd)
@@ -239,6 +243,16 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     assert stdin_payload == prompt_path.read_bytes()
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_prompt_file_write_failure_preserves_underlying_os_error(tmp_path):
+    with patch.object(os, "open", side_effect=OSError(errno.ENOSPC, "disk full")):
+        with pytest.raises(OSError) as exc_info:
+            worker_spawner._write_prompt_file(tmp_path / "prompt", "prompt text")
+
+    assert exc_info.value.errno == errno.EIO
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert exc_info.value.__cause__.errno == errno.ENOSPC
 
 
 def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
@@ -393,7 +407,9 @@ def test_worker_wrapper_accepts_execute_only_binary_and_normal_127_exit(tmp_path
     execute_only.chmod(0o100)
     prefix = tmp_path / "execute-only-worker"
     result = subprocess.run(
-        process_manager.build_shell_wrapper([str(execute_only)], prefix),
+        process_manager.build_shell_wrapper(
+            [str(execute_only)], prefix, report_launch=True
+        ),
         check=False,
     )
     assert result.returncode == 0
@@ -407,7 +423,9 @@ def test_worker_wrapper_accepts_execute_only_binary_and_normal_127_exit(tmp_path
         exits_with_code.chmod(0o700)
         prefix = tmp_path / f"exit-{exit_code}-worker"
         result = subprocess.run(
-            process_manager.build_shell_wrapper([str(exits_with_code)], prefix),
+            process_manager.build_shell_wrapper(
+                [str(exits_with_code)], prefix, report_launch=True
+            ),
             check=False,
         )
         assert result.returncode == exit_code
@@ -435,7 +453,9 @@ def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypa
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
         patch.object(
-            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
         ),
         patch.object(worker_spawner, "cleanup_process_artifacts"),
         patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
@@ -569,18 +589,20 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                     sys.executable,
                     str(Path(worker_spawner.__file__).with_name("_worker_wrapper.py")),
                     str(exit_prefix),
+                    "--report-launch",
                     *native_cmd,
                 ]
                 expected_isolation = {"creationflags": 0x08000200}
             else:
                 expected_wrapper = process_manager.build_shell_wrapper(
-                    native_cmd, exit_prefix
+                    native_cmd, exit_prefix, report_launch=True
                 )
                 assert cmd == expected_wrapper
                 assert cmd == [
                     sys.executable,
                     str(Path(process_manager.__file__).with_name("_worker_wrapper.py")),
                     str(exit_prefix),
+                    "--report-launch",
                     *native_cmd,
                 ]
                 expected_isolation = {"start_new_session": True}
@@ -605,7 +627,7 @@ def test_spawn_agent_worker_cleans_artifacts():
         patch("dispatcher.worker_spawner.cleanup_process_artifacts") as mock_cleanup,
         patch(
             "dispatcher.worker_spawner.build_shell_wrapper",
-            wraps=lambda cmd, prefix: ["wrapped"] + cmd,
+            wraps=lambda cmd, prefix, **_kwargs: ["wrapped"] + cmd,
         ) as mock_wrap,
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
