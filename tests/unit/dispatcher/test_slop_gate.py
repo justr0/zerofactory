@@ -373,6 +373,22 @@ def test_directly_called_local_assertion_helper_satisfies_test(tmp_path: Path):
     )
 
 
+def test_called_nested_local_assertion_helper_satisfies_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_nested_helper():\n"
+        "    def exercise():\n"
+        "        def verify():\n"
+        "            assert 1 + 1 == 2\n"
+        "        verify()\n"
+        "    exercise()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "count assertion in a called nested local helper"
+    )
+
+
 def test_two_hop_called_local_assertion_helper_satisfies_test(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(
@@ -487,6 +503,23 @@ def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
         repo,
         [("tests/test_app.py", expected_line)],
         "add same-name test in another class",
+    )
+
+
+def test_new_same_name_test_does_not_inherit_unchanged_definition(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=("if False:\n    def test_case():\n        assert True\n"),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "if True:\n    def test_case():\n        result = 1\n\n" + test_file.read_text()
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_app.py", 2)],
+        "add same-name test before unchanged definition in same scope",
     )
 
 
