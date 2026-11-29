@@ -275,13 +275,27 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
             pending.extend(ast.iter_child_nodes(body_node))
         return False
 
+    def called_names(nodes: Iterable[ast.AST]) -> set[str]:
+        names: set[str] = set()
+        pending = list(nodes)
+        while pending:
+            body_node = pending.pop()
+            if isinstance(
+                body_node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+            ):
+                continue
+            if isinstance(body_node, ast.Call) and isinstance(body_node.func, ast.Name):
+                names.add(body_node.func.id)
+            pending.extend(ast.iter_child_nodes(body_node))
+        return names
+
     for node in ast.walk(tree):
         if not isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef)
         ) or not node.name.startswith("test_"):
             continue
         helper_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-        called_names: set[str] = set()
         pending: list[ast.AST] = list(node.body)
         while pending:
             body_node = pending.pop()
@@ -295,13 +309,18 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
                 continue
             if isinstance(body_node, ast.Lambda):
                 continue
-            if isinstance(body_node, ast.Call):
-                if isinstance(body_node.func, ast.Name):
-                    called_names.add(body_node.func.id)
             pending.extend(ast.iter_child_nodes(body_node))
-        has_test_assertion = has_assertion(node.body) or any(
-            name in called_names and has_assertion(helper.body)
-            for name, helper in helper_defs.items()
+        direct_helpers = called_names(node.body) & helper_defs.keys()
+        second_hop_helpers = {
+            name
+            for helper_name in direct_helpers
+            for name in called_names(helper_defs[helper_name].body)
+            if name in helper_defs
+        }
+        has_test_assertion = (
+            has_assertion(node.body)
+            or any(has_assertion(helper_defs[name].body) for name in direct_helpers)
+            or any(has_assertion(helper_defs[name].body) for name in second_hop_helpers)
         )
         statuses[node.lineno] = (bool(node.body), has_test_assertion)
     return statuses
@@ -627,7 +646,7 @@ def analyze_workspace_diff(
             cwd=str(workspace_path),
             capture_output=True,
             text=True,
-            errors="replace",
+            errors="surrogateescape",
             timeout=15,
         )
         if res.returncode == 0:
@@ -789,15 +808,8 @@ def analyze_workspace_diff(
     report.dependency_files_touched = sorted(dep_files_seen)
 
     for rel_path, lines_with_nums in added_by_file.items():
-        suffix = Path(rel_path).suffix.lower()
-        has_added_python_test = suffix == ".py" and any(
-            _RE_PY_TEST_DEF.match(
-                line.removeprefix("\ufeff") if line_num == 1 else line
-            )
-            for line_num, line in lines_with_nums
-        )
         post_image_lines = None
-        if is_test_file(rel_path) and has_added_python_test:
+        if is_test_file(rel_path) and _is_code_file(rel_path):
             try:
                 if include_working_tree:
                     post_image_bytes = (workspace_path / rel_path).read_bytes()
