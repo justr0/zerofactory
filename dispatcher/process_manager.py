@@ -224,6 +224,17 @@ def cleanup_process_artifacts(task_id: str) -> None:
             pass
 
 
+def is_signal_safe_target(value: object) -> bool:
+    """True iff ``value`` may be addressed by os.kill/os.killpg safely.
+
+    os.kill(-1, sig) signals every process the caller may signal, and
+    os.killpg(1, sig) is exactly that broadcast (killpg(p) == kill(-p)).
+    Only plain ints > 1 are accepted; bool, float, str, None, 0, 1 and
+    negatives are refused.
+    """
+    return isinstance(value, int) and not isinstance(value, bool) and value > 1
+
+
 def is_pid_alive(pid: int | None) -> bool:
     """Check if a process exists and is actively running (not a zombie/defunct)."""
     if not pid or not isinstance(pid, int) or pid <= 0:
@@ -459,6 +470,14 @@ def terminate_process_group(
         )
         return False
 
+    if not is_signal_safe_target(pgid):
+        _log.warning(
+            "terminate_process_group: refusing unsafe signal target pgid=%r (pid=%r)",
+            pgid,
+            pid,
+        )
+        return False
+
     my_pid = os.getpid()
     if hasattr(os, "getpgrp"):
         try:
@@ -504,7 +523,7 @@ def terminate_process_group(
         os.killpg(pgid, 0)
     except ProcessLookupError:
         signalled = False
-        if pid:
+        if is_signal_safe_target(pid):
             if not is_pid_alive(pid):
                 try:
                     if hasattr(os, "WNOHANG"):
@@ -577,6 +596,13 @@ def terminate_worker_process(
     the worker-loss churn. A PID that is not proven to be the worker, a live
     ``proc`` handle counting as proof, is skipped and logged instead.
     """
+    if pid is not None and not is_signal_safe_target(pid):
+        _log.warning(
+            "terminate_worker_process: refusing unsafe recorded pid %r for task %s",
+            pid,
+            task_id,
+        )
+        pid = None
     handle_proves_pid = _handle_covers_pid(proc, pid)
     if (
         pid
@@ -611,6 +637,13 @@ def terminate_worker_process(
 def terminate_task_worker(task_id: str, pid: int | None) -> None:
     """Safely terminate any active worker process group for a task and clean up artifacts."""
     proc = _active_workers.pop(task_id, None)
+    if pid is not None and not is_signal_safe_target(pid):
+        _log.warning(
+            "terminate_task_worker: refusing unsafe recorded pid %r for task %s",
+            pid,
+            task_id,
+        )
+        pid = None
     if (
         pid
         and is_pid_alive(pid)
@@ -679,5 +712,12 @@ def stop_task_worker(
                     pid = meta.get("worker_pid")
         except Exception:
             pass
+    if pid is not None and not is_signal_safe_target(pid):
+        _log.warning(
+            "stop_task_worker: refusing unsafe recorded pid %r for task %s",
+            pid,
+            task_id,
+        )
+        pid = None
     terminate_worker_process(proc, pid, task_id=task_id)
     cleanup_process_artifacts(task_id)

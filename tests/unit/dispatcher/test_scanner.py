@@ -98,6 +98,58 @@ def test_kill_board_scanner_does_not_signal_reused_pid(tmp_path):
     assert not pid_file.exists()
 
 
+def test_kill_board_scanner_refuses_unsafe_derived_pgid(tmp_path):
+    """A safe pid whose derived group is unsafe (pgid 1) is signalled by pid only."""
+    import signal as signal_module
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    pid_file = logs_dir / "scanner_board-a.pid"
+    pid_file.write_text("424242")
+
+    with (
+        patch.object(scanner, "IS_WINDOWS", False),
+        patch.object(scanner, "get_hermes_home", return_value=tmp_path),
+        patch.object(scanner, "is_pid_alive", return_value=True),
+        patch.object(scanner, "process_matches_identity", return_value=True),
+        patch.object(scanner.os, "getpgid", return_value=1),
+        patch.object(scanner.os, "killpg", create=True) as mock_killpg,
+        patch.object(scanner.os, "kill") as mock_kill,
+        patch.object(scanner, "cleanup_process_artifacts"),
+    ):
+        scanner.kill_board_scanner("board-a")
+
+    mock_killpg.assert_not_called()
+    assert mock_kill.call_count == 1
+    assert mock_kill.call_args.args[0] == 424242
+    assert mock_kill.call_args.args[1] == signal_module.SIGTERM
+
+
+def test_kill_board_scanner_signals_safe_derived_pgid(tmp_path):
+    """A safe derived pgid is signalled as a group, unchanged behavior."""
+    import signal as signal_module
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    pid_file = logs_dir / "scanner_board-a.pid"
+    pid_file.write_text("424242")
+
+    with (
+        patch.object(scanner, "IS_WINDOWS", False),
+        patch.object(scanner, "get_hermes_home", return_value=tmp_path),
+        patch.object(scanner, "is_pid_alive", return_value=True),
+        patch.object(scanner, "process_matches_identity", return_value=True),
+        patch.object(scanner.os, "getpgid", return_value=424242),
+        patch.object(scanner.os, "killpg", create=True) as mock_killpg,
+        patch.object(scanner.os, "kill") as mock_kill,
+        patch.object(scanner, "cleanup_process_artifacts"),
+    ):
+        scanner.kill_board_scanner("board-a")
+
+    mock_killpg.assert_called_once_with(424242, signal_module.SIGTERM)
+    mock_kill.assert_not_called()
+
+
 def test_kill_board_scanner_retains_live_pid_when_signaling_fails_and_suppresses_spawn(
     tmp_path, monkeypatch
 ):

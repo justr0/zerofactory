@@ -236,3 +236,48 @@ def dir_link() -> Iterator[Callable[[Path, Path], None]]:
             link.symlink_to(target, target_is_directory=True)
 
     yield _link
+
+
+# --- Signal firewall (zf-jz-e274ee61) ----------------------------------------
+# A `kill(-1, SIGTERM)` broadcast from inside this suite TERMed every process
+# the suite's user owned and took down the whole desktop session (2026-11-29).
+# Wrap os.kill/os.killpg for the entire run: sig-0 liveness probes pass
+# through; non-zero signals aimed at broadcast-class targets (<= 1: kill(-1),
+# kill(0) = own process group, killpg(0), killpg(1)) raise and fail the
+# offending test instead of signalling anything.
+signal_audit_log: list[tuple[int, int]] = []
+
+
+def _signal_firewall_check(target: object, sig: int) -> None:
+    if sig == 0:
+        return
+    if isinstance(target, bool) or not isinstance(target, int) or target <= 1:
+        raise AssertionError(
+            f"signal firewall: refusing broadcast-class signal target {target!r} (sig={sig})"
+        )
+    signal_audit_log.append((int(target), int(sig)))
+
+
+if os.name == "posix":
+    # Windows has no os.killpg: resolve the real functions INSIDE this guard
+    # so importing this conftest never fails on nt. The firewall itself is
+    # POSIX-only; on nt, signals flow unwrapped.
+    _real_kill = os.kill
+    _real_killpg = os.killpg
+
+    def _firewall_kill(pid, sig, *args, **kwargs):
+        _signal_firewall_check(pid, sig)
+        return _real_kill(pid, sig, *args, **kwargs)
+
+    def _firewall_killpg(pgid, sig, *args, **kwargs):
+        _signal_firewall_check(pgid, sig)
+        return _real_killpg(pgid, sig, *args, **kwargs)
+
+    os.kill = _firewall_kill
+    os.killpg = _firewall_killpg
+
+
+@pytest.fixture
+def fired_signals() -> list[tuple[int, int]]:
+    """(target, sig) pairs actually sent during this test session."""
+    return signal_audit_log
