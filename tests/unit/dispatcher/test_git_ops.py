@@ -573,3 +573,36 @@ def test_sync_repo_main_fetch_uses_non_prompting_credential_env(tmp_path: Path):
         ]
         assert ("credential.helper", "") in pairs
         assert env["GCM_INTERACTIVE"] == "never"
+
+
+def test_git_subprocess_env_posix_keeps_user_config_win32_injects_pairs(monkeypatch):
+    """POSIX must not inject the Windows GIT_CONFIG_* helper pairs.
+
+    zf_wincompat imports successfully on POSIX, so git_subprocess_env() used
+    zf_wincompat.git_env() everywhere: the empty ``credential.helper`` reset
+    wiped the user's configured helper and the bare
+    ``!gh auth git-credential`` needs gh on PATH. With gh missing from the
+    gateway daemon's PATH every packaging push failed (``gh auth
+    git-credential get: line 1: gh: command not found``) and tasks latched
+    permanently_blocked/human-gated (PRs #153/#154, 2026-11-29).
+    """
+    from dispatcher import git_ops as go
+
+    base = {"PATH": "/usr/bin:/bin", "HOME": "/home/worker"}
+    monkeypatch.setattr(go.os, "environ", base)
+
+    monkeypatch.setattr(go.sys, "platform", "linux")
+    env = go.git_subprocess_env()
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert "GIT_CONFIG_COUNT" not in env
+    assert env["HOME"] == "/home/worker"
+
+    monkeypatch.setattr(go.sys, "platform", "win32")
+    env = go.git_subprocess_env()
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    pairs = [
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(int(env["GIT_CONFIG_COUNT"]))
+    ]
+    assert pairs[0] == ("credential.helper", "")
+    assert ("credential.https://github.com.helper", "!gh auth git-credential") in pairs
