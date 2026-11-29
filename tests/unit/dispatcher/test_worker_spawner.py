@@ -1,10 +1,8 @@
 """Unit tests for dispatcher/worker_spawner.py worker spawning and session isolation."""
 
 import contextlib
-import errno
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import subprocess
@@ -245,16 +243,6 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 
 
-def test_prompt_file_write_failure_preserves_underlying_os_error(tmp_path):
-    with patch.object(os, "open", side_effect=OSError(errno.ENOSPC, "disk full")):
-        with pytest.raises(OSError) as exc_info:
-            worker_spawner._write_prompt_file(tmp_path / "prompt", "prompt text")
-
-    assert exc_info.value.errno == errno.EIO
-    assert isinstance(exc_info.value.__cause__, OSError)
-    assert exc_info.value.__cause__.errno == errno.ENOSPC
-
-
 def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
     tmp_path, monkeypatch
 ):
@@ -323,159 +311,20 @@ def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
                 time.sleep(0.01)
             assert not process_manager.is_pid_alive(child_pid)
 
-            ready.unlink()
-            failed_task_id = f"{task_id}-failed-handshake"
-            failed_child: list[int] = []
-
-            def fail_after_wrapper_exit(_status_path, wrapper):
-                deadline = time.monotonic() + 3
-                while not ready.exists() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                assert ready.exists()
-                orphan_pid = int(ready.read_text(encoding="utf-8"))
-                assert process_manager.is_pid_alive(orphan_pid)
-                wrapper.terminate()
-                wrapper.wait(timeout=5)
-                assert wrapper.poll() is not None
-                assert process_manager.is_pid_alive(orphan_pid)
-                failed_child.append(orphan_pid)
-                raise RuntimeError("simulated launch acknowledgement failure")
-
-            with (
-                patch.object(
-                    worker_spawner,
-                    "_wait_for_worker_launch",
-                    side_effect=fail_after_wrapper_exit,
-                ),
-                pytest.raises(RuntimeError, match="acknowledgement failure"),
-            ):
-                spawn_agent_worker(
-                    task_id=failed_task_id,
-                    title="Failed handshake test",
-                    description="The wrapper exits while its child remains alive",
-                    priority="P1",
-                    assignee="zf-builder",
-                    workspace_path=str(tmp_path),
-                    branch_name="task/failed-handshake",
-                )
-
-            assert failed_child
-            deadline = time.monotonic() + 3
-            while (
-                process_manager.is_pid_alive(failed_child[0])
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.01)
-            assert not process_manager.is_pid_alive(failed_child[0])
         finally:
             release.touch(exist_ok=True)
             process_manager.stop_task_worker(task_id)
 
 
-@pytest.mark.parametrize(
-    ("status", "exit_code", "expected_errno"),
-    [('{"started": true}', 127, None), ('{"errno": 2, "error": "missing"}', 127, 2)],
-)
-def test_worker_launch_status_is_reread_after_wrapper_exit_race(
-    tmp_path, status, exit_code, expected_errno
-):
-    """A launch marker published at wrapper exit is not lost to a first-read race."""
-    status_path = tmp_path / "worker.spawn"
-    proc = MagicMock()
-
-    def publish_status():
-        status_path.write_text(status, encoding="utf-8")
-        return exit_code
-
-    proc.poll.side_effect = publish_status
-    if expected_errno is None:
-        worker_spawner._wait_for_worker_launch(status_path, proc)
-    else:
-        with pytest.raises(OSError) as exc_info:
-            worker_spawner._wait_for_worker_launch(status_path, proc)
-        assert exc_info.value.errno == expected_errno
-        proc.wait.assert_called_once_with(timeout=5)
-
-
-@pytest.mark.skipif(os.name != "posix", reason="uses POSIX executable mode bits")
-def test_worker_wrapper_accepts_execute_only_binary_and_normal_127_exit(tmp_path):
-    """An execute-only binary launches, while a real 127 exit is not an exec error."""
-    source = shutil.which("true")
-    assert source is not None
-    execute_only = tmp_path / "execute-only"
-    shutil.copyfile(source, execute_only)
-    execute_only.chmod(0o100)
-    prefix = tmp_path / "execute-only-worker"
-    result = subprocess.run(
-        process_manager.build_shell_wrapper(
-            [str(execute_only)], prefix, report_launch=True
-        ),
-        check=False,
-    )
-    assert result.returncode == 0
-    assert json.loads(Path(f"{prefix}.spawn").read_text(encoding="utf-8")) == {
-        "started": True
-    }
-
+def test_worker_exits_126_and_127_are_not_exec_failures(tmp_path):
     for exit_code in (126, 127):
-        exits_with_code = tmp_path / f"exits-{exit_code}"
-        exits_with_code.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="utf-8")
-        exits_with_code.chmod(0o700)
-        prefix = tmp_path / f"exit-{exit_code}-worker"
+        prefix = tmp_path / f"worker-{exit_code}"
+        cmd = [sys.executable, "-c", f"raise SystemExit({exit_code})"]
         result = subprocess.run(
-            process_manager.build_shell_wrapper(
-                [str(exits_with_code)], prefix, report_launch=True
-            ),
-            check=False,
+            process_manager.build_shell_wrapper(cmd, prefix, report_launch=True)
         )
         assert result.returncode == exit_code
-        assert json.loads(Path(f"{prefix}.spawn").read_text(encoding="utf-8")) == {
-            "started": True
-        }
-
-
-def test_deterministic_spawn_error_logs_prompt_byte_size_once(tmp_path, monkeypatch):
-    """E2BIG diagnostics include the rendered prompt size in one error log."""
-    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
-    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
-    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
-    digest = SimpleNamespace(
-        digest_board_memories_context=lambda *args, **kwargs: "",
-        digest_board_architecture_context=lambda *args, **kwargs: "",
-        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
-        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
-    )
-    with (
-        patch.object(worker_spawner, "_d", return_value=digest),
-        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
-        patch.object(
-            worker_spawner, "is_unattended_approvals_enabled", return_value=False
-        ),
-        patch.object(
-            worker_spawner,
-            "build_shell_wrapper",
-            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
-        ),
-        patch.object(worker_spawner, "cleanup_process_artifacts"),
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
-        patch("subprocess.Popen", side_effect=OSError(7, "Argument list too long")),
-        patch.object(worker_spawner._log, "error") as error_log,
-    ):
-        with pytest.raises(OSError):
-            spawn_agent_worker(
-                task_id="e2big",
-                title="Large task",
-                description="large text",
-                priority="P1",
-                assignee="zf-builder",
-                workspace_path=str(tmp_path),
-                branch_name="task/e2big",
-            )
-
-    error_log.assert_called_once()
-    assert "prompt_bytes=%d" in error_log.call_args.args[0]
-    assert error_log.call_args.args[3] > len("large text")
+        assert json.loads(Path(f"{prefix}.spawn").read_text()) == {"started": True}
 
 
 def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):

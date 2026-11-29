@@ -9,7 +9,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .config import (
@@ -896,10 +896,12 @@ def spawn_agent_worker(
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
         spawn_status_path = Path(f"{exit_prefix}.spawn")
 
-        with (
-            open(log_file_path, "ab") as log_f,
-            prompt_file_path.open("rb") as prompt_f,
-        ):
+        with ExitStack() as streams:
+            try:
+                log_f = streams.enter_context(open(log_file_path, "ab"))
+                prompt_f = streams.enter_context(prompt_file_path.open("rb"))
+            except OSError as exc:
+                raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc
             try:
                 os.utime(log_file_path, None)
             except Exception:

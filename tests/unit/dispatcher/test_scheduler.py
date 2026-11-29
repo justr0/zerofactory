@@ -783,6 +783,8 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "missing-shebang-interpreter-crlf",
         "missing-shebang",
         "prompt-file-failure",
+        "log-file-failure",
+        "prompt-stdin-open-failure",
         "launch-ack-failure",
         "not-executable",
     ],
@@ -834,6 +836,13 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         worker_command = Path(sys.executable)
         expected_errno = 5
         (logs / "worker_t-missing-worker.prompt").mkdir()
+    elif worker_kind == "log-file-failure":
+        worker_command = Path(sys.executable)
+        expected_errno = 5
+        (logs / "worker_t-missing-worker.log").mkdir()
+    elif worker_kind == "prompt-stdin-open-failure":
+        worker_command = Path(sys.executable)
+        expected_errno = 5
     elif worker_kind == "launch-ack-failure":
         worker_command = Path(sys.executable)
         expected_errno = 5
@@ -860,6 +869,22 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         worker_command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         worker_command.chmod(0o600)
         expected_errno = 13
+    if worker_kind == "prompt-stdin-open-failure":
+        original_path_open = Path.open
+        open_failures = 0
+
+        def fail_prompt_stdin_open(path, mode="r", *args, **kwargs):
+            nonlocal open_failures
+            if (
+                path == logs / "worker_t-missing-worker.prompt"
+                and mode == "rb"
+                and open_failures < 3
+            ):
+                open_failures += 1
+                raise OSError(21, "simulated prompt stream open failure")
+            return original_path_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_prompt_stdin_open)
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     with (
         patch.object(
@@ -886,7 +911,13 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
                 "ZEROFACTORY_WORKER_COMMAND": str(worker_command),
                 "ZEROFACTORY_WORKER_ARGS": (
                     '["-c", "pass"]'
-                    if worker_kind in ("launch-ack-failure", "prompt-file-failure")
+                    if worker_kind
+                    in (
+                        "launch-ack-failure",
+                        "prompt-file-failure",
+                        "log-file-failure",
+                        "prompt-stdin-open-failure",
+                    )
                     else '["--prompt-file", "{prompt_file}"]'
                 ),
             },
@@ -911,7 +942,11 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
 
         assert run_dispatch_cycle(db_path)["ok"] is True
 
-        if worker_kind == "prompt-file-failure":
+        if worker_kind in (
+            "prompt-file-failure",
+            "log-file-failure",
+            "prompt-stdin-open-failure",
+        ):
             from dashboard.models import TaskRecoverRequest
             from dashboard.routes.tasks import recover_task
 
@@ -919,10 +954,18 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
                 "t-missing-worker", TaskRecoverRequest(actor="human")
             )
             assert recovered["status"] == "todo"
-            (logs / "worker_t-missing-worker.prompt").rmdir()
+            if worker_kind == "prompt-file-failure":
+                (logs / "worker_t-missing-worker.prompt").rmdir()
+            elif worker_kind == "log-file-failure":
+                (logs / "worker_t-missing-worker.log").rmdir()
             assert run_dispatch_cycle(db_path)["ok"] is True
 
-    assert spawn.call_count == (4 if worker_kind == "prompt-file-failure" else 3)
+    assert spawn.call_count == (
+        4
+        if worker_kind
+        in ("prompt-file-failure", "log-file-failure", "prompt-stdin-open-failure")
+        else 3
+    )
     failure_logs = [
         record.getMessage()
         for record in caplog.records
@@ -1017,7 +1060,103 @@ def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
     assert "spawn_failure_origin" not in json.loads(row["metadata"])
 
 
-@pytest.mark.parametrize("spawn_errno", [7, 5])
+def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
+    tmp_path: Path,
+):
+    """A recovered reviewer that launches successfully follows normal recovery routing."""
+    db_path = tmp_path / "successful-spawn-clears-failure.db"
+    _init_test_db(db_path)
+    now = int(time.time())
+    task_id = "t-reviewer-spawn-recovered"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO tasks "
+            + _TASK_COLS
+            + " VALUES (?, 'Review task', '', 'todo', 'zf-reviewer', 'P1', '{\"review_round\": 1, \"commit_review_count\": 1}', '[]', '', '', '', 'b1', '', 'https://github.com/org/repo/pull/1', ?, ?)",
+            (task_id, now, now),
+        )
+        conn.commit()
+
+    import dispatcher
+    from dashboard.models import TaskRecoverRequest
+    from dashboard.routes.tasks import recover_task
+    from dispatcher.config import _active_workers
+    from dispatcher.reaper import reap_active_workers
+
+    worker_pid = 43210
+    spawn = MagicMock(
+        side_effect=[
+            OSError(7, "transient deterministic launch failure"),
+            (worker_pid, None),
+        ]
+    )
+    with (
+        patch.object(
+            dispatcher,
+            "get_dispatcher_lock_path",
+            return_value=tmp_path / "dispatcher.lock",
+        ),
+        patch.object(dispatcher, "reap_active_workers", return_value=0),
+        patch.object(dispatcher, "reap_active_scanners"),
+        patch.object(dispatcher, "clean_stale_git_locks"),
+        patch.object(dispatcher, "spawn_agent_worker", spawn),
+        patch.dict(
+            os.environ,
+            {
+                "ZEROFACTORY_SKIP_GIT": "1",
+                "ZEROFACTORY_MAX_WORKER_RETRIES": "3",
+                "ZEROFACTORY_DB": str(db_path),
+                "ZEROFACTORY_SKIP_DISPATCHER": "1",
+            },
+        ),
+        patch.dict(_active_workers, clear=True),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            first_failure = json.loads(row["metadata"])
+            assert first_failure["spawn_failure_retries"] == 1
+            assert "spawn_failure_origin" in first_failure
+
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert row["status"] == "running"
+            metadata = json.loads(row["metadata"])
+            assert "spawn_failure_retries" not in metadata
+            assert "last_spawn_failure" not in metadata
+            assert "spawn_failure_origin" not in metadata
+
+            proc = MagicMock()
+            proc.pid = worker_pid
+            proc.poll.return_value = 0
+            _active_workers[task_id] = proc
+            with (
+                patch("dispatcher.reaper.cleanup_process_artifacts"),
+                patch("dispatcher.state_machine.terminate_task_worker"),
+            ):
+                assert reap_active_workers(conn.cursor(), now=now + 10) == 1
+                conn.commit()
+
+            parked = conn.execute(
+                "SELECT status, assignee FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (parked["status"], parked["assignee"]) == ("blocked", "human")
+
+        recovered = recover_task(task_id, TaskRecoverRequest(actor="human"))
+        assert recovered["status"] == "todo"
+        assert recovered["assignee"] == "zf-builder"
+
+    assert spawn.call_count == 2
+
+
+@pytest.mark.parametrize("spawn_errno", [7, 11])
 def test_late_spawn_failure_does_not_overwrite_operator_park(
     tmp_path: Path, spawn_errno: int
 ):

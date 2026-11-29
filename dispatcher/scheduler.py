@@ -779,6 +779,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             conn.commit()
                             continue
 
+                        if pid:
+                            for key in (
+                                "spawn_failure_retries",
+                                "last_spawn_failure",
+                                "spawn_failure_origin",
+                            ):
+                                meta.pop(key, None)
                         sessions_list = meta.get("sessions")
                         if not isinstance(sessions_list, list):
                             sessions_list = []
