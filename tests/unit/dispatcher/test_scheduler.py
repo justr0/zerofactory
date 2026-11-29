@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1964,3 +1965,163 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
         assert res["ok"] is True
 
     assert pkg_calls == ["t-gh91"]
+
+
+def _run_no_commit_package(
+    tmp_path: Path, metadata: dict, worker_output: str = "last worker message"
+):
+    import dispatcher
+    from dispatcher.scheduler import _package_and_open_pr
+
+    workspace = _task_workspace(tmp_path / "workspaces", "t-no-commit")
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    log_path = tmp_path / "worker.log"
+    log_path.write_text(worker_output, encoding="utf-8")
+    db_path = tmp_path / "no-commit.db"
+    _init_test_db(db_path)
+    now = int(time.time())
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO tasks "
+            "(id, title, status, assignee, metadata, workspace_path, updated_at, created_at) "
+            "VALUES ('t-no-commit', 'No commit task', 'running', 'zf-builder', ?, ?, ?, ?)",
+            (json.dumps(metadata), str(workspace), now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM tasks WHERE id = 't-no-commit'").fetchone()
+        cursor = conn.cursor()
+
+        def run_git_or_gh(command, **kwargs):
+            if command[:3] == ["git", "status", "--porcelain"]:
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if command[:2] == ["git", "push"]:
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if command[:3] == ["gh", "pr", "view"]:
+                return MagicMock(returncode=1, stdout="", stderr="missing")
+            if command[:3] == ["gh", "pr", "create"]:
+                raise subprocess.CalledProcessError(
+                    1, command, stderr="GraphQL: No commits between main and task"
+                )
+            raise AssertionError(f"Unexpected command: {command}")
+
+        with (
+            patch.object(dispatcher, "clean_stale_git_locks"),
+            patch.object(dispatcher, "get_git_dir", return_value=None),
+            patch.object(dispatcher, "get_status_files", return_value=([], [])),
+            patch.object(
+                dispatcher,
+                "check_unresolved_conflicts_safe",
+                return_value=(True, [], ""),
+            ),
+            patch.object(
+                dispatcher, "run_deterministic_precommit", return_value=(True, "", 0)
+            ),
+            patch.object(
+                dispatcher, "run_deterministic_slop_gate", return_value=(True, "", 0)
+            ),
+            patch.object(
+                dispatcher,
+                "format_conventional_message",
+                return_value=("title", "body"),
+            ),
+            patch.object(
+                dispatcher, "pull_and_merge_main", return_value=(True, [], "")
+            ),
+            patch.object(dispatcher, "git_subprocess_env", return_value={}),
+            patch.object(dispatcher, "_worker_log_path", return_value=log_path),
+            patch.object(dispatcher, "stop_task_worker"),
+            patch.object(dispatcher, "_remove_worktree") as remove_worktree,
+            patch("dispatcher.scheduler.subprocess.run", side_effect=run_git_or_gh),
+        ):
+            result = _package_and_open_pr(
+                conn,
+                cursor,
+                row,
+                metadata.copy(),
+                str(workspace),
+                repo_path,
+                None,
+                None,
+                db_path,
+                now,
+            )
+        remove_worktree.assert_not_called()
+        saved = conn.execute(
+            "SELECT status, assignee, workspace_path, worker_pid, started_at, blocked_reason, metadata "
+            "FROM tasks WHERE id = 't-no-commit'"
+        ).fetchone()
+        comments = conn.execute(
+            "SELECT body FROM task_comments WHERE task_id = 't-no-commit'"
+        ).fetchall()
+        return result, saved, comments, workspace
+
+
+def test_no_commit_retry_clears_packaging_state_and_preserves_worktree(tmp_path: Path):
+    result, row, _, workspace = _run_no_commit_package(
+        tmp_path,
+        {
+            "awaiting_pr": True,
+            "no_commit_retries": 0,
+            "packaging_retries": 2,
+            "last_packaging_error": "old failure",
+        },
+    )
+
+    assert result is False
+    assert row["status"] == "todo"
+    assert row["assignee"] == "zf-builder"
+    assert row["workspace_path"] == str(workspace)
+    assert row["worker_pid"] is None and row["started_at"] is None
+    metadata = json.loads(row["metadata"])
+    assert metadata["no_commit_retries"] == 1
+    assert "awaiting_pr" not in metadata
+    assert "packaging_retries" not in metadata
+    assert "last_packaging_error" not in metadata
+
+
+def test_exhausted_no_commit_retry_blocks_and_comments_worker_output(tmp_path: Path):
+    result, row, comments, workspace = _run_no_commit_package(
+        tmp_path,
+        {"awaiting_pr": True, "no_commit_retries": 1},
+        "Builder final response: blocked pending human approval",
+    )
+
+    assert result is False
+    assert row["status"] == "blocked"
+    assert row["assignee"] == "human"
+    assert row["workspace_path"] == str(workspace)
+    assert row["blocked_reason"]
+    metadata = json.loads(row["metadata"])
+    assert metadata["blocked_reason_type"] == "no-commits"
+    assert "awaiting_pr" not in metadata
+    assert len(comments) == 1
+    assert "blocked pending human approval" in comments[0][0]
+
+
+def test_package_phase_waits_for_live_worker_with_awaiting_pr(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "live-packaging.db"
+    _init_test_db(db_path)
+    now = int(time.time())
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO tasks "
+            + _TASK_COLS
+            + " VALUES ('t-live-package', 'Live package', '', 'running', 'zf-builder', 'P1', ?, '[]', '', '', '', 'b1', '', '', ?, ?)",
+            (json.dumps({"awaiting_pr": True, "worker_pid": os.getpid()}), now, now),
+        )
+        conn.commit()
+
+    lock_file = tmp_path / "dispatcher.lock"
+    with (
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
+        patch.object(dispatcher, "reap_active_workers", return_value=0),
+        patch("dispatcher.scheduler._package_and_open_pr") as package,
+        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    package.assert_not_called()

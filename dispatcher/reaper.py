@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -105,6 +106,34 @@ def _is_unattended_approval_failure(task_id: str) -> bool:
         return any(marker in tail for marker in _APPROVAL_FAILURE_MARKERS)
     except OSError:
         return False
+
+
+def _builder_blocked_status(task_id: str) -> str | None:
+    """Read the builder's machine-readable final status from its worker log."""
+    log_path = _worker_log_path(task_id)
+    if not log_path.is_file():
+        return None
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as log_file:
+            if size > 16_384:
+                log_file.seek(size - 16_384)
+            tail = log_file.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    for line in reversed(tail.splitlines()):
+        marker = "ZF_WORKER_STATUS:"
+        if marker not in line:
+            continue
+        status = re.sub(
+            r"\x1b\[[0-?]*[ -/]*[@-~]", "", line.split(marker, 1)[1]
+        ).strip()
+        if status.startswith("BLOCKED"):
+            _, _, reason = status.partition("-")
+            return reason.strip() or "Builder reported a human or external blocker"
+        return None
+    return None
 
 
 # Ad-hoc reaper DB connections match the dispatcher convention
@@ -327,6 +356,38 @@ def reap_active_workers(cursor: sqlite3.Cursor, now: int) -> int:
                 )
                 blocked_reason = str(meta.get("blocked_reason") or "").lower()
                 target_asgn = curr_asgn
+
+                blocked_report = (
+                    _builder_blocked_status(task_id)
+                    if curr_asgn == "zf-builder" and curr_stat == "running"
+                    else None
+                )
+                if blocked_report:
+                    reason = f"Builder reported blocked: {blocked_report}"
+                    meta["blocked_reason"] = reason
+                    meta["blocked_reason_type"] = "human-gate"
+                    meta["awaiting_pr"] = None
+                    transition_task(
+                        conn,
+                        task_id,
+                        "blocked",
+                        target_assignee="human",
+                        blocked_reason=reason,
+                        metadata_patch=meta,
+                        actor="dispatcher",
+                        comment=f"{reason}\n\nWorker final status: ZF_WORKER_STATUS: BLOCKED - {blocked_report}",
+                    )
+                    cursor.execute(
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_blocked', ?, ?)",
+                        (task_id, reason, now),
+                    )
+                    _log.info(
+                        "Builder for task %s exited with a blocked status: %s",
+                        task_id,
+                        blocked_report,
+                    )
+                    reaped += 1
+                    continue
 
                 if meta.get("triage_phase") == "recovery":
                     if curr_stat == "running":

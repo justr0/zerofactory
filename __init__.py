@@ -653,6 +653,11 @@ def register(ctx: Any):
             "in the worker prompt); defaults to the env variable, then to the token of "
             "this session's latest dispatch",
         )
+        p_move.add_argument(
+            "--no-pr",
+            action="store_true",
+            help="Explicitly close a task as done without a pull request (human decision only)",
+        )
 
         # update
         p_update = subparsers.add_parser("update", help="Update task fields")
@@ -1388,6 +1393,7 @@ def register(ctx: Any):
                 worker_execution_id=resolve_worker_execution_id(
                     getattr(args, "execution_id", None), actor=actor
                 ),
+                no_pr=bool(getattr(args, "no_pr", False)),
             )
             res = _move_task(args.task_id, req)
             if res.get("ignored"):
