@@ -916,14 +916,13 @@ def spawn_agent_worker(
                 env=env,
                 **detached_popen_kwargs(),
             )
-        if wrapped_cmd != cmd:
-            try:
-                _wait_for_worker_launch(spawn_status_path, proc)
-            except Exception:
-                terminate_process_group(None, proc.pid, grace=1)
-                proc.wait(timeout=5)
-                proc = None
-                raise
+        try:
+            _wait_for_worker_launch(spawn_status_path, proc)
+        except Exception:
+            terminate_process_group(None, proc.pid, grace=1)
+            proc.wait(timeout=5)
+            proc = None
+            raise
         _active_workers[task_id] = proc
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",

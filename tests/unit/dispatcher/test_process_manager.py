@@ -267,6 +267,7 @@ def test_terminate_process_group_preserves_grace_after_wrapper_exits(tmp_path):
         build_shell_wrapper(
             [sys.executable, "-c", code, str(ready), str(cleaned)],
             tmp_path / "worker",
+            report_launch=True,
         ),
         isolated_session=True,
     )
@@ -326,19 +327,11 @@ def test_build_shell_wrapper():
     else:
         assert wrapped[0:2] == ["sh", "-c"]
         assert wrapped[3:] == ["zf-runner", exit_prefix, *cmd]
-
-
-def test_build_shell_wrapper_reports_launch_with_python_helper():
-    cmd = ["hermes", "-p", "zf-builder", "chat"]
-    with patch("dispatcher.process_manager.IS_WINDOWS", False):
-        wrapped = build_shell_wrapper(cmd, "/tmp/task", report_launch=True)
-    module_path = sys.modules["dispatcher.process_manager"].__file__
-    assert module_path is not None
     wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
-    assert wrapped == [
+    assert build_shell_wrapper(cmd, exit_prefix, report_launch=True) == [
         sys.executable,
         str(wrapper_py),
-        "/tmp/task",
+        exit_prefix,
         "--report-launch",
         *cmd,
     ]

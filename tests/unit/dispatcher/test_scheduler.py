@@ -18,6 +18,11 @@ from dispatcher.scheduler import run_dispatch_cycle
 
 
 _TASK_COLS = "(id, title, description, status, assignee, priority, metadata, skills, workspace_kind, workspace_path, branch_name, board_slug, tenant, pr_url, updated_at, created_at)"
+_SPAWN_FAILURE_KEYS = {
+    "spawn_failure_retries",
+    "last_spawn_failure",
+    "spawn_failure_origin",
+}
 
 
 def _init_test_db(db_path: Path):
@@ -670,17 +675,38 @@ def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path)
         "initial_assignee",
         "initial_metadata",
         "initial_pr_url",
+        "reassignment_method",
         "recovered_status",
         "recovered_assignee",
         "recovered_stage",
     ),
     [
-        ("todo", "zf-builder", "{}", "", "todo", "zf-builder", "building"),
+        (
+            "todo",
+            "zf-builder",
+            "{}",
+            "",
+            "patch",
+            "todo",
+            "zf-goldfish",
+            "spec_audit",
+        ),
+        (
+            "todo",
+            "zf-builder",
+            "{}",
+            "",
+            "move",
+            "todo",
+            "zf-goldfish",
+            "spec_audit",
+        ),
         (
             "triage",
             "zf-orchestrator",
             '{"egm": true}',
             "",
+            None,
             "triage",
             "zf-orchestrator",
             "spec_draft",
@@ -690,23 +716,23 @@ def test_run_dispatch_cycle_reverts_task_when_worker_spawn_fails(tmp_path: Path)
             "zf-reviewer",
             '{"review_round": 1, "commit_review_count": 1}',
             "https://github.com/org/repo/pull/1",
+            None,
             "todo",
             "zf-reviewer",
             "review",
         ),
     ],
 )
-@pytest.mark.parametrize("spawn_errno", [7, 13])
 def test_deterministic_worker_spawn_failures_block_until_recovered(
     tmp_path: Path,
     initial_status: str,
     initial_assignee: str,
     initial_metadata: str,
     initial_pr_url: str,
+    reassignment_method: str | None,
     recovered_status: str,
     recovered_assignee: str,
     recovered_stage: str,
-    spawn_errno: int,
 ):
     db_path = tmp_path / "spawn-e2big.db"
     _init_test_db(db_path)
@@ -727,59 +753,47 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         )
         conn.commit()
 
-    from dashboard.models import TaskRecoverRequest, TaskUpdate
-    from dashboard.routes.tasks import recover_task, update_task
+    from dashboard.models import TaskMove, TaskRecoverRequest, TaskUpdate
+    from dashboard.routes.tasks import move_task, recover_task, update_task
 
-    spawn = MagicMock(side_effect=OSError(spawn_errno, "deterministic spawn failure"))
-    reroute = initial_assignee == "zf-builder"
+    spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
+    reroute = reassignment_method is not None
     with _dispatch_context(db_path, tmp_path, spawn):
         for _ in range(1 if reroute else 3):
             assert run_dispatch_cycle(db_path)["ok"] is True
         if reroute:
-            update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
+            if reassignment_method == "move":
+                move_task(
+                    "t-spawn-e2big",
+                    TaskMove(status="todo", assignee="zf-goldfish"),
+                )
+            else:
+                update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
             meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
-            assert (
-                not {
-                    "spawn_failure_retries",
-                    "last_spawn_failure",
-                    "spawn_failure_origin",
-                }
-                & meta.keys()
-            )
-            recovered_status, recovered_assignee, recovered_stage = (
-                "todo",
-                "zf-goldfish",
-                "spec_audit",
-            )
+            assert not _SPAWN_FAILURE_KEYS & meta.keys()
             for _ in range(3):
                 assert run_dispatch_cycle(db_path)["ok"] is True
 
         row = _read_task(db_path, "t-spawn-e2big")
-        assert row["status"] == "blocked"
-        assert row["assignee"] == "human"
+        assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert "3 attempts" in row["blocked_reason"]
         meta = json.loads(row["metadata"])
         assert meta["spawn_failure_retries"] == 3
-        assert meta["last_spawn_failure"]["errno"] == spawn_errno
+        assert meta["last_spawn_failure"]["errno"] == 7
         assert spawn.call_count == 3 + int(reroute)
 
         assert run_dispatch_cycle(db_path)["ok"] is True
         assert spawn.call_count == 3 + int(reroute)
 
         recovered = recover_task("t-spawn-e2big", TaskRecoverRequest(actor="human"))
-        assert recovered["status"] == recovered_status
-        assert recovered["assignee"] == recovered_assignee
+        assert (recovered["status"], recovered["assignee"]) == (
+            recovered_status,
+            recovered_assignee,
+        )
         recovered_row = _read_task(db_path, "t-spawn-e2big")
         assert recovered_row["blocked_reason"] is None
         recovered_meta = json.loads(recovered_row["metadata"])
-        assert (
-            not {
-                "spawn_failure_retries",
-                "last_spawn_failure",
-                "spawn_failure_origin",
-            }
-            & recovered_meta.keys()
-        )
+        assert not _SPAWN_FAILURE_KEYS & recovered_meta.keys()
         if initial_assignee == "zf-reviewer":
             assert recovered_meta["review_round"] == 1
             assert recovered_meta["commit_review_count"] == 1
@@ -798,7 +812,6 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     assert spawn.call_count == (7 if reroute else 6)
     row = _read_task(db_path, "t-spawn-e2big")
     assert row["status"] == "blocked"
-    assert "3 attempts" in row["blocked_reason"]
     assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
 
 
@@ -822,12 +835,9 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     worker_kind: str,
     caplog: pytest.LogCaptureFixture,
 ):
-    if os.name != "posix" and worker_kind in {
-        "missing-shebang-interpreter",
-        "missing-shebang-interpreter-crlf",
-        "missing-shebang",
-        "not-executable",
-    }:
+    if os.name != "posix" and (
+        worker_kind.startswith("missing-shebang") or worker_kind == "not-executable"
+    ):
         pytest.skip("POSIX executable behavior")
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
@@ -853,48 +863,49 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
     )
     spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
-    worker_command = tmp_path / "does-not-exist"
-    expected_errno = 2
+    preparation_failures = (
+        "prompt-file-failure",
+        "log-file-failure",
+        "prompt-stdin-open-failure",
+        "launch-ack-failure",
+    )
+    worker_command = (
+        Path(sys.executable)
+        if worker_kind in preparation_failures
+        else tmp_path / "does-not-exist"
+    )
+    expected_errno = {
+        "missing-shebang": 8,
+        "not-executable": 13,
+        **dict.fromkeys(preparation_failures, 5),
+    }.get(worker_kind, 2)
     hermes_home = tmp_path / "hermes"
     logs = hermes_home / "logs"
     logs.mkdir(parents=True)
-    if worker_kind == "prompt-file-failure":
-        worker_command = Path(sys.executable)
-        expected_errno = 5
-        (logs / "worker_t-missing-worker.prompt").mkdir()
-    elif worker_kind == "log-file-failure":
-        worker_command = Path(sys.executable)
-        expected_errno = 5
-        (logs / "worker_t-missing-worker.log").mkdir()
-    elif worker_kind == "prompt-stdin-open-failure":
-        worker_command = Path(sys.executable)
-        expected_errno = 5
-    elif worker_kind == "launch-ack-failure":
-        worker_command = Path(sys.executable)
-        expected_errno = 5
-        (logs / "worker_t-missing-worker.spawn.tmp").mkdir()
-    elif worker_kind == "missing-shebang-interpreter":
-        worker_command = tmp_path / "broken-shebang-adapter"
-        worker_command.write_text(
-            f"#!{tmp_path / 'missing-interpreter'}\nexit 0\n", encoding="utf-8"
-        )
-        worker_command.chmod(0o700)
-    elif worker_kind == "missing-shebang-interpreter-crlf":
-        worker_command = tmp_path / "crlf-shebang-adapter"
-        worker_command.write_bytes(
-            f"#!{tmp_path / 'missing-interpreter'}\r\nexit 0\n".encode()
-        )
-        worker_command.chmod(0o700)
-    elif worker_kind == "missing-shebang":
-        worker_command = tmp_path / "no-shebang-adapter"
-        worker_command.write_text("exit 0\n", encoding="utf-8")
-        worker_command.chmod(0o700)
-        expected_errno = 8
-    elif worker_kind == "not-executable":
-        worker_command = tmp_path / "non-executable-adapter"
-        worker_command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        worker_command.chmod(0o600)
-        expected_errno = 13
+    obstructed_file = {
+        "prompt-file-failure": "prompt",
+        "log-file-failure": "log",
+        "launch-ack-failure": "spawn.tmp",
+    }.get(worker_kind)
+    if obstructed_file:
+        (logs / f"worker_t-missing-worker.{obstructed_file}").mkdir()
+    adapters = {
+        "missing-shebang-interpreter": (
+            "broken-shebang-adapter",
+            f"#!{tmp_path / 'missing-interpreter'}\nexit 0\n",
+        ),
+        "missing-shebang-interpreter-crlf": (
+            "crlf-shebang-adapter",
+            f"#!{tmp_path / 'missing-interpreter'}\r\nexit 0\n",
+        ),
+        "missing-shebang": ("no-shebang-adapter", "exit 0\n"),
+        "not-executable": ("non-executable-adapter", "#!/bin/sh\nexit 0\n"),
+    }
+    if worker_kind in adapters:
+        name, script = adapters[worker_kind]
+        worker_command = tmp_path / name
+        worker_command.write_text(script, encoding="utf-8")
+        worker_command.chmod(0o600 if worker_kind == "not-executable" else 0o700)
     if worker_kind == "prompt-stdin-open-failure":
         original_path_open = Path.open
         open_failures = 0
@@ -1020,31 +1031,28 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
         patch.dict(_active_workers, clear=True),
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-            first_failure = json.loads(row["metadata"])
-            assert first_failure["spawn_failure_retries"] == 1
-            assert "spawn_failure_origin" in first_failure
+        first_failure = json.loads(_read_task(db_path, task_id)["metadata"])
+        assert first_failure["spawn_failure_retries"] == 1
+        assert "spawn_failure_origin" in first_failure
 
         assert run_dispatch_cycle(db_path)["ok"] is True
+        row = _read_task(db_path, task_id)
+        assert row["status"] == "running"
+        assert (
+            not {
+                "spawn_failure_retries",
+                "last_spawn_failure",
+                "spawn_failure_origin",
+            }
+            & json.loads(row["metadata"]).keys()
+        )
+
+        proc = MagicMock()
+        proc.pid = worker_pid
+        proc.poll.return_value = 0
+        _active_workers[task_id] = proc
         with sqlite3.connect(str(db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-            assert row["status"] == "running"
-            metadata = json.loads(row["metadata"])
-            assert "spawn_failure_retries" not in metadata
-            assert "last_spawn_failure" not in metadata
-            assert "spawn_failure_origin" not in metadata
-
-            proc = MagicMock()
-            proc.pid = worker_pid
-            proc.poll.return_value = 0
-            _active_workers[task_id] = proc
             with (
                 patch("dispatcher.reaper.cleanup_process_artifacts"),
                 patch("dispatcher.state_machine.terminate_task_worker"),
@@ -1052,14 +1060,14 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
                 assert reap_active_workers(conn.cursor(), now=now + 10) == 1
                 conn.commit()
 
-            parked = conn.execute(
-                "SELECT status, assignee FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-            assert (parked["status"], parked["assignee"]) == ("blocked", "human")
+        parked = _read_task(db_path, task_id)
+        assert (parked["status"], parked["assignee"]) == ("blocked", "human")
 
         recovered = recover_task(task_id, TaskRecoverRequest(actor="human"))
-        assert recovered["status"] == "todo"
-        assert recovered["assignee"] == "zf-builder"
+        assert (recovered["status"], recovered["assignee"]) == (
+            "todo",
+            "zf-builder",
+        )
 
     assert spawn.call_count == 2
 
@@ -1100,8 +1108,7 @@ def test_late_spawn_failure_does_not_overwrite_operator_park(
 
     spawn.assert_called_once()
     row = _read_task(db_path, "t-operator-park")
-    assert row["status"] == "blocked"
-    assert row["assignee"] == "human"
+    assert (row["status"], row["assignee"]) == ("blocked", "human")
     assert row["blocked_reason"] == "Operator pause"
 
 

@@ -574,7 +574,7 @@ def terminate_process_group(
     # A wrapper may exit immediately on SIGTERM while a child in its group is
     # still cleaning up. Keep the full grace window for the group, not just its
     # leader, before escalating.
-    while time.monotonic() < grace_deadline:
+    while True:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -585,13 +585,6 @@ def terminate_process_group(
         if remaining <= 0:
             break
         time.sleep(min(0.05, remaining))
-
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        pass
 
     try:
         os.killpg(pgid, signal.SIGKILL)

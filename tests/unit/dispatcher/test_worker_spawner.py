@@ -73,6 +73,7 @@ def _spawn_triage_prompt(
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
         patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(
             worker_spawner,
             "build_shell_wrapper",
@@ -206,6 +207,7 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),

@@ -126,6 +126,11 @@ _log = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _clear_spawn_failure_state(meta: dict) -> None:
+    for key in ("spawn_failure_retries", "last_spawn_failure", "spawn_failure_origin"):
+        meta.pop(key, None)
+
+
 def _trigger_async_dispatch(log_context: str) -> None:
     """Spawn a daemon thread running one dispatch cycle (best-effort, silent on failure)."""
     try:
@@ -948,12 +953,7 @@ def update_task(task_id: str, req: TaskUpdate):
 
         meta_changes = False
         if assignee_changed:
-            for key in (
-                "spawn_failure_retries",
-                "last_spawn_failure",
-                "spawn_failure_origin",
-            ):
-                existing_meta.pop(key, None)
+            _clear_spawn_failure_state(existing_meta)
             meta_changes = True
         if req.target_repos is not None:
             existing_meta["target_repos"] = cleaned_target_repos or []
@@ -1318,6 +1318,9 @@ def move_task(task_id: str, req: TaskMove):
                 meta_updated = True
         assignee_changed = resolved_assignee != curr["assignee"]
         new_assignee = resolved_assignee
+        if assignee_changed:
+            _clear_spawn_failure_state(meta)
+            meta_updated = True
 
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
