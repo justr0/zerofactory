@@ -244,6 +244,48 @@ def test_terminate_process_group_kills_session_group():
     assert (1234, signal.SIGKILL) in calls
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX process groups: os.killpg and os.getpgid do not exist on Windows",
+)
+def test_terminate_process_group_preserves_grace_after_wrapper_exits(tmp_path):
+    """A cooperative child gets its cleanup window after the wrapper exits."""
+    ready = tmp_path / "worker-ready"
+    cleaned = tmp_path / "worker-cleaned"
+    code = (
+        "import os, pathlib, signal, sys, time\n"
+        "ready, cleaned = map(pathlib.Path, sys.argv[1:])\n"
+        "def finish(_signum, _frame):\n"
+        "    time.sleep(0.25)\n"
+        "    cleaned.write_text('done')\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, finish)\n"
+        "ready.write_text(str(os.getpid()))\n"
+        "while True: time.sleep(1)\n"
+    )
+    proc = _spawn_test_process(
+        build_shell_wrapper(
+            [sys.executable, "-c", code, str(ready), str(cleaned)],
+            tmp_path / "worker",
+        ),
+        isolated_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        child_pid = int(ready.read_text(encoding="utf-8"))
+        assert is_pid_alive(child_pid)
+
+        assert terminate_process_group(proc, proc.pid, grace=2)
+
+        assert cleaned.read_text(encoding="utf-8") == "done"
+        assert not is_pid_alive(child_pid)
+    finally:
+        terminate_process_group(proc, proc.pid, grace=0.1)
+
+
 def test_stop_task_worker_in_memory_and_db():
     """Verify stop_task_worker pops from _active_workers and terminates."""
     mock_proc = MagicMock()

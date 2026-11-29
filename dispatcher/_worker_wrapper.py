@@ -33,8 +33,12 @@ def main() -> int:
         with open(status_tmp, "w", encoding="utf-8") as f:
             json.dump(status, f)
         os.replace(status_tmp, status_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(
+            f"Failed to publish worker launch status at {status_path}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
     if worker is not None:
         rc = worker.wait()
     tmp = f"{prefix}.exit.tmp"

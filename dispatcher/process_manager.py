@@ -547,6 +547,7 @@ def terminate_process_group(
         _log.debug("terminate_process_group: probe on group %s failed: %s", pgid, e)
         return False
 
+    grace_deadline = time.monotonic() + max(0, grace)
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, OSError) as e:
@@ -556,17 +557,30 @@ def terminate_process_group(
     if proc is not None and isinstance(proc.pid, int):
         try:
             proc.wait(timeout=grace)
-            # The wrapper can exit on SIGTERM while a child in its process
-            # group ignores the signal. Only skip escalation if the group is
-            # gone, not merely because the wrapper handle completed.
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                return True
         except Exception:
             pass
-    elif grace > 0:
-        time.sleep(grace)
+
+    # A wrapper may exit immediately on SIGTERM while a child in its group is
+    # still cleaning up. Keep the full grace window for the group, not just its
+    # leader, before escalating.
+    while time.monotonic() < grace_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            break
+        remaining = grace_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
 
     try:
         os.killpg(pgid, signal.SIGKILL)

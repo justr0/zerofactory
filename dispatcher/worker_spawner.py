@@ -120,12 +120,23 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
                     status = json.loads(status_path.read_text(encoding="utf-8"))
                     break
                 except FileNotFoundError:
-                    raise RuntimeError(
-                        "Worker wrapper exited without reporting launch status"
+                    raise OSError(
+                        errno.EIO,
+                        "Worker wrapper exited without reporting launch status",
                     ) from None
+                except (OSError, ValueError) as exc:
+                    raise OSError(
+                        errno.EIO,
+                        f"Worker launch status could not be read: {exc}",
+                    ) from exc
             time.sleep(0.01)
+        except (OSError, ValueError) as exc:
+            raise OSError(
+                errno.EIO,
+                f"Worker launch status could not be read: {exc}",
+            ) from exc
     else:
-        raise RuntimeError("Timed out waiting for worker launch status")
+        raise OSError(errno.EIO, "Timed out waiting for worker launch status")
 
     if isinstance(status, dict) and "errno" in status:
         error_number = status.get("errno")
@@ -981,6 +992,7 @@ def spawn_agent_worker(
             errno.EACCES,
             errno.ENOEXEC,
             errno.ENOENT,
+            errno.EIO,
         ):
             _log.error(
                 "Deterministic spawn failure for %s worker task %s "

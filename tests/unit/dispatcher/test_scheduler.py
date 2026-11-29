@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -796,6 +797,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
                 os.name != "posix", reason="POSIX executable behavior"
             ),
         ),
+        "launch-ack-failure",
         pytest.param(
             "not-executable",
             marks=pytest.mark.skipif(
@@ -837,7 +839,14 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
     worker_command = tmp_path / "does-not-exist"
     expected_errno = 2
-    if worker_kind == "missing-shebang-interpreter":
+    hermes_home = tmp_path / "hermes"
+    logs = hermes_home / "logs"
+    logs.mkdir(parents=True)
+    if worker_kind == "launch-ack-failure":
+        worker_command = Path(sys.executable)
+        expected_errno = 5
+        (logs / "worker_t-missing-worker.spawn.tmp").mkdir()
+    elif worker_kind == "missing-shebang-interpreter":
         worker_command = tmp_path / "broken-shebang-adapter"
         worker_command.write_text(
             f"#!{tmp_path / 'missing-interpreter'}\nexit 0\n", encoding="utf-8"
@@ -872,7 +881,8 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         patch.object(dispatcher, "spawn_agent_worker", spawn),
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
         patch.dict(
             os.environ,
             {
@@ -881,7 +891,11 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
                 "ZEROFACTORY_DB": str(db_path),
                 "ZEROFACTORY_SKIP_DISPATCHER": "1",
                 "ZEROFACTORY_WORKER_COMMAND": str(worker_command),
-                "ZEROFACTORY_WORKER_ARGS": '["--prompt-file", "{prompt_file}"]',
+                "ZEROFACTORY_WORKER_ARGS": (
+                    '["-c", "pass"]'
+                    if worker_kind == "launch-ack-failure"
+                    else '["--prompt-file", "{prompt_file}"]'
+                ),
             },
         ),
     ):
@@ -912,6 +926,10 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     ]
     assert len(failure_logs) == 3
     assert all("prompt_bytes=" in message for message in failure_logs)
+    if worker_kind == "launch-ack-failure":
+        assert "Failed to publish worker launch status" in (
+            logs / "worker_t-missing-worker.log"
+        ).read_text(encoding="utf-8")
 
 
 def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
