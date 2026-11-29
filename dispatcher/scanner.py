@@ -184,7 +184,11 @@ def kill_board_scanner(board_slug: str) -> bool:
                     else:
                         import signal
 
-                        os.killpg(os.getpgid(pid), signal.SIGTERM)
+                        pgid = os.getpgid(pid)
+                        if is_signal_safe_target(pgid):
+                            os.killpg(pgid, signal.SIGTERM)
+                        else:
+                            os.kill(pid, signal.SIGTERM)
                 except Exception:
                     try:
                         import signal
