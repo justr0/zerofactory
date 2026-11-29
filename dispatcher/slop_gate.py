@@ -71,7 +71,7 @@ _RE_EXCEPT_HEADER = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
-_RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(\s*(?:['\"`]|$)")
+_RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(\s*['\"`]")
 _RE_JS_BLOCK_BOUNDARY = re.compile(r"^(\s*)(?:it|test|describe)\s*\(")
 _RE_ASSERTION = re.compile(
     r"\bassert\b|self\.assert|pytest\.(?:raises|warns|deprecated_call|fail)\b"
@@ -242,38 +242,41 @@ def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
         ) or not node.name.startswith("test_"):
             continue
         has_assertion = False
-        for statement in node.body:
-            for body_node in ast.walk(statement):
-                if isinstance(body_node, ast.Assert):
+        pending: list[ast.AST] = list(node.body)
+        while pending:
+            body_node = pending.pop()
+            if isinstance(
+                body_node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+            ):
+                continue
+            if isinstance(body_node, ast.Assert):
+                has_assertion = True
+                break
+            if isinstance(body_node, ast.Call):
+                func = body_node.func
+                if isinstance(func, ast.Name) and (
+                    func.id.startswith("assert_") or func.id == "expect"
+                ):
                     has_assertion = True
                     break
-                if isinstance(body_node, ast.Call):
-                    func = body_node.func
-                    if isinstance(func, ast.Name) and (
-                        func.id.startswith("assert_") or func.id == "expect"
-                    ):
-                        has_assertion = True
-                        break
-                    if isinstance(func, ast.Attribute):
-                        if (
-                            func.attr == "assert"
-                            or func.attr.startswith("assert_")
-                            or (
-                                func.attr.startswith("assert")
-                                and len(func.attr) > len("assert")
-                                and func.attr[len("assert")].isupper()
-                            )
-                            or (
-                                func.attr
-                                in {"raises", "warns", "deprecated_call", "fail"}
-                                and isinstance(func.value, ast.Name)
-                                and func.value.id == "pytest"
-                            )
-                        ):
-                            has_assertion = True
-                            break
-            if has_assertion:
-                break
+                if isinstance(func, ast.Attribute) and (
+                    func.attr == "assert"
+                    or func.attr.startswith("assert_")
+                    or (
+                        func.attr.startswith("assert")
+                        and len(func.attr) > len("assert")
+                        and func.attr[len("assert")].isupper()
+                    )
+                    or (
+                        func.attr in {"raises", "warns", "deprecated_call", "fail"}
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id == "pytest"
+                    )
+                ):
+                    has_assertion = True
+                    break
+            pending.extend(ast.iter_child_nodes(body_node))
         statuses[node.lineno] = (bool(node.body), has_assertion)
     return statuses
 

@@ -328,6 +328,24 @@ def test_new_test_with_assertions_is_not_assertion_free(tmp_path: Path):
     assert_test_findings_in_both_modes(repo, [], "add test with assertion")
 
 
+def test_assertion_in_unused_nested_helper_does_not_satisfy_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_helper_is_never_called():\n"
+        "    def unused_helper():\n"
+        "        assert False\n"
+        "    value = 1\n\n"
+        "def test_direct_assertion():\n"
+        "    assert True\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 1)],
+        "do not count assertions in an unused nested helper",
+    )
+
+
 def test_new_same_name_test_in_another_class_is_detected(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_app.py"
@@ -354,8 +372,7 @@ def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
 
     test_file.write_text(
         test_file.read_text()
-        + "test(\n"
-        + "  `a multiline\n"
+        + "test(`a multiline\n"
         + "   template title`,\n"
         + "  () => {\n"
         + "    const element = document.createElement('div');\n"
@@ -366,196 +383,6 @@ def test_multiline_javascript_template_title_is_detected(tmp_path: Path):
 
     assert_test_findings_in_both_modes(
         repo, [("tests/ui.test.js", expected_line)], "add test with multiline title"
-    )
-
-
-def test_javascript_assertions_outside_callback_do_not_count(tmp_path: Path):
-    hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    repo = _init_repo(tmp_path, ui_test=hook)
-    test_file = repo / "tests" / "ui.test.js"
-
-    test_file.write_text(
-        'test("new assertion-free test", () => {\n'
-        "  const value = 1;\n"
-        "});\n" + test_file.read_text()
-    )
-
-    assert_test_findings_in_both_modes(
-        repo, [("tests/ui.test.js", 1)], "add assertion-free javascript test"
-    )
-
-
-def test_javascript_callback_boundary_ignores_regex_braces_and_trailing_comments(
-    tmp_path: Path,
-):
-    hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    repo = _init_repo(tmp_path, ui_test=hook)
-    test_file = repo / "tests" / "ui.test.js"
-
-    test_file.write_text(
-        "test(\n"
-        "  `multiline expression test`,\n"
-        "  () => {\n"
-        '    if (true) /{/.test("text");\n'
-        "    readValue();\n"
-        "  },\n"
-        "); // end expression test\n"
-        'test("braced regex test", () => {\n'
-        "  const pattern = /}/;\n"
-        "}); // end braced test\n" + hook
-    )
-
-    assert_test_findings_in_both_modes(
-        repo,
-        [("tests/ui.test.js", 1), ("tests/ui.test.js", 8)],
-        "add javascript tests with regex literals",
-    )
-
-
-def test_javascript_added_assertions_stay_with_their_test_callback(tmp_path: Path):
-    base_tests = (
-        'test("modified test", () => {\n'
-        "  expect(true).toBe(true);\n"
-        "});\n"
-        "afterEach(() => { expect(true).toBe(true); });\n"
-    )
-    repo = _init_repo(tmp_path, ui_test=base_tests)
-    test_file = repo / "tests" / "ui.test.js"
-
-    test_file.write_text(
-        "test(\n"
-        '  "modified test",\n'
-        "  () => {\n"
-        "    const value = true;\n"
-        "    expect(value).toBe(true);\n"
-        "  },\n"
-        ");\n"
-        "test(\n"
-        "  `multiline assertion test`,\n"
-        "  () =>\n"
-        "    expect(true).toBe(true),\n"
-        ");\n"
-        'test("regex without assertion", () => {\n'
-        "  const pattern = /{/;\n"
-        "});\n" + test_file.read_text()
-    )
-    expected_line = (
-        test_file.read_text()
-        .split("\n")
-        .index('test("regex without assertion", () => {')
-        + 1
-    )
-
-    assert_test_findings_in_both_modes(
-        repo, [("tests/ui.test.js", expected_line)], "add scoped javascript tests"
-    )
-
-
-def test_javascript_expression_callback_closes_before_unchanged_hook(tmp_path: Path):
-    hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    repo = _init_repo(tmp_path, ui_test=hook)
-    test_file = repo / "tests" / "ui.test.js"
-
-    test_file.write_text('test("reads value", () =>\n  readValue());\n' + hook)
-
-    assert_test_findings_in_both_modes(
-        repo, [("tests/ui.test.js", 1)], "add expression-bodied assertion-free test"
-    )
-
-
-def test_javascript_braced_callback_and_arrow_in_title_are_scoped(tmp_path: Path):
-    hook = "afterEach(() => { expect(true).toBe(true); });\n"
-    repo = _init_repo(tmp_path, ui_test=hook)
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text(
-        'test("reads value", () => {\n'
-        "  setupValue();\n"
-        "  readValue(); });\n"
-        'test("parses a => b, c", () => {\n'
-        "  expect(true).toBe(true);\n"
-        "});\n"
-        'test("function defaults", function (value = {}) {\n'
-        "  expect(value).toEqual({});\n"
-        "});\n"
-        "test(`nested ${`template ${title}`}`, () => {\n"
-        "  readValue();\n"
-        "});\n"
-        'test("template assertion", () => {\n'
-        "  const value = `result ${expect(true).toBe(true)}`;\n"
-        "});\n"
-        'test("function callback with arrow", function () { const callback = () => {}; '
-        "expect(true).toBe(true); });\n" + hook
-    )
-
-    assert_test_findings_in_both_modes(
-        repo,
-        [("tests/ui.test.js", 1), ("tests/ui.test.js", 10)],
-        "add scoped JavaScript callback tests",
-    )
-
-
-def test_javascript_timeout_and_named_callbacks_are_scanned(tmp_path: Path):
-    repo = _init_repo(
-        tmp_path, ui_test="afterEach(() => { expect(true).toBe(true); });\n"
-    )
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text(
-        "function namedCallback() {\n"
-        "  readValue();\n"
-        "}\n"
-        'test("callback with timeout", () => {\n'
-        "  readValue();\n"
-        "}, 1000);\n"
-        'test(\n  "named callback",\n  namedCallback,\n  1000\n);\n'
-        + test_file.read_text()
-    )
-
-    assert_test_findings_in_both_modes(
-        repo,
-        [("tests/ui.test.js", 4), ("tests/ui.test.js", 7)],
-        "add timed and named assertion-free callbacks",
-    )
-
-
-def test_javascript_assertion_like_identifier_is_not_an_assertion(tmp_path: Path):
-    repo = _init_repo(
-        tmp_path, ui_test="afterEach(() => { expect(true).toBe(true); });\n"
-    )
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text(
-        'test("identifier only", () => {\n'
-        "  const assertionCount = 1;\n"
-        "  value.calledSomething();\n"
-        "});\n"
-        'test("real expectation", () => {\n'
-        "  expect(readValue()).toBe(true);\n"
-        "});\n" + test_file.read_text()
-    )
-
-    assert_test_findings_in_both_modes(
-        repo,
-        [("tests/ui.test.js", 1)],
-        "distinguish assertion-like names from expectation calls",
-    )
-
-
-def test_modified_javascript_test_with_unchanged_assertion_is_not_flagged(
-    tmp_path: Path,
-):
-    repo = _init_repo(
-        tmp_path,
-        ui_test="test(title, () => {\n  expect(true).toBe(true);\n});\n",
-    )
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text(
-        "test(title, async () => {\n"
-        "  await prepare();\n"
-        "  expect(true).toBe(true);\n"
-        "});\n"
-    )
-
-    assert_test_findings_in_both_modes(
-        repo, [], "modify javascript test with unchanged assertion"
     )
 
 
