@@ -1,9 +1,11 @@
 """Unit tests for dispatcher.scanner.reap_active_scanners."""
 
+import shlex
 from unittest.mock import MagicMock, patch
 
 import dispatcher
 import dispatcher.config
+import pytest
 import settings
 from dispatcher import scanner
 from dispatcher.config import _active_scanners
@@ -499,6 +501,52 @@ def test_spawn_board_scanner_closes_log_when_popen_raises(tmp_path, monkeypatch)
         mock_popen.assert_called_once()
         assert mock_popen.call_args.kwargs["stdout"].closed
         assert "board-a" not in _active_scanners
+    finally:
+        _active_scanners.clear()
+
+
+@pytest.mark.parametrize("board_slug", ["team board", "-team"])
+def test_spawn_board_scanner_prompt_targets_scanned_board(
+    tmp_path, monkeypatch, board_slug
+):
+    """Scanner instructions explicitly route findings to the scanned board."""
+    _active_scanners.clear()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    proc = MagicMock(pid=515151)
+    try:
+        with (
+            patch.dict(
+                scanner.os.environ,
+                {
+                    "ZEROFACTORY_SKIP_WORKER_SPAWN": "",
+                    "ZEROFACTORY_SKIP_SCANNER_SPAWN": "",
+                },
+            ),
+            patch.object(
+                scanner,
+                "get_scanner_cron_config",
+                return_value={"scan_on_idle": True},
+            ),
+            patch.object(scanner, "get_active_scanner_pids", return_value={}),
+            patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
+            patch.object(scanner, "sync_repo_main"),
+            patch.object(
+                scanner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+            ),
+            patch.object(scanner.subprocess, "Popen", return_value=proc) as mock_popen,
+        ):
+            assert scanner.spawn_board_scanner(board_slug, tmp_path) == proc.pid
+
+        command = mock_popen.call_args.args[0]
+        prompt = command[command.index("-q") + 1]
+        option_fragment = prompt.split("(`", 1)[1].split("`)", 1)[0]
+        assert shlex.split(option_fragment) == [
+            f"--board={board_slug}",
+            "--status",
+            "todo",
+            "--assignee",
+            "zf-builder",
+        ]
     finally:
         _active_scanners.clear()
 
