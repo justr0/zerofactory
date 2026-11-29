@@ -22,7 +22,11 @@ from .config import (
     normalize_assignee,
     resolve_profile_state_db,
 )
-from .process_manager import build_shell_wrapper, cleanup_process_artifacts
+from .process_manager import (
+    build_shell_wrapper,
+    cleanup_process_artifacts,
+    terminate_process_group,
+)
 from .worker_handoff import with_execution_token
 from . import review_cap_arbitration as _cap_arb
 
@@ -114,8 +118,6 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
                 )
             time.sleep(0.01)
     else:
-        proc.terminate()
-        proc.wait(timeout=5)
         raise RuntimeError("Timed out waiting for worker launch status")
 
     if isinstance(status, dict) and "errno" in status:
@@ -891,10 +893,12 @@ def spawn_agent_worker(
                 env=env,
                 **detached_popen_kwargs(),
             )
-        if wrapped_cmd != cmd and type(proc).__module__ == "subprocess":
+        if wrapped_cmd != cmd:
             try:
                 _wait_for_worker_launch(spawn_status_path, proc)
             except Exception:
+                terminate_process_group(None, proc.pid, grace=1)
+                proc.wait(timeout=5)
                 proc = None
                 raise
         _active_workers[task_id] = proc

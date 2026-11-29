@@ -241,6 +241,111 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 
 
+def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
+    tmp_path, monkeypatch
+):
+    """The wrapper acknowledges exec before waiting and stop kills its worker tree."""
+    hermes_home = tmp_path / "hermes"
+    ready = tmp_path / "worker-ready"
+    release = tmp_path / "worker-release"
+    task_id = "launch-handshake"
+    worker_code = (
+        "import os, pathlib, sys, time\n"
+        "ready, release = map(pathlib.Path, sys.argv[1:])\n"
+        "ready.write_text(str(os.getpid()))\n"
+        "while not release.exists():\n"
+        "    time.sleep(0.01)\n"
+    )
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        is_task_automerge_enabled=lambda *args, **kwargs: False,
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", sys.executable)
+    monkeypatch.setenv(
+        "ZEROFACTORY_WORKER_ARGS",
+        json.dumps(["-c", worker_code, str(ready), str(release)]),
+    )
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch.object(process_manager, "get_hermes_home", return_value=hermes_home),
+        patch.dict(worker_spawner._active_workers),
+    ):
+        try:
+            pid, _ = spawn_agent_worker(
+                task_id=task_id,
+                title="Handshake test",
+                description="Keep the worker alive until stopped",
+                priority="P1",
+                assignee="zf-builder",
+                workspace_path=str(tmp_path),
+                branch_name="task/handshake",
+            )
+            assert pid is not None
+            proc = worker_spawner._active_workers[task_id]
+            assert proc.poll() is None
+            deadline = time.monotonic() + 3
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            child_pid = int(ready.read_text(encoding="utf-8"))
+            assert process_manager.is_pid_alive(child_pid)
+
+            process_manager.stop_task_worker(task_id)
+
+            assert proc.poll() is not None
+            assert not process_manager.is_pid_alive(child_pid)
+
+            ready.unlink()
+            failed_task_id = f"{task_id}-failed-handshake"
+            failed_child: list[int] = []
+
+            def fail_after_wrapper_exit(_status_path, wrapper):
+                deadline = time.monotonic() + 3
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists()
+                orphan_pid = int(ready.read_text(encoding="utf-8"))
+                assert process_manager.is_pid_alive(orphan_pid)
+                wrapper.terminate()
+                wrapper.wait(timeout=5)
+                assert wrapper.poll() is not None
+                assert process_manager.is_pid_alive(orphan_pid)
+                failed_child.append(orphan_pid)
+                raise RuntimeError("simulated launch acknowledgement failure")
+
+            with (
+                patch.object(
+                    worker_spawner,
+                    "_wait_for_worker_launch",
+                    side_effect=fail_after_wrapper_exit,
+                ),
+                pytest.raises(RuntimeError, match="acknowledgement failure"),
+            ):
+                spawn_agent_worker(
+                    task_id=failed_task_id,
+                    title="Failed handshake test",
+                    description="The wrapper exits while its child remains alive",
+                    priority="P1",
+                    assignee="zf-builder",
+                    workspace_path=str(tmp_path),
+                    branch_name="task/failed-handshake",
+                )
+
+            assert failed_child
+            assert not process_manager.is_pid_alive(failed_child[0])
+        finally:
+            release.touch(exist_ok=True)
+            process_manager.stop_task_worker(task_id)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="uses POSIX executable mode bits")
 def test_worker_wrapper_accepts_execute_only_binary_and_normal_127_exit(tmp_path):
     """An execute-only binary launches, while a real 127 exit is not an exec error."""
@@ -373,6 +478,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
             patch.object(
                 worker_spawner, "is_unattended_approvals_enabled", return_value=False
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("paths.get_hermes_home", return_value=hermes_home),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {}, clear=False),
@@ -464,6 +570,7 @@ def test_spawn_agent_worker_cleans_artifacts():
             "dispatcher.worker_spawner.build_shell_wrapper",
             wraps=lambda cmd, prefix: ["wrapped"] + cmd,
         ) as mock_wrap,
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {}, clear=False),
     ):
@@ -520,6 +627,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
                 "check_unresolved_conflicts_safe",
                 return_value=(True, [], ""),
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
         ):
@@ -598,6 +706,7 @@ def _spawn_builder_with_comments(
                 "check_unresolved_conflicts_safe",
                 return_value=(True, [], ""),
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
         ):
@@ -739,6 +848,7 @@ def test_spawn_builder_arbitration_fix_round_keeps_deterministic_gate_failures()
 def test_spawn_agent_worker_orchestrator_grill_with_docs():
     """Verify zf-orchestrator spawns with Grill-with-Docs triage protocol prompt."""
     with (
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {}, clear=False),
     ):
@@ -776,6 +886,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
     import dispatcher
 
     with (
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.object(
             dispatcher,

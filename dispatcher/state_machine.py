@@ -139,6 +139,7 @@ def transition_task(
         meta.pop("worker_failure_retries", None)
         meta.pop("spawn_failure_retries", None)
         meta.pop("last_spawn_failure", None)
+        meta.pop("spawn_failure_origin", None)
         meta.pop("conflict_retries", None)
         meta.pop("precommit_retries", None)
         if target_status != "blocked":

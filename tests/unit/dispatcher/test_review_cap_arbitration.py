@@ -2429,6 +2429,7 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
             dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], "")
         ),
         patch("subprocess.Popen", mock_popen),
+        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
         patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)

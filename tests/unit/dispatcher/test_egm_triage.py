@@ -473,6 +473,7 @@ def test_goldfish_prompt_generation(tmp_path: Path):
     )
     with (
         patch("subprocess.Popen") as mock_popen,
+        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
         patch.dict(os.environ, {}, clear=False),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)

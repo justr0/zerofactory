@@ -142,6 +142,7 @@ class TestBuilderPromptInstructsCommentReplies:
 
         with (
             patch("subprocess.Popen") as mock_popen,
+            patch("dispatcher.worker_spawner._wait_for_worker_launch"),
             patch.object(
                 dispatcher, "resolve_profile_state_db", return_value=tmp_path / "s.db"
             ),

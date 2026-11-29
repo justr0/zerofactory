@@ -9,9 +9,9 @@ Usage: python _worker_wrapper.py <exit_prefix> <cmd...>
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-import errno
 import subprocess
 import sys
 
@@ -19,6 +19,7 @@ import sys
 def main() -> int:
     prefix = sys.argv[1]
     cmd = sys.argv[2:]
+    worker: subprocess.Popen | None = None
     try:
         worker = subprocess.Popen(cmd)
     except OSError as exc:
@@ -26,7 +27,6 @@ def main() -> int:
         rc = 126 if exc.errno in (errno.EACCES, errno.ENOEXEC) else 127
     else:
         status = {"started": True}
-        rc = worker.wait()
     status_path = f"{prefix}.spawn"
     status_tmp = f"{status_path}.tmp"
     try:
@@ -35,6 +35,8 @@ def main() -> int:
         os.replace(status_tmp, status_path)
     except OSError:
         pass
+    if worker is not None:
+        rc = worker.wait()
     tmp = f"{prefix}.exit.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:

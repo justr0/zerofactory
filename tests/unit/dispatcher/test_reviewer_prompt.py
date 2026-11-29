@@ -40,6 +40,7 @@ def _reviewer_prompt(
 
     with (
         patch("subprocess.Popen") as mock_popen,
+        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
         patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
