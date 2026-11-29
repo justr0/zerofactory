@@ -126,6 +126,7 @@ def transition_task(
     except Exception:
         meta = {}
 
+    previous_triage_phase = meta.get("triage_phase")
     if metadata_patch:
         for key, value in metadata_patch.items():
             if value is None:
@@ -201,6 +202,23 @@ def transition_task(
         blocked_reason_type=meta.get("blocked_reason_type"),
         triage_phase=meta.get("triage_phase"),
     )
+    spawn_route_changed = (
+        new_assignee != current_assignee
+        or previous_triage_phase != meta.get("triage_phase")
+        or (
+            current_status not in ("running", "blocked")
+            and target_status not in ("running", "blocked")
+            and current_status != target_status
+        )
+    )
+    if spawn_route_changed and not (
+        actor == "dispatcher"
+        and metadata_patch
+        and "spawn_failure_retries" in metadata_patch
+    ):
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
+        meta.pop("spawn_failure_origin", None)
     if target_status != "todo" or new_assignee != "zf-reviewer":
         meta.pop("reviewer_orphan_recovered", None)
     if target_status == "todo" and new_assignee == "zf-builder":

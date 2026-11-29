@@ -113,9 +113,16 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
             break
         except FileNotFoundError:
             if proc.poll() is not None:
-                raise RuntimeError(
-                    "Worker wrapper exited without reporting launch status"
-                )
+                # The wrapper may publish the marker between our first read
+                # and observing its exit. Re-read before treating that race as
+                # a missing launch report.
+                try:
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    break
+                except FileNotFoundError:
+                    raise RuntimeError(
+                        "Worker wrapper exited without reporting launch status"
+                    ) from None
             time.sleep(0.01)
     else:
         raise RuntimeError("Timed out waiting for worker launch status")

@@ -556,7 +556,13 @@ def terminate_process_group(
     if proc is not None and isinstance(proc.pid, int):
         try:
             proc.wait(timeout=grace)
-            return True  # group exited gracefully within grace window
+            # The wrapper can exit on SIGTERM while a child in its process
+            # group ignores the signal. Only skip escalation if the group is
+            # gone, not merely because the wrapper handle completed.
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
         except Exception:
             pass
     elif grace > 0:

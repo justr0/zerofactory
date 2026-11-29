@@ -933,6 +933,7 @@ def update_task(task_id: str, req: TaskUpdate):
             params.append(cleaned_repo_alias or None)
             changes.append(f"repo_alias set to {req.repo_alias}")
 
+        assignee_changed = False
         if req.assignee is not None:
             asgn = resolve_status_assignee(
                 m_row["status"],
@@ -943,8 +944,17 @@ def update_task(task_id: str, req: TaskUpdate):
             updates.append("assignee = ?")
             params.append(asgn)
             changes.append(f"assignee changed to {asgn}")
+            assignee_changed = asgn != m_row["assignee"]
 
         meta_changes = False
+        if assignee_changed:
+            for key in (
+                "spawn_failure_retries",
+                "last_spawn_failure",
+                "spawn_failure_origin",
+            ):
+                existing_meta.pop(key, None)
+            meta_changes = True
         if req.target_repos is not None:
             existing_meta["target_repos"] = cleaned_target_repos or []
             changes.append(

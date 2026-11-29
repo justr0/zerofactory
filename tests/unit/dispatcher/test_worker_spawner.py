@@ -250,7 +250,8 @@ def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
     release = tmp_path / "worker-release"
     task_id = "launch-handshake"
     worker_code = (
-        "import os, pathlib, sys, time\n"
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "ready, release = map(pathlib.Path, sys.argv[1:])\n"
         "ready.write_text(str(os.getpid()))\n"
         "while not release.exists():\n"
@@ -301,6 +302,11 @@ def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
             process_manager.stop_task_worker(task_id)
 
             assert proc.poll() is not None
+            deadline = time.monotonic() + 3
+            while (
+                process_manager.is_pid_alive(child_pid) and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
             assert not process_manager.is_pid_alive(child_pid)
 
             ready.unlink()
@@ -340,10 +346,41 @@ def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
                 )
 
             assert failed_child
+            deadline = time.monotonic() + 3
+            while (
+                process_manager.is_pid_alive(failed_child[0])
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
             assert not process_manager.is_pid_alive(failed_child[0])
         finally:
             release.touch(exist_ok=True)
             process_manager.stop_task_worker(task_id)
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "expected_errno"),
+    [('{"started": true}', 127, None), ('{"errno": 2, "error": "missing"}', 127, 2)],
+)
+def test_worker_launch_status_is_reread_after_wrapper_exit_race(
+    tmp_path, status, exit_code, expected_errno
+):
+    """A launch marker published at wrapper exit is not lost to a first-read race."""
+    status_path = tmp_path / "worker.spawn"
+    proc = MagicMock()
+
+    def publish_status():
+        status_path.write_text(status, encoding="utf-8")
+        return exit_code
+
+    proc.poll.side_effect = publish_status
+    if expected_errno is None:
+        worker_spawner._wait_for_worker_launch(status_path, proc)
+    else:
+        with pytest.raises(OSError) as exc_info:
+            worker_spawner._wait_for_worker_launch(status_path, proc)
+        assert exc_info.value.errno == expected_errno
+        proc.wait.assert_called_once_with(timeout=5)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses POSIX executable mode bits")

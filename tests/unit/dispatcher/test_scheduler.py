@@ -915,7 +915,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
 
 
 def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
-    """A later spawn park recovers to the operator's current role, not stale origin."""
+    """Public reassignment resets spawn retries and recovery restores that role."""
     db_path = tmp_path / "spawn-reroute-recovery.db"
     _init_test_db(db_path)
     now = 1000
@@ -930,9 +930,8 @@ def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
         conn.commit()
 
     import dispatcher
-    from dashboard.models import TaskRecoverRequest
-    from dashboard.routes.tasks import recover_task
-    from dispatcher.state_machine import transition_task
+    from dashboard.models import TaskRecoverRequest, TaskUpdate
+    from dashboard.routes.tasks import recover_task, update_task
 
     spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
     with (
@@ -956,18 +955,16 @@ def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
         ),
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
+        update_task(task_id, TaskUpdate(assignee="zf-goldfish"))
         with sqlite3.connect(str(db_path)) as conn:
-            transition_task(
-                conn,
-                task_id,
-                "triage",
-                target_assignee="zf-orchestrator",
-                metadata_patch={
-                    "egm": True,
-                    "triage_phase": "elephant_drafting",
-                },
-                actor="human",
-            )
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        rerouted_meta = json.loads(row["metadata"])
+        assert "spawn_failure_retries" not in rerouted_meta
+        assert "last_spawn_failure" not in rerouted_meta
+        assert "spawn_failure_origin" not in rerouted_meta
         for _ in range(3):
             assert run_dispatch_cycle(db_path)["ok"] is True
 
@@ -978,14 +975,14 @@ def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
             ).fetchone()
         assert row["status"] == "blocked"
         assert json.loads(row["metadata"])["spawn_failure_origin"] == {
-            "status": "triage",
-            "assignee": "zf-orchestrator",
-            "triage_phase": "elephant_drafting",
+            "status": "todo",
+            "assignee": "zf-goldfish",
+            "triage_phase": "goldfish_auditing",
         }
 
         recovered = recover_task(task_id, TaskRecoverRequest(actor="human"))
-        assert recovered["status"] == "triage"
-        assert recovered["assignee"] == "zf-orchestrator"
+        assert recovered["status"] == "todo"
+        assert recovered["assignee"] == "zf-goldfish"
 
     assert spawn.call_count == 4
     with sqlite3.connect(str(db_path)) as conn:
@@ -993,8 +990,8 @@ def test_public_recovery_restores_route_after_operator_reroute(tmp_path: Path):
         row = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
-    assert row["status"] == "triage"
-    assert row["assignee"] == "zf-orchestrator"
+    assert row["status"] == "todo"
+    assert row["assignee"] == "zf-goldfish"
     assert "spawn_failure_origin" not in json.loads(row["metadata"])
 
 
