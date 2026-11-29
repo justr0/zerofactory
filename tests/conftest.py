@@ -245,8 +245,6 @@ def dir_link() -> Iterator[Callable[[Path, Path], None]]:
 # through; non-zero signals aimed at broadcast-class targets (<= 1: kill(-1),
 # kill(0) = own process group, killpg(0), killpg(1)) raise and fail the
 # offending test instead of signalling anything.
-_real_kill = os.kill
-_real_killpg = os.killpg
 signal_audit_log: list[tuple[int, int]] = []
 
 
@@ -261,6 +259,11 @@ def _signal_firewall_check(target: object, sig: int) -> None:
 
 
 if os.name == "posix":
+    # Windows has no os.killpg: resolve the real functions INSIDE this guard
+    # so importing this conftest never fails on nt. The firewall itself is
+    # POSIX-only; on nt, signals flow unwrapped.
+    _real_kill = os.kill
+    _real_killpg = os.killpg
 
     def _firewall_kill(pid, sig, *args, **kwargs):
         _signal_firewall_check(pid, sig)
