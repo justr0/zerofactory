@@ -3,6 +3,7 @@
 import subprocess
 from pathlib import Path
 
+import dispatcher.slop_gate as slop_gate
 from dispatcher.context_builder import digest_reviewer_git_context
 from dispatcher.slop_gate import (
     DEFAULT_MAX_DIFF_LINES,
@@ -248,7 +249,7 @@ def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     )
     # Also add an assertion-free JS test
     (repo / "tests" / "ui.test.js").write_text(
-        'test("renders without crashing", () => {\n'
+        "test('renders without crashing', () => {\n"
         "  const el = document.createElement('div');\n"
         "});\n"
     )
@@ -389,6 +390,24 @@ def test_called_nested_local_assertion_helper_satisfies_test(tmp_path: Path):
     )
 
 
+def test_called_nested_helper_chain_satisfies_new_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_nested_helper():\n"
+        "    def exercise():\n"
+        "        def run_check():\n"
+        "            def verify():\n"
+        "                assert 1 + 1 == 2\n"
+        "            verify()\n"
+        "        run_check()\n"
+        "    exercise()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "count assertion through called helpers nested in a helper"
+    )
+
+
 def test_two_hop_called_local_assertion_helper_satisfies_test(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(
@@ -454,18 +473,18 @@ def test_modified_test_can_keep_assertion_in_called_local_helper(tmp_path: Path)
     )
 
 
-def test_modified_test_uses_merge_base_definition_identity(tmp_path: Path):
+def test_modified_test_with_unchanged_nested_helper_assertion(tmp_path: Path):
     repo = _init_repo(
         tmp_path,
         base_test_source=(
             "def test_greet():\n"
-            "    def arrange():\n"
-            "        exercise()\n"
             "    def exercise():\n"
-            "        check()\n"
-            "    def check():\n"
-            "        assert True\n"
-            "    arrange()\n"
+            "        def run_check():\n"
+            "            def verify():\n"
+            "                assert True\n"
+            "            verify()\n"
+            "        run_check()\n"
+            "    exercise()\n"
         ),
     )
     test_file = repo / "tests" / "test_app.py"
@@ -474,17 +493,17 @@ def test_modified_test_uses_merge_base_definition_identity(tmp_path: Path):
         "    value: str = 'hi',\n"
         "):\n"
         "    result = value\n"
-        "    def arrange():\n"
-        "        exercise()\n"
         "    def exercise():\n"
-        "        check()\n"
-        "    def check():\n"
-        "        assert True\n"
-        "    arrange()\n"
+        "        def run_check():\n"
+        "            def verify():\n"
+        "                assert True\n"
+        "            verify()\n"
+        "        run_check()\n"
+        "    exercise()\n"
     )
 
     assert_test_findings_in_both_modes(
-        repo, [], "changed existing test signature with unchanged helper assertion"
+        repo, [], "changed test signature with unchanged nested helper assertion"
     )
 
 
@@ -630,6 +649,54 @@ def test_tracked_body_only_invalid_test_source_fails_in_both_modes(tmp_path: Pat
         ) == ["tests/test_app.py", "tests/ui.test.js"]
         if include_working_tree:
             _commit_changes(repo, "add malformed bytes to existing test bodies")
+
+
+def test_python_test_body_edit_does_not_parse_full_post_image(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(test_file.read_text() + "    result = 'updated'\n")
+
+    def unexpected_parse(_lines):
+        raise AssertionError("test body-only edit should not trigger AST parsing")
+
+    monkeypatch.setattr(slop_gate, "_python_test_statuses", unexpected_parse)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+    assert not [
+        finding
+        for finding in report.errors
+        if finding.rule in {"assertion_free_test", "diff_inspection_failed"}
+    ]
+
+
+def test_untracked_python_test_source_is_reused_for_assertion_inspection(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_text("def test_new():\n    assert True\n")
+    original_read_bytes = Path.read_bytes
+    reads: list[Path] = []
+
+    def count_reads(path: Path) -> bytes:
+        if path == test_file:
+            reads.append(path)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_reads)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+
+    assert reads == [test_file]
+    assert not [
+        finding
+        for finding in report.errors
+        if finding.rule in {"assertion_free_test", "diff_inspection_failed"}
+    ]
 
 
 def test_tracked_invalid_production_source_fails_in_both_modes(tmp_path: Path):

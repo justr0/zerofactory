@@ -230,9 +230,7 @@ def is_dependency_file(rel_path: str) -> bool:
     return name.startswith("requirements") and name.endswith(".txt")
 
 
-def _python_test_statuses(
-    lines: list[str],
-) -> dict[int, tuple[bool, bool]]:
+def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
     """Parse a test file once and map test definitions to body/assertion status."""
     source = "\n".join(lines).removeprefix("\ufeff")
     tree = ast.parse(source)
@@ -289,66 +287,44 @@ def _python_test_statuses(
             pending.extend(ast.iter_child_nodes(body_node))
         return False
 
-    def called_names(nodes: Iterable[ast.AST]) -> set[str]:
-        names: set[str] = set()
-        pending = list(nodes)
-        while pending:
-            body_node = pending.pop()
-            if isinstance(
-                body_node,
-                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
-            ):
-                continue
-            if isinstance(body_node, ast.Call) and isinstance(body_node.func, ast.Name):
-                names.add(body_node.func.id)
-            pending.extend(ast.iter_child_nodes(body_node))
-        return names
-
-    def has_called_nested_helper_assertion(nodes: Iterable[ast.AST]) -> bool:
-        calls = called_names(nodes)
+    def has_called_helper_assertion(
+        nodes: Iterable[ast.AST],
+        helpers_in_scope: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+        | None = None,
+        visited: set[int] | None = None,
+    ) -> bool:
+        visited = set() if visited is None else visited
+        helpers = dict(helpers_in_scope or {})
+        local_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        calls: set[str] = set()
         pending = list(nodes)
         while pending:
             body_node = pending.pop()
             if isinstance(body_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if body_node.name in calls and has_assertion(body_node.body):
-                    return True
+                local_helpers[body_node.name] = body_node
                 continue
             if isinstance(body_node, (ast.ClassDef, ast.Lambda)):
                 continue
+            if isinstance(body_node, ast.Call) and isinstance(body_node.func, ast.Name):
+                calls.add(body_node.func.id)
             pending.extend(ast.iter_child_nodes(body_node))
+
+        helpers.update(local_helpers)
+        for name in calls & helpers.keys():
+            helper = helpers[name]
+            if id(helper) in visited:
+                continue
+            helper_visited = visited | {id(helper)}
+            if has_assertion(helper.body) or has_called_helper_assertion(
+                helper.body, helpers, helper_visited
+            ):
+                return True
         return False
 
     for node in test_nodes:
-        helper_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-        pending: list[ast.AST] = list(node.body)
-        while pending:
-            body_node = pending.pop()
-            if isinstance(
-                body_node,
-                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
-            ):
-                if isinstance(body_node, ast.ClassDef):
-                    continue
-                helper_defs[body_node.name] = body_node
-                continue
-            if isinstance(body_node, ast.Lambda):
-                continue
-            pending.extend(ast.iter_child_nodes(body_node))
-        pending_helpers = list(called_names(node.body) & helper_defs.keys())
-        visited_helpers: set[str] = set()
-        has_test_assertion = has_assertion(node.body)
-        while pending_helpers and not has_test_assertion:
-            helper_name = pending_helpers.pop()
-            if helper_name in visited_helpers:
-                continue
-            visited_helpers.add(helper_name)
-            helper = helper_defs[helper_name]
-            has_test_assertion = has_assertion(
-                helper.body
-            ) or has_called_nested_helper_assertion(helper.body)
-            pending_helpers.extend(
-                called_names(helper.body) & helper_defs.keys() - visited_helpers
-            )
+        has_test_assertion = has_assertion(node.body) or has_called_helper_assertion(
+            node.body
+        )
         statuses[node.lineno] = (
             bool(node.body),
             has_test_assertion,
@@ -372,6 +348,21 @@ def _decode_test_source(raw_bytes: bytes, rel_path: str) -> str:
     if Path(rel_path).suffix.lower() == ".py":
         encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
     return raw_bytes.decode(encoding)
+
+
+def _has_added_python_test_definition(
+    rel_path: str, lines_with_nums: list[tuple[int, str]]
+) -> bool:
+    return (
+        is_test_file(rel_path)
+        and Path(rel_path).suffix.lower() == ".py"
+        and any(
+            _RE_PY_TEST_DEF.match(
+                content.removeprefix("\ufeff") if line_num == 1 else content
+            )
+            for line_num, content in lines_with_nums
+        )
+    )
 
 
 def _is_code_file(rel_path: str) -> bool:
@@ -446,7 +437,8 @@ def _scan_added_lines(
     is_python = suffix == ".py"
     is_js_ts = suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
     python_test_statuses = {}
-    if test_file and is_python and post_image_lines is not None:
+    has_added_python_test = _has_added_python_test_definition(rel_path, lines_with_nums)
+    if test_file and has_added_python_test and post_image_lines is not None:
         try:
             python_test_statuses = _python_test_statuses(post_image_lines)
         except SyntaxError as exc:
@@ -721,6 +713,7 @@ def analyze_workspace_diff(
     dep_files_seen: set[str] = set()
     added_by_file: dict[str, list[tuple[int, str]]] = {}
     invalid_utf8_diff_files: set[str] = set()
+    decoded_untracked_python_tests: dict[str, list[str]] = {}
 
     current_file: str | None = None
     current_line = 0
@@ -836,6 +829,8 @@ def analyze_workspace_diff(
                     if is_dependency_file(rel):
                         dep_files_seen.add(rel)
                     file_lines = _split_git_lines(text)
+                    if is_test_source and Path(rel).suffix.lower() == ".py":
+                        decoded_untracked_python_tests[rel] = file_lines
                     report.added_lines += len(file_lines)
                     if is_tf:
                         report.test_lines_added += len(file_lines)
@@ -890,11 +885,15 @@ def analyze_workspace_diff(
 
     for rel_path, lines_with_nums in added_by_file.items():
         post_image_lines = None
-        needs_post_image = is_test_file(rel_path) and (
-            Path(rel_path).suffix.lower() == ".py"
-            or rel_path in invalid_utf8_diff_files
+        needs_python_assertion_inspection = _has_added_python_test_definition(
+            rel_path, lines_with_nums
         )
-        if needs_post_image:
+        needs_source_validation = (
+            is_test_file(rel_path) and rel_path in invalid_utf8_diff_files
+        )
+        if rel_path in decoded_untracked_python_tests:
+            post_image_lines = decoded_untracked_python_tests[rel_path]
+        elif needs_python_assertion_inspection or needs_source_validation:
             try:
                 if include_working_tree:
                     post_image_bytes = (workspace_path / rel_path).read_bytes()
