@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -25,9 +26,19 @@ def git_subprocess_env() -> dict:
     On Windows the bundled Git for Windows defaults ``credential.helper`` to
     the interactive ``helper-selector``; a daemon-side prompt never returns and
     wedges the dispatch cycle (see ``zf_wincompat.git_env``). POSIX keeps the
-    plain no-terminal-prompt behaviour.
+    plain no-terminal-prompt behaviour: the user's own git config stays in
+    charge of credentials and other settings, so a daemon whose ``PATH`` lacks
+    ``gh`` can still authenticate through whatever helper the user configured
+    (e.g. an absolute-path helper). Injecting the Windows helper pairs on
+    POSIX resets the user's ``credential.helper`` to the bare, PATH-dependent
+    ``!gh auth git-credential`` and broke every packaging push from the
+    systemd gateway (2026-11-29, PRs #153/#154).
     """
-    if _wincompat is not None and hasattr(_wincompat, "git_env"):
+    if (
+        sys.platform == "win32"
+        and _wincompat is not None
+        and hasattr(_wincompat, "git_env")
+    ):
         return _wincompat.git_env()
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
