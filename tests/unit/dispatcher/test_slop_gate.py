@@ -342,15 +342,44 @@ def test_assertion_in_unused_nested_helper_does_not_satisfy_test(tmp_path: Path)
         "def test_helper_is_never_called():\n"
         "    def unused_helper():\n"
         "        assert False\n"
-        "    value = 1\n\n"
-        "def test_direct_assertion():\n"
-        "    assert True\n"
+        "    len(())\n\n"
+        "def test_directly_called_helper():\n"
+        "    def check_result():\n"
+        "        assert True\n"
+        "    check_result()\n"
     )
 
     assert_test_findings_in_both_modes(
         repo,
         [("tests/test_new.py", 1)],
         "do not count assertions in an unused nested helper",
+    )
+
+
+def test_modified_test_unrelated_call_does_not_reach_unused_helper(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def test_greet():\n"
+            "    def unused_helper():\n"
+            "        assert False\n"
+            "    value = 1\n"
+        ),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(value=1):\n"
+        "    def unused_helper():\n"
+        "        assert False\n"
+        "    len(())\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_app.py", 1)],
+        "do not count unrelated calls in a modified test",
     )
 
 
@@ -371,6 +400,25 @@ def test_directly_called_local_assertion_helper_satisfies_test(tmp_path: Path):
         repo,
         [("tests/test_new.py", 6)],
         "count only a directly called local assertion helper",
+    )
+
+
+def test_multiline_mock_assertion_is_recognized_from_call_expression(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "from unittest.mock import Mock\n\n"
+        "def test_multiline_mock_assertion():\n"
+        "    spy = Mock()\n"
+        "    spy()\n"
+        "    (\n"
+        "        spy\n"
+        "    ).assert_called_once()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "recognize assertion APIs spanning multiple lines"
     )
 
 

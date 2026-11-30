@@ -253,8 +253,8 @@ def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) 
 
 
 def _python_test_statuses(source: str) -> dict[int, bool]:
-    lines = source.split("\n")
-    tree = ast.parse(source.removeprefix("\ufeff"))
+    parse_source = source.removeprefix("\ufeff")
+    tree = ast.parse(parse_source)
     statuses: dict[int, bool] = {}
     for test in ast.walk(tree):
         if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
@@ -262,33 +262,51 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
         ):
             continue
 
-        # A direct assertion is sufficient. For a local assertion helper, keep
-        # this deliberately bounded: require a call in the test's own scope,
-        # then inspect the full AST body without resolving helper names.
+        # A direct assertion is sufficient. Local helper assertions count only
+        # when the test calls a locally defined helper (or its simple alias).
         has_direct_assertion = False
         has_direct_call = False
+        helper_names = {
+            node.name
+            for node in ast.walk(test)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node is not test
+        }
+        for node in ast.walk(test):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Name):
+                continue
+            if node.value.id in helper_names:
+                helper_names.update(
+                    target.id for target in node.targets if isinstance(target, ast.Name)
+                )
         pending: list[ast.AST] = list(test.body)
         while pending:
             node = pending.pop()
             if isinstance(node, ast.Assert) or (
                 isinstance(node, ast.Call)
-                and node.lineno <= len(lines)
-                and _RE_ASSERTION.search(lines[node.lineno - 1])
+                and _RE_ASSERTION.search(
+                    ast.get_source_segment(parse_source, node) or ""
+                )
             ):
                 has_direct_assertion = True
             if isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
             ):
                 continue
-            if isinstance(node, ast.Call):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in helper_names
+            ):
                 has_direct_call = True
             pending.extend(ast.iter_child_nodes(node))
         has_assertion = any(
             isinstance(node, ast.Assert)
             or (
                 isinstance(node, ast.Call)
-                and node.lineno <= len(lines)
-                and _RE_ASSERTION.search(lines[node.lineno - 1])
+                and _RE_ASSERTION.search(
+                    ast.get_source_segment(parse_source, node) or ""
+                )
             )
             for statement in test.body
             for node in ast.walk(statement)
