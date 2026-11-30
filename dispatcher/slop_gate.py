@@ -255,9 +255,19 @@ def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) 
 def _python_test_statuses(source: str) -> dict[int, bool]:
     lines = source.split("\n")
     tree = ast.parse(source.removeprefix("\ufeff"))
+    statuses: dict[int, bool] = {}
+    for test in ast.walk(tree):
+        if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
+            test.name.startswith("test_")
+        ):
+            continue
 
-    def has_assertion(nodes: list[ast.stmt]) -> bool:
-        pending: list[ast.AST] = list(nodes)
+        # A direct assertion is sufficient. For a local assertion helper, keep
+        # this deliberately bounded: require a call in the test's own scope,
+        # then inspect the full AST body without resolving helper names.
+        has_direct_assertion = False
+        has_direct_call = False
+        pending: list[ast.AST] = list(test.body)
         while pending:
             node = pending.pop()
             if isinstance(node, ast.Assert) or (
@@ -265,46 +275,27 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
                 and node.lineno <= len(lines)
                 and _RE_ASSERTION.search(lines[node.lineno - 1])
             ):
-                return True
+                has_direct_assertion = True
             if isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
             ):
                 continue
+            if isinstance(node, ast.Call):
+                has_direct_call = True
             pending.extend(ast.iter_child_nodes(node))
-        return False
-
-    statuses: dict[int, bool] = {}
-    for test in ast.walk(tree):
-        if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
-            test.name.startswith("test_")
-        ):
-            continue
-        helpers: dict[tuple[int, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
-        parents: dict[int, int] = {}
-        calls: list[tuple[int, str]] = []
-        pending: list[tuple[ast.AST, int]] = [(node, 0) for node in test.body]
-        while pending:
-            node, scope = pending.pop()
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                helpers[(scope, node.name)] = node
-                parents[id(node)] = scope
-                scope = id(node)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                calls.append((scope, node.func.id))
-            pending.extend((child, scope) for child in ast.iter_child_nodes(node))
-        called_helpers: set[int] = set()
-        for scope, name in calls:
-            helper = helpers.get((scope, name))
-            while helper is None and scope:
-                scope = parents[scope]
-                helper = helpers.get((scope, name))
-            if helper is not None:
-                called_helpers.add(id(helper))
-        has_assert = has_assertion(test.body) or any(
-            id(helper) in called_helpers and has_assertion(helper.body)
-            for helper in helpers.values()
+        has_assertion = any(
+            isinstance(node, ast.Assert)
+            or (
+                isinstance(node, ast.Call)
+                and node.lineno <= len(lines)
+                and _RE_ASSERTION.search(lines[node.lineno - 1])
+            )
+            for statement in test.body
+            for node in ast.walk(statement)
         )
-        statuses[test.lineno] = has_assert
+        statuses[test.lineno] = has_direct_assertion or (
+            has_direct_call and has_assertion
+        )
     return statuses
 
 
@@ -438,7 +429,11 @@ def _scan_added_lines(
                 content.removeprefix("\ufeff") if line_num == 1 else content
             )
             if is_python and _RE_PY_TEST_DEF.match(candidate_content):
-                if not (python_test_statuses or {}).get(line_num, False):
+                if (
+                    python_test_statuses is not None
+                    and line_num in python_test_statuses
+                    and not python_test_statuses[line_num]
+                ):
                     report.errors.append(
                         SlopFinding(
                             rule="assertion_free_test",

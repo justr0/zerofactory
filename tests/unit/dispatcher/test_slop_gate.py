@@ -394,6 +394,86 @@ def test_helper_assertion_uses_its_definition_scope(tmp_path: Path):
     )
 
 
+def test_new_test_with_aliased_assertion_helper_satisfies_gate(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_calls_alias():\n"
+        "    def verify(value):\n"
+        "        assert value == 2\n"
+        "    run_check = verify\n"
+        "    run_check(1 + 1)\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "accept an assertion helper called through an alias"
+    )
+
+
+def test_modified_test_with_aliased_unchanged_helper_assertion_is_accepted(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def test_greet():\n"
+            "    def verify(value):\n"
+            "        assert value == 'hi'\n"
+            "    run_check = verify\n"
+            "    run_check('hi')\n"
+        ),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(value='hi'):\n"
+        "    result = value\n"
+        "    def verify(value):\n"
+        "        assert value == 'hi'\n"
+        "    run_check = verify\n"
+        "    run_check(value)\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "preserve an unchanged assertion reached through an alias"
+    )
+
+
+def test_assertion_in_unreachable_helper_chain_does_not_satisfy_test(
+    tmp_path: Path,
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_unreachable_check():\n"
+        "    def verify():\n"
+        "        assert False\n"
+        "    def unused_helper():\n"
+        "        verify()\n"
+        "    result = 1\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", 1)],
+        "do not count assertion helpers unreachable from the test",
+    )
+
+
+def test_test_signature_in_string_sample_is_not_an_ast_test(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=('SOURCE = """def test_sample():\n    value = 1\n"""\n'),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text().replace(
+            "def test_sample():", "def test_sample(value=1):", 1
+        )
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "ignore test-looking source embedded in a string"
+    )
+
+
 def test_called_nested_local_assertion_helper_satisfies_test(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(
