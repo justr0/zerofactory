@@ -252,7 +252,9 @@ def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) 
     )
 
 
-def _python_test_statuses(source: str) -> dict[int, bool]:
+def _python_test_statuses(
+    source: str, stats: dict[str, int] | None = None
+) -> dict[int, bool]:
     parse_source = source.removeprefix("\ufeff")
     tree = ast.parse(parse_source)
     statuses: dict[int, bool] = {}
@@ -277,7 +279,7 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
             return False
         func = node.func
         if isinstance(func, ast.Name):
-            return func.id == "expect"
+            return func.id == "expect" or func.id.startswith("assert")
         if not isinstance(func, ast.Attribute):
             return False
         return (
@@ -296,60 +298,150 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
             in {"toBe", "toEqual", "toThrow", "toHave", "toMatch", "toContain"}
         )
 
-    def _scope_has_assertion(
-        scope: ast.FunctionDef | ast.AsyncFunctionDef,
-        outer_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
-        active: set[ast.AST],
-        lexical_environments: dict[
-            ast.AST, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
-        ],
-    ) -> bool:
-        if scope in active:
-            return False
-        active.add(scope)
-        try:
-            nodes = _scope_nodes(scope.body)
-            local_helpers = {
-                node.name: node
-                for node in nodes
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            helpers = dict(outer_helpers)
-            helpers.update(local_helpers)
-            for node in nodes:
-                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
-                    helper = helpers.get(node.value.id)
-                    if helper is not None:
-                        helpers.update(
-                            (target.id, helper)
-                            for target in node.targets
-                            if isinstance(target, ast.Name)
-                        )
-            for helper in local_helpers.values():
-                lexical_environments.setdefault(helper, dict(helpers))
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
 
-            for node in nodes:
-                if _is_assertion(node):
-                    return True
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                    helper = helpers.get(node.func.id)
-                    if helper is not None and _scope_has_assertion(
-                        helper,
-                        lexical_environments.get(helper, helpers),
-                        active,
-                        lexical_environments,
+    def _local_defs(scope_node):
+        return {
+            node.name: node
+            for node in _scope_nodes(scope_node.body)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+    def _lookup(name, scope_node):
+        """Resolve a helper name from scope_node's lexical chain (final bindings)."""
+        seen: set[str] = set()
+        chain_node = scope_node
+        while chain_node is not None:
+            local = _local_defs(chain_node)
+            if name in local:
+                return local[name]
+            target_name = name
+            guard = 0
+            while guard < 10:
+                if target_name in local:
+                    return local[target_name]
+                alias_target = None
+                for node in _scope_nodes(chain_node.body):
+                    if (
+                        isinstance(node, ast.Assign)
+                        and isinstance(node.value, ast.Name)
+                        and any(
+                            isinstance(t, ast.Name) and t.id == target_name
+                            for t in node.targets
+                        )
                     ):
-                        return True
-            return False
-        finally:
-            active.remove(scope)
+                        alias_target = node.value.id
+                        break
+                if alias_target is None or alias_target in seen:
+                    break
+                seen.add(alias_target)
+                target_name = alias_target
+                guard += 1
+            chain_node = parents.get(id(chain_node))
+        return None
+
+    scopes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+    base_evidence: dict[int, bool] = {}
+    call_edges: dict[int, list[int]] = {}
+    for scope in scopes:
+        nodes = _scope_nodes(scope.body)
+        local_defs = _local_defs(scope)
+        alias_map: dict[str, str] = {}
+        has_assertion = False
+        edges: list[int] = []
+        for node in nodes:
+            if _is_assertion(node):
+                has_assertion = True
+                break
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        alias_map[target.id] = node.value.id
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                target_name = alias_map.get(node.func.id, node.func.id)
+                helper = local_defs.get(target_name)
+                if helper is None:
+                    helper = _lookup(target_name, scope)
+                if helper is not None:
+                    edges.append(id(helper))
+        base_evidence[id(scope)] = has_assertion
+        call_edges[id(scope)] = edges
+
+    # Tarjan SCC (iterative). Components are emitted callees-first (reverse
+    # topological order of the condensation), so evidence propagates in a
+    # single pass and even fully-negative recursive graphs stay linear.
+    index = 0
+    stack: list[int] = []
+    on_stack: set[int] = set()
+    order: dict[int, int] = {}
+    low: dict[int, int] = {}
+    components: list[list[int]] = []
+    for root in call_edges:
+        if root in order:
+            continue
+        order[root] = low[root] = index
+        index += 1
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(call_edges[root]))]
+        while work:
+            node, edge_iter = work[-1]
+            advanced = False
+            for target in edge_iter:
+                if target not in order:
+                    order[target] = low[target] = index
+                    index += 1
+                    stack.append(target)
+                    on_stack.add(target)
+                    work.append((target, iter(call_edges[target])))
+                    advanced = True
+                    break
+                if target in on_stack:
+                    low[node] = min(low[node], order[target])
+            if advanced:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == order[node]:
+                component: list[int] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == node:
+                        break
+                components.append(component)
+
+    evidence: dict[int, bool] = {}
+    for component in components:
+        has = any(base_evidence[member] for member in component) or any(
+            evidence.get(target, False)
+            for member in component
+            for target in call_edges[member]
+        )
+        for member in component:
+            evidence[member] = has
 
     for test in ast.walk(tree):
         if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
             test.name.startswith("test_")
         ):
             continue
-        statuses[test.lineno] = _scope_has_assertion(test, {}, set(), {})
+        statuses[test.lineno] = evidence.get(id(test), False)
+    if stats is not None:
+        stats["scope_evaluations"] = len(scopes)
+        stats["visited_scopes"] = len(evidence)
     return statuses
 
 

@@ -7,6 +7,7 @@ import dispatcher.slop_gate as slop_gate
 from dispatcher.context_builder import digest_reviewer_git_context
 from dispatcher.slop_gate import (
     DEFAULT_MAX_DIFF_LINES,
+    _python_test_statuses,
     analyze_workspace_diff,
     build_diff_hygiene_scorecard,
     extract_do_not_touch_patterns,
@@ -454,6 +455,135 @@ def test_directly_called_local_assertion_helper_satisfies_test(tmp_path: Path):
         [("tests/test_new.py", 6)],
         "count only a directly called local assertion helper",
     )
+
+
+def test_module_level_alias_call_satisfies_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def verify():\n"
+        "    assert True\n\n"
+        "alias = verify\n\n"
+        "def test_x():\n"
+        "    alias()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [],
+        "not flag a test calling a module-level alias to an asserting helper",
+    )
+
+
+def test_tracked_alias_reassignment_preserves_base_assertion(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def verify():\n"
+            "    assert 1 == 1\n\n"
+            "def noop():\n"
+            "    pass\n\n"
+            "def test_modified():\n"
+            "    run_check = verify\n"
+            "    run_check()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def verify():\n"
+        "    assert 1 == 1\n\n"
+        "def noop():\n"
+        "    pass\n\n"
+        "def test_modified():\n"
+        "    run_check = verify\n"
+        "    run_check()\n"
+        "    run_check = noop\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [],
+        "not flag a tracked test whose call precedes a no-op alias reassignment",
+    )
+
+
+def test_bare_assert_helper_satisfies_new_test(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def assert_equal(a, b):\n"
+        "    assert a == b\n\n"
+        "def test_new():\n"
+        "    assert_equal(1 + 1, 2)\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [],
+        "not flag a new test exercising a bare assert_* helper",
+    )
+
+
+def test_repeated_helper_visits_stay_bounded(tmp_path: Path):
+    lines = ["def h0():", "    pass"]
+    for i in range(1, 41):
+        lines.append(f"def h{i}():")
+        lines.append(f"    h{i - 1}()")
+        lines.append(f"    h{i - 1}()")
+    lines.append("")
+    lines.append("def test_deep():")
+    lines.append("    h40()")
+    source = "\n".join(lines) + "\n"
+    test_line = source.splitlines().index("def test_deep():") + 1
+
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(source)
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_new.py", test_line)],
+        "flag an assertion-free test reached through a repeated helper chain",
+    )
+
+    stats: dict[str, int] = {}
+    statuses = _python_test_statuses(source, stats)
+    assert statuses[test_line] is False
+    assert stats["scope_evaluations"] <= 43, "helper walk must evaluate each scope once"
+
+
+def test_negative_cycle_stays_linear(tmp_path: Path):
+    lines = ["def h0():", "    h0()"]
+    for i in range(1, 31):
+        lines.append(f"def h{i}():")
+        lines.append(f"    h{i - 1}()")
+        lines.append(f"    h{i - 1}()")
+    lines.append("")
+    lines.append("def test_deep():")
+    lines.append("    h30()")
+    source = "\n".join(lines) + "\n"
+    test_line = source.splitlines().index("def test_deep():") + 1
+
+    stats: dict[str, int] = {}
+    statuses = _python_test_statuses(source, stats)
+    assert statuses[test_line] is False
+    assert stats["scope_evaluations"] <= 35, "negative cycles must not re-expand"
+
+
+def test_recursive_cycle_negative_not_reused(tmp_path: Path):
+    source = (
+        "def a():\n"
+        "    b()\n"
+        "    assert 1 == 1\n\n"
+        "def b():\n"
+        "    a()\n\n"
+        "def test_first():\n"
+        "    a()\n\n"
+        "def test_second():\n"
+        "    b()\n"
+    )
+
+    stats: dict[str, int] = {}
+    statuses = _python_test_statuses(source, stats)
+    assert statuses[8] is True
+    assert statuses[11] is True, "cycle-suppressed negative must not leak across tests"
+    assert stats["scope_evaluations"] <= 10
 
 
 def test_multiline_mock_assertion_is_recognized_from_call_expression(
