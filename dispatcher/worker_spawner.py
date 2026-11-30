@@ -71,17 +71,21 @@ def build_worker_command(
     executable = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
     if not executable:
         return None
+    raw_args = os.environ.get(
+        "ZEROFACTORY_WORKER_ARGS",
+        '["--prompt-file", "{prompt_file}"]',
+    )
     try:
-        args = json.loads(
-            os.environ.get(
-                "ZEROFACTORY_WORKER_ARGS",
-                '["--prompt-file", "{prompt_file}"]',
-            )
-        )
-    except json.JSONDecodeError as exc:
-        raise ValueError("ZEROFACTORY_WORKER_ARGS must be valid JSON") from exc
+        args = json.loads(raw_args)
+    except (ValueError, RecursionError) as exc:
+        raise OSError(
+            errno.EINVAL, "ZEROFACTORY_WORKER_ARGS must be valid JSON"
+        ) from exc
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        raise ValueError("ZEROFACTORY_WORKER_ARGS must be a JSON array of strings")
+        raise OSError(
+            errno.EINVAL,
+            "ZEROFACTORY_WORKER_ARGS must be a JSON array of strings",
+        )
     placeholders = {
         # ``{prompt}`` remains a legacy alias, but prompt text is never embedded
         # in argv. Both names now resolve to the UTF-8 prompt file path.
@@ -91,7 +95,7 @@ def build_worker_command(
         "workspace": workspace,
         "role": role,
     }
-    return [
+    command = [
         executable,
         *(
             re.sub(
@@ -102,6 +106,20 @@ def build_worker_command(
             for arg in args
         ),
     ]
+    if any("\0" in arg for arg in command):
+        raise OSError(
+            errno.EINVAL,
+            "External worker command arguments cannot contain NUL bytes",
+        )
+    try:
+        for arg in command:
+            os.fsencode(arg)
+    except UnicodeEncodeError as exc:
+        raise OSError(
+            errno.EINVAL,
+            "External worker command arguments cannot be encoded by the platform",
+        ) from exc
+    return command
 
 
 def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
