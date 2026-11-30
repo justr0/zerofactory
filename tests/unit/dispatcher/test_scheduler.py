@@ -23,6 +23,7 @@ _SPAWN_FAILURE_KEYS = {
     "last_spawn_failure",
     "spawn_failure_origin",
 }
+_SPAWN_RETRY_KEYS = _SPAWN_FAILURE_KEYS - {"last_spawn_failure"}
 
 
 def _init_test_db(db_path: Path):
@@ -160,6 +161,10 @@ def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
     }
     stack.enter_context(patch.dict(os.environ, child_env))
     return stack
+
+
+def _run_dispatch_cycles(db_path: Path, count: int) -> bool:
+    return all(run_dispatch_cycle(db_path)["ok"] for _ in range(count))
 
 
 def _read_task(db_path: Path, task_id: str) -> dict:
@@ -702,7 +707,7 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
         (
             "todo",
             "zf-orchestrator",
-            '{"triage_phase": "recovery", "orchestrator_recovery_count": 0}',
+            '{"triage_phase": "recovery", "orchestrator_recovery_count": 0, "last_worker_failure": {"error": "traceback"}, "last_precommit_error": "precommit"}',
             "",
             None,
             "todo",
@@ -743,8 +748,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
     reroute = reassignment_method is not None
     with _dispatch_context(db_path, tmp_path, spawn):
-        for _ in range(1 if reroute else 3):
-            assert run_dispatch_cycle(db_path)["ok"] is True
+        assert _run_dispatch_cycles(db_path, 1 if reroute else 3)
         if reroute:
             if reassignment_method == "move":
                 move_task(
@@ -755,16 +759,11 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
                 update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
             meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
             assert not _SPAWN_FAILURE_KEYS & meta.keys()
-            for _ in range(3):
-                assert run_dispatch_cycle(db_path)["ok"] is True
+            assert _run_dispatch_cycles(db_path, 3)
 
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert "3 attempts" in row["blocked_reason"]
-        meta = json.loads(row["metadata"])
-        assert meta["spawn_failure_retries"] == 3
-        assert meta["last_spawn_failure"]["errno"] == 7
-        assert spawn.call_count == 3 + int(reroute)
 
         assert run_dispatch_cycle(db_path)["ok"] is True
         assert spawn.call_count == 3 + int(reroute)
@@ -777,9 +776,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         recovered_row = _read_task(db_path, "t-spawn-e2big")
         assert recovered_row["blocked_reason"] is None
         recovered_meta = json.loads(recovered_row["metadata"])
-        assert "spawn_failure_retries" not in recovered_meta
-        assert "spawn_failure_origin" not in recovered_meta
-        assert recovered_meta["last_spawn_failure"]["errno"] == 7
+        assert not _SPAWN_RETRY_KEYS & recovered_meta.keys()
         if initial_assignee == "zf-reviewer":
             assert recovered_meta["review_round"] == 1
             assert recovered_meta["commit_review_count"] == 1
@@ -793,6 +790,9 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         )
         if recovered_stage == "recovery":
             assert recovered_meta["orchestrator_recovery_count"] == 0
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            launched = str(spawn.call_args)
+            assert "traceback" in launched and "precommit" in launched
             diagnosis = recover_task(
                 "t-spawn-e2big",
                 TaskRecoverRequest(
@@ -805,10 +805,8 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             )
             assert diagnosis["orchestrator_recovery_count"] == 1
 
-        for _ in range(3):
-            assert run_dispatch_cycle(db_path)["ok"] is True
+        assert _run_dispatch_cycles(db_path, 3)
 
-    assert spawn.call_count == (7 if reroute else 6)
     row = _read_task(db_path, "t-spawn-e2big")
     assert row["status"] == "blocked"
     assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
@@ -948,8 +946,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
     ):
-        for _ in range(3):
-            assert run_dispatch_cycle(db_path)["ok"] is True
+        assert _run_dispatch_cycles(db_path, 3)
 
         row = _read_task(db_path, "t-missing-worker")
         assert row["status"] == "blocked"

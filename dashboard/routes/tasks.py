@@ -1986,6 +1986,14 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             and spawn_failure_origin.get("assignee") == "zf-reviewer"
             and bool(task.get("pr_url"))
         )
+        if not (
+            restore_spawn_route
+            and isinstance(spawn_failure_origin, dict)
+            and spawn_failure_origin.get("assignee") == "zf-orchestrator"
+            and spawn_failure_origin.get("triage_phase") == "recovery"
+        ):
+            meta.pop("last_worker_failure", None)
+            meta.pop("last_precommit_error", None)
 
         # Clear failure flags and counters
         meta.pop("worker_failure_retries", None)
@@ -1993,10 +2001,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("precommit_retries", None)
         meta.pop("conflict_retries", None)
         meta.pop("packaging_retries", None)
-        meta.pop("last_worker_failure", None)
         if not restore_spawn_route:
             meta.pop("last_spawn_failure", None)
-        meta.pop("last_precommit_error", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)
         meta.pop("blocked_reason", None)
