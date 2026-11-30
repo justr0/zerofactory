@@ -259,7 +259,20 @@ def _python_test_statuses(
     tree = ast.parse(parse_source)
     statuses: dict[int, bool] = {}
 
+    # Marker for a binding whose value is not statically a known helper:
+    # it carries no assertion evidence and must not preserve a previous
+    # helper binding under the same name.
+    _UNRESOLVED = object()
+
     def _scope_nodes(statements: list[ast.stmt]) -> list[ast.AST]:
+        """Statement-level nodes of this scope, in execution order.
+
+        Full-subtree flattening — EXCEPT for assignments: calls nested
+        inside an assignment's RHS execute before that assignment applies,
+        so they are visited by the replay's explicit RHS walk at the
+        pre-write bindings instead of here, where they would see the
+        post-write bindings.
+        """
         nodes: list[ast.AST] = []
         pending: list[ast.AST] = list(reversed(statements))
         while pending:
@@ -268,6 +281,8 @@ def _python_test_statuses(
             if isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
             ):
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 continue
             pending.extend(reversed(list(ast.iter_child_nodes(node))))
         return nodes
@@ -279,7 +294,10 @@ def _python_test_statuses(
             return False
         func = node.func
         if isinstance(func, ast.Name):
-            return func.id == "expect" or func.id.startswith("assert")
+            # Bare assertion helpers use the snake-case convention
+            # (assert_equal); ordinary names sharing the prefix
+            # (assertion_count) are not assertions.
+            return func.id == "expect" or func.id.startswith("assert_")
         if not isinstance(func, ast.Attribute):
             return False
         return (
@@ -344,16 +362,35 @@ def _python_test_statuses(
         for node in _scope_nodes(scope_node.body):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 bindings[node.name] = node
-            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
-                value = node.value.id
-                bound: object = bindings.get(value)
-                if bound is None:
-                    bound = value
-                    if isinstance(bound, str):
-                        bound = bindings.get(bound, bound)
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        bindings[target.id] = bound
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and not (
+                isinstance(node, ast.AnnAssign) and node.value is None
+            ):
+                value = node.value
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    # Snapshot all RHS resolutions before writing: unpacking
+                    # is simultaneous (`a, b = b, a` swaps the old values).
+                    resolved = []
+                    for sub_name, sub_value in _unpack_targets(target, value):
+                        if sub_value is None:
+                            resolved.append((sub_name, _UNRESOLVED))
+                        elif isinstance(sub_value, ast.Name):
+                            bound: object = bindings.get(sub_value.id)
+                            if bound is None:
+                                bound = sub_value.id
+                                if isinstance(bound, str):
+                                    bound = bindings.get(bound, bound)
+                            resolved.append((sub_name, bound))
+                        elif isinstance(sub_value, ast.Lambda):
+                            # The lambda's own body is the evidence source;
+                            # callers chain through its edges.
+                            resolved.append((sub_name, sub_value))
+                        else:
+                            resolved.append((sub_name, _UNRESOLVED))
+                    for sub_name, bound in resolved:
+                        bindings[sub_name] = bound
         idx = (params, bindings)
         scope_index[id(scope_node)] = idx
         return idx
@@ -406,27 +443,224 @@ def _python_test_statuses(
 
     base_evidence: dict[int, bool] = {}
     call_edges: dict[int, list[int]] = {}
+
+    # Free call names per lambda: extracted once (the body walk), reused by
+    # every resolution. Lambdas whose bodies directly execute an assertion
+    # carry evidence at call time.
+    lambda_free_calls: dict[int, list[str]] = {}
+    lambda_asserting: dict[int, bool] = {}
+
+    def _unpack_targets(target, value):
+        """(name, value_expr) pairs for one assignment target.
+
+        A value_expr of None marks an element the resolver cannot statically
+        bind (mismatched unpacking, starred entries, non-sequence values).
+        """
+        if isinstance(target, ast.Name):
+            return [(target.id, value)]
+        if isinstance(target, ast.Starred):
+            # *name collects leftovers into a list: never statically a
+            # helper, so the binding invalidates.
+            return _unpack_targets(target.value, None)
+        if isinstance(target, (ast.Tuple, ast.List)):
+            pairs = []
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(
+                target.elts
+            ):
+                for sub_target, sub_value in zip(target.elts, value.elts):
+                    pairs.extend(_unpack_targets(sub_target, sub_value))
+            else:
+                for sub_target in target.elts:
+                    pairs.extend(_unpack_targets(sub_target, None))
+            return pairs
+        return []
+
+    def _resolve_lambda(lam, bounds, scope_node, scope_keys):
+        """Edges for a lambda body against the given binding map."""
+        names = lambda_free_calls.get(id(lam))
+        if names is None:
+            names = []
+            asserting = False
+            lambda_params = _param_names(lam)
+            for sub in ast.walk(lam):
+                if stats is not None:
+                    stats["lambda_body_visits"] = stats.get("lambda_body_visits", 0) + 1
+                if _is_assertion(sub):
+                    asserting = True
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    if sub.func.id not in lambda_params:
+                        names.append(sub.func.id)
+            lambda_free_calls[id(lam)] = names
+            lambda_asserting[id(lam)] = asserting
+        resolved: list[int] = []
+        for sub_name in names:
+            sub_bound = bounds.get(sub_name)
+            if isinstance(sub_bound, ast.AST):
+                resolved.append(id(sub_bound))
+            elif sub_bound is None and sub_name not in scope_keys:
+                helper = _lookup(sub_name, scope_node)
+                if helper is not None:
+                    resolved.append(id(helper))
+        return resolved
+
+    # Methods per class, so self.helper() attribute calls resolve like bare
+    # helper calls; the enclosing class of a scope is found via the parents
+    # chain.
+    class_methods: dict[int, dict[str, ast.AST]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            class_methods[id(node)] = {
+                child.name: child
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+
+    def _enclosing_class(scope_node):
+        walker = parents.get(id(scope_node))
+        while walker is not None and not isinstance(walker, ast.ClassDef):
+            walker = parents.get(id(walker))
+        return walker
+
     for scope in scopes:
         if stats is not None:
             stats["scope_evaluations"] += 1
         nodes = _scope_nodes(scope.body)
         _, scope_bindings = _scope_defs(scope)
         params = _param_names(scope)
-        local_bounds: dict[str, object] = dict(scope_bindings)
+        # Replay the body in execution order: bindings exist only from
+        # their binding statement onward. A name bound anywhere in the
+        # scope is local; referencing it before its binding statement is
+        # an UnboundLocalError path with no static evidence.
+        local_keys = set(scope_bindings)
+        local_bounds: dict[str, object] = {}
+        referenced_lambdas: list[ast.Lambda] = []
         has_assertion = False
         edges: list[int] = []
+        # Lambda edge cache with dependency-index invalidation: each lambda
+        # registers as a watcher of its free names; a write to a name marks
+        # its watchers stale in O(watchers), and validation is O(1). A
+        # non-stale entry's edges are already merged into edge_seen, so a
+        # clean call costs nothing at all.
+        stale_lambdas: set[int] = set()
+        name_watchers: dict[str, set[int]] = {}
+        lambda_state: dict[int, list[int]] = {}
+
+        def _mark_written(name: str) -> None:
+            watchers = name_watchers.get(name)
+            if watchers:
+                if stats is not None:
+                    stats["lambda_invalidations"] = stats.get(
+                        "lambda_invalidations", 0
+                    ) + len(watchers)
+                stale_lambdas.update(watchers)
+
+        def _merge_lambda_edges(lam):
+            lam_id = id(lam)
+            if lam_id not in stale_lambdas:
+                entry = lambda_state.get(lam_id)
+                if entry is not None:
+                    if stats is not None:
+                        stats["lambda_cache_hits"] = (
+                            stats.get("lambda_cache_hits", 0) + 1
+                        )
+                    return  # clean and already merged: zero work per call
+            resolved = _resolve_lambda(lam, local_bounds, scope, local_keys)
+            for eid in resolved:
+                _push_edge(eid)
+            lambda_state[lam_id] = resolved
+            stale_lambdas.discard(lam_id)
+            for name in lambda_free_calls.get(lam_id, ()):
+                name_watchers.setdefault(name, set()).add(lam_id)
+
+        # Deduped edge accumulation: repeated lambda calls resolve to the
+        # same helper set; appending every instance would make the callers
+        # walk quadratic in call sites x body size.
+        edge_seen: set[int] = set()
+
+        def _push_edge(eid: int) -> None:
+            if stats is not None:
+                stats["edge_attempts"] = stats.get("edge_attempts", 0) + 1
+            if eid not in edge_seen:
+                edge_seen.add(eid)
+                edges.append(eid)
+                if stats is not None:
+                    stats["edges_appended"] = stats.get("edges_appended", 0) + 1
+
+        def _emit_call_evidence(callee_name):
+            """Edges for a call executed at this replay position."""
+            nonlocal has_assertion
+            if callee_name in params:
+                return
+            cb = local_bounds.get(callee_name)
+            if isinstance(cb, ast.Lambda):
+                _merge_lambda_edges(cb)
+                if lambda_asserting.get(id(cb)):
+                    has_assertion = True
+            elif isinstance(cb, ast.AST):
+                _push_edge(id(cb))
+            elif cb is None and callee_name not in local_keys:
+                helper = _lookup(callee_name, scope)
+                if helper is not None:
+                    _push_edge(id(helper))
+
         for node in nodes:
             if _is_assertion(node):
                 has_assertion = True
                 break
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
-                value = node.value.id
-                bound: object = local_bounds.get(value)
-                if bound is None:
-                    bound = _lookup(value, scope) or value
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        local_bounds[target.id] = bound
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local_bounds[node.name] = node
+                _mark_written(node.name)
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and not (
+                isinstance(node, ast.AnnAssign) and node.value is None
+            ):
+                value = node.value
+                # Every call inside the RHS executes now, against the
+                # pre-assignment bindings — including calls nested in
+                # arguments. Assert-bearing RHS calls are direct evidence.
+                for sub in ast.walk(value):
+                    if _is_assertion(sub):
+                        has_assertion = True
+                    elif (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id not in params
+                    ):
+                        _emit_call_evidence(sub.func.id)
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    # Snapshot all RHS resolutions before writing (unpacking
+                    # is simultaneous); call elements emit evidence at this
+                    # position during the snapshot phase.
+                    resolved = []
+                    for sub_name, sub_value in _unpack_targets(target, value):
+                        if sub_value is None:
+                            # Unresolvable write: discard any previous
+                            # binding instead of carrying stale evidence.
+                            bound: object = _UNRESOLVED
+                        elif isinstance(sub_value, ast.Name):
+                            bound = local_bounds.get(sub_value.id)
+                            if bound is None:
+                                if sub_value.id in local_keys:
+                                    bound = sub_value.id
+                                else:
+                                    bound = _lookup(sub_value.id, scope) or _UNRESOLVED
+                        elif isinstance(sub_value, ast.Lambda):
+                            bound = sub_value
+                            referenced_lambdas.append(sub_value)
+                        elif isinstance(sub_value, ast.Call):
+                            # Its nested calls were already walked for
+                            # evidence before any write; the value itself is
+                            # not statically a helper.
+                            bound = _UNRESOLVED
+                        else:
+                            bound = _UNRESOLVED
+                        resolved.append((sub_name, bound))
+                    for sub_name, bound in resolved:
+                        local_bounds[sub_name] = bound
+                        _mark_written(sub_name)
                 continue
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 target_name = node.func.id
@@ -434,21 +668,69 @@ def _python_test_statuses(
                     # Shadowed by a parameter of this scope: no static edge.
                     continue
                 bound = local_bounds.get(target_name)
+                if isinstance(bound, ast.Lambda):
+                    # A closure reads its captured names when called: resolve
+                    # the lambda body's calls against the bindings at this
+                    # point, not the scope's final ones.
+                    _merge_lambda_edges(bound)
+                    if lambda_asserting.get(id(bound)):
+                        has_assertion = True
+                    continue
                 if isinstance(bound, ast.AST):
-                    edges.append(id(bound))
+                    _push_edge(id(bound))
+                    continue
+                if bound is _UNRESOLVED or target_name in local_keys:
+                    # Overwritten by a non-helper value, or local but not yet
+                    # bound at this point: no static evidence here, and no
+                    # fall-through to a lexical helper.
                     continue
                 helper = _lookup(target_name, scope)
                 if helper is not None:
-                    edges.append(id(helper))
+                    _push_edge(id(helper))
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                # Only self.<helper>() / cls.<helper>() receivers resolve to
+                # static helpers: the attributes of an arbitrary object have
+                # no lexical binding to credit.
+                recv = node.func.value
+                if not (
+                    isinstance(recv, ast.Name)
+                    and recv.id in ("self", "cls")
+                    and recv.id in params
+                ):
+                    continue
+                attr = node.func.attr
+                cls = _enclosing_class(scope)
+                method = class_methods.get(id(cls), {}).get(attr) if cls else None
+                if method is not None:
+                    _push_edge(id(method))
         base_evidence[id(scope)] = has_assertion
         call_edges[id(scope)] = edges
+
+        def _lambda_entry(lam):
+            # Cross-scope references resolve against the scope's final
+            # bindings; same-scope calls resolve at the call position.
+            base_evidence[id(lam)] = bool(lambda_asserting.get(id(lam)))
+            call_edges[id(lam)] = _resolve_lambda(lam, local_bounds, scope, local_keys)
+
+        for bound in [*referenced_lambdas, *local_bounds.values()]:
+            if isinstance(bound, ast.Lambda) and id(bound) not in call_edges:
+                _lambda_entry(bound)
+
+    _, module_bindings = _scope_defs(tree)
+    module_keys = set(module_bindings)
+    for bound in module_bindings.values():
+        if isinstance(bound, ast.Lambda) and id(bound) not in call_edges:
+            resolved = _resolve_lambda(bound, module_bindings, tree, module_keys)
+            base_evidence[id(bound)] = bool(lambda_asserting.get(id(bound)))
+            call_edges[id(bound)] = resolved
 
     # Walk callers back from assertion-bearing scopes. The visited set keeps
     # shared helpers and recursive call graphs linear.
     callers: dict[int, list[int]] = {scope_id: [] for scope_id in call_edges}
     for caller, callees in call_edges.items():
         for callee in callees:
-            callers[callee].append(caller)
+            callers.setdefault(callee, []).append(caller)
     evidence = {scope_id for scope_id, has in base_evidence.items() if has}
     pending = list(evidence)
     while pending:

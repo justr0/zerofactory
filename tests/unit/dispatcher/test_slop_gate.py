@@ -90,38 +90,50 @@ def test_file_classifiers():
     assert is_test_file("src/utils.test.ts")
     assert is_test_file("pkg/foo_test.go")
     assert not is_test_file("dispatcher/slop_gate.py")
+
     assert is_dependency_file("package.json")
     assert is_dependency_file("pyproject.toml")
     assert is_dependency_file("requirements-dev.txt")
     assert not is_dependency_file("dispatcher/slop_gate.py")
 
 
-def test_slop_gate_passes_clean_diff(tmp_path):
+def test_slop_gate_passes_clean_diff(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "app.py").write_text(
         "def greet(name: str = 'world') -> str:\n    return f'hi {name}'\n"
     )
-    passed, msg, code = _gate(repo)
-    assert (passed, code) == (True, 0)
+    passed, msg, code = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed is True
+    assert code == 0
     assert "Slop gate passed" in msg
 
 
-def test_slop_gate_blocks_debugger_todo_and_skipped_test(tmp_path):
+def test_slop_gate_blocks_debugger_todo_and_skipped_test(tmp_path: Path):
     repo = _init_repo(tmp_path)
+    # Untracked new production file with debugger + placeholder comment
     (repo / "feature.py").write_text(
-        "def run():\n    breakpoint()\n    # TODO: implement real logic\n    return 1\n"
+        "def run():\n"
+        "    breakpoint()\n"
+        "    # " + "TODO" + ": implement real logic\n"
+        "    return 1\n"
     )
+    # Modified test file with skipped test
     (repo / "tests" / "test_app.py").write_text(
-        "import pytest\n\n@pytest.mark.skip(reason='flaky')\ndef test_greet():\n    assert True\n"
+        "import pytest\n\n"
+        "@pytest.mark.skip(reason='flaky')\n"
+        "def test_greet():\n"
+        "    assert True\n"
     )
-    passed, msg, code = _gate(repo)
-    assert (passed, code) == (False, 1)
+
+    passed, msg, code = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed is False
+    assert code == 1
     assert "[debug_leftover] feature.py:2" in msg
     assert "[placeholder_todo] feature.py:3" in msg
     assert "[test_disabled] tests/test_app.py:3" in msg
 
 
-def test_slop_gate_fails_when_git_diff_fails(tmp_path, monkeypatch):
+def test_slop_gate_fails_when_git_diff_fails(tmp_path: Path, monkeypatch):
     repo = _init_repo(tmp_path)
     (repo / "bad.py").write_text("breakpoint()\n")
     real_run = subprocess.run
@@ -133,83 +145,144 @@ def test_slop_gate_fails_when_git_diff_fails(tmp_path, monkeypatch):
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fail_diff)
-    passed, msg, code = _gate(repo)
-    assert (passed, code) == (False, 1)
-    assert "[diff_inspection_failed]" in msg and "forced diff failure" in msg
+    passed, msg, code = run_deterministic_slop_gate(repo, target_branch="main")
+
+    assert passed is False
+    assert code == 1
+    assert "[diff_inspection_failed]" in msg
+    assert "forced diff failure" in msg
 
 
-def test_slop_gate_skip_env_and_non_git(tmp_path, monkeypatch):
+def test_slop_gate_skip_env_and_non_git(tmp_path: Path, monkeypatch):
+    # Non-git directory passes safely
     empty = tmp_path / "not_a_repo"
     empty.mkdir()
-    assert _gate(empty)[::2] == (True, 0)
+    passed, _, code = run_deterministic_slop_gate(empty)
+    assert passed is True
+    assert code == 0
+
+    # ZEROFACTORY_SKIP_SLOP_GATE bypasses errors
     repo = _init_repo(tmp_path)
     (repo / "bad.py").write_text("breakpoint()\n")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SLOP_GATE", "1")
-    passed, msg, code = _gate(repo)
-    assert (passed, code) == (True, 0)
+    passed, msg, code = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed is True
+    assert code == 0
     assert "ZEROFACTORY_SKIP_SLOP_GATE" in msg
 
 
-def test_slop_gate_optional_diff_budget(tmp_path, monkeypatch):
+def test_slop_gate_optional_diff_budget(tmp_path: Path, monkeypatch):
     repo = _init_repo(tmp_path)
     (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(30)) + "\n")
     monkeypatch.setenv("ZEROFACTORY_MAX_DIFF_LINES", "20")
-    passed, msg, code = _gate(repo, skip_untested_check=True)
-    assert (passed, code) == (False, 1)
+
+    passed, msg, code = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True
+    )
+    assert passed is False
+    assert code == 1
     assert "[diff_budget_exceeded]" in msg
+
+    # Setting ZEROFACTORY_MAX_DIFF_LINES=0 disables the hard diff cap
     monkeypatch.setenv("ZEROFACTORY_MAX_DIFF_LINES", "0")
-    assert _gate(repo, skip_untested_check=True)[0] is True
+    passed_unbounded, _, _ = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True
+    )
+    assert passed_unbounded is True
+
+    # Default cap (800 net lines) applies when ZEROFACTORY_MAX_DIFF_LINES is unset
     monkeypatch.delenv("ZEROFACTORY_MAX_DIFF_LINES", raising=False)
     assert DEFAULT_MAX_DIFF_LINES == 800
     (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(805)) + "\n")
-    passed, msg, _ = _gate(repo, skip_untested_check=True)
-    assert passed is False and "[diff_budget_exceeded]" in msg
+    passed_default, msg_default, _ = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True
+    )
+    assert passed_default is False
+    assert "[diff_budget_exceeded]" in msg_default
 
 
-def test_slop_gate_do_not_touch_violation(tmp_path):
+def test_slop_gate_do_not_touch_violation(tmp_path: Path):
     spec = (
-        "## Implementation Plan\n- Update `app.py`\n\n## Do Not Touch / Non-Goals\n"
+        "## Implementation Plan\n"
+        "- Update `app.py`\n\n"
+        "## Do Not Touch / Non-Goals\n"
         "- Do not modify `dispatcher/state_machine.py` or `dashboard/dist/*`.\n"
-        "- Keep `package-lock.json` untouched.\n\n## Verification\n- Run `pytest -v`\n"
+        "- Keep `package-lock.json` untouched.\n\n"
+        "## Verification\n"
+        "- Run `pytest -v`\n"
     )
     patterns = extract_do_not_touch_patterns(spec)
     assert "dispatcher/state_machine.py" in patterns
     assert "dashboard/dist/*" in patterns
     assert "package-lock.json" in patterns
     assert "pytest -v" not in patterns
+
     repo = _init_repo(tmp_path)
+    # Modify an excluded path (dashboard/dist/index.js) and a regular forbidden path
     (repo / "dashboard" / "dist").mkdir(parents=True)
     (repo / "dashboard" / "dist" / "index.js").write_text("console.log('touched');\n")
     (repo / "dispatcher").mkdir()
     (repo / "dispatcher" / "state_machine.py").write_text("X = 1\n")
-    passed, msg, code = _gate(repo, spec_text=spec)
-    assert (passed, code) == (False, 1)
+
+    passed, msg, code = run_deterministic_slop_gate(
+        repo, target_branch="main", spec_text=spec
+    )
+    assert passed is False
+    assert code == 1
     assert "[do_not_touch_violation] dashboard/dist/index.js" in msg
     assert "[do_not_touch_violation] dispatcher/state_machine.py" in msg
 
 
-def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path):
+def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     repo = _init_repo(tmp_path)
+    # Add an assertion-free Python test function and a mock-heavy test function
     (repo / "tests" / "test_new.py").write_text(
-        "from unittest.mock import MagicMock, patch\n\ndef test_no_assert():\n    x = 1 + 1\n"
-        "    # comment only, no assert\n\ndef test_heavy_mocks():\n    m1 = MagicMock()\n"
-        "    m2 = MagicMock()\n    m3 = MagicMock()\n    m4 = MagicMock()\n    assert m1 is not None\n"
+        "from unittest.mock import MagicMock, patch\n\n"
+        "def test_no_assert():\n"
+        "    x = 1 + 1\n"
+        "    # comment only, no assert\n\n"
+        "def test_heavy_mocks():\n"
+        "    m1 = MagicMock()\n"
+        "    m2 = MagicMock()\n"
+        "    m3 = MagicMock()\n"
+        "    m4 = MagicMock()\n"
+        "    assert m1 is not None\n"
     )
+    # Also add an assertion-free JS test
     (repo / "tests" / "ui.test.js").write_text(
-        "test('renders without crashing', () => {\n  const el = document.createElement('div');\n});\n"
+        "test('renders without crashing', () => {\n"
+        "  const el = document.createElement('div');\n"
+        "});\n"
     )
-    passed, msg, code = _gate(repo)
-    assert (passed, code) == (False, 1)
+
+    passed, msg, code = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed is False
+    assert code == 1
     assert "[assertion_free_test] tests/test_new.py:3" in msg
     assert "[assertion_free_test] tests/ui.test.js:1" in msg
+
+    # Fix assertions and commit to verify mock_heavy_test warning in scorecard
     (repo / "tests" / "test_new.py").write_text(
-        "from unittest.mock import MagicMock\n\ndef test_heavy_mocks():\n    m1 = MagicMock()\n"
-        "    m2 = MagicMock()\n    m3 = MagicMock()\n    m4 = MagicMock()\n    assert m1 is not None\n"
+        "from unittest.mock import MagicMock\n\n"
+        "def test_heavy_mocks():\n"
+        "    m1 = MagicMock()\n"
+        "    m2 = MagicMock()\n"
+        "    m3 = MagicMock()\n"
+        "    m4 = MagicMock()\n"
+        "    assert m1 is not None\n"
     )
     (repo / "tests" / "ui.test.js").unlink()
-    _commit_changes(repo, "test: add mock heavy test")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "test: add mock heavy test"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
     scorecard = build_diff_hygiene_scorecard(repo, target_branch="main")
-    assert "[mock_heavy_test]" in scorecard and "4 mocks vs 1 assertions" in scorecard
+    assert "[mock_heavy_test]" in scorecard
+    assert "4 mocks vs 1 assertions" in scorecard
 
 
 # Long fixture tables below are hand-packed test data; fmt: off keeps the formatter
@@ -222,6 +295,162 @@ _EAGER_FAILING_LINE = next(i for i, s in enumerate(_EAGER_TASK.splitlines()) if 
 _SHADOW_BASE = "def verify():\n    assert 1 == 1\n"
 _SHADOW_TASK = "def verify():\n    assert 1 == 1\n\ndef test_fixture_shadow(verify):\n    verify()\n    added = 1\n"
 _SHADOW_LINE = next(i for i, s in enumerate(_SHADOW_TASK.splitlines()) if s.startswith("def test_fixture_shadow")) + 1
+_LOCAL_REBIND_TASK = "def test_local_rebind_after_call():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    run_check = verify\n    run_check()\n    verify = noop\n    added = 1\n"
+_BEFORE_BIND_BASE = "def test_modified():\n    def noop():\n        pass\n    def check():\n        assert 1 == 1\n    check()\n    check = noop\n"
+_BEFORE_BIND_APP = _BEFORE_BIND_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = noop\n", "    check = noop\n    added = 1\n")
+_BEFORE_BIND_NEW = "def test_new_before_def():\n    def check():\n        pass\n    check()\n    def check():\n        assert 1 == 1\n    added = 1\n"
+_BEFORE_BIND_NEW_LINE = next(i for i, s in enumerate(_BEFORE_BIND_NEW.splitlines()) if s.startswith("def test_new_before_def")) + 1
+_LAMBDA_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    check = lambda: verify()\n    check()\n"
+_LAMBDA_APP = _LAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
+_LAMBDA_NEW = "def test_new_lambda_overwrite():\n    def verify():\n        assert 1 == 1\n    check = verify\n    check = lambda: None\n    check()\n"
+_LAMBDA_NEW_LINE = next(i for i, s in enumerate(_LAMBDA_NEW.splitlines()) if s.startswith("def test_new_lambda_overwrite")) + 1
+_LAMBDA_REBIND_NEW = "def test_lambda_rebind_between_calls():\n    check = lambda: None\n    check()\n    check = lambda: None\n    added = 1\n"
+_LAMBDA_REBIND_NEW_LINE = next(i for i, s in enumerate(_LAMBDA_REBIND_NEW.splitlines()) if s.startswith("def test_lambda_rebind_between_calls")) + 1
+_LAMBDA_REBIND_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    check = lambda: verify()\n    check()\n    check = lambda: None\n"
+_LAMBDA_REBIND_APP = _LAMBDA_REBIND_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = lambda: None\n", "    check = lambda: None\n    added = 1\n")
+_ANNASSIGN_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    check = noop\n    check: object = verify\n    check()\n"
+_ANNASSIGN_APP = _ANNASSIGN_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
+_ANNASSIGN_NEW = "def test_new_annassign_overwrite():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    check = verify\n    check: object = noop\n    check()\n"
+_ANNASSIGN_NEW_LINE = next(i for i, s in enumerate(_ANNASSIGN_NEW.splitlines()) if s.startswith("def test_new_annassign_overwrite")) + 1
+_SELF_METHOD_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def noop_result(self):\n        pass\n\n    def test_alpha(self):\n        self.check_result()\n\n    def test_beta(self):\n        self.check_result()\n"
+_SELF_METHOD_APP = _SELF_METHOD_BASE.replace("def test_alpha(self):\n", "def test_alpha(self):  # header re-added\n").replace("def test_beta(self):\n", "def test_beta(self):  # header re-added\n").replace("        self.check_result()\n\n    def test_beta", "        self.check_result()\n        added = 1\n\n    def test_beta").replace("        self.check_result()\n", "        self.check_result()\n        added = 1\n")
+_SELF_METHOD_NEW = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def noop_result(self):\n        pass\n\n    def test_new_noop(self):\n        self.noop_result()\n"
+_SELF_METHOD_NEW_LINE = next(i for i, s in enumerate(_SELF_METHOD_NEW.splitlines()) if s.strip().startswith("def test_new_noop")) + 1
+_ARBITRARY_OBJ_NEW = "class Holder:\n    def verify(self):\n        assert True\n\ndef test_x():\n    holder = Holder()\n    holder.verify()\n    added = 1\n"
+_ARBITRARY_OBJ_NEW_LINE = next(i for i, s in enumerate(_ARBITRARY_OBJ_NEW.splitlines()) if s.startswith("def test_x")) + 1
+_BARE_LOCAL_SELF_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def test_alpha(self):\n        check_result = None\n        self.check_result()\n"
+_BARE_LOCAL_SELF_APP = _BARE_LOCAL_SELF_BASE.replace("def test_alpha(self):\n", "def test_alpha(self):  # header re-added\n").replace("        self.check_result()\n", "        self.check_result()\n        added = 1\n")
+_WORKER_CREDIT_NEW = "import unittest\n\nclass Worker:\n    def check_result(self):\n        pass\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def test_new_worker(self):\n        worker = Worker()\n        worker.check_result()\n"
+_WORKER_CREDIT_NEW_LINE = next(i for i, s in enumerate(_WORKER_CREDIT_NEW.splitlines()) if s.strip().startswith("def test_new_worker")) + 1
+_CLOSURE_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = verify\n    check = lambda: helper()\n    check()\n    helper = noop\n"
+_CLOSURE_APP = _CLOSURE_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    helper = noop\n", "    helper = noop\n    added = 1\n")
+_CLOSURE_REVERSE_NEW = "def test_new_lambda_reverse():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = noop\n    check = lambda: helper()\n    check()\n    helper = verify\n"
+_CLOSURE_REVERSE_NEW_LINE = next(i for i, s in enumerate(_CLOSURE_REVERSE_NEW.splitlines()) if s.startswith("def test_new_lambda_reverse")) + 1
+_ASSIGNED_LAMBDA_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = verify\n    check = lambda: helper()\n    result = check()\n    helper = noop\n"
+_ASSIGNED_LAMBDA_APP = _ASSIGNED_LAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    helper = noop\n", "    helper = noop\n    added = 1\n")
+_ASSIGNED_LAMBDA_NEW = "def test_lambda_assigned_call_flags():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = noop\n    check = lambda: helper()\n    result = check()\n    helper = verify\n"
+_ASSIGNED_LAMBDA_NEW_LINE = next(i for i, s in enumerate(_ASSIGNED_LAMBDA_NEW.splitlines()) if s.startswith("def test_lambda_assigned_call_flags")) + 1
+_PROBE_BASE = (
+    "class Spy:\n"
+    "    def assert_called_once(self):\n"
+    "        assert True\n\n"
+    "def test_modified():\n"
+    "    spy = Spy()\n"
+    "    check = lambda: spy.assert_called_once()\n"
+    "    check()\n"
+)
+_PROBE_APP = _PROBE_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
+_PROBE_NEW = (
+    "class Spy:\n"
+    "    def assert_called_once(self):\n"
+    "        assert True\n\n"
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def noop():\n"
+    "    pass\n\n"
+    "def test_new_assigned_lambda():\n"
+    "    helper = noop\n"
+    "    check = lambda: helper()\n"
+    "    result = check()\n"
+    "    helper = verify\n"
+)
+_PROBE_NEW_LINE = next(i for i, s in enumerate(_PROBE_NEW.splitlines()) if s.startswith("def test_new_assigned_lambda")) + 1
+_MODLAMBDA_BASE = (
+    "class Spy:\n"
+    "    def assert_called_once(self):\n"
+    "        assert True\n\n"
+    "def make_spy():\n"
+    "    return Spy()\n\n"
+    "verify_spy = lambda spy: spy.assert_called_once()\n\n"
+    "def test_modified():\n"
+    "    spy = make_spy()\n"
+    "    verify_spy(spy)\n"
+)
+_MODLAMBDA_APP = _MODLAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    verify_spy(spy)\n", "    verify_spy(spy)\n    added = 1\n")
+_UNPACK_NEW = (
+    "def test_unpacking_overwrite_flags():\n"
+    "    def verify():\n"
+    "        assert 1 == 1\n"
+    "    def noop():\n"
+    "        pass\n"
+    "    check = verify\n"
+    "    check, label = noop, 'unused'\n"
+    "    check()\n"
+    "    added = 1\n"
+)
+_UNPACK_NEW_LINE = next(i for i, s in enumerate(_UNPACK_NEW.splitlines()) if s.startswith("def test_unpacking_overwrite_flags")) + 1
+_STARRED_NEW = (
+    "def test_starred_unpack_flags():\n"
+    "    def verify():\n"
+    "        assert 1 == 1\n"
+    "    def noop():\n"
+    "        pass\n"
+    "    check = verify\n"
+    "    *check, = [noop]\n"
+    "    check()\n"
+    "    added = 1\n"
+)
+_STARRED_NEW_LINE = next(i for i, s in enumerate(_STARRED_NEW.splitlines()) if s.startswith("def test_starred_unpack_flags")) + 1
+_SWAP_NEW = (
+    "def test_swap_unpack_flags():\n"
+    "    def verify():\n"
+    "        assert 1 == 1\n"
+    "    def noop():\n"
+    "        pass\n"
+    "    check = verify\n"
+    "    shadow = noop\n"
+    "    check, shadow = shadow, check\n"
+    "    shadow()\n"
+    "    added = 1\n"
+)
+_ASSERTCOUNT_NEW = (
+    "def test_assertion_count_flags():\n"
+    "    def assertion_count():\n"
+    "        return 0\n"
+    "    assertion_count()\n"
+    "    added = 1\n"
+)
+_ASSERTCOUNT_NEW_LINE = next(i for i, s in enumerate(_ASSERTCOUNT_NEW.splitlines()) if s.startswith("def test_assertion_count_flags")) + 1
+_SWAPPAIR_BASE = (
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def noop():\n"
+    "    pass\n\n"
+    "def test_swapped_calls_verify():\n"
+    "    left, right = verify, noop\n"
+    "    left, right = right, left\n"
+    "    right()\n"
+)
+_SWAPPAIR_APP = _SWAPPAIR_BASE.replace("def test_swapped_calls_verify():\n", "def test_swapped_calls_verify():  # header re-added\n").replace("    right()\n", "    right()\n    added = 1\n")
+_SWAPPAIR_NEW = (
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def noop():\n"
+    "    pass\n\n"
+    "def test_swapped_calls_noop():\n"
+    "    left, right = verify, noop\n"
+    "    left, right = right, left\n"
+    "    left()\n"
+)
+_SWAPPAIR_NEW_LINE = next(i for i, s in enumerate(_SWAPPAIR_NEW.splitlines()) if s.startswith("def test_swapped_calls_noop")) + 1
+_NESTEDRHS_BASE = (
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def test_modified():\n"
+    "    check = verify\n"
+    "    check = bool(check())\n"
+)
+_NESTEDRHS_APP = _NESTEDRHS_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = bool(check())\n", "    check = bool(check())\n    added = 1\n")
+_NESTEDRHS_NEW = (
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def noop():\n"
+    "    pass\n\n"
+    "def test_new_nested_rhs():\n"
+    "    check = noop\n"
+    "    check, result = verify, bool(check())\n"
+)
+_NESTEDRHS_NEW_LINE = next(i for i, s in enumerate(_NESTEDRHS_NEW.splitlines()) if s.startswith("def test_new_nested_rhs")) + 1
 _REBIND_BASE = (
     "def exercise():\n"
     "    pass\n\n"
@@ -254,6 +483,7 @@ N15 = [("tests/test_new.py", 1), ("tests/test_new.py", 5)]
 NEW_TEST_CASES = {
     "add-assertion-free": ("def test_t():\n    result = 1 + 1\n", N1),
     "add-with-assertion": ("def test_t():\n    assert 1 + 1 == 2\n", []),
+    "local-rebind-after-call": (_LOCAL_REBIND_TASK, []),
     "unused-nested-helper": ("def test_t():\n    def unused_helper():\n        assert False\n    len(())\n\ndef test_u():\n    def check_result():\n        assert True\n    check_result()\n", N1),
     "directly-called-helper": ("def test_t():\n    def check_result(value):\n        assert value == 2\n    check_result(1 + 1)\n\ndef test_u():\n    def unused_helper():\n        assert False\n    value = 1\n", [("tests/test_new.py", 6)]),
     "module-level-alias": ("def verify():\n    assert True\n\nalias = verify\n\ndef test_t():\n    alias()\n", []),
@@ -295,15 +525,35 @@ TRACKED_CASES = {
     "alias-final-binding": (_ALIAS_BASE, _ALIAS_TASK, None, [("tests/test_app.py", _ALIAS_FAILING_LINE)]),
     "eager-alias-copy-order": (_EAGER_BASE, _EAGER_TASK, None, [("tests/test_app.py", _EAGER_FAILING_LINE)]),
     "fixture-param-shadows-module-helper": (_SHADOW_BASE, _SHADOW_TASK, None, [("tests/test_app.py", _SHADOW_LINE)]),
-    "def-rebind-beats-original": (
-        _REBIND_BASE,
-        _REBIND_BASE.replace(
-            "def test_existing():\n    exercise()\n",
-            "def test_existing():  # header re-added\n    exercise()\n    added = 1\n",
-        ),
-        None,
-        [],
-    ),
+    "calls-check-before-rebind-keeps-evidence": (_BEFORE_BIND_BASE, _BEFORE_BIND_APP, None, []),
+    "calls-check-before-def-is-unbound": (None, None, _BEFORE_BIND_NEW, [("tests/test_new.py", _BEFORE_BIND_NEW_LINE)]),
+    "lambda-rhs-call-carries-evidence": (_LAMBDA_BASE, _LAMBDA_APP, None, []),
+    "lambda-rhs-overwrite-kills-evidence": (None, None, _LAMBDA_NEW, [("tests/test_new.py", _LAMBDA_NEW_LINE)]),
+    "lambda-rebind-between-calls-stays-registered": (None, None, _LAMBDA_REBIND_NEW, [("tests/test_new.py", _LAMBDA_REBIND_NEW_LINE)]),
+    "lambda-evidence-survives-later-overwrite": (_LAMBDA_REBIND_BASE, _LAMBDA_REBIND_APP, None, []),
+    "annassign-updates-binding": (_ANNASSIGN_BASE, _ANNASSIGN_APP, None, []),
+    "annassign-overwrite-discards-evidence": (None, None, _ANNASSIGN_NEW, [("tests/test_new.py", _ANNASSIGN_NEW_LINE)]),
+    "self-attribute-helper-evidence": (_SELF_METHOD_BASE, _SELF_METHOD_APP, None, []),
+    "self-attribute-noop-new-flagged": (None, None, _SELF_METHOD_NEW, [("tests/test_new.py", _SELF_METHOD_NEW_LINE)]),
+    "attribute-arbitrary-object-uncredited": (None, None, _ARBITRARY_OBJ_NEW, [("tests/test_new.py", _ARBITRARY_OBJ_NEW_LINE)]),
+    "bare-local-does-not-shadow-self-attr": (_BARE_LOCAL_SELF_BASE, _BARE_LOCAL_SELF_APP, None, []),
+    "arbitrary-receiver-no-class-credit": (None, None, _WORKER_CREDIT_NEW, [("tests/test_new.py", _WORKER_CREDIT_NEW_LINE)]),
+    "lambda-closure-reads-at-call": (_CLOSURE_BASE, _CLOSURE_APP, None, []),
+    "lambda-closure-reverse-flagged": (None, None, _CLOSURE_REVERSE_NEW, [("tests/test_new.py", _CLOSURE_REVERSE_NEW_LINE)]),
+    "assigned-lambda-call-keeps-call-site": (_ASSIGNED_LAMBDA_BASE, _ASSIGNED_LAMBDA_APP, None, []),
+    "assigned-lambda-new-test-flagged": (None, None, _ASSIGNED_LAMBDA_NEW, [("tests/test_new.py", _ASSIGNED_LAMBDA_NEW_LINE)]),
+    "asserting-lambda-call-is-evidence": (_PROBE_BASE, _PROBE_APP, None, []),
+    "assigned-call-rebound-capture-flagged": (None, None, _PROBE_NEW, [("tests/test_new.py", _PROBE_NEW_LINE)]),
+    "module-lambda-assertion-is-evidence": (_MODLAMBDA_BASE, _MODLAMBDA_APP, None, []),
+    "unpacking-overwrite-kills-stale-evidence": (None, None, _UNPACK_NEW, [("tests/test_new.py", _UNPACK_NEW_LINE)]),
+    "starred-unpack-invalidates-binding": (None, None, _STARRED_NEW, [("tests/test_new.py", _STARRED_NEW_LINE)]),
+    "unpack-swap-is-simultaneous": (None, None, _SWAP_NEW, []),
+    "assertion-count-prefix-not-credited": (None, None, _ASSERTCOUNT_NEW, [("tests/test_new.py", _ASSERTCOUNT_NEW_LINE)]),
+    "swap-pair-existing-keeps-evidence": (_SWAPPAIR_BASE, _SWAPPAIR_APP, None, []),
+    "swap-pair-new-noop-flagged": (None, None, _SWAPPAIR_NEW, [("tests/test_new.py", _SWAPPAIR_NEW_LINE)]),
+    "nested-rhs-call-pre-write-evidence": (_NESTEDRHS_BASE, _NESTEDRHS_APP, None, []),
+    "nested-rhs-unpack-new-flagged": (None, None, _NESTEDRHS_NEW, [("tests/test_new.py", _NESTEDRHS_NEW_LINE)]),
+    "def-rebind-beats-original": (_REBIND_BASE, _REBIND_BASE.replace("def test_existing():\n    exercise()\n", "def test_existing():  # header re-added\n    exercise()\n    added = 1\n"), None, []),
     "def-rebind-new-test-flagged": (
         _REBIND_BASE,
         None,
@@ -435,6 +685,118 @@ def test_distinct_unresolved_names_traversal_growth(monkeypatch):
     assert big_stats["scope_evaluations"] <= 8
     assert big <= 4.5 * small + 200, (
         f"traversal must stay ~linear: 50 calls={small}, 200 calls={big}"
+    )
+
+
+def test_lambda_call_resolution_growth(monkeypatch):
+    """Lambda resolution must not rescan the body per call site.
+
+    The reviewer's instrumentation grows the callable body and the call-site
+    count together: a per-call AST rescan is quadratic there, and appending
+    every resolved edge instance per call makes the callers walk quadratic
+    too. Growing both 4x must grow traversal and edge appends ~4x, not ~16x.
+    """
+    import ast as ast_mod
+
+    counts = {"n": 0}
+    original = ast_mod.iter_child_nodes
+
+    def counting_iter(node):
+        counts["n"] += 1
+        return original(node)
+
+    monkeypatch.setattr(ast_mod, "iter_child_nodes", counting_iter)
+
+    def source(n):
+        defs = "".join(f"def f{i}():\n    assert True\n\n" for i in range(n))
+        inner = ", ".join(f"f{i}()" for i in range(n))
+        calls = "\n".join("    check()" for _ in range(n))
+        return (
+            defs
+            + "def test_scaled():\n"
+            + f"    check = lambda: ({inner})\n"
+            + f"{calls}\n"
+            + "    added = 1\n"
+        )
+
+    small_stats = {}
+    _python_test_statuses(source(25), small_stats)
+    small = counts["n"]
+    counts["n"] = 0
+    big_stats = {}
+    big_source = source(100)
+    test_line = next(
+        i
+        for i, s in enumerate(big_source.splitlines(), 1)
+        if s.startswith("def test_scaled")
+    )
+    statuses = _python_test_statuses(big_source, big_stats)
+    big = counts["n"]
+
+    assert statuses[test_line] is True
+    assert small_stats["lambda_body_visits"] <= 4 * 25 + 40
+    assert big_stats["lambda_body_visits"] <= 4 * 100 + 40
+    assert small_stats["edge_attempts"] <= 4 * 25 + 40
+    assert big_stats["edge_attempts"] <= 4 * 100 + 40
+    assert big <= 5 * small + 500, (
+        f"lambda resolution must stay ~linear: 25 calls={small}, 100 calls={big}"
+    )
+
+
+def test_lambda_interleaved_writes_stay_bounded(monkeypatch):
+    """Unrelated local writes between lambda calls must not re-merge edges.
+
+    Each interleaved assignment bumps the write watermark, forcing one
+    validation of the lambda's dependency vector; the vector is unchanged,
+    so edge-insertion attempts stay flat across writes while dependency
+    compares grow only linearly with body size x write count.
+    """
+    import ast as ast_mod
+
+    counts = {"n": 0}
+    original = ast_mod.iter_child_nodes
+
+    def counting_iter(node):
+        counts["n"] += 1
+        return original(node)
+
+    monkeypatch.setattr(ast_mod, "iter_child_nodes", counting_iter)
+
+    def source(n):
+        defs = "".join(f"def f{i}():\n    assert True\n\n" for i in range(n))
+        inner = ", ".join(f"f{i}()" for i in range(n))
+        pattern = "".join(f"    check()\n    pad{i} = {i}\n" for i in range(n))
+        return (
+            defs
+            + "def test_scaled():\n"
+            + f"    check = lambda: ({inner})\n"
+            + pattern
+            + "    added = 1\n"
+        )
+
+    small_stats = {}
+    _python_test_statuses(source(25), small_stats)
+    small = counts["n"]
+    counts["n"] = 0
+    big_stats = {}
+    big_source = source(100)
+    test_line = next(
+        i
+        for i, s in enumerate(big_source.splitlines(), 1)
+        if s.startswith("def test_scaled")
+    )
+    statuses = _python_test_statuses(big_source, big_stats)
+    big = counts["n"]
+
+    assert statuses[test_line] is True
+    assert small_stats["edge_attempts"] <= 4 * 25 + 40
+    assert big_stats["edge_attempts"] <= 4 * 100 + 40
+    # The pad writes are unwatched names: the dependency index must not
+    # invalidate the lambda for any of them.
+    assert small_stats.get("lambda_invalidations", 0) == 0
+    assert big_stats.get("lambda_invalidations", 0) == 0
+    assert big <= 5 * small + 500, (
+        f"interleaved writes must stay ~linear: 25={small}, 100={big}"
     )
 
 
@@ -591,48 +953,84 @@ def test_assertion_free_finding_uses_post_image_line_with_context(
     ]
 
 
-def test_slop_gate_untested_production_diff(tmp_path):
+def test_slop_gate_untested_production_diff(tmp_path: Path, monkeypatch):
     repo = _init_repo(tmp_path)
+    # Docs-only change (>20 lines) does NOT trigger untested_production_diff
     (repo / "README.md").write_text(
         "\n".join(f"Doc line {i}" for i in range(30)) + "\n"
     )
-    assert _gate(repo)[0] is True
+    passed_docs, _, _ = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed_docs is True
+
+    # >20 net lines of production Python code with 0 test lines triggers untested_production_diff
     (repo / "service.py").write_text(
         "\n".join(f"def fn_{i}(): return {i}" for i in range(25)) + "\n"
     )
-    passed, msg, _ = _gate(repo)
-    assert passed is False and "[untested_production_diff]" in msg
-    assert _gate(repo, skip_untested_check=True)[0] is True
+    passed_prod, msg_prod, _ = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed_prod is False
+    assert "[untested_production_diff]" in msg_prod
+
+    # Explicit task metadata skip_untested_check=True bypasses the check
+    passed_skip, _, _ = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True
+    )
+    assert passed_skip is True
+
+    # Adding a test with an assertion satisfies the check
     (repo / "tests" / "test_service.py").write_text(
         "from service import fn_0\n\ndef test_fn_0():\n    assert fn_0() == 0\n"
     )
-    assert _gate(repo)[0] is True
+    passed_tested, _, _ = run_deterministic_slop_gate(repo, target_branch="main")
+    assert passed_tested is True
 
 
-def test_scorecard_surfaces_warnings_and_truncation(tmp_path):
+def test_scorecard_surfaces_warnings_and_truncation(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "app.py").write_text(
-        "def greet():\n    try:\n        return 'hi'  # noqa\n    except ValueError:\n        pass\n"
+        "def greet():\n"
+        "    try:\n"
+        "        return 'hi'  # noqa\n"
+        "    except ValueError:\n"
+        "        pass\n"
     )
     (repo / "package.json").write_text('{"name": "demo"}\n')
+    # Delete >10 lines of existing tests
     (repo / "tests" / "test_app.py").write_text("def test_greet():\n    assert True\n")
-    _commit_changes(repo, "feat: noisy change")
-    report = _diff(repo, work=False)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feat: noisy change"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
     assert "package.json" in report.dependency_files_touched
     warning_rules = {w.rule for w in report.warnings}
+    assert "suppressor_added" in warning_rules
+    assert "empty_except" in warning_rules
+    assert "net_test_deletion" in warning_rules
+
     scorecard = build_diff_hygiene_scorecard(
         repo, target_branch="main", is_diff_truncated=True
     )
     assert "Diff Hygiene Scorecard" in scorecard
     assert "Dependency Manifests Modified" in scorecard
-    assert "`package.json`" in scorecard and "Truncated Preview" in scorecard
-    for rule in ("suppressor_added", "empty_except", "net_test_deletion"):
-        assert rule in warning_rules and rule in scorecard
+    assert "`package.json`" in scorecard
+    assert "Truncated Preview" in scorecard
+    assert "suppressor_added" in scorecard
+    assert "empty_except" in scorecard
+    assert "net_test_deletion" in scorecard
+
+    # Verify digest_reviewer_git_context integrates the scorecard
     ctx = digest_reviewer_git_context(repo, target_branch="main")
-    assert "Diff Hygiene Scorecard" in ctx and "Dependency Manifests Modified" in ctx
+    assert "Diff Hygiene Scorecard" in ctx
+    assert "Dependency Manifests Modified" in ctx
 
 
-def test_record_rejection_memory_and_reject_task_loop(initialized_db):
+def test_record_rejection_memory_and_reject_task_loop(initialized_db: Path):
     """Human spec rejection automatically records a deduplicated rejected_path memory."""
     import time
 
@@ -641,25 +1039,30 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db):
 
     now = int(time.time())
     task_id = "zf-reject-mem-1"
-    feedback = "Do not add a custom Redis wrapper; reuse the existing SQLite cache."
     with get_db_conn() as conn:
         conn.execute(
-            "INSERT INTO boards (slug, description, created_at, updated_at)"
-            " VALUES ('slop-board', 'Slop Board', ?, ?)",
+            "INSERT INTO boards (slug, description, created_at, updated_at) VALUES ('slop-board', 'Slop Board', ?, ?)",
             (now, now),
         )
         conn.execute(
-            "INSERT INTO tasks (id, board_slug, title, status, assignee, priority,"
-            " created_at, updated_at)"
-            " VALUES (?, 'slop-board', 'Add caching layer', 'triage', 'human', 'P1', ?, ?)",
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, priority, created_at, updated_at) "
+            "VALUES (?, 'slop-board', 'Add caching layer', 'triage', 'human', 'P1', ?, ?)",
             (task_id, now, now),
         )
         conn.commit()
-    reject_task(task_id, TaskRejectRequest(feedback=feedback, actor="alice"))
+
+    # Plain natural-language rejection feedback should auto-record as rejected_path
+    reject_task(
+        task_id,
+        TaskRejectRequest(
+            feedback="Do not add a custom Redis wrapper; reuse the existing SQLite cache.",
+            actor="alice",
+        ),
+    )
+
     with get_db_conn() as conn:
         rows = conn.execute(
-            "SELECT category, content, tags, author FROM board_memories"
-            " WHERE board_slug = 'slop-board'"
+            "SELECT category, content, tags, author FROM board_memories WHERE board_slug = 'slop-board'"
         ).fetchall()
         assert len(rows) == 1
         assert rows[0]["category"] == "rejected_path"
@@ -668,16 +1071,24 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db):
         assert "human-rejection" in rows[0]["tags"]
         assert rows[0]["author"] == "alice"
 
-        def record(feedback_value):
-            return record_rejection_memory(
-                conn,
-                board_slug="slop-board",
-                feedback=feedback_value,
-                task_id=task_id,
-                task_title="Add caching layer",
-                author="alice",
-            )
+        # Duplicate feedback is deduplicated
+        dup = record_rejection_memory(
+            conn,
+            board_slug="slop-board",
+            feedback="Do not add a custom Redis wrapper; reuse the existing SQLite cache.",
+            task_id=task_id,
+            task_title="Add caching layer",
+            author="alice",
+        )
+        assert dup == []
 
-        # Duplicate feedback is deduplicated; trivial short feedback (<10 chars) is ignored
-        assert record(feedback) == []
-        assert record("no") == []
+        # Trivial short feedback (<10 chars) is ignored
+        trivial = record_rejection_memory(
+            conn,
+            board_slug="slop-board",
+            feedback="no",
+            task_id=task_id,
+            task_title="Add caching layer",
+            author="alice",
+        )
+        assert trivial == []
