@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Tuple, cast
 
 from paths import get_hermes_home
 
@@ -276,6 +276,23 @@ def is_pid_alive(pid: int | None) -> bool:
     except Exception:
         pass
 
+    return True
+
+
+def is_process_group_alive(pgid: object) -> bool:
+    """Check for a live worker process group without signaling the group."""
+    if not is_signal_safe_target(pgid):
+        return False
+    pgid = cast(int, pgid)
+    if IS_WINDOWS:
+        return is_pid_alive(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # An inaccessible group is not evidence that the previous worker is gone.
+        return True
     return True
 
 

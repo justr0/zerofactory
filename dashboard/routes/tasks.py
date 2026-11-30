@@ -1957,6 +1957,12 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         except Exception:
             meta = {}
 
+        recovered_spawn_execution = (
+            meta.get("worker_execution_id")
+            if task.get("status") == "running" and meta.get("spawning_at") is not None
+            else None
+        )
+
         # Guardrail: Limit orchestrator autonomous recovery to 1 attempt
         if is_agent:
             recovery_count = int(meta.get("orchestrator_recovery_count", 0))
@@ -2015,6 +2021,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor
+        meta.pop("recovered_worker_execution_id", None)
+        if isinstance(recovered_spawn_execution, str) and recovered_spawn_execution:
+            meta["recovered_worker_execution_id"] = recovered_spawn_execution
 
         target_status = "todo"
         assignee = "zf-builder"
