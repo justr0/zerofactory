@@ -1934,6 +1934,7 @@ class TestArbitrationCycle:
             )
             for n in range(2)
         ]
+        follow_ups.append(dict(follow_ups[0]))
 
         result = self._run(db_path, follow_ups, conversation=[], cycles=3)
 

@@ -2141,6 +2141,14 @@ def _poll_pr_and_route_review(
                     cursor, row, board_slug
                 ),
             )
+            _park_seen = set(_park_processed)
+            _park_new_comments = []
+            for comment in _park_all_comments:
+                comment_id = comment["comment_id"]
+                if comment_id in _park_seen:
+                    continue
+                _park_seen.add(comment_id)
+                _park_new_comments.append(comment)
             return _poll_arbitration_park(
                 cursor=cursor,
                 row=row,
@@ -2148,11 +2156,7 @@ def _poll_pr_and_route_review(
                 state=_arb_state,
                 pr_data=pr_data,
                 current_pr_url=current_pr_url,
-                new_pr_comments=[
-                    c
-                    for c in _park_all_comments
-                    if c["comment_id"] not in _park_processed
-                ],
+                new_pr_comments=_park_new_comments,
                 processed_cmt_ids=_park_processed,
                 builder_author=normalize_assignee(
                     meta.get("packaged_by") or "zf-builder"
@@ -2212,20 +2216,23 @@ def _poll_pr_and_route_review(
             """PR comments this task has not processed, minus the arbitration
             protocol's own records: requests and verdicts are not feedback."""
             processed = set(meta.get("processed_review_comment_ids", []))
-            return [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if c["comment_id"] not in processed
-                and not _cap_arb.is_protocol_comment(c)
-            ]
+            seen = set(processed)
+            comments = []
+            for c in _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            ):
+                comment_id = c["comment_id"]
+                if comment_id in seen or _cap_arb.is_protocol_comment(c):
+                    continue
+                seen.add(comment_id)
+                comments.append(c)
+            return comments
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
         # quiet poll - no unprocessed comment that is feedback - a plain
