@@ -1297,12 +1297,14 @@ def move_task(task_id: str, req: TaskMove):
         ):
             meta.pop("reviewer_orphan_recovered", None)
             meta_updated = True
+        clear_failure_summary = False
         if new_status == "todo" and resolved_assignee == "zf-builder":
             if "awaiting_approval" in meta:
                 meta.pop("awaiting_approval", None)
                 meta_updated = True
             if "failure_summary" in meta:
                 meta.pop("failure_summary", None)
+                clear_failure_summary = True
                 meta_updated = True
             if meta.get("triage_phase") in (
                 "elephant_drafting",
@@ -1327,13 +1329,16 @@ def move_task(task_id: str, req: TaskMove):
 
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
+                metadata_patch = meta
+                if clear_failure_summary:
+                    metadata_patch = {**meta, "failure_summary": None}
                 transition_task(
                     conn,
                     task_id,
                     new_status,
                     target_assignee=resolved_assignee,
                     blocked_reason=req.reason if req.status == "blocked" else None,
-                    metadata_patch=meta,
+                    metadata_patch=metadata_patch,
                     actor=req.actor or "user",
                 )
             else:

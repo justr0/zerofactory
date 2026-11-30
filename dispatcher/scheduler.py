@@ -708,8 +708,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     )
                                     if meta.get("triage_phase") == "recovery":
                                         summary = meta.get(
-                                            "failure_summary"
-                                        ) or meta.get("blocked_reason")
+                                            "blocked_reason"
+                                        ) or meta.get("failure_summary")
                                         if isinstance(summary, str) and summary:
                                             meta["failure_summary"] = summary
                                     meta["blocked_reason"] = reason

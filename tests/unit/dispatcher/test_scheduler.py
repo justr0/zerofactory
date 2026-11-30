@@ -837,58 +837,32 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
 ):
     db_path = tmp_path / "recovery-diagnostics.db"
     _init_test_db(db_path)
-    conflict_task = "t-conflict-recovery"
-    next_task = "t-next-recovery"
+    task_id = "t-conflict-recovery"
     conflict_summary = (
         "Merge conflict resolution exceeded 3 attempts in: src/conflict.py"
     )
-    stale_summary = "Merge conflict resolution exceeded 3 attempts in: src/old.py"
-    conflict_workspace = _task_workspace(tmp_path, conflict_task)
-    next_workspace = _task_workspace(tmp_path, next_task)
+    workspace = _task_workspace(tmp_path, task_id)
     now = 1000
     _insert_task(
         db_path,
-        id=conflict_task,
+        id=task_id,
         title="Recover conflict diagnosis",
         status="todo",
-        assignee="zf-orchestrator",
-        metadata=json.dumps(
-            {
-                "triage_phase": "recovery",
-                "orchestrator_recovery_count": 0,
-                "blocked_reason": conflict_summary,
-                "conflict_retries": 4,
-            }
-        ),
-        workspace_path=str(conflict_workspace),
-        updated_at=now,
-        created_at=now,
-    )
-    _insert_task(
-        db_path,
-        id=next_task,
-        title="Recover new precommit failure",
-        status="blocked",
-        assignee="human",
-        metadata=json.dumps(
-            {
-                "triage_phase": "recovery",
-                "orchestrator_recovery_count": 0,
-                "blocked_reason": "Operator pause",
-                "failure_summary": stale_summary,
-            }
-        ),
-        blocked_reason="Operator pause",
-        workspace_path=str(next_workspace),
+        assignee="zf-builder",
+        metadata=json.dumps({"conflict_retries": 3}),
+        workspace_path=str(workspace),
         updated_at=now,
         created_at=now,
     )
 
     import dispatcher
     import dispatcher.worker_spawner as worker_spawner
-    from dashboard.models import TaskRecoverRequest
-    from dashboard.routes.tasks import recover_task
-    from dispatcher.worktree import _handle_precommit_failure
+    from dashboard.models import TaskMove, TaskRecoverRequest
+    from dashboard.routes.tasks import move_task, recover_task
+    from dispatcher.worktree import (
+        _handle_local_merge_conflict,
+        _handle_precommit_failure,
+    )
 
     digest = SimpleNamespace(
         digest_board_memories_context=lambda *args, **kwargs: "",
@@ -915,15 +889,29 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
     ):
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            _handle_local_merge_conflict(
+                conn.cursor(), task_id, ["src/conflict.py"], now
+            )
+            conn.commit()
+        conflict_row = _read_task(db_path, task_id)
+        conflict_meta = json.loads(conflict_row["metadata"])
+        assert (conflict_row["status"], conflict_row["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        assert conflict_meta["blocked_reason"] == conflict_summary
+
         assert _run_dispatch_cycles(db_path, 3)
-        parked = _read_task(db_path, conflict_task)
+        parked = _read_task(db_path, task_id)
         parked_meta = json.loads(parked["metadata"])
         assert (parked["status"], parked["assignee"]) == ("blocked", "human")
         assert parked_meta["failure_summary"] == conflict_summary
         assert parked_meta["blocked_reason"] == parked["blocked_reason"]
         assert parked_meta["blocked_reason"] != conflict_summary
 
-        resumed = recover_task(conflict_task, TaskRecoverRequest(actor="human"))
+        resumed = recover_task(task_id, TaskRecoverRequest(actor="human"))
         assert (resumed["status"], resumed["assignee"]) == (
             "todo",
             "zf-orchestrator",
@@ -932,53 +920,86 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
         os.environ["ZEROFACTORY_WORKER_ARGS"] = '["-c", "pass"]'
         assert run_dispatch_cycle(db_path)["ok"] is True
 
-        conflict_prompt = (
-            hermes_home / "logs" / f"worker_{conflict_task}.prompt"
-        ).read_text(encoding="utf-8")
+        conflict_prompt = (hermes_home / "logs" / f"worker_{task_id}.prompt").read_text(
+            encoding="utf-8"
+        )
         assert f"- Failure Summary: {conflict_summary}" in conflict_prompt
         assert "src/conflict.py" in conflict_prompt
         assert "Failure Summary: Unknown failure" not in conflict_prompt
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                "UPDATE tasks SET status = 'blocked', assignee = 'human' WHERE id = ?",
-                (conflict_task,),
-            )
 
-        resumed_builder = recover_task(next_task, TaskRecoverRequest(actor="human"))
-        assert (resumed_builder["status"], resumed_builder["assignee"]) == (
-            "todo",
-            "zf-builder",
+        running = _read_task(db_path, task_id)
+        assert (running["status"], running["assignee"]) == (
+            "running",
+            "zf-orchestrator",
         )
-        builder_meta = json.loads(_read_task(db_path, next_task)["metadata"])
+        moved = move_task(
+            task_id,
+            TaskMove(status="todo", assignee="zf-builder", actor="user"),
+        )
+        assert moved["status"] == "todo"
+        builder_row = _read_task(db_path, task_id)
+        assert builder_row["assignee"] == "zf-builder"
+        builder_meta = json.loads(builder_row["metadata"])
         assert "failure_summary" not in builder_meta
+        assert "triage_phase" not in builder_meta
         builder_meta["precommit_retries"] = 3
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 "UPDATE tasks SET metadata = ? WHERE id = ?",
-                (json.dumps(builder_meta), next_task),
+                (json.dumps(builder_meta), task_id),
             )
+            conn.commit()
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
             _handle_precommit_failure(
                 conn.cursor(),
-                next_task,
-                str(next_workspace),
+                task_id,
+                str(workspace),
                 "New precommit assertion failure",
                 now + 1,
             )
+            conn.commit()
 
-        new_incident = _read_task(db_path, next_task)
+        new_incident = _read_task(db_path, task_id)
         assert (new_incident["status"], new_incident["assignee"]) == (
             "todo",
             "zf-orchestrator",
         )
+        precommit_summary = "Deterministic precommit failed after 3 attempts"
+        new_meta = json.loads(new_incident["metadata"])
+        assert new_meta["blocked_reason"] == precommit_summary
+        assert "failure_summary" not in new_meta
+
+        # Model a legacy stale summary; the new incident's active diagnosis wins
+        # when the next launch-failure park snapshots its prompt context.
+        new_meta["failure_summary"] = conflict_summary
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(new_meta), task_id),
+            )
+            conn.commit()
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = str(missing_adapter)
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["--prompt-file", "{prompt_file}"]'
+        assert _run_dispatch_cycles(db_path, 3)
+        parked_new = _read_task(db_path, task_id)
+        parked_new_meta = json.loads(parked_new["metadata"])
+        assert parked_new_meta["failure_summary"] == precommit_summary
+        assert parked_new_meta["blocked_reason"] == parked_new["blocked_reason"]
+
+        resumed_new = recover_task(task_id, TaskRecoverRequest(actor="user"))
+        assert (resumed_new["status"], resumed_new["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = sys.executable
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["-c", "pass"]'
         assert run_dispatch_cycle(db_path)["ok"] is True
-        next_prompt = (hermes_home / "logs" / f"worker_{next_task}.prompt").read_text(
+        next_prompt = (hermes_home / "logs" / f"worker_{task_id}.prompt").read_text(
             encoding="utf-8"
         )
-        assert (
-            "- Failure Summary: Deterministic precommit failed after 3 attempts"
-            in next_prompt
-        )
-        assert "src/old.py" not in next_prompt
+        assert f"- Failure Summary: {precommit_summary}" in next_prompt
+        assert f"- Failure Summary: {conflict_summary}" not in next_prompt
 
 
 @pytest.mark.parametrize(
