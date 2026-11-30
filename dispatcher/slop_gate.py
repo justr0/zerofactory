@@ -475,6 +475,30 @@ def _python_test_statuses(
             return pairs
         return []
 
+    def _walk_eager(node):
+        """Yield node and descendants that execute at this position.
+
+        The RHS as a whole is a definition site: lambda bodies and generator
+        expressions are deferred and skipped, UNLESS a lambda is the callee
+        of a call in the expression (immediate invocation — its body runs
+        now and is descended).
+        """
+        pending = [(node, False)]
+        while pending:
+            cur, invoked = pending.pop()
+            yield cur
+            if isinstance(cur, (ast.Lambda, ast.GeneratorExp)) and not invoked:
+                continue
+            for child in reversed(list(ast.iter_child_nodes(cur))):
+                if (
+                    isinstance(cur, ast.Call)
+                    and child is cur.func
+                    and isinstance(child, ast.Lambda)
+                ):
+                    pending.append((child, True))
+                else:
+                    pending.append((child, False))
+
     def _resolve_lambda(lam, bounds, scope_node, scope_keys):
         """Edges for a lambda body against the given binding map."""
         names = lambda_free_calls.get(id(lam))
@@ -617,8 +641,11 @@ def _python_test_statuses(
                 value = node.value
                 # Every call inside the RHS executes now, against the
                 # pre-assignment bindings — including calls nested in
-                # arguments. Assert-bearing RHS calls are direct evidence.
-                for sub in ast.walk(value):
+                # arguments. Deferred scopes (lambda bodies, generator
+                # expressions) are skipped; immediately invoked lambdas
+                # execute and are descended. Assert-bearing RHS calls are
+                # direct evidence.
+                for sub in _walk_eager(value):
                     if _is_assertion(sub):
                         has_assertion = True
                     elif (

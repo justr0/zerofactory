@@ -451,6 +451,21 @@ _NESTEDRHS_NEW = (
     "    check, result = verify, bool(check())\n"
 )
 _NESTEDRHS_NEW_LINE = next(i for i, s in enumerate(_NESTEDRHS_NEW.splitlines()) if s.startswith("def test_new_nested_rhs")) + 1
+_LAMBDADEF_NEW = (
+    "def test_lambda_def_not_called():\n"
+    "    def verify():\n"
+    "        assert 1 == 1\n"
+    "    check = lambda: verify()\n"
+    "    added = 1\n"
+)
+_LAMBDADEF_NEW_LINE = next(i for i, s in enumerate(_LAMBDADEF_NEW.splitlines()) if s.startswith("def test_lambda_def_not_called")) + 1
+_IIFE_NEW = (
+    "def test_iife_lambda_executes():\n"
+    "    def verify():\n"
+    "        assert 1 == 1\n"
+    "    result = (lambda: verify())()\n"
+    "    added = 1\n"
+)
 _REBIND_BASE = (
     "def exercise():\n"
     "    pass\n\n"
@@ -553,6 +568,8 @@ TRACKED_CASES = {
     "swap-pair-new-noop-flagged": (None, None, _SWAPPAIR_NEW, [("tests/test_new.py", _SWAPPAIR_NEW_LINE)]),
     "nested-rhs-call-pre-write-evidence": (_NESTEDRHS_BASE, _NESTEDRHS_APP, None, []),
     "nested-rhs-unpack-new-flagged": (None, None, _NESTEDRHS_NEW, [("tests/test_new.py", _NESTEDRHS_NEW_LINE)]),
+    "lambda-def-no-invocation-flagged": (None, None, _LAMBDADEF_NEW, [("tests/test_new.py", _LAMBDADEF_NEW_LINE)]),
+    "iife-lambda-executes-eagerly": (None, None, _IIFE_NEW, []),
     "def-rebind-beats-original": (_REBIND_BASE, _REBIND_BASE.replace("def test_existing():\n    exercise()\n", "def test_existing():  # header re-added\n    exercise()\n    added = 1\n"), None, []),
     "def-rebind-new-test-flagged": (
         _REBIND_BASE,
