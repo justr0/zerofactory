@@ -376,69 +376,26 @@ def _python_test_statuses(
         base_evidence[id(scope)] = has_assertion
         call_edges[id(scope)] = edges
 
-    # Tarjan SCC (iterative). Components are emitted callees-first (reverse
-    # topological order of the condensation), so evidence propagates in a
-    # single pass and even fully-negative recursive graphs stay linear.
-    index = 0
-    stack: list[int] = []
-    on_stack: set[int] = set()
-    order: dict[int, int] = {}
-    low: dict[int, int] = {}
-    components: list[list[int]] = []
-    for root in call_edges:
-        if root in order:
-            continue
-        order[root] = low[root] = index
-        index += 1
-        stack.append(root)
-        on_stack.add(root)
-        work = [(root, iter(call_edges[root]))]
-        while work:
-            node, edge_iter = work[-1]
-            advanced = False
-            for target in edge_iter:
-                if target not in order:
-                    order[target] = low[target] = index
-                    index += 1
-                    stack.append(target)
-                    on_stack.add(target)
-                    work.append((target, iter(call_edges[target])))
-                    advanced = True
-                    break
-                if target in on_stack:
-                    low[node] = min(low[node], order[target])
-            if advanced:
-                continue
-            work.pop()
-            if work:
-                parent = work[-1][0]
-                low[parent] = min(low[parent], low[node])
-            if low[node] == order[node]:
-                component: list[int] = []
-                while True:
-                    member = stack.pop()
-                    on_stack.discard(member)
-                    component.append(member)
-                    if member == node:
-                        break
-                components.append(component)
-
-    evidence: dict[int, bool] = {}
-    for component in components:
-        has = any(base_evidence[member] for member in component) or any(
-            evidence.get(target, False)
-            for member in component
-            for target in call_edges[member]
-        )
-        for member in component:
-            evidence[member] = has
+    # Walk callers back from assertion-bearing scopes. The visited set keeps
+    # shared helpers and recursive call graphs linear.
+    callers: dict[int, list[int]] = {scope_id: [] for scope_id in call_edges}
+    for caller, callees in call_edges.items():
+        for callee in callees:
+            callers[callee].append(caller)
+    evidence = {scope_id for scope_id, has in base_evidence.items() if has}
+    pending = list(evidence)
+    while pending:
+        for caller in callers[pending.pop()]:
+            if caller not in evidence:
+                evidence.add(caller)
+                pending.append(caller)
 
     for test in ast.walk(tree):
         if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
             test.name.startswith("test_")
         ):
             continue
-        statuses[test.lineno] = evidence.get(id(test), False)
+        statuses[test.lineno] = id(test) in evidence
     if stats is not None:
         stats["scope_evaluations"] = len(scopes)
         stats["visited_scopes"] = len(evidence)
