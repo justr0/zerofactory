@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import sqlite3
+import struct
 import sys
 import time
 from collections.abc import Callable
@@ -1033,6 +1034,13 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         or worker_kind in ("not-executable", "expanded-argv")
     ):
         pytest.skip("POSIX executable behavior")
+    if worker_kind == "unencodable-argument":
+        try:
+            os.fsencode("\ud800")
+        except UnicodeEncodeError:
+            pass
+        else:
+            pytest.skip("Platform filesystem encoding accepts lone surrogates")
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
@@ -1093,6 +1101,23 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         )
         worker_args = json.dumps(["-c", "pass", *["{workspace}"] * workspace_arg_count])
         assert workspace_arg_count * len(str(workspace).encode()) > 128 * 1024
+        try:
+            arg_max = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, OSError, ValueError):
+            pytest.skip("Host does not expose its aggregate argv limit")
+        launch_argv = [
+            str(worker_command),
+            "-c",
+            "pass",
+            *[str(workspace)] * workspace_arg_count,
+        ]
+        argv_bytes = sum(len(os.fsencode(arg)) + 1 for arg in launch_argv)
+        env_bytes = sum(
+            len(os.fsencode(f"{key}={value}")) + 1 for key, value in os.environ.items()
+        )
+        pointer_bytes = (len(launch_argv) + len(os.environ) + 2) * struct.calcsize("P")
+        if argv_bytes + env_bytes + pointer_bytes + 4096 >= arg_max:
+            pytest.skip("Host aggregate argv limit cannot fit expanded arguments")
     elif worker_kind == "integer-limit-argument":
         max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
         if not max_digits:
