@@ -376,6 +376,8 @@ class TestReviewCapPerCommit:
                 "body": "[AI:zf-reviewer] [Reviewer Feedback] Round 2: Still seeing issues on commit.",
             }
         ]
+        # Duplicate API records for one GitHub comment must only be mirrored once.
+        fake_review_comment.append(dict(fake_review_comment[0]))
 
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
@@ -439,6 +441,11 @@ class TestReviewCapPerCommit:
                 (task_id,),
             ).fetchall()
             assert len(activities) == 1
+            mirrored_comments = conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ? AND author = 'zf-reviewer'",
+                (task_id,),
+            ).fetchall()
+            assert len(mirrored_comments) == 1
             assert (
                 "Review cap reached (2 review rounds on PR)" in activities[0]["details"]
             )

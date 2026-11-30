@@ -96,6 +96,16 @@ def _count_running_agent_tasks(cursor: sqlite3.Cursor) -> int:
     )
 
 
+def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
+    """Return a fetched comment's canonical and legacy source identities."""
+    comment_id = comment.get("comment_id")
+    identities = {str(comment_id)} if comment_id else set()
+    aliases = comment.get("legacy_comment_ids") or ()
+    if isinstance(aliases, (list, tuple, set)):
+        identities.update(str(alias) for alias in aliases if alias)
+    return identities
+
+
 def _task_worktree_boundary(
     board_slug: str | None, task_id: str, repo_path: Path | None
 ) -> tuple[Path, Path]:
@@ -1760,7 +1770,7 @@ def _poll_arbitration_park(
             "review_comment",
             f"PR review comment on {comment.get('path') or 'PR'}: {str(comment.get('body') or '')[:80]}",
         )
-        processed_cmt_ids.add(comment["comment_id"])
+        processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
     def _hold() -> bool:
         task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
@@ -2141,6 +2151,14 @@ def _poll_pr_and_route_review(
                     cursor, row, board_slug
                 ),
             )
+            _park_seen = set(_park_processed)
+            _park_new_comments = []
+            for comment in _park_all_comments:
+                identities = _review_comment_identity_ids(comment)
+                if not _park_seen.isdisjoint(identities):
+                    continue
+                _park_seen.update(identities)
+                _park_new_comments.append(comment)
             return _poll_arbitration_park(
                 cursor=cursor,
                 row=row,
@@ -2148,11 +2166,7 @@ def _poll_pr_and_route_review(
                 state=_arb_state,
                 pr_data=pr_data,
                 current_pr_url=current_pr_url,
-                new_pr_comments=[
-                    c
-                    for c in _park_all_comments
-                    if c["comment_id"] not in _park_processed
-                ],
+                new_pr_comments=_park_new_comments,
                 processed_cmt_ids=_park_processed,
                 builder_author=normalize_assignee(
                     meta.get("packaged_by") or "zf-builder"
@@ -2212,20 +2226,23 @@ def _poll_pr_and_route_review(
             """PR comments this task has not processed, minus the arbitration
             protocol's own records: requests and verdicts are not feedback."""
             processed = set(meta.get("processed_review_comment_ids", []))
-            return [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if c["comment_id"] not in processed
-                and not _cap_arb.is_protocol_comment(c)
-            ]
+            seen = set(processed)
+            comments = []
+            for c in _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            ):
+                identities = _review_comment_identity_ids(c)
+                if not seen.isdisjoint(identities) or _cap_arb.is_protocol_comment(c):
+                    continue
+                seen.update(identities)
+                comments.append(c)
+            return comments
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
         # quiet poll - no unprocessed comment that is feedback - a plain
@@ -2388,7 +2405,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
                 if board_slug and c.get("body"):
                     try:
@@ -2596,7 +2613,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             cursor.execute(
                 "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
@@ -2631,7 +2648,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             task_meta.pop("reviewer_orphan_recovered", None)

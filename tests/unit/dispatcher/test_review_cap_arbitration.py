@@ -1208,6 +1208,9 @@ class TestArbitrationCycle:
         thread_unknown=False,
         issue_comment_api: list | None = None,
         thread_calls: list | None = None,
+        real_review_fetch=False,
+        graphql_data: dict | None = None,
+        review_api: dict[str, list] | None = None,
     ) -> SimpleNamespace:
         """Drive ``run_dispatch_cycle`` with gh, the GitHub comment fetch and the
         worktree helpers stubbed. ``conversation`` is what the paginated
@@ -1234,6 +1237,8 @@ class TestArbitrationCycle:
             else [{"state": "APPROVED", "commit": {"oid": head}}]
             * (review_decision == "APPROVED"),
         }
+        fake_pr_data.update(graphql_data or {})
+        review_api = review_api or {"inline": [], "reviews": [], "issues": []}
         gh_calls: list[list[str]] = []
         issue_api = list(issue_comment_api or [])
         arb_reads = list(thread_calls or [])
@@ -1245,6 +1250,17 @@ class TestArbitrationCycle:
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
             gh_calls.append(list(cmd))
+            if real_review_fetch and len(cmd) > 2 and cmd[1] == "api":
+                endpoint = str(cmd[2])
+                if "/pulls/9/comments" in endpoint:
+                    payload = review_api["inline"]
+                elif "/pulls/9/reviews" in endpoint:
+                    payload = review_api["reviews"]
+                elif "/issues/9/comments" in endpoint:
+                    payload = review_api["issues"]
+                else:
+                    payload = []
+                return MagicMock(returncode=0, stdout=json.dumps(payload))
             if any("issues/comments/" in str(part) for part in cmd):
                 rc, out = issue_api.pop(0) if issue_api else (1, "")
                 return MagicMock(returncode=rc, stdout=out)
@@ -1310,11 +1326,14 @@ class TestArbitrationCycle:
                     side_effect=fake_subprocess_run,
                 )
             )
-            stack.enter_context(
-                patch.object(
-                    dispatcher, "fetch_pr_review_comments", return_value=list(comments)
+            if not real_review_fetch:
+                stack.enter_context(
+                    patch.object(
+                        dispatcher,
+                        "fetch_pr_review_comments",
+                        return_value=list(comments),
+                    )
                 )
-            )
             thread = None if thread_unknown else list(conversation)
             stack.enter_context(
                 patch.object(
@@ -1899,6 +1918,109 @@ class TestArbitrationCycle:
         result.conflict.assert_not_called()
         result.setup.assert_not_called()
 
+    def test_fetcher_identity_dedupes_graphql_rest_and_keeps_distinct_same_text(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "test.db"
+        _init_db(db_path)
+        task_id = "t-review-identity"
+        self._seed_parked_with_request(db_path, task_id)
+        review_node = "PRR_kwDOV3R6EM8AAAABa_rTgg"
+        issue_nodes = ["IC_kwDO1", "IC_kwDO2"]
+        body = "The same feedback text from separate GitHub items."
+        graphql_data = {
+            "reviews": [
+                {
+                    "id": review_node,
+                    "author": {"login": ALLOWED},
+                    "authorAssociation": "OWNER",
+                    "body": body,
+                    "state": "COMMENTED",
+                }
+            ],
+            "comments": [
+                {
+                    "id": node_id,
+                    "author": {"login": ALLOWED},
+                    "authorAssociation": "OWNER",
+                    "body": body,
+                }
+                for node_id in issue_nodes
+            ],
+        }
+        review_api = {
+            "inline": [],
+            "reviews": [
+                {
+                    "id": 6106567554,
+                    "node_id": review_node,
+                    "user": {"login": ALLOWED},
+                    "author_association": "OWNER",
+                    "body": body,
+                    "state": "COMMENTED",
+                }
+            ],
+            "issues": [
+                {
+                    "id": 7001 + index,
+                    "node_id": node_id,
+                    "user": {"login": ALLOWED},
+                    "author_association": "OWNER",
+                    "body": body,
+                }
+                for index, node_id in enumerate(issue_nodes)
+            ],
+        }
+
+        self._run(
+            db_path,
+            [],
+            conversation=[],
+            cycles=2,
+            real_review_fetch=True,
+            graphql_data=graphql_data,
+            review_api=review_api,
+        )
+
+        recorded = _task_comments(db_path, task_id)
+        assert len(recorded) == 3
+        assert all(body in comment for comment in recorded)
+        processed = set(_meta(db_path, task_id)["processed_review_comment_ids"])
+        assert {
+            "review_6106567554",
+            f"review_{review_node}",
+            "issue_7001",
+            f"issue_{issue_nodes[0]}",
+            "issue_7002",
+            f"issue_{issue_nodes[1]}",
+        } <= processed
+
+        prior_ids = (
+            [f"review_{review_node}", *(f"issue_{node}" for node in issue_nodes)],
+            ["review_6106567554", "issue_7001", "issue_7002"],
+        )
+        for index, identities in enumerate(prior_ids, 1):
+            legacy_task = f"t-review-legacy-{index}"
+            self._seed_parked_with_request(db_path, legacy_task)
+            legacy_meta = _meta(db_path, legacy_task)
+            legacy_meta["processed_review_comment_ids"] = identities
+            _update_task(
+                db_path,
+                legacy_task,
+                status="blocked",
+                assignee="human",
+                meta=legacy_meta,
+            )
+            self._run(
+                db_path,
+                [],
+                conversation=[],
+                real_review_fetch=True,
+                graphql_data=graphql_data,
+                review_api=review_api,
+            )
+            assert _task_comments(db_path, legacy_task) == []
+
     @pytest.mark.parametrize(
         "status, requested_at_ago",
         [
@@ -1934,6 +2056,7 @@ class TestArbitrationCycle:
             )
             for n in range(2)
         ]
+        follow_ups.append(dict(follow_ups[0]))
 
         result = self._run(db_path, follow_ups, conversation=[], cycles=3)
 
