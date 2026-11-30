@@ -244,6 +244,49 @@ def test_terminate_process_group_kills_session_group():
     assert (1234, signal.SIGKILL) in calls
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX process groups: os.killpg and os.getpgid do not exist on Windows",
+)
+def test_terminate_process_group_preserves_grace_after_wrapper_exits(tmp_path):
+    """A cooperative child gets its cleanup window after the wrapper exits."""
+    ready = tmp_path / "worker-ready"
+    cleaned = tmp_path / "worker-cleaned"
+    code = (
+        "import os, pathlib, signal, sys, time\n"
+        "ready, cleaned = map(pathlib.Path, sys.argv[1:])\n"
+        "def finish(_signum, _frame):\n"
+        "    time.sleep(0.25)\n"
+        "    cleaned.write_text('done')\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, finish)\n"
+        "ready.write_text(str(os.getpid()))\n"
+        "while True: time.sleep(1)\n"
+    )
+    proc = _spawn_test_process(
+        build_shell_wrapper(
+            [sys.executable, "-c", code, str(ready), str(cleaned)],
+            tmp_path / "worker",
+            report_launch=True,
+        ),
+        isolated_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        child_pid = int(ready.read_text(encoding="utf-8"))
+        assert is_pid_alive(child_pid)
+
+        assert terminate_process_group(proc, proc.pid, grace=2)
+
+        assert cleaned.read_text(encoding="utf-8") == "done"
+        assert not is_pid_alive(child_pid)
+    finally:
+        terminate_process_group(proc, proc.pid, grace=0.1)
+
+
 def test_stop_task_worker_in_memory_and_db():
     """Verify stop_task_worker pops from _active_workers and terminates."""
     mock_proc = MagicMock()
@@ -272,20 +315,26 @@ def test_stop_task_worker_falls_back_to_db_metadata():
 
 
 def test_build_shell_wrapper():
-    """Verify build_shell_wrapper sets up POSIX script, shift, and exit code trapping."""
+    """Legacy POSIX callers keep the shell wrapper; Windows uses the helper."""
     cmd = ["hermes", "-p", "zf-builder", "chat"]
     exit_prefix = "/tmp/test_exit"
-    with patch("dispatcher.process_manager.IS_WINDOWS", False):
-        wrapped = build_shell_wrapper(cmd, exit_prefix)
-
-    assert wrapped[0] == "sh"
-    assert wrapped[1] == "-c"
-    assert 'prefix="$1"; shift;' in wrapped[2]
-    assert "printf" in wrapped[2]
-    assert "${prefix}.exit" in wrapped[2]
-    assert wrapped[3] == "zf-runner"
-    assert wrapped[4] == exit_prefix
-    assert wrapped[5:] == cmd
+    wrapped = build_shell_wrapper(cmd, exit_prefix)
+    module_path = sys.modules["dispatcher.process_manager"].__file__
+    assert module_path is not None
+    if os.name == "nt":
+        wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
+        assert wrapped == [sys.executable, str(wrapper_py), exit_prefix, *cmd]
+    else:
+        assert wrapped[0:2] == ["sh", "-c"]
+        assert wrapped[3:] == ["zf-runner", exit_prefix, *cmd]
+    wrapper_py = Path(module_path).with_name("_worker_wrapper.py")
+    assert build_shell_wrapper(cmd, exit_prefix, report_launch=True) == [
+        sys.executable,
+        str(wrapper_py),
+        exit_prefix,
+        "--report-launch",
+        *cmd,
+    ]
 
 
 def test_build_shell_wrapper_windows():
@@ -407,7 +456,7 @@ def test_get_process_exit_code_crashed(tmp_path):
 
 
 def test_cleanup_process_artifacts(tmp_path):
-    """Verify cleanup_process_artifacts removes both .exit and .exit.tmp."""
+    """Verify cleanup removes worker exit markers and the prompt file."""
     task_id = "task-cleanup-123"
     exit_file = tmp_path / f"worker_{task_id}.exit"
     tmp_file = tmp_path / f"worker_{task_id}.exit.tmp"
@@ -422,10 +471,16 @@ def test_cleanup_process_artifacts(tmp_path):
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / f"worker_{task_id}.exit").write_text("0")
         (logs_dir / f"worker_{task_id}.exit.tmp").write_text("0")
+        (logs_dir / f"worker_{task_id}.spawn").write_text('{"started":true}')
+        (logs_dir / f"worker_{task_id}.spawn.tmp").write_text('{"started":true}')
+        (logs_dir / f"worker_{task_id}.prompt").write_text("task prompt")
 
         cleanup_process_artifacts(task_id)
         assert not (logs_dir / f"worker_{task_id}.exit").exists()
         assert not (logs_dir / f"worker_{task_id}.exit.tmp").exists()
+        assert not (logs_dir / f"worker_{task_id}.spawn").exists()
+        assert not (logs_dir / f"worker_{task_id}.spawn.tmp").exists()
+        assert not (logs_dir / f"worker_{task_id}.prompt").exists()
 
 
 def test_terminate_task_worker_stops_real_wrapped_worker_and_cleans_artifacts(

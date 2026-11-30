@@ -126,6 +126,11 @@ _log = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _clear_spawn_failure_state(meta: dict) -> None:
+    for key in ("spawn_failure_retries", "last_spawn_failure", "spawn_failure_origin"):
+        meta.pop(key, None)
+
+
 def _trigger_async_dispatch(log_context: str) -> None:
     """Spawn a daemon thread running one dispatch cycle (best-effort, silent on failure)."""
     try:
@@ -933,6 +938,7 @@ def update_task(task_id: str, req: TaskUpdate):
             params.append(cleaned_repo_alias or None)
             changes.append(f"repo_alias set to {req.repo_alias}")
 
+        assignee_changed = False
         if req.assignee is not None:
             asgn = resolve_status_assignee(
                 m_row["status"],
@@ -943,8 +949,12 @@ def update_task(task_id: str, req: TaskUpdate):
             updates.append("assignee = ?")
             params.append(asgn)
             changes.append(f"assignee changed to {asgn}")
+            assignee_changed = asgn != m_row["assignee"]
 
         meta_changes = False
+        if assignee_changed:
+            _clear_spawn_failure_state(existing_meta)
+            meta_changes = True
         if req.target_repos is not None:
             existing_meta["target_repos"] = cleaned_target_repos or []
             changes.append(
@@ -1223,6 +1233,15 @@ def move_task(task_id: str, req: TaskMove):
             meta_updated = True
 
         if req.status == "blocked" and req.reason:
+            if req.reason != meta.get("blocked_reason"):
+                for key in (
+                    "spawn_failure_retries",
+                    "last_spawn_failure",
+                    "spawn_failure_origin",
+                ):
+                    if key in meta:
+                        meta.pop(key)
+                        meta_updated = True
             # The pair: free text for humans, canonical code for deterministic
             # routing (agents emit one of BLOCKED_REASON_TYPES verbatim via
             # `block --reason <code>`; other prose classifies as human-gate).
@@ -1299,6 +1318,9 @@ def move_task(task_id: str, req: TaskMove):
                 meta_updated = True
         assignee_changed = resolved_assignee != curr["assignee"]
         new_assignee = resolved_assignee
+        if assignee_changed:
+            _clear_spawn_failure_state(meta)
+            meta_updated = True
 
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
@@ -1945,33 +1967,91 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 )
             meta["orchestrator_recovery_count"] = recovery_count + 1
 
+        spawn_failure_origin = meta.get("spawn_failure_origin")
+        current_spawn_failure_park = (
+            task.get("status") == "blocked"
+            and meta.get("blocked_reason_type") == "stuck"
+            and str(meta.get("blocked_reason") or "").startswith(
+                "Deterministic worker spawn failure after "
+            )
+        )
+        restore_spawn_route = (
+            current_spawn_failure_park
+            and isinstance(spawn_failure_origin, dict)
+            and isinstance(meta.get("last_spawn_failure"), dict)
+        )
+        resume_reviewer_pr = (
+            restore_spawn_route
+            and isinstance(spawn_failure_origin, dict)
+            and spawn_failure_origin.get("assignee") == "zf-reviewer"
+            and bool(task.get("pr_url"))
+        )
+        if not (
+            restore_spawn_route
+            and isinstance(spawn_failure_origin, dict)
+            and spawn_failure_origin.get("assignee") == "zf-orchestrator"
+            and spawn_failure_origin.get("triage_phase") == "recovery"
+        ):
+            meta.pop("last_worker_failure", None)
+            meta.pop("last_precommit_error", None)
+
         # Clear failure flags and counters
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
         meta.pop("precommit_retries", None)
         meta.pop("conflict_retries", None)
         meta.pop("packaging_retries", None)
-        meta.pop("last_worker_failure", None)
-        meta.pop("last_precommit_error", None)
+        if not restore_spawn_route:
+            meta.pop("last_spawn_failure", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)
-        meta.pop("review_round", None)
-        meta.pop("commit_review_count", None)
+        if not resume_reviewer_pr:
+            meta.pop("review_round", None)
+            meta.pop("commit_review_count", None)
         meta.pop("awaiting_pr", None)
-        meta.pop("triage_phase", None)
+        meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor
+
+        target_status = "todo"
+        assignee = "zf-builder"
+        if restore_spawn_route and isinstance(spawn_failure_origin, dict):
+            origin_status = spawn_failure_origin.get("status")
+            origin_assignee = spawn_failure_origin.get("assignee")
+            origin_phase = spawn_failure_origin.get("triage_phase")
+            if origin_status in ("todo", "triage") and isinstance(origin_assignee, str):
+                candidate_assignee = resolve_status_assignee(
+                    origin_status,
+                    target_assignee=origin_assignee,
+                    triage_phase=origin_phase
+                    if isinstance(origin_phase, str)
+                    else None,
+                )
+                if candidate_assignee == origin_assignee:
+                    target_status = origin_status
+                    assignee = candidate_assignee
+                    if isinstance(origin_phase, str) and origin_phase:
+                        meta["triage_phase"] = origin_phase
+                    else:
+                        meta.pop("triage_phase", None)
+                else:
+                    meta.pop("triage_phase", None)
+            else:
+                meta.pop("triage_phase", None)
+        else:
+            meta.pop("triage_phase", None)
 
         if req.guidance and req.guidance.strip():
             meta["orchestrator_guidance"] = req.guidance.strip()
             comment_body = (
-                f"🔄 **[Task Recovery]** Task recovered to **Todo** by `{actor}`.\n\n"
-                f"**Guidance / Instructions for zf-builder:**\n{req.guidance.strip()}"
+                f"🔄 **[Task Recovery]** Task recovered to **{target_status.title()}** by `{actor}`.\n\n"
+                f"**Guidance / Instructions for {assignee}:**\n{req.guidance.strip()}"
             )
         else:
-            comment_body = f"🔄 **[Task Recovery]** Task recovered to **Todo** by `{actor}`. Failure counters reset."
+            comment_body = f"🔄 **[Task Recovery]** Task recovered to **{target_status.title()}** by `{actor}`. Failure counters reset."
 
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -1983,13 +2063,17 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             task_id,
             actor,
             "recover_task",
-            f"Task recovered to todo by {actor} (orchestrator_recovery_count={meta.get('orchestrator_recovery_count', 0)})",
+            f"Task recovered to {target_status} for {assignee} by {actor} (orchestrator_recovery_count={meta.get('orchestrator_recovery_count', 0)})",
         )
 
-        target_status = "todo"
-        assignee = "zf-builder"
+        blocked_reason_update = (
+            ", blocked_reason = NULL"
+            if "blocked_reason"
+            in {row[1] for row in cursor.execute("PRAGMA table_info(tasks)")}
+            else ""
+        )
         cursor.execute(
-            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
+            f"UPDATE tasks SET status = ?, assignee = ?{blocked_reason_update}, metadata = ?, updated_at = ? WHERE id = ?",
             (target_status, assignee, json.dumps(meta), now, task_id),
         )
         conn.commit()
@@ -2006,7 +2090,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         "assignee": assignee,
         "comment_id": comment_id,
         "orchestrator_recovery_count": meta.get("orchestrator_recovery_count", 0),
-        "message": f"Task '{task_id}' successfully recovered to todo.",
+        "message": f"Task '{task_id}' successfully recovered to {target_status}.",
     }
 
 

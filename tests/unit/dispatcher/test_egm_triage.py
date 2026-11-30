@@ -473,6 +473,7 @@ def test_goldfish_prompt_generation(tmp_path: Path):
     )
     with (
         patch("subprocess.Popen") as mock_popen,
+        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
         patch.dict(os.environ, {}, clear=False),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
@@ -494,7 +495,7 @@ def test_goldfish_prompt_generation(tmp_path: Path):
         )
         assert mock_popen.called
         cmd = mock_popen.call_args[0][0]
-        prompt = cmd[-1]
+        prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt

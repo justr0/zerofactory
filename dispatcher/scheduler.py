@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import sqlite3
 
@@ -53,6 +54,32 @@ from .config import (
 from . import review_cap_arbitration as _cap_arb
 from .process_manager import is_pid_alive
 from .state_machine import transition_task
+
+
+def _begin_spawn_failure_update(
+    conn: sqlite3.Connection, task_id: str, assignee: str, execution_id: str
+) -> dict[str, Any] | None:
+    """Lock and verify the failed spawn still owns its running task claim."""
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        conn.rollback()
+        return None
+    status, current_assignee, raw_meta = row
+    try:
+        current_meta = json.loads(raw_meta or "{}")
+    except (TypeError, ValueError):
+        current_meta = {}
+    if (
+        status != "running"
+        or current_assignee != assignee
+        or current_meta.get("worker_execution_id") != execution_id
+    ):
+        conn.rollback()
+        return None
+    return current_meta
 
 
 def _count_running_agent_tasks(cursor: sqlite3.Cursor) -> int:
@@ -642,17 +669,90 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 repo_alias=repo_alias,
                             )
                         except Exception as e:
-                            _log.error(
-                                "Failed to spawn agent worker for %s: %s", task_id, e
+                            current_meta = _begin_spawn_failure_update(
+                                conn,
+                                task_id,
+                                assignee,
+                                str(meta["worker_execution_id"]),
                             )
-                            revert_status = (
-                                "triage" if task_orig_status == "triage" else "todo"
-                            )
-                            cursor.execute(
-                                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                                (revert_status, now, task_id),
-                            )
-                            conn.commit()
+                            if current_meta is None:
+                                continue
+                            meta = current_meta
+                            if isinstance(e, OSError) and e.errno in (
+                                errno.E2BIG,
+                                errno.EINVAL,
+                                errno.EACCES,
+                                errno.ENOEXEC,
+                                errno.ENOENT,
+                                errno.EIO,
+                            ):
+                                retries = int(meta.get("spawn_failure_retries", 0)) + 1
+                                if retries == 1:
+                                    meta["spawn_failure_origin"] = {
+                                        "status": task_orig_status,
+                                        "assignee": assignee,
+                                        "triage_phase": meta.get("triage_phase"),
+                                    }
+                                max_retries = max(1, _disp.get_max_worker_retries())
+                                meta["spawn_failure_retries"] = retries
+                                meta["last_spawn_failure"] = {
+                                    "errno": e.errno,
+                                    "error": str(e)[:500],
+                                    "failed_at": now,
+                                }
+                                meta["spawning_at"] = None
+                                if retries >= max_retries:
+                                    reason = (
+                                        "Deterministic worker spawn failure after "
+                                        f"{retries} attempts (limit {max_retries}): {e}"
+                                    )
+                                    meta["blocked_reason"] = reason
+                                    meta["blocked_reason_type"] = "stuck"
+                                    meta["permanently_blocked"] = True
+                                    transition_task(
+                                        conn,
+                                        task_id,
+                                        "blocked",
+                                        target_assignee="human",
+                                        blocked_reason=reason,
+                                        metadata_patch=meta,
+                                        actor="dispatcher",
+                                        comment=f"Blocked: {reason}",
+                                    )
+                                else:
+                                    _log.warning(
+                                        "Deterministic worker spawn failure for task %s "
+                                        "(%d/%d); retrying: %s",
+                                        task_id,
+                                        retries,
+                                        max_retries,
+                                        e,
+                                    )
+                                    transition_task(
+                                        conn,
+                                        task_id,
+                                        "triage"
+                                        if task_orig_status == "triage"
+                                        else "todo",
+                                        metadata_patch=meta,
+                                        actor="dispatcher",
+                                    )
+                            else:
+                                _log.error(
+                                    "Failed to spawn agent worker for %s: %s",
+                                    task_id,
+                                    e,
+                                )
+                                revert_status = (
+                                    "triage" if task_orig_status == "triage" else "todo"
+                                )
+                                transition_task(
+                                    conn,
+                                    task_id,
+                                    revert_status,
+                                    metadata_patch={"spawning_at": None},
+                                    actor="dispatcher",
+                                )
                             continue
 
                         if pid and _spawned_worker_is_stale(cursor, task_id, assignee):
@@ -679,6 +779,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             conn.commit()
                             continue
 
+                        if pid:
+                            for key in (
+                                "spawn_failure_retries",
+                                "last_spawn_failure",
+                                "spawn_failure_origin",
+                            ):
+                                meta.pop(key, None)
                         sessions_list = meta.get("sessions")
                         if not isinstance(sessions_list, list):
                             sessions_list = []

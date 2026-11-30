@@ -187,22 +187,26 @@ def _pid_is_ancestor(pid: int) -> bool:
     return False
 
 
-def build_shell_wrapper(cmd: list[str], exit_prefix: Path | str) -> list[str]:
+def build_shell_wrapper(
+    cmd: list[str], exit_prefix: Path | str, *, report_launch: bool = False
+) -> list[str]:
     """Wrap command so an integer exit code is written atomically to ``<exit_prefix>.exit`` on exit.
 
-    POSIX runs a shell script with an EXIT trap. Windows runs the ``_worker_wrapper.py`` helper
-    next to this module, because there is no POSIX shell there to trap signals.
+    POSIX callers without launch reporting retain the shell wrapper's signal
+    behavior. Task workers use the Python helper for the launch-status handshake.
     """
-    if IS_WINDOWS:
-        wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
-        return [sys.executable, str(wrapper_py), str(exit_prefix)] + cmd
-    script = (
-        'prefix="$1"; shift; '
-        'trap "rc=\\$?; printf \\"%d\\n\\" \\"\\$rc\\" > \\"${prefix}.exit.tmp\\" && '
-        'mv \\"${prefix}.exit.tmp\\" \\"${prefix}.exit\\"; exit \\$rc" EXIT INT TERM; '
-        '"$@"'
-    )
-    return ["sh", "-c", script, "zf-runner", str(exit_prefix)] + cmd
+    if not IS_WINDOWS and not report_launch:
+        script = (
+            'prefix="$1"; shift; '
+            'trap "rc=\\$?; printf \\"%d\\n\\" \\"\\$rc\\" > \\"${prefix}.exit.tmp\\" && '
+            'mv \\"${prefix}.exit.tmp\\" \\"${prefix}.exit\\"; exit \\$rc" EXIT INT TERM; '
+            '"$@"'
+        )
+        return ["sh", "-c", script, "zf-runner", str(exit_prefix)] + cmd
+
+    wrapper_py = Path(__file__).with_name("_worker_wrapper.py")
+    launch_flag = ["--report-launch"] if report_launch else []
+    return [sys.executable, str(wrapper_py), str(exit_prefix), *launch_flag, *cmd]
 
 
 def get_exit_file_path(task_id: str) -> Path:
@@ -213,9 +217,15 @@ def get_exit_file_path(task_id: str) -> Path:
 
 
 def cleanup_process_artifacts(task_id: str) -> None:
-    """Unlink lingering .exit and .exit.tmp files for task_id."""
+    """Unlink lingering worker markers and prompt files for task_id."""
     logs_dir = get_hermes_home() / "logs"
-    for name in (f"worker_{task_id}.exit", f"worker_{task_id}.exit.tmp"):
+    for name in (
+        f"worker_{task_id}.exit",
+        f"worker_{task_id}.exit.tmp",
+        f"worker_{task_id}.spawn",
+        f"worker_{task_id}.spawn.tmp",
+        f"worker_{task_id}.prompt",
+    ):
         p = logs_dir / name
         try:
             if p.exists():
@@ -548,6 +558,7 @@ def terminate_process_group(
         _log.debug("terminate_process_group: probe on group %s failed: %s", pgid, e)
         return False
 
+    grace_deadline = time.monotonic() + max(0, grace)
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, OSError) as e:
@@ -557,11 +568,23 @@ def terminate_process_group(
     if proc is not None and isinstance(proc.pid, int):
         try:
             proc.wait(timeout=grace)
-            return True  # group exited gracefully within grace window
         except Exception:
             pass
-    elif grace > 0:
-        time.sleep(grace)
+
+    # A wrapper may exit immediately on SIGTERM while a child in its group is
+    # still cleaning up. Keep the full grace window for the group, not just its
+    # leader, before escalating.
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            break
+        remaining = grace_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
 
     try:
         os.killpg(pgid, signal.SIGKILL)

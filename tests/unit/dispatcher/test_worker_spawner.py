@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import sys
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -25,6 +26,11 @@ TRIAGE_COMMENT_HEADINGS = [
     ("zf-orchestrator", "### 💬 Previous Discussion & Human Responses:"),
     ("zf-goldfish", "### 💬 Previous Discussion & Revision History:"),
 ]
+
+
+def _prompt_from_command(cmd: list[str]) -> str:
+    """Read the prompt payload referenced by a native Hermes worker command."""
+    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
 
 
 def _spawn_triage_prompt(
@@ -62,13 +68,16 @@ def _spawn_triage_prompt(
     with (
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes"),
+        patch.object(worker_spawner, "resolve_hermes_bin", return_value=sys.executable),
         patch.object(
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
         patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(
-            worker_spawner, "build_shell_wrapper", side_effect=lambda cmd, _prefix: cmd
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
         ),
         patch.object(worker_spawner, "cleanup_process_artifacts"),
         patch.object(worker_spawner._log, "debug") as debug_log,
@@ -94,9 +103,7 @@ def _spawn_triage_prompt(
                 {"specification": "Draft specification", "revision_count": 1}
             ),
         )
-        prompt = mock_popen.call_args.args[0][
-            mock_popen.call_args.args[0].index("-q") + 1
-        ]
+        prompt = _prompt_from_command(mock_popen.call_args.args[0])
     return prompt, debug_log
 
 
@@ -174,6 +181,152 @@ def test_spawn_agent_worker_skip_env():
         assert sess is None
 
 
+def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeypatch):
+    large_description = "x" * 300_000
+    hermes_home = tmp_path / "hermes"
+    received: dict[str, bytes | list[str]] = {}
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+
+    def fake_popen(cmd, **kwargs):
+        received["cmd"] = cmd
+        received["stdin"] = kwargs["stdin"].read()
+        proc = MagicMock()
+        proc.pid = 777
+        proc.poll.return_value = None
+        return proc
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(worker_spawner, "build_minimal_child_env", return_value={}),
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
+        ),
+        patch.object(worker_spawner, "cleanup_process_artifacts"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        pid, _session = spawn_agent_worker(
+            task_id="large-prompt",
+            title="Large task",
+            description=large_description,
+            priority="P1",
+            assignee="zf-builder",
+            workspace_path=str(tmp_path),
+            branch_name="task/large-prompt",
+        )
+
+    assert pid == 777
+    cmd = received["cmd"]
+    assert isinstance(cmd, list)
+    prompt_path = Path(cmd[cmd.index("--query-file") + 1])
+    full_prompt = prompt_path.read_text(encoding="utf-8")
+    assert all(full_prompt not in arg for arg in cmd)
+    assert large_description in full_prompt
+    stdin_payload = received["stdin"]
+    assert isinstance(stdin_payload, bytes)
+    assert stdin_payload == prompt_path.read_bytes()
+    if os.name == "posix":
+        assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
+    tmp_path, monkeypatch
+):
+    hermes_home = tmp_path / "hermes"
+    ready = tmp_path / "worker-ready"
+    release = tmp_path / "worker-release"
+    task_id = "launch-handshake"
+    worker_code = (
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "ready, release = map(pathlib.Path, sys.argv[1:])\n"
+        "ready.write_text(str(os.getpid()))\n"
+        "while not release.exists():\n"
+        "    time.sleep(0.01)\n"
+    )
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        is_task_automerge_enabled=lambda *args, **kwargs: False,
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", sys.executable)
+    monkeypatch.setenv(
+        "ZEROFACTORY_WORKER_ARGS",
+        json.dumps(["-c", worker_code, str(ready), str(release)]),
+    )
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch.object(process_manager, "get_hermes_home", return_value=hermes_home),
+        patch.dict(worker_spawner._active_workers),
+    ):
+        try:
+            pid, _ = spawn_agent_worker(
+                task_id=task_id,
+                title="Handshake test",
+                description="Keep the worker alive until stopped",
+                priority="P1",
+                assignee="zf-builder",
+                workspace_path=str(tmp_path),
+                branch_name="task/handshake",
+            )
+            assert pid is not None
+            proc = worker_spawner._active_workers[task_id]
+            assert proc.poll() is None
+            deadline = time.monotonic() + 3
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            child_pid = int(ready.read_text(encoding="utf-8"))
+            assert process_manager.is_pid_alive(child_pid)
+
+            process_manager.stop_task_worker(task_id)
+
+            assert proc.poll() is not None
+            deadline = time.monotonic() + 3
+            while (
+                process_manager.is_pid_alive(child_pid) and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert not process_manager.is_pid_alive(child_pid)
+
+        finally:
+            release.touch(exist_ok=True)
+            process_manager.stop_task_worker(task_id)
+
+
+def test_worker_exits_126_and_127_are_not_exec_failures(tmp_path):
+    for exit_code in (126, 127):
+        prefix = tmp_path / f"worker-{exit_code}"
+        cmd = [sys.executable, "-c", f"raise SystemExit({exit_code})"]
+        result = subprocess.run(
+            process_manager.build_shell_wrapper(cmd, prefix, report_launch=True)
+        )
+        assert result.returncode == exit_code
+        assert json.loads(Path(f"{prefix}.spawn").read_text()) == {"started": True}
+
+
 def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
     """Verify platform-specific argv, detach options, and session matching."""
     tmp_ws = tmp_path / "workspace"
@@ -226,11 +379,12 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 "dispatcher.worker_spawner.build_worker_command", return_value=None
             ) as mock_build_command,
             patch.object(
-                worker_spawner, "resolve_hermes_bin", return_value="hermes-test"
+                worker_spawner, "resolve_hermes_bin", return_value=sys.executable
             ),
             patch.object(
                 worker_spawner, "is_unattended_approvals_enabled", return_value=False
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("paths.get_hermes_home", return_value=hermes_home),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {}, clear=False),
@@ -256,7 +410,8 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
             assert sess == "sess-mine"
             assert mock_popen.called
             args, kwargs = mock_popen.call_args
-            prompt = mock_build_command.call_args.args[0]
+            prompt_file_path = hermes_home / "logs" / "worker_zf-mine.prompt"
+            prompt = prompt_file_path.read_text(encoding="utf-8")
             # The prompt is the other half of the handoff token (worker_handoff): a
             # worker's shell commands never see the env injected below.
             assert prompt.splitlines()[:2] == [
@@ -265,32 +420,40 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 execution_token_line("exec-current"),
             ]
             native_cmd = [
-                "hermes-test",
+                sys.executable,
                 "-p",
                 "zf-reviewer",
                 "--cli",
                 "chat",
-                "-q",
-                prompt,
+                "--query-file",
+                str(hermes_home / "logs" / "worker_zf-mine.prompt"),
             ]
+            assert _prompt_from_command(native_cmd) == prompt
             exit_prefix = hermes_home / "logs" / "worker_zf-mine"
             cmd = args[0]
+            assert all(prompt not in arg for arg in cmd)
+            assert kwargs["stdin"].name == str(prompt_file_path)
             if windows:
                 assert cmd == [
                     sys.executable,
                     str(Path(worker_spawner.__file__).with_name("_worker_wrapper.py")),
                     str(exit_prefix),
+                    "--report-launch",
                     *native_cmd,
                 ]
                 expected_isolation = {"creationflags": 0x08000200}
             else:
                 expected_wrapper = process_manager.build_shell_wrapper(
-                    native_cmd, exit_prefix
+                    native_cmd, exit_prefix, report_launch=True
                 )
                 assert cmd == expected_wrapper
-                assert cmd[:2] == ["sh", "-c"]
-                assert cmd[3:5] == ["zf-runner", str(exit_prefix)]
-                assert cmd[5:] == native_cmd
+                assert cmd == [
+                    sys.executable,
+                    str(Path(process_manager.__file__).with_name("_worker_wrapper.py")),
+                    str(exit_prefix),
+                    "--report-launch",
+                    *native_cmd,
+                ]
                 expected_isolation = {"start_new_session": True}
 
             env = kwargs.get("env", {})
@@ -313,8 +476,9 @@ def test_spawn_agent_worker_cleans_artifacts():
         patch("dispatcher.worker_spawner.cleanup_process_artifacts") as mock_cleanup,
         patch(
             "dispatcher.worker_spawner.build_shell_wrapper",
-            wraps=lambda cmd, prefix: ["wrapped"] + cmd,
+            wraps=lambda cmd, prefix, **_kwargs: ["wrapped"] + cmd,
         ) as mock_wrap,
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {}, clear=False),
     ):
@@ -371,6 +535,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
                 "check_unresolved_conflicts_safe",
                 return_value=(True, [], ""),
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
         ):
@@ -391,7 +556,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
             )
 
         assert pid == 42424
-        return mock_popen.call_args[0][0][-1]
+        return _prompt_from_command(mock_popen.call_args[0][0])
 
 
 def test_spawn_builder_precommit_failure_goal():
@@ -449,6 +614,7 @@ def _spawn_builder_with_comments(
                 "check_unresolved_conflicts_safe",
                 return_value=(True, [], ""),
             ),
+            patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("subprocess.Popen") as mock_popen,
             patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
         ):
@@ -469,7 +635,7 @@ def _spawn_builder_with_comments(
                 metadata=json.dumps(metadata or {}),
             )
 
-        return mock_popen.call_args[0][0][-1]
+        return _prompt_from_command(mock_popen.call_args[0][0])
 
 
 PRIOR_FINDINGS = [
@@ -590,6 +756,7 @@ def test_spawn_builder_arbitration_fix_round_keeps_deterministic_gate_failures()
 def test_spawn_agent_worker_orchestrator_grill_with_docs():
     """Verify zf-orchestrator spawns with Grill-with-Docs triage protocol prompt."""
     with (
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {}, clear=False),
     ):
@@ -613,7 +780,7 @@ def test_spawn_agent_worker_orchestrator_grill_with_docs():
         assert mock_popen.called
         args, kwargs = mock_popen.call_args
         cmd = args[0]
-        prompt = cmd[-1]
+        prompt = _prompt_from_command(cmd)
 
         assert "Grill-with-Docs Triage Protocol" in prompt
         assert "stateless workers, stateful substrate" in prompt
@@ -627,6 +794,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
     import dispatcher
 
     with (
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("subprocess.Popen") as mock_popen,
         patch.object(
             dispatcher,
@@ -661,7 +829,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
         assert pid == 54321
         assert mock_popen.called
         args, _ = mock_popen.call_args
-        prompt = args[0][-1]
+        prompt = _prompt_from_command(args[0])
 
         assert "Repository: api-gw" in prompt
         assert "SYSTEM ARCHITECTURE & MULTI-REPO TOPOLOGY" in prompt

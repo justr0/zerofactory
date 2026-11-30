@@ -13,6 +13,7 @@ Covers:
 
 import os
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher import fetch_pr_review_comments, format_task_comment_body
@@ -141,6 +142,7 @@ class TestBuilderPromptInstructsCommentReplies:
 
         with (
             patch("subprocess.Popen") as mock_popen,
+            patch("dispatcher.worker_spawner._wait_for_worker_launch"),
             patch.object(
                 dispatcher, "resolve_profile_state_db", return_value=tmp_path / "s.db"
             ),
@@ -166,7 +168,10 @@ class TestBuilderPromptInstructsCommentReplies:
                 branch_name="task/t1",
             )
             assert pid == 42
-            prompt = mock_popen.call_args[0][0][-1]
+            cmd = mock_popen.call_args[0][0]
+            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
+                encoding="utf-8"
+            )
             assert "REPLY" in prompt.upper() or "reply to" in prompt.lower()
             assert "comments/<comment_id>/replies" in prompt
             # AI attribution line must survive the prompt.

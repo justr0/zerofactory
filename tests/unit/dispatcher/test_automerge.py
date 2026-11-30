@@ -127,6 +127,7 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
 
     with (
         patch("subprocess.Popen") as mock_popen,
+        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
         patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
@@ -149,7 +150,9 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             board_slug="test-board",
         )
         cmd_builder = mock_popen.call_args[0][0]
-        prompt_builder = cmd_builder[cmd_builder.index("-q") + 1]
+        prompt_builder = Path(
+            cmd_builder[cmd_builder.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_builder
         assert "This task is operating in Auto-Merge mode" in prompt_builder
 
@@ -165,7 +168,9 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             board_slug="test-board",
         )
         cmd_reviewer = mock_popen.call_args[0][0]
-        prompt_reviewer = cmd_reviewer[cmd_reviewer.index("-q") + 1]
+        prompt_reviewer = Path(
+            cmd_reviewer[cmd_reviewer.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_reviewer
         assert (
             "This PR will be automatically merged into the target branch"
@@ -189,7 +194,9 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             board_slug="test-board",
         )
         cmd_no_automerge = mock_popen.call_args[0][0]
-        prompt_no_automerge = cmd_no_automerge[cmd_no_automerge.index("-q") + 1]
+        prompt_no_automerge = Path(
+            cmd_no_automerge[cmd_no_automerge.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" not in prompt_no_automerge
 
 
