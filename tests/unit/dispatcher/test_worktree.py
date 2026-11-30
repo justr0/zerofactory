@@ -255,6 +255,7 @@ def test_handle_local_merge_conflict_blocks_when_max_retries_exceeded():
     meta = json.loads(row["metadata"])
     assert meta["conflict_retries"] == 4
     assert meta["triage_phase"] == "recovery"
+    assert meta["failure_summary"] == meta["blocked_reason"]
 
     # Once orchestrator_recovery_count >= 1, exceeding conflict retries moves to blocked (human)
     meta["orchestrator_recovery_count"] = 1

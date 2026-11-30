@@ -1,8 +1,10 @@
 """Unit tests for dispatcher/scheduler.py: dispatch cycle, concurrency flock, dependency unblocking, and WIP limits."""
 
+import errno
 import json
 import os
 import sqlite3
+import struct
 import sys
 import time
 from collections.abc import Callable
@@ -714,6 +716,16 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-orchestrator",
             "recovery",
         ),
+        (
+            "todo",
+            "zf-orchestrator",
+            '{"triage_phase": "recovery", "orchestrator_recovery_count": 0, "blocked_reason": "Merge conflict resolution exceeded 3 attempts in: src/conflict.py", "conflict_retries": 4}',
+            "",
+            None,
+            "todo",
+            "zf-orchestrator",
+            "recovery",
+        ),
     ],
 )
 def test_deterministic_worker_spawn_failures_block_until_recovered(
@@ -764,6 +776,12 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert "3 attempts" in row["blocked_reason"]
+        expected_failure_summary = json.loads(initial_metadata).get("blocked_reason")
+        if expected_failure_summary:
+            parked_meta = json.loads(row["metadata"])
+            assert parked_meta["failure_summary"] == expected_failure_summary
+            assert parked_meta["blocked_reason"] == row["blocked_reason"]
+            assert parked_meta["failure_summary"] != parked_meta["blocked_reason"]
 
         assert run_dispatch_cycle(db_path)["ok"] is True
         assert spawn.call_count == 3 + int(reroute)
@@ -790,9 +808,13 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         )
         if recovered_stage == "recovery":
             assert recovered_meta["orchestrator_recovery_count"] == 0
+            if expected_failure_summary:
+                assert recovered_meta["failure_summary"] == expected_failure_summary
+
             assert run_dispatch_cycle(db_path)["ok"] is True
             launched = str(spawn.call_args)
-            assert "traceback" in launched and "precommit" in launched
+            if "last_worker_failure" in json.loads(initial_metadata):
+                assert "traceback" in launched and "precommit" in launched
             diagnosis = recover_task(
                 "t-spawn-e2big",
                 TaskRecoverRequest(
@@ -812,6 +834,176 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
 
 
+def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "recovery-diagnostics.db"
+    _init_test_db(db_path)
+    task_id = "t-conflict-recovery"
+    conflict_summary = (
+        "Merge conflict resolution exceeded 3 attempts in: src/conflict.py"
+    )
+    workspace = _task_workspace(tmp_path, task_id)
+    now = 1000
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Recover conflict diagnosis",
+        status="todo",
+        assignee="zf-builder",
+        metadata=json.dumps({"conflict_retries": 3}),
+        workspace_path=str(workspace),
+        updated_at=now,
+        created_at=now,
+    )
+
+    import dispatcher
+    import dispatcher.worker_spawner as worker_spawner
+    from dashboard.models import TaskMove, TaskRecoverRequest
+    from dashboard.routes.tasks import move_task, recover_task
+    from dispatcher.worktree import (
+        _handle_local_merge_conflict,
+        _handle_precommit_failure,
+    )
+
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        is_task_automerge_enabled=lambda *args, **kwargs: False,
+    )
+    missing_adapter = tmp_path / "missing-worker"
+    spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
+    hermes_home = tmp_path / "hermes"
+    (hermes_home / "logs").mkdir(parents=True)
+
+    with (
+        _dispatch_context(
+            db_path,
+            tmp_path,
+            spawn,
+            ZEROFACTORY_WORKER_COMMAND=str(missing_adapter),
+            ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]',
+        ),
+        patch.dict(worker_spawner._active_workers, clear=True),
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
+    ):
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            _handle_local_merge_conflict(
+                conn.cursor(), task_id, ["src/conflict.py"], now
+            )
+            conn.commit()
+        conflict_row = _read_task(db_path, task_id)
+        conflict_meta = json.loads(conflict_row["metadata"])
+        assert (conflict_row["status"], conflict_row["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        assert conflict_meta["blocked_reason"] == conflict_summary
+
+        assert _run_dispatch_cycles(db_path, 3)
+        parked = _read_task(db_path, task_id)
+        parked_meta = json.loads(parked["metadata"])
+        assert (parked["status"], parked["assignee"]) == ("blocked", "human")
+        assert parked_meta["failure_summary"] == conflict_summary
+        assert parked_meta["blocked_reason"] == parked["blocked_reason"]
+        assert parked_meta["blocked_reason"] != conflict_summary
+
+        resumed = recover_task(task_id, TaskRecoverRequest(actor="human"))
+        assert (resumed["status"], resumed["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = sys.executable
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["-c", "pass"]'
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+        conflict_prompt = (hermes_home / "logs" / f"worker_{task_id}.prompt").read_text(
+            encoding="utf-8"
+        )
+        assert f"- Failure Summary: {conflict_summary}" in conflict_prompt
+        assert "src/conflict.py" in conflict_prompt
+        assert "Failure Summary: Unknown failure" not in conflict_prompt
+
+        running = _read_task(db_path, task_id)
+        assert (running["status"], running["assignee"]) == (
+            "running",
+            "zf-orchestrator",
+        )
+        moved = move_task(
+            task_id,
+            TaskMove(status="todo", assignee="zf-builder", actor="user"),
+        )
+        assert moved["status"] == "todo"
+        builder_row = _read_task(db_path, task_id)
+        assert builder_row["assignee"] == "zf-builder"
+        builder_meta = json.loads(builder_row["metadata"])
+        assert "failure_summary" not in builder_meta
+        assert "triage_phase" not in builder_meta
+        builder_meta["precommit_retries"] = 3
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(builder_meta), task_id),
+            )
+            conn.commit()
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            _handle_precommit_failure(
+                conn.cursor(),
+                task_id,
+                str(workspace),
+                "New precommit assertion failure",
+                now + 1,
+            )
+            conn.commit()
+
+        new_incident = _read_task(db_path, task_id)
+        assert (new_incident["status"], new_incident["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        precommit_summary = "Deterministic precommit failed after 3 attempts"
+        new_meta = json.loads(new_incident["metadata"])
+        assert new_meta["blocked_reason"] == precommit_summary
+        assert "failure_summary" not in new_meta
+
+        # Model a legacy stale summary; the new incident's active diagnosis wins
+        # when the next launch-failure park snapshots its prompt context.
+        new_meta["failure_summary"] = conflict_summary
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(new_meta), task_id),
+            )
+            conn.commit()
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = str(missing_adapter)
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["--prompt-file", "{prompt_file}"]'
+        assert _run_dispatch_cycles(db_path, 3)
+        parked_new = _read_task(db_path, task_id)
+        parked_new_meta = json.loads(parked_new["metadata"])
+        assert parked_new_meta["failure_summary"] == precommit_summary
+        assert parked_new_meta["blocked_reason"] == parked_new["blocked_reason"]
+
+        resumed_new = recover_task(task_id, TaskRecoverRequest(actor="user"))
+        assert (resumed_new["status"], resumed_new["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = sys.executable
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["-c", "pass"]'
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        next_prompt = (hermes_home / "logs" / f"worker_{task_id}.prompt").read_text(
+            encoding="utf-8"
+        )
+        assert f"- Failure Summary: {precommit_summary}" in next_prompt
+        assert f"- Failure Summary: {conflict_summary}" not in next_prompt
+
+
 @pytest.mark.parametrize(
     "worker_kind",
     [
@@ -824,6 +1016,11 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "prompt-stdin-open-failure",
         "launch-ack-failure",
         "not-executable",
+        "nul-argument",
+        "unencodable-argument",
+        "integer-limit-argument",
+        "nested-json-argument",
+        "expanded-argv",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -833,9 +1030,17 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     caplog: pytest.LogCaptureFixture,
 ):
     if os.name != "posix" and (
-        worker_kind.startswith("missing-shebang") or worker_kind == "not-executable"
+        worker_kind.startswith("missing-shebang")
+        or worker_kind in ("not-executable", "expanded-argv")
     ):
         pytest.skip("POSIX executable behavior")
+    if worker_kind == "unencodable-argument":
+        try:
+            os.fsencode("\ud800")
+        except UnicodeEncodeError:
+            pass
+        else:
+            pytest.skip("Platform filesystem encoding accepts lone surrogates")
     db_path = tmp_path / "missing-worker.db"
     _init_test_db(db_path)
     workspace = _task_workspace(tmp_path, "t-missing-worker")
@@ -871,13 +1076,65 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     worker_command = (
         Path(sys.executable)
         if worker_kind in preparation_failures
+        or worker_kind
+        in (
+            "nul-argument",
+            "unencodable-argument",
+            "integer-limit-argument",
+            "nested-json-argument",
+            "expanded-argv",
+        )
         else tmp_path / "does-not-exist"
     )
     expected_errno = {
         "missing-shebang": 8,
         "not-executable": 13,
+        "nul-argument": errno.EINVAL,
+        "unencodable-argument": errno.EINVAL,
+        "integer-limit-argument": errno.EINVAL,
+        "nested-json-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
+    if worker_kind == "expanded-argv":
+        workspace_arg_count = (160 * 1024 + len(str(workspace)) - 1) // len(
+            str(workspace)
+        )
+        worker_args = json.dumps(["-c", "pass", *["{workspace}"] * workspace_arg_count])
+        assert workspace_arg_count * len(str(workspace).encode()) > 128 * 1024
+        try:
+            arg_max = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, OSError, ValueError):
+            pytest.skip("Host does not expose its aggregate argv limit")
+        launch_argv = [
+            str(worker_command),
+            "-c",
+            "pass",
+            *[str(workspace)] * workspace_arg_count,
+        ]
+        argv_bytes = sum(len(os.fsencode(arg)) + 1 for arg in launch_argv)
+        env_bytes = sum(
+            len(os.fsencode(f"{key}={value}")) + 1 for key, value in os.environ.items()
+        )
+        pointer_bytes = (len(launch_argv) + len(os.environ) + 2) * struct.calcsize("P")
+        if argv_bytes + env_bytes + pointer_bytes + 4096 >= arg_max:
+            pytest.skip("Host aggregate argv limit cannot fit expanded arguments")
+    elif worker_kind == "integer-limit-argument":
+        max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not max_digits:
+            pytest.skip("Python JSON integer digit limit is disabled")
+        worker_args = f"[{'9' * (max_digits + 1)}]"
+    elif worker_kind == "nested-json-argument":
+        worker_args = "[" * 2000 + "]" * 2000
+    else:
+        worker_args = (
+            '["\\u0000"]'
+            if worker_kind == "nul-argument"
+            else '["\\ud800"]'
+            if worker_kind == "unencodable-argument"
+            else '["-c", "pass"]'
+            if worker_kind in preparation_failures
+            else '["--prompt-file", "{prompt_file}"]'
+        )
     hermes_home = tmp_path / "hermes"
     logs = hermes_home / "logs"
     logs.mkdir(parents=True)
@@ -928,17 +1185,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
             tmp_path,
             spawn,
             ZEROFACTORY_WORKER_COMMAND=str(worker_command),
-            ZEROFACTORY_WORKER_ARGS=(
-                '["-c", "pass"]'
-                if worker_kind
-                in (
-                    "launch-ack-failure",
-                    "prompt-file-failure",
-                    "log-file-failure",
-                    "prompt-stdin-open-failure",
-                )
-                else '["--prompt-file", "{prompt_file}"]'
-            ),
+            ZEROFACTORY_WORKER_ARGS=worker_args,
         ),
         patch.dict(worker_spawner._active_workers, clear=True),
         patch.object(worker_spawner, "_d", return_value=digest),
@@ -946,50 +1193,76 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
     ):
-        assert _run_dispatch_cycles(db_path, 3)
-
-        row = _read_task(db_path, "t-missing-worker")
-        assert row["status"] == "blocked"
-        assert row["assignee"] == "human"
-        assert "3 attempts" in row["blocked_reason"]
-        metadata = json.loads(row["metadata"])
-        assert metadata["spawn_failure_retries"] == 3
-        assert metadata["last_spawn_failure"]["errno"] == expected_errno
-        assert "orchestrator_recovery_count" not in metadata
-
-        assert run_dispatch_cycle(db_path)["ok"] is True
-
-        if worker_kind in (
-            "prompt-file-failure",
-            "log-file-failure",
-            "prompt-stdin-open-failure",
-        ):
-            from dashboard.models import TaskRecoverRequest
-            from dashboard.routes.tasks import recover_task
-
-            recovered = recover_task(
-                "t-missing-worker", TaskRecoverRequest(actor="human")
-            )
-            assert recovered["status"] == "todo"
-            if worker_kind == "prompt-file-failure":
-                (logs / "worker_t-missing-worker.prompt").rmdir()
-            elif worker_kind == "log-file-failure":
-                (logs / "worker_t-missing-worker.log").rmdir()
+        if worker_kind == "expanded-argv":
             assert run_dispatch_cycle(db_path)["ok"] is True
+            worker = worker_spawner._active_workers["t-missing-worker"]
+            assert worker.wait(timeout=10) == 0
+            assert _read_task(db_path, "t-missing-worker")["status"] == "running"
+        else:
+            assert _run_dispatch_cycles(db_path, 3)
+
+            row = _read_task(db_path, "t-missing-worker")
+            assert row["status"] == "blocked"
+            assert row["assignee"] == "human"
+            assert "3 attempts" in row["blocked_reason"]
+            metadata = json.loads(row["metadata"])
+            assert metadata["spawn_failure_retries"] == 3
+            assert metadata["last_spawn_failure"]["errno"] == expected_errno
+            assert "orchestrator_recovery_count" not in metadata
+
+            assert run_dispatch_cycle(db_path)["ok"] is True
+
+            if worker_kind in (
+                "prompt-file-failure",
+                "log-file-failure",
+                "prompt-stdin-open-failure",
+            ):
+                from dashboard.models import TaskRecoverRequest
+                from dashboard.routes.tasks import recover_task
+
+                recovered = recover_task(
+                    "t-missing-worker", TaskRecoverRequest(actor="human")
+                )
+                assert recovered["status"] == "todo"
+                if worker_kind == "prompt-file-failure":
+                    (logs / "worker_t-missing-worker.prompt").rmdir()
+                elif worker_kind == "log-file-failure":
+                    (logs / "worker_t-missing-worker.log").rmdir()
+                assert run_dispatch_cycle(db_path)["ok"] is True
 
     assert spawn.call_count == (
         4
         if worker_kind
         in ("prompt-file-failure", "log-file-failure", "prompt-stdin-open-failure")
+        else 1
+        if worker_kind == "expanded-argv"
         else 3
     )
     failure_logs = [
-        record.getMessage()
+        record
         for record in caplog.records
         if "Deterministic spawn failure" in record.getMessage()
     ]
-    assert len(failure_logs) == 3
-    assert all("prompt_bytes=" in message for message in failure_logs)
+    assert len(failure_logs) == (0 if worker_kind == "expanded-argv" else 3)
+    assert all(
+        record.levelname == "ERROR" and "prompt_bytes=" in record.getMessage()
+        for record in failure_logs
+    )
+    if worker_kind == "nul-argument":
+        assert all("NUL bytes" in record.getMessage() for record in failure_logs)
+    if worker_kind == "unencodable-argument":
+        assert all(
+            "encoded by the platform" in record.getMessage() for record in failure_logs
+        )
+
+    if worker_kind == "integer-limit-argument":
+        assert all(
+            "must be valid JSON" in record.getMessage() for record in failure_logs
+        )
+    if worker_kind == "nested-json-argument":
+        assert all(
+            "ZEROFACTORY_WORKER_ARGS" in record.getMessage() for record in failure_logs
+        )
     if worker_kind == "launch-ack-failure":
         assert "Failed to publish worker launch status" in (
             logs / "worker_t-missing-worker.log"
