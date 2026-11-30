@@ -1301,6 +1301,9 @@ def move_task(task_id: str, req: TaskMove):
             if "awaiting_approval" in meta:
                 meta.pop("awaiting_approval", None)
                 meta_updated = True
+            if "failure_summary" in meta:
+                meta.pop("failure_summary", None)
+                meta_updated = True
             if meta.get("triage_phase") in (
                 "elephant_drafting",
                 "goldfish_auditing",

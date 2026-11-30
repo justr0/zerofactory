@@ -136,6 +136,44 @@ class TestTaskRecovery(unittest.TestCase):
             self.assertIn("Task Recovery", bodies)
             self.assertIn("test_auth.py", bodies)
 
+    def test_move_to_builder_discards_saved_recovery_summary(self):
+        """A recovery route abandoned for builder work must not retain its summary."""
+        from dashboard.models import TaskCreate, TaskMove
+        from dashboard.routes.tasks import move_task
+
+        task_id = create_task(
+            TaskCreate(
+                title="Abandon recovery diagnosis",
+                board_slug="test-board",
+                status="todo",
+                priority="P1",
+            )
+        )["id"]
+        metadata = {
+            "triage_phase": "recovery",
+            "failure_summary": "Old merge conflict in src/old.py",
+            "blocked_reason": "Deterministic worker spawn failure",
+        }
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'todo', assignee = 'zf-orchestrator', metadata = ? WHERE id = ?",
+                (json.dumps(metadata), task_id),
+            )
+
+        moved = move_task(
+            task_id,
+            TaskMove(status="todo", assignee="zf-builder", actor="user"),
+        )
+        self.assertTrue(moved["ok"])
+
+        with sqlite3.connect(str(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        saved_meta = json.loads(row[0])
+        self.assertNotIn("failure_summary", saved_meta)
+        self.assertNotIn("triage_phase", saved_meta)
+
     def test_recover_task_guardrail_exceeded(self):
         """Second autonomous recovery attempt by zf-orchestrator is rejected."""
         req = TaskCreate(

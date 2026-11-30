@@ -446,8 +446,8 @@ def spawn_agent_worker(
             failure_info = json.dumps(task_meta.get("last_worker_failure") or {})
             precommit_err = str(task_meta.get("last_precommit_error") or "None")
             failure_summary = str(
-                task_meta.get("failure_summary")
-                or task_meta.get("blocked_reason")
+                task_meta.get("blocked_reason")
+                or task_meta.get("failure_summary")
                 or "Unknown failure"
             )
             goal_instructions = (
