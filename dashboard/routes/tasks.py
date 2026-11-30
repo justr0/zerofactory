@@ -2005,8 +2005,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta.pop("last_spawn_failure", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)
-        # Keep failure_summary as durable recovery context; blocked_reason is
-        # the active park reason and is intentionally cleared for the retry.
+        # blocked_reason is the active park reason; failure_summary is retained
+        # below only when recovery restores the same orchestrator diagnosis.
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)
@@ -2045,6 +2045,13 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 meta.pop("triage_phase", None)
         else:
             meta.pop("triage_phase", None)
+
+        if not (
+            target_status in ("todo", "triage")
+            and assignee == "zf-orchestrator"
+            and meta.get("triage_phase") == "recovery"
+        ):
+            meta.pop("failure_summary", None)
 
         if req.guidance and req.guidance.strip():
             meta["orchestrator_guidance"] = req.guidance.strip()

@@ -808,64 +808,6 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             assert recovered_meta["orchestrator_recovery_count"] == 0
             if expected_failure_summary:
                 assert recovered_meta["failure_summary"] == expected_failure_summary
-                from dispatcher import worker_spawner
-                from dispatcher.worker_spawner import spawn_agent_worker
-
-                hermes_home = tmp_path / "hermes"
-                prompt_path = hermes_home / "logs" / "worker_t-spawn-e2big.prompt"
-                digest = SimpleNamespace(
-                    digest_board_memories_context=lambda *args, **kwargs: "",
-                    digest_board_architecture_context=lambda *args, **kwargs: "",
-                    digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
-                )
-                with (
-                    patch.object(worker_spawner, "_d", return_value=digest),
-                    patch.object(
-                        worker_spawner,
-                        "resolve_hermes_bin",
-                        return_value=sys.executable,
-                    ),
-                    patch.object(
-                        worker_spawner,
-                        "is_unattended_approvals_enabled",
-                        return_value=False,
-                    ),
-                    patch.object(
-                        worker_spawner, "build_minimal_child_env", return_value={}
-                    ),
-                    patch.object(worker_spawner, "_wait_for_worker_launch"),
-                    patch.object(
-                        worker_spawner,
-                        "build_shell_wrapper",
-                        side_effect=lambda cmd, *_args, **_kwargs: cmd,
-                    ),
-                    patch.object(worker_spawner, "cleanup_process_artifacts"),
-                    patch.object(
-                        worker_spawner, "resolve_profile_state_db", return_value=None
-                    ),
-                    patch("paths.get_hermes_home", return_value=hermes_home),
-                    patch("subprocess.Popen") as mock_popen,
-                    patch.dict(worker_spawner._active_workers),
-                ):
-                    worker_proc = MagicMock()
-                    worker_proc.pid = 42424
-                    worker_proc.poll.return_value = None
-                    mock_popen.return_value = worker_proc
-                    spawn_agent_worker(
-                        task_id="t-spawn-e2big",
-                        title="Merge conflict recovery",
-                        description="",
-                        priority="P1",
-                        assignee="zf-orchestrator",
-                        workspace_path=str(tmp_path),
-                        branch_name=None,
-                        board_slug="b1",
-                        metadata=json.dumps(recovered_meta),
-                    )
-                prompt = prompt_path.read_text(encoding="utf-8")
-                assert f"- Failure Summary: {expected_failure_summary}" in prompt
-                assert "src/conflict.py" in prompt
-                assert "Failure Summary: Unknown failure" not in prompt
 
             assert run_dispatch_cycle(db_path)["ok"] is True
             launched = str(spawn.call_args)
@@ -888,6 +830,155 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     row = _read_task(db_path, "t-spawn-e2big")
     assert row["status"] == "blocked"
     assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
+
+
+def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "recovery-diagnostics.db"
+    _init_test_db(db_path)
+    conflict_task = "t-conflict-recovery"
+    next_task = "t-next-recovery"
+    conflict_summary = (
+        "Merge conflict resolution exceeded 3 attempts in: src/conflict.py"
+    )
+    stale_summary = "Merge conflict resolution exceeded 3 attempts in: src/old.py"
+    conflict_workspace = _task_workspace(tmp_path, conflict_task)
+    next_workspace = _task_workspace(tmp_path, next_task)
+    now = 1000
+    _insert_task(
+        db_path,
+        id=conflict_task,
+        title="Recover conflict diagnosis",
+        status="todo",
+        assignee="zf-orchestrator",
+        metadata=json.dumps(
+            {
+                "triage_phase": "recovery",
+                "orchestrator_recovery_count": 0,
+                "blocked_reason": conflict_summary,
+                "conflict_retries": 4,
+            }
+        ),
+        workspace_path=str(conflict_workspace),
+        updated_at=now,
+        created_at=now,
+    )
+    _insert_task(
+        db_path,
+        id=next_task,
+        title="Recover new precommit failure",
+        status="blocked",
+        assignee="human",
+        metadata=json.dumps(
+            {
+                "triage_phase": "recovery",
+                "orchestrator_recovery_count": 0,
+                "blocked_reason": "Operator pause",
+                "failure_summary": stale_summary,
+            }
+        ),
+        blocked_reason="Operator pause",
+        workspace_path=str(next_workspace),
+        updated_at=now,
+        created_at=now,
+    )
+
+    import dispatcher
+    import dispatcher.worker_spawner as worker_spawner
+    from dashboard.models import TaskRecoverRequest
+    from dashboard.routes.tasks import recover_task
+    from dispatcher.worktree import _handle_precommit_failure
+
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        is_task_automerge_enabled=lambda *args, **kwargs: False,
+    )
+    missing_adapter = tmp_path / "missing-worker"
+    spawn = MagicMock(wraps=dispatcher.spawn_agent_worker)
+    hermes_home = tmp_path / "hermes"
+    (hermes_home / "logs").mkdir(parents=True)
+
+    with (
+        _dispatch_context(
+            db_path,
+            tmp_path,
+            spawn,
+            ZEROFACTORY_WORKER_COMMAND=str(missing_adapter),
+            ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]',
+        ),
+        patch.dict(worker_spawner._active_workers, clear=True),
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("dispatcher.process_manager.get_hermes_home", return_value=hermes_home),
+    ):
+        assert _run_dispatch_cycles(db_path, 3)
+        parked = _read_task(db_path, conflict_task)
+        parked_meta = json.loads(parked["metadata"])
+        assert (parked["status"], parked["assignee"]) == ("blocked", "human")
+        assert parked_meta["failure_summary"] == conflict_summary
+        assert parked_meta["blocked_reason"] == parked["blocked_reason"]
+        assert parked_meta["blocked_reason"] != conflict_summary
+
+        resumed = recover_task(conflict_task, TaskRecoverRequest(actor="human"))
+        assert (resumed["status"], resumed["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        os.environ["ZEROFACTORY_WORKER_COMMAND"] = sys.executable
+        os.environ["ZEROFACTORY_WORKER_ARGS"] = '["-c", "pass"]'
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+        conflict_prompt = (
+            hermes_home / "logs" / f"worker_{conflict_task}.prompt"
+        ).read_text(encoding="utf-8")
+        assert f"- Failure Summary: {conflict_summary}" in conflict_prompt
+        assert "src/conflict.py" in conflict_prompt
+        assert "Failure Summary: Unknown failure" not in conflict_prompt
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human' WHERE id = ?",
+                (conflict_task,),
+            )
+
+        resumed_builder = recover_task(next_task, TaskRecoverRequest(actor="human"))
+        assert (resumed_builder["status"], resumed_builder["assignee"]) == (
+            "todo",
+            "zf-builder",
+        )
+        builder_meta = json.loads(_read_task(db_path, next_task)["metadata"])
+        assert "failure_summary" not in builder_meta
+        builder_meta["precommit_retries"] = 3
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(builder_meta), next_task),
+            )
+            _handle_precommit_failure(
+                conn.cursor(),
+                next_task,
+                str(next_workspace),
+                "New precommit assertion failure",
+                now + 1,
+            )
+
+        new_incident = _read_task(db_path, next_task)
+        assert (new_incident["status"], new_incident["assignee"]) == (
+            "todo",
+            "zf-orchestrator",
+        )
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        next_prompt = (hermes_home / "logs" / f"worker_{next_task}.prompt").read_text(
+            encoding="utf-8"
+        )
+        assert (
+            "- Failure Summary: Deterministic precommit failed after 3 attempts"
+            in next_prompt
+        )
+        assert "src/old.py" not in next_prompt
 
 
 @pytest.mark.parametrize(
