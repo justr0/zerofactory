@@ -706,6 +706,10 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                         "Deterministic worker spawn failure after "
                                         f"{retries} attempts (limit {max_retries}): {e}"
                                     )
+                                    if meta.get("triage_phase") == "recovery":
+                                        summary = meta.get("blocked_reason")
+                                        if isinstance(summary, str) and summary:
+                                            meta["failure_summary"] = summary
                                     meta["blocked_reason"] = reason
                                     meta["blocked_reason_type"] = "stuck"
                                     meta["permanently_blocked"] = True

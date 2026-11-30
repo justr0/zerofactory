@@ -2005,6 +2005,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta.pop("last_spawn_failure", None)
         meta.pop("last_packaging_error", None)
         meta.pop("permanently_blocked", None)
+        # Keep failure_summary as durable recovery context; blocked_reason is
+        # the active park reason and is intentionally cleared for the retry.
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)

@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sqlite3
+import site
 import stat
 import subprocess
 import sys
@@ -45,6 +46,11 @@ def _subprocess_env(hermes_home: Path, db_path: Path, bin_dir: Path) -> dict[str
     env["PYTHONPATH"] = os.pathsep.join(
         path for path in (str(REPO_ROOT), existing_pythonpath) if path
     )
+    user_site = site.getusersitepackages()
+    if site.ENABLE_USER_SITE and Path(user_site).resolve() in {
+        Path(path).resolve() for path in sys.path if path
+    }:
+        env["PYTHONUSERBASE"] = str(Path(site.getuserbase()).resolve())
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
     return env
@@ -65,6 +71,21 @@ def test_subprocess_env_preserves_existing_pythonpath(tmp_path, monkeypatch):
     ]
     assert env["HOME"] == str(tmp_path)
     assert env["USERPROFILE"] == str(tmp_path)
+
+
+def test_subprocess_env_preserves_enabled_parent_user_site(tmp_path, monkeypatch):
+    user_base = tmp_path / "user-base"
+    user_site = user_base / "lib" / "python3" / "site-packages"
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", True)
+    monkeypatch.setattr(site, "getuserbase", lambda: str(user_base))
+    monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
+    monkeypatch.setattr(sys, "path", [*sys.path, str(user_site)])
+
+    env = _subprocess_env(tmp_path / "hermes", tmp_path / "db", tmp_path / "bin")
+
+    assert env["PYTHONUSERBASE"] == str(user_base.resolve())
+    assert env["HOME"] == str(tmp_path)
 
 
 def _run_py(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

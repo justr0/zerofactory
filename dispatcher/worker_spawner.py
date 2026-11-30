@@ -445,11 +445,15 @@ def spawn_agent_worker(
         if is_recovery:
             failure_info = json.dumps(task_meta.get("last_worker_failure") or {})
             precommit_err = str(task_meta.get("last_precommit_error") or "None")
-            blocked_rsn = str(task_meta.get("blocked_reason") or "Unknown failure")
+            failure_summary = str(
+                task_meta.get("failure_summary")
+                or task_meta.get("blocked_reason")
+                or "Unknown failure"
+            )
             goal_instructions = (
                 f"Your goal as Orchestrator (Autonomous Stuck-Task Recovery & Bug Reporting Protocol):\n"
                 f"Task {task_id} failed repeatedly during execution and was routed to you for one autonomous recovery check.\n"
-                f"- Failure Summary: {blocked_rsn}\n"
+                f"- Failure Summary: {failure_summary}\n"
                 f"- Last Worker Failure: {failure_info}\n"
                 f"- Last Precommit Error:\n{precommit_err}\n\n"
                 f"Diagnose the root cause and execute EXACTLY ONE of the following CLI actions before exiting:\n"

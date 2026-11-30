@@ -714,6 +714,16 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-orchestrator",
             "recovery",
         ),
+        (
+            "todo",
+            "zf-orchestrator",
+            '{"triage_phase": "recovery", "orchestrator_recovery_count": 0, "blocked_reason": "Merge conflict resolution exceeded 3 attempts in: src/conflict.py", "conflict_retries": 4}',
+            "",
+            None,
+            "todo",
+            "zf-orchestrator",
+            "recovery",
+        ),
     ],
 )
 def test_deterministic_worker_spawn_failures_block_until_recovered(
@@ -764,6 +774,12 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert "3 attempts" in row["blocked_reason"]
+        expected_failure_summary = json.loads(initial_metadata).get("blocked_reason")
+        if expected_failure_summary:
+            parked_meta = json.loads(row["metadata"])
+            assert parked_meta["failure_summary"] == expected_failure_summary
+            assert parked_meta["blocked_reason"] == row["blocked_reason"]
+            assert parked_meta["failure_summary"] != parked_meta["blocked_reason"]
 
         assert run_dispatch_cycle(db_path)["ok"] is True
         assert spawn.call_count == 3 + int(reroute)
@@ -790,9 +806,71 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         )
         if recovered_stage == "recovery":
             assert recovered_meta["orchestrator_recovery_count"] == 0
+            if expected_failure_summary:
+                assert recovered_meta["failure_summary"] == expected_failure_summary
+                from dispatcher import worker_spawner
+                from dispatcher.worker_spawner import spawn_agent_worker
+
+                hermes_home = tmp_path / "hermes"
+                prompt_path = hermes_home / "logs" / "worker_t-spawn-e2big.prompt"
+                digest = SimpleNamespace(
+                    digest_board_memories_context=lambda *args, **kwargs: "",
+                    digest_board_architecture_context=lambda *args, **kwargs: "",
+                    digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+                )
+                with (
+                    patch.object(worker_spawner, "_d", return_value=digest),
+                    patch.object(
+                        worker_spawner,
+                        "resolve_hermes_bin",
+                        return_value=sys.executable,
+                    ),
+                    patch.object(
+                        worker_spawner,
+                        "is_unattended_approvals_enabled",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        worker_spawner, "build_minimal_child_env", return_value={}
+                    ),
+                    patch.object(worker_spawner, "_wait_for_worker_launch"),
+                    patch.object(
+                        worker_spawner,
+                        "build_shell_wrapper",
+                        side_effect=lambda cmd, *_args, **_kwargs: cmd,
+                    ),
+                    patch.object(worker_spawner, "cleanup_process_artifacts"),
+                    patch.object(
+                        worker_spawner, "resolve_profile_state_db", return_value=None
+                    ),
+                    patch("paths.get_hermes_home", return_value=hermes_home),
+                    patch("subprocess.Popen") as mock_popen,
+                    patch.dict(worker_spawner._active_workers),
+                ):
+                    worker_proc = MagicMock()
+                    worker_proc.pid = 42424
+                    worker_proc.poll.return_value = None
+                    mock_popen.return_value = worker_proc
+                    spawn_agent_worker(
+                        task_id="t-spawn-e2big",
+                        title="Merge conflict recovery",
+                        description="",
+                        priority="P1",
+                        assignee="zf-orchestrator",
+                        workspace_path=str(tmp_path),
+                        branch_name=None,
+                        board_slug="b1",
+                        metadata=json.dumps(recovered_meta),
+                    )
+                prompt = prompt_path.read_text(encoding="utf-8")
+                assert f"- Failure Summary: {expected_failure_summary}" in prompt
+                assert "src/conflict.py" in prompt
+                assert "Failure Summary: Unknown failure" not in prompt
+
             assert run_dispatch_cycle(db_path)["ok"] is True
             launched = str(spawn.call_args)
-            assert "traceback" in launched and "precommit" in launched
+            if "last_worker_failure" in json.loads(initial_metadata):
+                assert "traceback" in launched and "precommit" in launched
             diagnosis = recover_task(
                 "t-spawn-e2big",
                 TaskRecoverRequest(

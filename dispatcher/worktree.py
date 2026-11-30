@@ -800,6 +800,7 @@ def _handle_local_merge_conflict(
         meta["blocked_reason"] = (
             f"Merge conflict resolution exceeded {max_conflict_retries} attempts{file_msg}"
         )
+        meta["failure_summary"] = meta["blocked_reason"]
         if int(meta.get("orchestrator_recovery_count", 0)) < 1:
             meta.pop("awaiting_pr", None)
             meta["triage_phase"] = "recovery"
