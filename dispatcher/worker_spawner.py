@@ -36,12 +36,6 @@ except ImportError:  # package-mode import without plugin root on sys.path
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
 
 
-# Prompt content is file-backed, so argv config and encoded arguments stay bounded.
-_MAX_WORKER_ARGS_JSON_CHARS = 128 * 1024
-_MAX_WORKER_COMMAND_BYTES = 128 * 1024
-_ENCODE_CHUNK_CHARS = 4096
-
-
 def _task_comments_context(task_id: str, role: str, heading: str) -> str:
     """Format prior task discussion for triage prompt context."""
     try:
@@ -81,8 +75,6 @@ def build_worker_command(
         "ZEROFACTORY_WORKER_ARGS",
         '["--prompt-file", "{prompt_file}"]',
     )
-    if len(raw_args) > _MAX_WORKER_ARGS_JSON_CHARS:
-        raise OSError(errno.EINVAL, "ZEROFACTORY_WORKER_ARGS exceeds the size limit")
     try:
         args = json.loads(raw_args)
     except (ValueError, RecursionError) as exc:
@@ -119,36 +111,15 @@ def build_worker_command(
             errno.EINVAL,
             "External worker command arguments cannot contain NUL bytes",
         )
-    if sum(map(len, command)) > _MAX_WORKER_COMMAND_BYTES:
-        raise OSError(
-            errno.EINVAL, "External worker command arguments exceed the size limit"
-        )
     try:
-        encoded_bytes = 0
         for arg in command:
-            for offset in range(0, len(arg), _ENCODE_CHUNK_CHARS):
-                encoded_bytes += len(
-                    os.fsencode(arg[offset : offset + _ENCODE_CHUNK_CHARS])
-                )
-                if encoded_bytes > _MAX_WORKER_COMMAND_BYTES:
-                    raise OSError(
-                        errno.EINVAL,
-                        "External worker command arguments exceed the size limit",
-                    )
+            os.fsencode(arg)
     except UnicodeEncodeError as exc:
         raise OSError(
             errno.EINVAL,
             "External worker command arguments cannot be encoded by the platform",
         ) from exc
     return command
-
-
-def _utf8_size(text: str) -> int:
-    """Measure UTF-8 prompt size without allocating a second full prompt copy."""
-    return sum(
-        len(text[offset : offset + _ENCODE_CHUNK_CHARS].encode("utf-8"))
-        for offset in range(0, len(text), _ENCODE_CHUNK_CHARS)
-    )
 
 
 def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
@@ -912,7 +883,7 @@ def spawn_agent_worker(
     log_dir = get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
     prompt_file_path = log_dir / f"worker_{task_id}.prompt"
-    prompt_bytes = _utf8_size(prompt)
+    prompt_bytes = len(prompt.encode("utf-8"))
 
     env = build_minimal_child_env(
         {
