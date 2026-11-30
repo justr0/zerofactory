@@ -310,38 +310,17 @@ def _python_test_statuses(
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
 
-    def _lookup(name, scope_node):
-        """Resolve a helper name from scope_node's lexical chain (final bindings)."""
-        seen: set[str] = set()
-        chain_node = scope_node
-        while chain_node is not None:
-            local = _local_defs(chain_node)
-            if name in local:
-                return local[name]
-            target_name = name
-            guard = 0
-            while guard < 10:
-                if target_name in local:
-                    return local[target_name]
-                alias_target = None
-                for node in _scope_nodes(chain_node.body):
-                    if (
-                        isinstance(node, ast.Assign)
-                        and isinstance(node.value, ast.Name)
-                        and any(
-                            isinstance(t, ast.Name) and t.id == target_name
-                            for t in node.targets
-                        )
-                    ):
-                        alias_target = node.value.id
-                        break
-                if alias_target is None or alias_target in seen:
-                    break
-                seen.add(alias_target)
-                target_name = alias_target
-                guard += 1
-            chain_node = parents.get(id(chain_node))
-        return None
+    def _param_names(scope_node):
+        args = getattr(scope_node, "args", None)
+        if args is None:
+            return set()
+        names = {a.arg for a in getattr(args, "posonlyargs", [])}
+        names |= {a.arg for a in getattr(args, "args", [])}
+        names |= {a.arg for a in getattr(args, "kwonlyargs", [])}
+        for extra in (getattr(args, "vararg", None), getattr(args, "kwarg", None)):
+            if extra is not None:
+                names.add(extra.arg)
+        return names
 
     scopes = [
         node
@@ -349,12 +328,98 @@ def _python_test_statuses(
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
 
+    if stats is not None:
+        stats["scope_evaluations"] = 0
+
+    scope_index: dict[int, tuple[dict, dict]] = {}
+
+    def _scope_defs(scope_node):
+        """Per-scope (defs, params, aliases) index, built once per scope.
+
+        Aliases copy eagerly: ``b = a`` binds b to the object a refers to at
+        that moment (Python assignment semantics), so a later rebinding of a
+        must not change b.
+        """
+        idx = scope_index.get(id(scope_node))
+        if idx is not None:
+            return idx
+        if stats is not None:
+            stats["scope_evaluations"] += 1
+        local = _local_defs(scope_node)
+        params = _param_names(scope_node)
+        aliases: dict[str, object] = {}
+        for node in _scope_nodes(scope_node.body):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                value = node.value.id
+                bound: object = local.get(value)
+                if bound is None:
+                    bound = aliases.get(value, value)
+                    if isinstance(bound, str):
+                        bound = local.get(bound, bound)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        aliases[target.id] = bound
+        idx = (local, params, aliases)
+        scope_index[id(scope_node)] = idx
+        return idx
+
+    resolution_cache: dict[tuple[int, str], ast.AST | None] = {}
+
+    def _lookup(name, scope_node):
+        """Resolve a helper name from scope_node's lexical chain (final bindings).
+
+        Memoized per (scope, name); per-scope indexes are built once, so
+        repeated and distinct unresolved call sites stay linear.
+        """
+        cache_key = (id(scope_node), name)
+        if cache_key in resolution_cache:
+            return resolution_cache[cache_key]
+        seen: set[str] = set()
+        chain_node = scope_node
+        while chain_node is not None:
+            # Only lexical scopes carry bindings; control-flow parents such as
+            # match statements have no scope body to resolve names against.
+            if not isinstance(
+                chain_node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                chain_node = parents.get(id(chain_node))
+                continue
+            local, params, aliases = _scope_defs(chain_node)
+            target_name = name
+            guard = 0
+            while guard < 10:
+                if target_name in params:
+                    # Shadowed by a parameter of this scope: the call resolves
+                    # to whatever the parameter is bound to at runtime, never
+                    # to a static helper.
+                    resolution_cache[cache_key] = None
+                    return None
+                resolved = local.get(target_name)
+                if resolved is not None:
+                    resolution_cache[cache_key] = resolved
+                    return resolved
+                alias_target = aliases.get(target_name)
+                if alias_target is None or alias_target in seen:
+                    break
+                if isinstance(alias_target, ast.AST):
+                    resolution_cache[cache_key] = alias_target
+                    return alias_target
+                seen.add(target_name)
+                target_name = alias_target
+                guard += 1
+            chain_node = parents.get(id(chain_node))
+        resolution_cache[cache_key] = None
+        return None
+
     base_evidence: dict[int, bool] = {}
     call_edges: dict[int, list[int]] = {}
     for scope in scopes:
+        if stats is not None:
+            stats["scope_evaluations"] += 1
         nodes = _scope_nodes(scope.body)
         local_defs = _local_defs(scope)
-        alias_map: dict[str, str] = {}
+        params = _param_names(scope)
+        bound_names: dict[str, object] = {}
         has_assertion = False
         edges: list[int] = []
         for node in nodes:
@@ -362,15 +427,30 @@ def _python_test_statuses(
                 has_assertion = True
                 break
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                value = node.value.id
+                bound: object = local_defs.get(value)
+                if bound is None:
+                    bound = bound_names.get(value, value)
+                    if isinstance(bound, str):
+                        bound = local_defs.get(bound, bound)
                 for target in node.targets:
                     if isinstance(target, ast.Name):
-                        alias_map[target.id] = node.value.id
+                        bound_names[target.id] = bound
                 continue
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                target_name = alias_map.get(node.func.id, node.func.id)
-                helper = local_defs.get(target_name)
-                if helper is None:
-                    helper = _lookup(target_name, scope)
+                target_name = node.func.id
+                if target_name in params:
+                    # Shadowed by a parameter of this scope: no static edge.
+                    continue
+                bound = bound_names.get(target_name)
+                if bound is None:
+                    helper = local_defs.get(target_name) or _lookup(
+                        target_name, scope
+                    )
+                elif isinstance(bound, ast.AST):
+                    helper = bound
+                else:
+                    helper = local_defs.get(bound) or _lookup(bound, scope)
                 if helper is not None:
                     edges.append(id(helper))
         base_evidence[id(scope)] = has_assertion
@@ -397,7 +477,6 @@ def _python_test_statuses(
             continue
         statuses[test.lineno] = id(test) in evidence
     if stats is not None:
-        stats["scope_evaluations"] = len(scopes)
         stats["visited_scopes"] = len(evidence)
     return statuses
 
