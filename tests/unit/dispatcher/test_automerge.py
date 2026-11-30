@@ -122,6 +122,7 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
     conn.close()
 
     monkeypatch.setenv("ZEROFACTORY_DB", str(db_file))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
 

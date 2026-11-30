@@ -1,5 +1,6 @@
 """Unit tests for dispatcher/scheduler.py: dispatch cycle, concurrency flock, dependency unblocking, and WIP limits."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -824,6 +825,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "prompt-stdin-open-failure",
         "launch-ack-failure",
         "not-executable",
+        "nul-argument",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -870,14 +872,22 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     )
     worker_command = (
         Path(sys.executable)
-        if worker_kind in preparation_failures
+        if worker_kind in preparation_failures or worker_kind == "nul-argument"
         else tmp_path / "does-not-exist"
     )
     expected_errno = {
         "missing-shebang": 8,
         "not-executable": 13,
+        "nul-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
+    worker_args = (
+        '["\\u0000"]'
+        if worker_kind == "nul-argument"
+        else '["-c", "pass"]'
+        if worker_kind in preparation_failures
+        else '["--prompt-file", "{prompt_file}"]'
+    )
     hermes_home = tmp_path / "hermes"
     logs = hermes_home / "logs"
     logs.mkdir(parents=True)
@@ -928,17 +938,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
             tmp_path,
             spawn,
             ZEROFACTORY_WORKER_COMMAND=str(worker_command),
-            ZEROFACTORY_WORKER_ARGS=(
-                '["-c", "pass"]'
-                if worker_kind
-                in (
-                    "launch-ack-failure",
-                    "prompt-file-failure",
-                    "log-file-failure",
-                    "prompt-stdin-open-failure",
-                )
-                else '["--prompt-file", "{prompt_file}"]'
-            ),
+            ZEROFACTORY_WORKER_ARGS=worker_args,
         ),
         patch.dict(worker_spawner._active_workers, clear=True),
         patch.object(worker_spawner, "_d", return_value=digest),
@@ -984,12 +984,17 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         else 3
     )
     failure_logs = [
-        record.getMessage()
+        record
         for record in caplog.records
         if "Deterministic spawn failure" in record.getMessage()
     ]
     assert len(failure_logs) == 3
-    assert all("prompt_bytes=" in message for message in failure_logs)
+    assert all(
+        record.levelname == "ERROR" and "prompt_bytes=" in record.getMessage()
+        for record in failure_logs
+    )
+    if worker_kind == "nul-argument":
+        assert all("NUL bytes" in record.getMessage() for record in failure_logs)
     if worker_kind == "launch-ack-failure":
         assert "Failed to publish worker launch status" in (
             logs / "worker_t-missing-worker.log"
