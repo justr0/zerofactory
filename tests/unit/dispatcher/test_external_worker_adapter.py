@@ -15,11 +15,11 @@ def test_external_worker_command_expands_protocol_placeholders(monkeypatch):
         '["run", "--message", "{prompt}", "--cwd", "{workspace}", "{task_id}", "{role}"]',
     )
 
-    assert build_worker_command("do work", "task-1", "/repo", "zf-builder") == [
+    assert build_worker_command("task-1", "/repo", "zf-builder", "/tmp/prompt.txt") == [
         "omp",
         "run",
         "--message",
-        "do work",
+        "/tmp/prompt.txt",
         "--cwd",
         "/repo",
         "task-1",
@@ -44,58 +44,63 @@ def test_external_worker_command_preserves_literal_braces(monkeypatch):
         ),
     )
 
-    assert build_worker_command("do {task_id}", "task-1", "/repo", "zf-builder") == [
+    assert build_worker_command("task-1", "/repo", "zf-builder", "/tmp/prompt.txt") == [
         "omp",
         "run",
         "--config",
         '{"model":"x"}',
         "--prompt",
-        "do {task_id}",
+        "/tmp/prompt.txt",
         "--label",
         "literal-{unknown}",
     ]
 
 
 def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
+    payload = b"prompt-data-" * 25_000
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", sys.executable)
     monkeypatch.setenv(
         "ZEROFACTORY_WORKER_ARGS",
         json.dumps(
             [
                 "-c",
-                "import json, sys; print(json.dumps(sys.argv[1:]))",
+                "import json, sys; print(json.dumps(sys.argv[1:]), file=sys.stderr); sys.stdout.buffer.write(sys.stdin.buffer.read())",
                 '{"model":"x"}',
                 "literal-{",
-                "--prompt={prompt}",
+                "--prompt-file={prompt_file}",
             ]
         ),
     )
 
-    prompt = "do work {task_id} now"
-    command = build_worker_command(prompt, "task-1", "/repo", "zf-builder")
+    command = build_worker_command(
+        "task-1", "/repo", "zf-builder", "/tmp/worker-prompt.txt"
+    )
     assert command is not None
     exit_prefix = tmp_path / "worker"
     result = subprocess.run(
-        build_shell_wrapper(command, exit_prefix),
+        build_shell_wrapper(command, exit_prefix, report_launch=True),
+        input=payload,
         check=True,
         capture_output=True,
-        text=True,
         timeout=10,
     )
 
-    assert json.loads(result.stdout) == [
+    assert result.stdout == payload
+    assert json.loads(result.stderr) == [
         '{"model":"x"}',
         "literal-{",
-        "--prompt=do work {task_id} now",
+        "--prompt-file=/tmp/worker-prompt.txt",
     ]
     assert int((tmp_path / "worker.exit").read_text()) == 0
+    assert json.loads((tmp_path / "worker.spawn").read_text()) == {"started": True}
+    assert (tmp_path / "worker.exit").read_text() == "0"
 
 
 def test_external_worker_command_rejects_invalid_args(monkeypatch):
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", "omp")
     monkeypatch.setenv("ZEROFACTORY_WORKER_ARGS", "{}")
     with pytest.raises(ValueError, match="JSON array"):
-        build_worker_command("prompt", "task", "/repo", "zf-builder")
+        build_worker_command("task", "/repo", "zf-builder", "/tmp/prompt.txt")
 
 
 def test_standalone_dashboard_exposes_ui_and_task_api():

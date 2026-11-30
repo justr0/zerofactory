@@ -306,7 +306,7 @@ does not spawn an agent, so the gate costs 0 tokens. The spawned scanner runs as
 
 ```mermaid
 flowchart TD
-    SP["spawn_agent_worker<br/>hermes -p PROFILE --yolo --cli --accept-hooks chat -q PROMPT"] --> META["write metadata:<br/>worker_pid / session_id / sessions[] ongoing"]
+    SP["spawn_agent_worker<br/>hermes -p PROFILE --yolo --cli --accept-hooks chat --query-file PROMPT_FILE"] --> META["write metadata:<br/>worker_pid / session_id / sessions[] ongoing"]
     META --> RUN["agentic session runs<br/>in worktree; logs to worker log"]
     RUN --> POLL{"reaper: proc.poll()"}
     POLL -->|"exit 0"| OK{"target status?"}
@@ -321,14 +321,15 @@ flowchart TD
     RUN -.->|"no proc, no live PID, no session,<br/>spawn grace expired"| ORPH["orphaned running -> todo<br/>activity worker_recovered"]
 ```
 
-- Spawn command: `hermes -p {zf-builder|zf-reviewer|zf-orchestrator} --yolo --cli --accept-hooks chat -q <prompt>`
-  with `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, `HERMES_HOME=~/.hermes/profiles/<p>`, and a per-dispatch `ZEROFACTORY_WORKER_EXECUTION_ID`. The same token is the first two lines of the prompt (`dispatcher/worker_handoff.py`: instruction line + `ZEROFACTORY_WORKER_EXECUTION_ID=<uuid4 hex>`, then the task header) — the prompt is the channel that actually reaches the worker, because its shell commands run in the Hermes gateway process and never see the worker's env.
+- Spawn command: `hermes -p {zf-builder|zf-reviewer|zf-orchestrator} --yolo --cli --accept-hooks chat --query-file <prompt-file>`
+  with `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, `HERMES_HOME=~/.hermes/profiles/<p>`, and a per-dispatch `ZEROFACTORY_WORKER_EXECUTION_ID`. The UTF-8 prompt is stored in a private file under the profile logs directory and also supplied on stdin, avoiding argv size limits. External adapters can use `{prompt_file}` (preferred) or the legacy `{prompt}` alias, both of which expand to the file path; task metadata placeholders remain available. The same execution token is the first two lines of the prompt (`dispatcher/worker_handoff.py`: instruction line + `ZEROFACTORY_WORKER_EXECUTION_ID=<uuid4 hex>`, then the task header) — the prompt is the channel that actually reaches the worker, because its shell commands run in the Hermes gateway process and never see the worker's env.
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
 - Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
   `running > 900s && no log activity > 900s` (`DEFAULT_INACTIVITY_TIMEOUT_SECONDS`).
 - Retry budget: `DEFAULT_MAX_WORKER_RETRIES = 3` per task, then `permanently_blocked` (human only).
+- Deterministic worker exec errors (`E2BIG`, `EINVAL`, `EACCES`, `ENOEXEC`, `ENOENT`), including missing shebang interpreters, consume the same retry budget and park the task as blocked after the limit instead of being retried every dispatch cycle. The wrapper reports the actual OS launch errno separately from a successfully launched worker's exit status, so normal 126/127 exits are not treated as exec failures. Public recovery clears that budget and restores the stage and assignee that failed to spawn; reviewer recovery on the same PR retains cumulative review counters.
 
 ---
 

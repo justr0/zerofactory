@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .config import (
@@ -21,7 +22,11 @@ from .config import (
     normalize_assignee,
     resolve_profile_state_db,
 )
-from .process_manager import build_shell_wrapper, cleanup_process_artifacts
+from .process_manager import (
+    build_shell_wrapper,
+    cleanup_process_artifacts,
+    terminate_process_group,
+)
 from .worker_handoff import with_execution_token
 from . import review_cap_arbitration as _cap_arb
 
@@ -57,22 +62,31 @@ def _task_comments_context(task_id: str, role: str, heading: str) -> str:
 
 
 def build_worker_command(
-    prompt: str, task_id: str, workspace: str, role: str
+    task_id: str,
+    workspace: str,
+    role: str,
+    prompt_file: str | Path,
 ) -> list[str] | None:
-    """Build the external adapter argv, or None to use the native Hermes runner."""
+    """Build adapter argv; prompt placeholders expand to the prompt file path."""
     executable = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
     if not executable:
         return None
     try:
         args = json.loads(
-            os.environ.get("ZEROFACTORY_WORKER_ARGS", '["--prompt", "{prompt}"]')
+            os.environ.get(
+                "ZEROFACTORY_WORKER_ARGS",
+                '["--prompt-file", "{prompt_file}"]',
+            )
         )
     except json.JSONDecodeError as exc:
         raise ValueError("ZEROFACTORY_WORKER_ARGS must be valid JSON") from exc
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
         raise ValueError("ZEROFACTORY_WORKER_ARGS must be a JSON array of strings")
     placeholders = {
-        "prompt": prompt,
+        # ``{prompt}`` remains a legacy alias, but prompt text is never embedded
+        # in argv. Both names now resolve to the UTF-8 prompt file path.
+        "prompt": str(prompt_file),
+        "prompt_file": str(prompt_file),
         "task_id": task_id,
         "workspace": workspace,
         "role": role,
@@ -81,13 +95,66 @@ def build_worker_command(
         executable,
         *(
             re.sub(
-                r"\{(prompt|task_id|workspace|role)\}",
+                r"\{(prompt_file|prompt|task_id|workspace|role)\}",
                 lambda match: placeholders[match.group(1)],
                 arg,
             )
             for arg in args
         ),
     ]
+
+
+def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
+    try:
+        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        prompt_fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
+            prompt_file.write(prompt)
+    except OSError as exc:
+        raise OSError(errno.EIO, str(exc)) from exc
+
+
+def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
+    """Wait until the wrapper reports the actual worker exec result."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            break
+        except FileNotFoundError:
+            if proc.poll() is not None:
+                # The wrapper may publish the marker between our first read
+                # and observing its exit. Re-read before treating that race as
+                # a missing launch report.
+                try:
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    break
+                except FileNotFoundError:
+                    raise OSError(
+                        errno.EIO,
+                        "Worker wrapper exited without reporting launch status",
+                    ) from None
+                except (OSError, ValueError) as exc:
+                    raise OSError(
+                        errno.EIO,
+                        f"Worker launch status could not be read: {exc}",
+                    ) from exc
+            time.sleep(0.01)
+        except (OSError, ValueError) as exc:
+            raise OSError(
+                errno.EIO,
+                f"Worker launch status could not be read: {exc}",
+            ) from exc
+    else:
+        raise OSError(errno.EIO, "Timed out waiting for worker launch status")
+
+    if isinstance(status, dict) and "errno" in status:
+        error_number = status.get("errno")
+        message = str(status.get("error") or "worker executable could not be launched")
+        if not isinstance(error_number, int):
+            error_number = errno.EIO
+        proc.wait(timeout=5)
+        raise OSError(error_number, message)
 
 
 def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -795,17 +862,10 @@ def spawn_agent_worker(
     # prompt, so an earlier token.
     prompt = with_execution_token(prompt, execution_id)
 
-    cmd = build_worker_command(prompt, task_id, str(workdir), assignee)
-    if cmd is None:
-        hermes_bin = resolve_hermes_bin()
-        cmd = [hermes_bin, "-p", assignee]
-        if is_unattended_approvals_enabled():
-            cmd.extend(["--yolo", "--accept-hooks"])
-        cmd.extend(["--cli", "chat", "-q", prompt])
-
     log_dir = get_hermes_home() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
     log_file_path = log_dir / f"worker_{task_id}.log"
+    prompt_file_path = log_dir / f"worker_{task_id}.prompt"
+    prompt_bytes = len(prompt.encode("utf-8"))
 
     env = build_minimal_child_env(
         {
@@ -822,25 +882,47 @@ def spawn_agent_worker(
     proc = None
     try:
         cleanup_process_artifacts(task_id)
-        exit_prefix = log_dir / f"worker_{task_id}"
-        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix)
+        _write_prompt_file(prompt_file_path, prompt)
 
-        log_f = open(log_file_path, "ab")
+        cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
+        if cmd is None:
+            hermes_bin = resolve_hermes_bin()
+            cmd = [hermes_bin, "-p", assignee]
+            if is_unattended_approvals_enabled():
+                cmd.extend(["--yolo", "--accept-hooks"])
+            cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
+
+        exit_prefix = log_dir / f"worker_{task_id}"
+        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
+        spawn_status_path = Path(f"{exit_prefix}.spawn")
+
+        with ExitStack() as streams:
+            try:
+                log_f = streams.enter_context(open(log_file_path, "ab"))
+                prompt_f = streams.enter_context(prompt_file_path.open("rb"))
+            except OSError as exc:
+                raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc
+            try:
+                os.utime(log_file_path, None)
+            except Exception:
+                pass
+            spawn_time = time.time()
+            proc = subprocess.Popen(
+                wrapped_cmd,
+                cwd=str(workdir),
+                stdin=prompt_f,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=env,
+                **detached_popen_kwargs(),
+            )
         try:
-            os.utime(log_file_path, None)
+            _wait_for_worker_launch(spawn_status_path, proc)
         except Exception:
-            pass
-        spawn_time = time.time()
-        proc = subprocess.Popen(
-            wrapped_cmd,
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=env,
-            **detached_popen_kwargs(),
-        )
-        log_f.close()
+            terminate_process_group(None, proc.pid, grace=1)
+            proc.wait(timeout=5)
+            proc = None
+            raise
         _active_workers[task_id] = proc
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",
@@ -903,7 +985,31 @@ def spawn_agent_worker(
         return proc.pid, session_id
     except Exception as e:
         steps.end("error", f"{type(e).__name__}: {e}")
-        _log.error("Failed to spawn %s worker for task %s: %s", assignee, task_id, e)
+        if proc is None:
+            try:
+                prompt_file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(e, OSError) and e.errno in (
+            errno.E2BIG,
+            errno.EINVAL,
+            errno.EACCES,
+            errno.ENOEXEC,
+            errno.ENOENT,
+            errno.EIO,
+        ):
+            _log.error(
+                "Deterministic spawn failure for %s worker task %s "
+                "(prompt_bytes=%d): %s",
+                assignee,
+                task_id,
+                prompt_bytes,
+                e,
+            )
+        else:
+            _log.error(
+                "Failed to spawn %s worker for task %s: %s", assignee, task_id, e
+            )
         if proc is None:
             raise
         return None, None

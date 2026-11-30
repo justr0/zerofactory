@@ -1,13 +1,20 @@
 """Unit tests for dispatcher.scanner.reap_active_scanners."""
 
+import os
+import signal
+import subprocess
+import sys
+import time
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import dispatcher
 import dispatcher.config
 import settings
 from dispatcher import scanner
 from dispatcher.config import _active_scanners
-from dispatcher.process_manager import ProcessState
+from dispatcher.process_manager import ProcessState, build_shell_wrapper
 from settings import DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES, DEFAULT_IDLE_SCAN_MAX_TODO
 
 
@@ -611,4 +618,52 @@ def test_reap_active_scanners_reaps_completed_scanner(tmp_path):
         ]
         mock_cleanup.assert_called_once_with("scanner_board-b")
     finally:
+        _active_scanners.clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
+def test_persisted_pid_stop_retains_scanner_with_sigterm_resistant_child(
+    tmp_path, monkeypatch
+):
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    pid_file = logs_dir / "scanner_board-a.pid"
+    child_pid_file = tmp_path / "child.pid"
+    code = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+    )
+    proc = subprocess.Popen(
+        build_shell_wrapper(
+            [sys.executable, "-c", code, str(child_pid_file)],
+            logs_dir / "worker_scanner_board-a",
+        ),
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child_pid_file.exists()
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        assert scanner.is_pid_alive(child_pid)
+        pid_file.write_text(str(proc.pid))
+        monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+        _active_scanners.clear()
+
+        assert scanner.kill_board_scanner("board-a") is False
+        assert scanner.kill_board_scanner("board-a") is False
+        assert pid_file.read_text(encoding="utf-8") == str(proc.pid)
+        assert scanner.is_pid_alive(child_pid)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
         _active_scanners.clear()

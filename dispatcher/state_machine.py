@@ -126,6 +126,7 @@ def transition_task(
     except Exception:
         meta = {}
 
+    previous_triage_phase = meta.get("triage_phase")
     if metadata_patch:
         for key, value in metadata_patch.items():
             if value is None:
@@ -137,6 +138,9 @@ def transition_task(
         meta.pop("last_worker_failure", None)
         meta.pop("permanently_blocked", None)
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
+        meta.pop("spawn_failure_origin", None)
         meta.pop("conflict_retries", None)
         meta.pop("precommit_retries", None)
         if target_status != "blocked":
@@ -154,6 +158,8 @@ def transition_task(
     if current_status == "blocked" and target_status != "blocked":
         new_blocked_reason = None
         meta.pop("worker_failure_retries", None)
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
         meta.pop("last_worker_failure", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("permanently_blocked", None)
@@ -196,6 +202,23 @@ def transition_task(
         blocked_reason_type=meta.get("blocked_reason_type"),
         triage_phase=meta.get("triage_phase"),
     )
+    spawn_route_changed = (
+        new_assignee != current_assignee
+        or previous_triage_phase != meta.get("triage_phase")
+        or (
+            current_status not in ("running", "blocked")
+            and target_status not in ("running", "blocked")
+            and current_status != target_status
+        )
+    )
+    if spawn_route_changed and not (
+        actor == "dispatcher"
+        and metadata_patch
+        and "spawn_failure_retries" in metadata_patch
+    ):
+        meta.pop("spawn_failure_retries", None)
+        meta.pop("last_spawn_failure", None)
+        meta.pop("spawn_failure_origin", None)
     if target_status != "todo" or new_assignee != "zf-reviewer":
         meta.pop("reviewer_orphan_recovered", None)
     if target_status == "todo" and new_assignee == "zf-builder":
@@ -209,9 +232,18 @@ def transition_task(
             meta.pop("triage_phase", None)
     elif target_status == "blocked" and meta.get("triage_phase") == "recovery":
         meta.pop("triage_phase", None)
-        meta["orchestrator_recovery_count"] = max(
-            1, int(meta.get("orchestrator_recovery_count", 0))
+        spawn_budget_park = (
+            actor == "dispatcher"
+            and str(blocked_reason or meta.get("blocked_reason") or "").startswith(
+                "Deterministic worker spawn failure after "
+            )
+            and isinstance(metadata_patch, dict)
+            and isinstance(metadata_patch.get("last_spawn_failure"), dict)
         )
+        if not spawn_budget_park:
+            meta["orchestrator_recovery_count"] = max(
+                1, int(meta.get("orchestrator_recovery_count", 0))
+            )
     now = int(time.time())
 
     try:
