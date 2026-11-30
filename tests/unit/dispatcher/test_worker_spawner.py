@@ -40,6 +40,7 @@ def _spawn_triage_prompt(
     comments: list[tuple[str, str, int]] | None = None,
     *,
     create_comments_table: bool = True,
+    metadata: dict | None = None,
 ) -> tuple[str, MagicMock]:
     """Spawn a triage worker using an isolated comment database and return its prompt/log."""
     db_path = tmp_path / f"{role}.db"
@@ -100,7 +101,8 @@ def _spawn_triage_prompt(
             workspace_path=str(tmp_path),
             branch_name="task/context",
             metadata=json.dumps(
-                {"specification": "Draft specification", "revision_count": 1}
+                metadata
+                or {"specification": "Draft specification", "revision_count": 1}
             ),
         )
         prompt = _prompt_from_command(mock_popen.call_args.args[0])
@@ -154,6 +156,26 @@ def test_triage_comment_lookup_failure_is_nonfatal_and_role_logged(
         f"Could not inspect task_comments for {role.removeprefix('zf-')} prompt: %s",
         ANY,
     )
+
+
+def test_recovery_prompt_prefers_current_block_reason_over_saved_summary(
+    tmp_path, monkeypatch
+):
+    stale_summary = "Merge conflict resolution exceeded 3 attempts in: src/old.py"
+    current_summary = "Deterministic precommit failed after 3 attempts"
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path,
+        "zf-orchestrator",
+        monkeypatch,
+        metadata={
+            "triage_phase": "recovery",
+            "failure_summary": stale_summary,
+            "blocked_reason": current_summary,
+        },
+    )
+
+    assert f"- Failure Summary: {current_summary}" in prompt
+    assert stale_summary not in prompt
 
 
 def test_detached_popen_kwargs_platform_contract():
