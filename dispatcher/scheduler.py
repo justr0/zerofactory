@@ -96,6 +96,16 @@ def _count_running_agent_tasks(cursor: sqlite3.Cursor) -> int:
     )
 
 
+def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
+    """Return a fetched comment's canonical and legacy source identities."""
+    comment_id = comment.get("comment_id")
+    identities = {str(comment_id)} if comment_id else set()
+    aliases = comment.get("legacy_comment_ids") or ()
+    if isinstance(aliases, (list, tuple, set)):
+        identities.update(str(alias) for alias in aliases if alias)
+    return identities
+
+
 def _task_worktree_boundary(
     board_slug: str | None, task_id: str, repo_path: Path | None
 ) -> tuple[Path, Path]:
@@ -1760,7 +1770,7 @@ def _poll_arbitration_park(
             "review_comment",
             f"PR review comment on {comment.get('path') or 'PR'}: {str(comment.get('body') or '')[:80]}",
         )
-        processed_cmt_ids.add(comment["comment_id"])
+        processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
     def _hold() -> bool:
         task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
@@ -2144,10 +2154,10 @@ def _poll_pr_and_route_review(
             _park_seen = set(_park_processed)
             _park_new_comments = []
             for comment in _park_all_comments:
-                comment_id = comment["comment_id"]
-                if comment_id in _park_seen:
+                identities = _review_comment_identity_ids(comment)
+                if not _park_seen.isdisjoint(identities):
                     continue
-                _park_seen.add(comment_id)
+                _park_seen.update(identities)
                 _park_new_comments.append(comment)
             return _poll_arbitration_park(
                 cursor=cursor,
@@ -2227,10 +2237,10 @@ def _poll_pr_and_route_review(
                     cursor, row, board_slug
                 ),
             ):
-                comment_id = c["comment_id"]
-                if comment_id in seen or _cap_arb.is_protocol_comment(c):
+                identities = _review_comment_identity_ids(c)
+                if not seen.isdisjoint(identities) or _cap_arb.is_protocol_comment(c):
                     continue
-                seen.add(comment_id)
+                seen.update(identities)
                 comments.append(c)
             return comments
 
@@ -2395,7 +2405,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
                 if board_slug and c.get("body"):
                     try:
@@ -2603,7 +2613,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             cursor.execute(
                 "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
@@ -2638,7 +2648,7 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             task_meta.pop("reviewer_orphan_recovered", None)

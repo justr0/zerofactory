@@ -268,22 +268,41 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
 
 @pytest.mark.skipif(sys.platform != "linux", reason="MAX_ARG_STRLEN is Linux-specific")
 @pytest.mark.parametrize("assignee", ["zf-builder", "zf-reviewer"])
-def test_real_spawn_with_review_comments_exceeding_max_arg_strlen(
+def test_real_spawn_with_large_builder_comments_and_reviewer_digest_context(
     tmp_path, monkeypatch, assignee
 ):
     page_size = os.sysconf("SC_PAGE_SIZE")
     max_arg_strlen = 32 * page_size
     task_id = "large-review-context"
     db_path = tmp_path / "kanban.db"
-    body = "R" * (max_arg_strlen + 1024)
+    builder_comments = [
+        "Builder review comment one: " + "R" * (max_arg_strlen // 2),
+        "Builder review comment two: " + "S" * (max_arg_strlen // 2),
+    ]
+    reviewer_context = "Reviewer pre-digested diff context: " + "D" * (
+        max_arg_strlen + 1024
+    )
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "CREATE TABLE task_comments "
             "(id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
         )
-        conn.execute(
-            "INSERT INTO task_comments VALUES (1, ?, 'zf-reviewer', ?, 1)",
-            (task_id, body),
+        if assignee == "zf-builder":
+            conn.executemany(
+                "INSERT INTO task_comments VALUES (?, ?, 'zf-reviewer', ?, ?)",
+                [
+                    (index, task_id, body, index)
+                    for index, body in enumerate(builder_comments, 1)
+                ],
+            )
+    if assignee == "zf-builder":
+        assert all(
+            len(comment.encode("utf-8")) < max_arg_strlen
+            for comment in builder_comments
+        )
+        assert (
+            sum(len(comment.encode("utf-8")) for comment in builder_comments)
+            > max_arg_strlen
         )
 
     hermes_home = tmp_path / "hermes"
@@ -300,7 +319,9 @@ def test_real_spawn_with_review_comments_exceeding_max_arg_strlen(
         digest_board_memories_context=lambda *args, **kwargs: "",
         digest_board_architecture_context=lambda *args, **kwargs: "",
         digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
-        digest_reviewer_git_context=lambda *args, **kwargs: "",
+        digest_reviewer_git_context=lambda *args, **kwargs: (
+            reviewer_context if assignee == "zf-reviewer" else ""
+        ),
         check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
     )
     captured: dict[str, list[str]] = {}
@@ -337,7 +358,7 @@ def test_real_spawn_with_review_comments_exceeding_max_arg_strlen(
             pid, _ = spawn_agent_worker(
                 task_id=task_id,
                 title="Large review context",
-                description=body
+                description="Inspect the PR review diff"
                 if assignee == "zf-reviewer"
                 else "Address the review feedback",
                 priority="P1",
@@ -353,8 +374,15 @@ def test_real_spawn_with_review_comments_exceeding_max_arg_strlen(
             prompt_path = hermes_home / "logs" / f"worker_{task_id}.prompt"
             prompt = prompt_path.read_text(encoding="utf-8")
             assert len(prompt.encode("utf-8")) > max_arg_strlen
-            assert body in prompt
-            assert all(body not in arg for arg in captured["argv"])
+            expected_context = (
+                [reviewer_context] if assignee == "zf-reviewer" else builder_comments
+            )
+            assert all(context in prompt for context in expected_context)
+            assert all(
+                context not in arg
+                for context in expected_context
+                for arg in captured["argv"]
+            )
             assert int(prompt_path.with_suffix(".measured").read_text()) == len(
                 prompt.encode("utf-8")
             )
