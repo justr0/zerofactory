@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sqlite3
 import sys
 import time
@@ -194,6 +195,103 @@ def _insert_task(db_path: Path, **fields):
             f"INSERT INTO tasks ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
             tuple(row.values()),
         )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_dispatch_skips_recovered_task_while_worker_group_is_alive(tmp_path: Path):
+    """A recovered todo row waits for its previous live worker to exit."""
+    db_path = tmp_path / "live-worker.db"
+    _init_test_db(db_path)
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id="t-recovered-live-worker",
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=worker.pid,
+        started_at=now,
+        metadata=json.dumps(
+            {
+                "worker_pid": worker.pid,
+                "worker_execution_id": "old-execution",
+                "sessions": [{"session_id": "old-session", "status": "ongoing"}],
+            }
+        ),
+        updated_at=now,
+        created_at=now,
+    )
+    spawn = MagicMock(return_value=(8182, "new-session"))
+
+    try:
+        with _dispatch_context(db_path, tmp_path, spawn):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+        spawn.assert_not_called()
+        assert worker.poll() is None
+        row = _read_task(db_path, "t-recovered-live-worker")
+        assert row["status"] == "todo"
+        assert json.loads(row["metadata"])["worker_pid"] == worker.pid
+    finally:
+        if worker.poll() is None:
+            worker.terminate()
+            worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_dispatch_reaps_dead_previous_worker_before_redispatch(tmp_path: Path):
+    """A dead recovered worker's session is ended before the new spawn."""
+    db_path = tmp_path / "dead-worker.db"
+    _init_test_db(db_path)
+    previous_worker = subprocess.Popen(
+        [sys.executable, "-c", "pass"], start_new_session=True
+    )
+    old_pid = previous_worker.pid
+    assert previous_worker.wait(timeout=5) == 0
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id="t-recovered-dead-worker",
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=old_pid,
+        started_at=now - 10,
+        metadata=json.dumps(
+            {
+                "worker_pid": old_pid,
+                "worker_execution_id": "old-execution",
+                "session_id": "old-session",
+                "started_at": now - 10,
+                "sessions": [
+                    {
+                        "session_id": "old-session",
+                        "status": "ongoing",
+                        "started_at": now - 10,
+                    }
+                ],
+            }
+        ),
+        updated_at=now - 10,
+        created_at=now - 10,
+    )
+    spawn = MagicMock(return_value=(8181, "new-session"))
+
+    with _dispatch_context(db_path, tmp_path, spawn):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    row = _read_task(db_path, "t-recovered-dead-worker")
+    metadata = json.loads(row["metadata"])
+    assert row["status"] == "running"
+    assert row["worker_pid"] == 8181
+    assert metadata["sessions"][0]["status"] == "lost"
+    assert metadata["sessions"][1]["session_id"] == "new-session"
+    assert metadata["sessions"][1]["status"] == "ongoing"
+    assert metadata["worker_execution_id"] != "old-execution"
+    spawn.assert_called_once()
 
 
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):

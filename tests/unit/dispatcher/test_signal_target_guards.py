@@ -12,6 +12,7 @@ import subprocess
 from unittest.mock import MagicMock, patch
 
 from dispatcher.process_manager import (
+    is_process_group_alive,
     is_signal_safe_target,
     stop_task_worker,
     terminate_process_group,
@@ -40,6 +41,14 @@ def test_terminate_process_group_refuses_unsafe_placeholder_pids():
             assert terminate_process_group(None, pid, grace=0.1) is False, pid
     mock_killpg.assert_not_called()
     mock_kill.assert_not_called()
+
+
+def test_process_group_liveness_refuses_unsafe_pgid_targets():
+    """The liveness gate never probes broadcast-class process groups."""
+    with patch("dispatcher.process_manager.os.killpg", create=True) as mock_killpg:
+        for pgid in (None, 0, 1, -1, True, "7171"):
+            assert is_process_group_alive(pgid) is False, pgid
+    mock_killpg.assert_not_called()
 
 
 def test_terminate_process_group_refuses_pgid_one_from_getpgid():

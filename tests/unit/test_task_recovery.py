@@ -3,6 +3,8 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -200,6 +202,61 @@ class TestTaskRecovery(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "todo")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_recover_running_worker_leaves_live_process_group_untouched(self):
+        """Recovery requeues the task without signaling its running worker."""
+        task_id = create_task(
+            TaskCreate(
+                title="Live worker recovery",
+                board_slug="test-board",
+                status="running",
+            )
+        )["id"]
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        try:
+            metadata = {
+                "worker_pid": worker.pid,
+                "worker_execution_id": "old-execution",
+                "sessions": [{"session_id": "old-session", "status": "ongoing"}],
+                "review_cap_reached": True,
+                "review_round": 2,
+            }
+            with sqlite3.connect(str(self.db_path)) as conn:
+                conn.execute(
+                    "UPDATE tasks SET metadata = ? WHERE id = ?",
+                    (json.dumps(metadata), task_id),
+                )
+                conn.commit()
+
+            real_killpg = os.killpg
+            with patch(
+                "dispatcher.process_manager.os.killpg", wraps=real_killpg
+            ) as mock_killpg:
+                recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
+                self.assertEqual(recovered["status"], "todo")
+                self.assertIsNone(worker.poll())
+                self.assertIsNone(real_killpg(worker.pid, 0))
+                mock_killpg.assert_not_called()
+
+            with sqlite3.connect(str(self.db_path)) as conn:
+                row = conn.execute(
+                    "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+            saved_meta = json.loads(row[1])
+            self.assertEqual(row[0], "todo")
+            self.assertEqual(saved_meta["worker_pid"], worker.pid)
+            self.assertEqual(saved_meta["worker_execution_id"], "old-execution")
+            self.assertEqual(saved_meta["sessions"][0]["status"], "ongoing")
+            self.assertNotIn("review_cap_reached", saved_meta)
+            self.assertNotIn("review_round", saved_meta)
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait(timeout=5)
 
     @patch("subprocess.run")
     def test_report_task_bug_duplicate_detection(self, mock_run):

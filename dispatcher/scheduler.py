@@ -52,7 +52,7 @@ from .config import (
     normalize_assignee,
 )
 from . import review_cap_arbitration as _cap_arb
-from .process_manager import is_pid_alive
+from .process_manager import is_process_group_alive
 from .state_machine import transition_task
 
 
@@ -200,6 +200,15 @@ def _release_stale_claim(cursor, task_id, now):
             "WHERE id = ? AND status = 'running'",
             (now, task_id),
         )
+
+
+def _previous_worker_group_is_alive(task_id: str, metadata: dict[str, Any]) -> bool:
+    """Probe the recorded worker group once before redispatching a recovered task."""
+    proc = _active_workers.get(task_id)
+    pid = metadata.get("worker_pid")
+    if proc is not None and proc.pid != pid:
+        pid = proc.pid
+    return is_process_group_alive(pid)
 
 
 # Parks that wait on a person or the arbiter rather than on a parent task.
@@ -402,14 +411,39 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 "blocking parent dependencies are not all done; will dispatch next cycle",
                             )
                             continue
-                        proc = _active_workers.get(task_id)
-                        if proc is not None and proc.poll() is None:
-                            continue
                         cand_meta = {}
                         try:
                             cand_meta = json.loads(row["metadata"] or "{}")
                         except Exception:
                             pass
+                        sessions = cand_meta.get("sessions")
+                        has_ongoing_session = isinstance(sessions, list) and any(
+                            isinstance(session, dict)
+                            and session.get("status") == "ongoing"
+                            for session in sessions
+                        )
+                        has_previous_worker = (
+                            _active_workers.get(task_id) is not None
+                            or has_ongoing_session
+                            or cand_meta.get("worker_pid") is not None
+                        )
+                        if has_previous_worker:
+                            if _previous_worker_group_is_alive(task_id, cand_meta):
+                                log_step_state(
+                                    "dispatch",
+                                    task_id,
+                                    "deferred",
+                                    "previous worker process group is still alive",
+                                )
+                                continue
+                            _disp._mark_task_session_ended(cand_meta, now, "lost")
+                            for key in (
+                                "worker_pid",
+                                "session_id",
+                                "started_at",
+                                "worker_execution_id",
+                            ):
+                                cand_meta.pop(key, None)
                         assignee = normalize_assignee(row["assignee"] or "zf-builder")
                         if (
                             row["status"] == "todo"
@@ -453,14 +487,6 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 f"triage worker concurrency cap (1) reached ({running_triage_workers} active); will dispatch next cycle",
                             )
                             continue
-                        cand_sessions = cand_meta.get("sessions")
-                        if isinstance(cand_sessions, list) and any(
-                            isinstance(s, dict) and s.get("status") == "ongoing"
-                            for s in cand_sessions
-                        ):
-                            cand_pid = cand_meta.get("worker_pid")
-                            if cand_pid and is_pid_alive(int(cand_pid)):
-                                continue
                         title = row["title"] or ""
                         description = row["description"] or ""
                         priority = row["priority"] or "P2"
@@ -543,11 +569,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
-                        meta = {}
-                        try:
-                            meta = json.loads(row["metadata"] or "{}")
-                        except Exception:
-                            pass
+                        meta = cand_meta
 
                         is_conflict_resolution = int(
                             meta.get("conflict_retries", 0)
@@ -630,10 +652,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             meta["triage_phase"] = "goldfish_auditing"
                         meta["worker_execution_id"] = uuid.uuid4().hex
 
-                        cursor.execute(
-                            """
-                            UPDATE tasks
-                            SET status = ?, updated_at = ?, metadata = ?
+                        claim_params = (
+                            target_dispatch_status,
+                            now,
+                            json.dumps({**meta, "spawning_at": now}),
+                            task_id,
+                        )
+                        claim_where = """
                             WHERE id = ?
                             AND (status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator'))
                             AND NOT EXISTS (
@@ -643,14 +668,19 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 AND (tl.link_type = 'blocks' OR tl.link_type IS NULL)
                                 AND parent.status != 'done'
                             )
-                            """,
-                            (
-                                target_dispatch_status,
-                                now,
-                                json.dumps({**meta, "spawning_at": now}),
-                                task_id,
-                            ),
-                        )
+                        """
+                        try:
+                            cursor.execute(
+                                "UPDATE tasks SET status = ?, updated_at = ?, metadata = ?, "
+                                "worker_pid = NULL, started_at = NULL " + claim_where,
+                                claim_params,
+                            )
+                        except sqlite3.OperationalError:
+                            cursor.execute(
+                                "UPDATE tasks SET status = ?, updated_at = ?, metadata = ? "
+                                + claim_where,
+                                claim_params,
+                            )
                         if cursor.rowcount == 0:
                             continue
                         conn.commit()

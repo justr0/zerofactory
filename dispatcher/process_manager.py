@@ -279,6 +279,22 @@ def is_pid_alive(pid: int | None) -> bool:
     return True
 
 
+def is_process_group_alive(pgid: object) -> bool:
+    """Check for a live worker process group without signaling the group."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+        return False
+    if IS_WINDOWS:
+        return is_pid_alive(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # An inaccessible group is not evidence that the previous worker is gone.
+        return True
+    return True
+
+
 def _windows_command_line(pid: int) -> str | None:
     """Command line of ``pid`` per WMI; ``None`` when this caller cannot read it."""
     try:
