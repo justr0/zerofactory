@@ -827,6 +827,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "not-executable",
         "nul-argument",
         "unencodable-argument",
+        "integer-limit-argument",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -874,7 +875,8 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     worker_command = (
         Path(sys.executable)
         if worker_kind in preparation_failures
-        or worker_kind in ("nul-argument", "unencodable-argument")
+        or worker_kind
+        in ("nul-argument", "unencodable-argument", "integer-limit-argument")
         else tmp_path / "does-not-exist"
     )
     expected_errno = {
@@ -882,17 +884,24 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         "not-executable": 13,
         "nul-argument": errno.EINVAL,
         "unencodable-argument": errno.EINVAL,
+        "integer-limit-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
-    worker_args = (
-        '["\\u0000"]'
-        if worker_kind == "nul-argument"
-        else '["\\ud800"]'
-        if worker_kind == "unencodable-argument"
-        else '["-c", "pass"]'
-        if worker_kind in preparation_failures
-        else '["--prompt-file", "{prompt_file}"]'
-    )
+    if worker_kind == "integer-limit-argument":
+        max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not max_digits:
+            pytest.skip("Python JSON integer digit limit is disabled")
+        worker_args = f"[{'9' * (max_digits + 1)}]"
+    else:
+        worker_args = (
+            '["\\u0000"]'
+            if worker_kind == "nul-argument"
+            else '["\\ud800"]'
+            if worker_kind == "unencodable-argument"
+            else '["-c", "pass"]'
+            if worker_kind in preparation_failures
+            else '["--prompt-file", "{prompt_file}"]'
+        )
     hermes_home = tmp_path / "hermes"
     logs = hermes_home / "logs"
     logs.mkdir(parents=True)
@@ -1003,6 +1012,10 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     if worker_kind == "unencodable-argument":
         assert all(
             "encoded by the platform" in record.getMessage() for record in failure_logs
+        )
+    if worker_kind == "integer-limit-argument":
+        assert all(
+            "must be valid JSON" in record.getMessage() for record in failure_logs
         )
     if worker_kind == "launch-ack-failure":
         assert "Failed to publish worker launch status" in (
