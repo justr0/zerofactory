@@ -78,7 +78,7 @@ def build_worker_command(
                 '["--prompt-file", "{prompt_file}"]',
             )
         )
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise OSError(
             errno.EINVAL, "ZEROFACTORY_WORKER_ARGS must be valid JSON"
         ) from exc

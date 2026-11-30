@@ -828,6 +828,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "nul-argument",
         "unencodable-argument",
         "integer-limit-argument",
+        "nested-json-argument",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -876,7 +877,12 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         Path(sys.executable)
         if worker_kind in preparation_failures
         or worker_kind
-        in ("nul-argument", "unencodable-argument", "integer-limit-argument")
+        in (
+            "nul-argument",
+            "unencodable-argument",
+            "integer-limit-argument",
+            "nested-json-argument",
+        )
         else tmp_path / "does-not-exist"
     )
     expected_errno = {
@@ -885,6 +891,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         "nul-argument": errno.EINVAL,
         "unencodable-argument": errno.EINVAL,
         "integer-limit-argument": errno.EINVAL,
+        "nested-json-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
     if worker_kind == "integer-limit-argument":
@@ -892,6 +899,8 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         if not max_digits:
             pytest.skip("Python JSON integer digit limit is disabled")
         worker_args = f"[{'9' * (max_digits + 1)}]"
+    elif worker_kind == "nested-json-argument":
+        worker_args = "[" * 2000 + "]" * 2000
     else:
         worker_args = (
             '["\\u0000"]'
@@ -1016,6 +1025,10 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     if worker_kind == "integer-limit-argument":
         assert all(
             "must be valid JSON" in record.getMessage() for record in failure_logs
+        )
+    if worker_kind == "nested-json-argument":
+        assert all(
+            "ZEROFACTORY_WORKER_ARGS" in record.getMessage() for record in failure_logs
         )
     if worker_kind == "launch-ack-failure":
         assert "Failed to publish worker launch status" in (

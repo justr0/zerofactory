@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import site
 import signal
 import sqlite3
 import stat
@@ -44,10 +43,9 @@ def _subprocess_env(hermes_home: Path, db_path: Path, bin_dir: Path) -> dict[str
     env["ZEROFACTORY_DB"] = str(db_path)
     env["ZEROFACTORY_DISABLE_DISPATCHER"] = "0"
     existing_pythonpath = env.get("PYTHONPATH")
-    pythonpath = [str(REPO_ROOT)]
-    if existing_pythonpath:
-        pythonpath.extend(existing_pythonpath.split(os.pathsep))
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (str(REPO_ROOT), existing_pythonpath) if path
+    )
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
     return env
@@ -59,7 +57,6 @@ def test_subprocess_env_preserves_existing_pythonpath(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", existing_pythonpath)
     monkeypatch.setenv("HOME", ambient_home)
     monkeypatch.setenv("USERPROFILE", ambient_home)
-    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
 
     env = _subprocess_env(tmp_path / "hermes", tmp_path / "db", tmp_path / "bin")
 
