@@ -826,6 +826,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "launch-ack-failure",
         "not-executable",
         "nul-argument",
+        "unencodable-argument",
     ],
 )
 def test_external_worker_exec_failures_are_bounded_at_real_launch(
@@ -872,18 +873,22 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     )
     worker_command = (
         Path(sys.executable)
-        if worker_kind in preparation_failures or worker_kind == "nul-argument"
+        if worker_kind in preparation_failures
+        or worker_kind in ("nul-argument", "unencodable-argument")
         else tmp_path / "does-not-exist"
     )
     expected_errno = {
         "missing-shebang": 8,
         "not-executable": 13,
         "nul-argument": errno.EINVAL,
+        "unencodable-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
     worker_args = (
         '["\\u0000"]'
         if worker_kind == "nul-argument"
+        else '["\\ud800"]'
+        if worker_kind == "unencodable-argument"
         else '["-c", "pass"]'
         if worker_kind in preparation_failures
         else '["--prompt-file", "{prompt_file}"]'
@@ -995,6 +1000,10 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
     )
     if worker_kind == "nul-argument":
         assert all("NUL bytes" in record.getMessage() for record in failure_logs)
+    if worker_kind == "unencodable-argument":
+        assert all(
+            "encoded by the platform" in record.getMessage() for record in failure_logs
+        )
     if worker_kind == "launch-ack-failure":
         assert "Failed to publish worker launch status" in (
             logs / "worker_t-missing-worker.log"

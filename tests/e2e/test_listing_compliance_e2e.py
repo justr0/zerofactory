@@ -47,10 +47,7 @@ def _subprocess_env(hermes_home: Path, db_path: Path, bin_dir: Path) -> dict[str
     pythonpath = [str(REPO_ROOT)]
     if existing_pythonpath:
         pythonpath.extend(existing_pythonpath.split(os.pathsep))
-    user_site = site.getusersitepackages()
-    if site.ENABLE_USER_SITE and isinstance(user_site, str) and user_site in sys.path:
-        pythonpath.append(user_site)
-    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath))
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
     return env
@@ -72,39 +69,6 @@ def test_subprocess_env_preserves_existing_pythonpath(tmp_path, monkeypatch):
     ]
     assert env["HOME"] == str(tmp_path)
     assert env["USERPROFILE"] == str(tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("enabled", "active"), [(True, True), (True, False), (False, True)]
-)
-def test_subprocess_env_forwards_only_enabled_active_user_site(
-    tmp_path, monkeypatch, enabled, active
-):
-    existing_pythonpath = str(tmp_path / "runtime-dependencies")
-    user_site = str(tmp_path / "parent-user-site")
-    monkeypatch.setenv("PYTHONPATH", existing_pythonpath)
-    monkeypatch.setattr(site, "ENABLE_USER_SITE", enabled)
-    monkeypatch.setattr(site, "getusersitepackages", lambda: user_site)
-    parent_sys_path = [path for path in sys.path if path != user_site]
-    if active:
-        parent_sys_path.append(user_site)
-    monkeypatch.setattr(sys, "path", parent_sys_path)
-
-    env = _subprocess_env(tmp_path / "hermes", tmp_path / "db", tmp_path / "bin")
-    pythonpath = env["PYTHONPATH"].split(os.pathsep)
-    expected = [str(REPO_ROOT), existing_pythonpath]
-    if enabled and active:
-        expected.append(user_site)
-    assert pythonpath == expected
-
-    if enabled and active:
-        monkeypatch.setenv(
-            "PYTHONPATH", os.pathsep.join((user_site, existing_pythonpath))
-        )
-        env = _subprocess_env(tmp_path / "hermes", tmp_path / "db", tmp_path / "bin")
-        pythonpath = env["PYTHONPATH"].split(os.pathsep)
-        assert pythonpath == [str(REPO_ROOT), user_site, existing_pythonpath]
-        assert pythonpath.count(user_site) == 1
 
 
 def _run_py(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

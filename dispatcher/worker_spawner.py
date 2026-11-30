@@ -112,6 +112,14 @@ def build_worker_command(
             errno.EINVAL,
             "External worker command arguments cannot contain NUL bytes",
         )
+    try:
+        for arg in command:
+            os.fsencode(arg)
+    except UnicodeEncodeError as exc:
+        raise OSError(
+            errno.EINVAL,
+            "External worker command arguments cannot be encoded by the platform",
+        ) from exc
     return command
 
 
