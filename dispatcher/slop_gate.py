@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import tokenize
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -230,139 +229,83 @@ def is_dependency_file(rel_path: str) -> bool:
     return name.startswith("requirements") and name.endswith(".txt")
 
 
-def _python_test_statuses(lines: list[str]) -> dict[int, tuple[bool, bool]]:
-    """Parse a test file once and map test definitions to body/assertion status."""
-    source = "\n".join(lines).removeprefix("\ufeff")
-    tree = ast.parse(source)
-
-    statuses: dict[int, tuple[bool, bool]] = {}
-    test_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-
-    class TestVisitor(ast.NodeVisitor):
-        def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            if node.name.startswith("test_"):
-                test_nodes.append(node)
-            self.generic_visit(node)
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._visit_function(node)
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._visit_function(node)
-
-    TestVisitor().visit(tree)
-
-    def has_assertion(nodes: Iterable[ast.AST]) -> bool:
-        pending = list(nodes)
-        while pending:
-            body_node = pending.pop()
-            if isinstance(
-                body_node,
-                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
-            ):
-                continue
-            if isinstance(body_node, ast.Assert):
-                return True
-            if isinstance(body_node, ast.Call):
-                func = body_node.func
-                if isinstance(func, ast.Name) and (
-                    func.id.startswith("assert_") or func.id == "expect"
-                ):
-                    return True
-                if isinstance(func, ast.Attribute) and (
-                    func.attr == "assert"
-                    or func.attr.startswith("assert_")
-                    or (
-                        func.attr.startswith("assert")
-                        and len(func.attr) > len("assert")
-                        and func.attr[len("assert")].isupper()
-                    )
-                    or (
-                        func.attr in {"raises", "warns", "deprecated_call", "fail"}
-                        and isinstance(func.value, ast.Name)
-                        and func.value.id == "pytest"
-                    )
-                ):
-                    return True
-            pending.extend(ast.iter_child_nodes(body_node))
-        return False
-
-    def has_called_helper_assertion(
-        nodes: Iterable[ast.AST],
-        helpers_in_scope: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
-        | None = None,
-        visited: set[int] | None = None,
-    ) -> bool:
-        visited = set() if visited is None else visited
-        helpers = dict(helpers_in_scope or {})
-        local_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-        calls: set[str] = set()
-        pending = list(nodes)
-        while pending:
-            body_node = pending.pop()
-            if isinstance(body_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                local_helpers[body_node.name] = body_node
-                continue
-            if isinstance(body_node, (ast.ClassDef, ast.Lambda)):
-                continue
-            if isinstance(body_node, ast.Call) and isinstance(body_node.func, ast.Name):
-                calls.add(body_node.func.id)
-            pending.extend(ast.iter_child_nodes(body_node))
-
-        helpers.update(local_helpers)
-        for name in calls & helpers.keys():
-            helper = helpers[name]
-            if id(helper) in visited:
-                continue
-            helper_visited = visited | {id(helper)}
-            if has_assertion(helper.body) or has_called_helper_assertion(
-                helper.body, helpers, helper_visited
-            ):
-                return True
-        return False
-
-    for node in test_nodes:
-        has_test_assertion = has_assertion(node.body) or has_called_helper_assertion(
-            node.body
-        )
-        statuses[node.lineno] = (
-            bool(node.body),
-            has_test_assertion,
-        )
-    return statuses
+def _decode_source(raw: bytes, rel_path: str) -> str:
+    if Path(rel_path).suffix.lower() != ".py":
+        return raw.decode("utf-8")
+    return raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0])
 
 
-def _split_git_lines(text: str) -> list[str]:
-    """Split LF-delimited Git/source text without treating Unicode separators as new lines."""
-    if not text:
-        return []
-    lines = text.split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    return lines
-
-
-def _decode_test_source(raw_bytes: bytes, rel_path: str) -> str:
-    """Decode test source, honoring Python encoding cookies and UTF-8 BOMs."""
-    encoding = "utf-8"
-    if Path(rel_path).suffix.lower() == ".py":
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
-    return raw_bytes.decode(encoding)
-
-
-def _has_added_python_test_definition(
-    rel_path: str, lines_with_nums: list[tuple[int, str]]
-) -> bool:
-    return (
-        is_test_file(rel_path)
-        and Path(rel_path).suffix.lower() == ".py"
-        and any(
-            _RE_PY_TEST_DEF.match(
-                content.removeprefix("\ufeff") if line_num == 1 else content
-            )
-            for line_num, content in lines_with_nums
-        )
+def _read_post_image_bytes(workspace: Path, rel_path: str, working_tree: bool) -> bytes:
+    if working_tree:
+        return (workspace / rel_path).read_bytes()
+    result = subprocess.run(
+        ["git", "show", f"HEAD:{rel_path}"], cwd=str(workspace), capture_output=True
     )
+    if result.returncode:
+        raise RuntimeError(f"git show HEAD:{rel_path} failed")
+    return result.stdout
+
+
+def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) -> None:
+    report.errors.append(
+        SlopFinding("diff_inspection_failed", "error", rel_path, 0, "", str(exc))
+    )
+
+
+def _python_test_statuses(source: str) -> dict[int, bool]:
+    lines = source.split("\n")
+    tree = ast.parse(source.removeprefix("\ufeff"))
+
+    def has_assertion(nodes: list[ast.stmt]) -> bool:
+        pending: list[ast.AST] = list(nodes)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Assert) or (
+                isinstance(node, ast.Call)
+                and node.lineno <= len(lines)
+                and _RE_ASSERTION.search(lines[node.lineno - 1])
+            ):
+                return True
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            pending.extend(ast.iter_child_nodes(node))
+        return False
+
+    statuses: dict[int, bool] = {}
+    for test in ast.walk(tree):
+        if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
+            test.name.startswith("test_")
+        ):
+            continue
+        helpers: dict[tuple[int, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        parents: dict[int, int] = {}
+        calls: list[tuple[int, str]] = []
+        pending: list[tuple[ast.AST, int]] = [(node, 0) for node in test.body]
+        while pending:
+            node, scope = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                helpers[(scope, node.name)] = node
+                parents[id(node)] = scope
+                scope = id(node)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                calls.append((scope, node.func.id))
+            pending.extend((child, scope) for child in ast.iter_child_nodes(node))
+        called_helpers: set[int] = set()
+        for scope, name in calls:
+            helper = helpers.get((scope, name))
+            while helper is None and scope:
+                scope = parents[scope]
+                helper = helpers.get((scope, name))
+            if helper is not None:
+                called_helpers.add(id(helper))
+        has_assert = has_assertion(test.body) or any(
+            id(helper) in called_helpers and has_assertion(helper.body)
+            for helper in helpers.values()
+        )
+        statuses[test.lineno] = has_assert
+    return statuses
 
 
 def _is_code_file(rel_path: str) -> bool:
@@ -427,7 +370,7 @@ def _scan_added_lines(
     rel_path: str,
     lines_with_nums: list[tuple[int, str]],
     report: DiffHygieneReport,
-    post_image_lines: list[str] | None = None,
+    python_test_statuses: dict[int, bool] | None = None,
 ) -> None:
     if not _is_code_file(rel_path):
         return
@@ -436,22 +379,6 @@ def _scan_added_lines(
     suffix = Path(rel_path).suffix.lower()
     is_python = suffix == ".py"
     is_js_ts = suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
-    python_test_statuses = {}
-    has_added_python_test = _has_added_python_test_definition(rel_path, lines_with_nums)
-    if test_file and has_added_python_test and post_image_lines is not None:
-        try:
-            python_test_statuses = _python_test_statuses(post_image_lines)
-        except SyntaxError as exc:
-            report.errors.append(
-                SlopFinding(
-                    rule="diff_inspection_failed",
-                    severity="error",
-                    file=rel_path,
-                    line=exc.lineno or 0,
-                    snippet="SyntaxError",
-                    message=f"Unable to parse post-image Python test source: {exc}",
-                )
-            )
     prev_was_except = False
     prev_line_num = -1
 
@@ -459,15 +386,16 @@ def _scan_added_lines(
         mock_count = 0
         assert_count = 0
         first_mock_line = 0
+
         active_test_line = 0
         active_test_indent = 0
         active_test_snippet = ""
         active_has_body = False
         active_has_assert = False
 
-        def finalize_active_test() -> None:
+        def _finalize_active_test() -> None:
             nonlocal active_test_line, active_has_body, active_has_assert
-            if active_test_line and active_has_body and not active_has_assert:
+            if active_test_line > 0 and active_has_body and not active_has_assert:
                 report.errors.append(
                     SlopFinding(
                         rule="assertion_free_test",
@@ -507,15 +435,10 @@ def _scan_added_lines(
                 assert_count += 1
 
             candidate_content = (
-                content.removeprefix("\ufeff")
-                if is_python and line_num == 1
-                else content
+                content.removeprefix("\ufeff") if line_num == 1 else content
             )
             if is_python and _RE_PY_TEST_DEF.match(candidate_content):
-                has_body, has_assert = python_test_statuses.get(
-                    line_num, (False, False)
-                )
-                if has_body and not has_assert:
+                if not (python_test_statuses or {}).get(line_num, False):
                     report.errors.append(
                         SlopFinding(
                             rule="assertion_free_test",
@@ -526,29 +449,32 @@ def _scan_added_lines(
                             message="Newly added test function contains no assertions; add behavioural assertions.",
                         )
                     )
-            elif is_js_ts:
-                test_def = _RE_JS_TEST_DEF.match(content)
-                if test_def:
-                    finalize_active_test()
-                    active_test_line = line_num
-                    active_test_indent = len(test_def.group(1))
-                    active_test_snippet = stripped
-                    if has_assert_on_line:
-                        active_has_body = active_has_assert = True
+
+            test_def_m = _RE_JS_TEST_DEF.match(content) if is_js_ts else None
+            if test_def_m:
+                _finalize_active_test()
+                active_test_line = line_num
+                active_test_indent = len(test_def_m.group(1))
+                active_test_snippet = stripped
+                # Handle single-line JS test blocks with an assertion on the header line.
+                if has_assert_on_line:
+                    active_has_body = True
+                    active_has_assert = True
+                continue
+
+            if active_test_line:
+                if not stripped or stripped.startswith(("//", "/*", "*")):
+                    continue
+                boundary_m = _RE_JS_BLOCK_BOUNDARY.match(content)
+                if boundary_m and len(boundary_m.group(1)) <= active_test_indent:
+                    _finalize_active_test()
                     continue
 
-                if active_test_line:
-                    if not stripped or stripped.startswith(("//", "/*", "*")):
-                        continue
-                    boundary = _RE_JS_BLOCK_BOUNDARY.match(content)
-                    if boundary and len(boundary.group(1)) <= active_test_indent:
-                        finalize_active_test()
-                        continue
-                    active_has_body = True
-                    if has_assert_on_line:
-                        active_has_assert = True
+                active_has_body = True
+                if has_assert_on_line:
+                    active_has_assert = True
 
-        finalize_active_test()
+        _finalize_active_test()
 
         if mock_count >= 4 and mock_count > assert_count:
             report.warnings.append(
@@ -712,13 +638,13 @@ def analyze_workspace_diff(
     prod_code_files_seen: set[str] = set()
     dep_files_seen: set[str] = set()
     added_by_file: dict[str, list[tuple[int, str]]] = {}
-    invalid_utf8_diff_files: set[str] = set()
-    decoded_untracked_python_tests: dict[str, list[str]] = {}
+    invalid_diff_files: set[str] = set()
+    decoded_untracked_tests: dict[str, str] = {}
 
     current_file: str | None = None
     current_line = 0
 
-    for raw_line in _split_git_lines(raw_diff):
+    for raw_line in raw_diff.split("\n"):
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
             if target == "/dev/null":
@@ -749,7 +675,7 @@ def analyze_workspace_diff(
             continue
 
         if any(0xDC80 <= ord(char) <= 0xDCFF for char in raw_line):
-            invalid_utf8_diff_files.add(current_file)
+            invalid_diff_files.add(current_file)
 
         if raw_line.startswith("+"):
             line_text = raw_line[1:]
@@ -768,6 +694,17 @@ def analyze_workspace_diff(
                 report.prod_code_lines_deleted += 1
         elif raw_line.startswith(" "):
             current_line += 1
+
+    for rel_path in invalid_diff_files:
+        if not _is_code_file(rel_path):
+            continue
+        try:
+            _decode_source(
+                _read_post_image_bytes(workspace_path, rel_path, include_working_tree),
+                rel_path,
+            )
+        except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
+            _inspection_error(report, rel_path, exc)
 
     # Also inspect untracked files during packaging (before `git add .`)
     if include_working_tree:
@@ -790,30 +727,23 @@ def analyze_workspace_diff(
                     fp = workspace_path / rel
                     if not fp.is_file() or fp.is_symlink():
                         continue
+                    is_python_test = (
+                        is_test_file(rel) and Path(rel).suffix.lower() == ".py"
+                    )
                     try:
                         if fp.stat().st_size > 512 * 1024:
                             continue
                         raw_bytes = fp.read_bytes()
                         if b"\x00" in raw_bytes[:1024]:
                             continue
-                        is_test_source = is_test_file(rel) and _is_code_file(rel)
                         text = (
-                            _decode_test_source(raw_bytes, rel)
-                            if is_test_source
+                            _decode_source(raw_bytes, rel)
+                            if is_python_test
                             else raw_bytes.decode("utf-8", errors="replace")
                         )
                     except (UnicodeDecodeError, SyntaxError) as exc:
-                        if is_test_file(rel) and _is_code_file(rel):
-                            report.errors.append(
-                                SlopFinding(
-                                    rule="diff_inspection_failed",
-                                    severity="error",
-                                    file=rel,
-                                    line=0,
-                                    snippet=type(exc).__name__,
-                                    message=f"Unable to decode workspace test source: {exc}",
-                                )
-                            )
+                        if is_python_test:
+                            _inspection_error(report, rel, exc)
                             files_seen.add(rel)
                             test_files_seen.add(rel)
                         continue
@@ -828,9 +758,11 @@ def analyze_workspace_diff(
                         prod_code_files_seen.add(rel)
                     if is_dependency_file(rel):
                         dep_files_seen.add(rel)
-                    file_lines = _split_git_lines(text)
-                    if is_test_source and Path(rel).suffix.lower() == ".py":
-                        decoded_untracked_python_tests[rel] = file_lines
+                    if is_python_test:
+                        decoded_untracked_tests[rel] = text
+                    file_lines = text.split("\n")
+                    if file_lines and not file_lines[-1]:
+                        file_lines.pop()
                     report.added_lines += len(file_lines)
                     if is_tf:
                         report.test_lines_added += len(file_lines)
@@ -842,102 +774,34 @@ def analyze_workspace_diff(
         except Exception:
             pass
 
-    for rel_path in invalid_utf8_diff_files:
-        if is_test_file(rel_path) or not _is_code_file(rel_path):
-            continue
-        try:
-            if include_working_tree:
-                source_bytes = (workspace_path / rel_path).read_bytes()
-            else:
-                source_result = subprocess.run(
-                    ["git", "show", f"HEAD:{rel_path}"],
-                    cwd=str(workspace_path),
-                    capture_output=True,
-                    timeout=10,
-                )
-                if source_result.returncode != 0:
-                    stderr = source_result.stderr.decode(
-                        "utf-8", errors="replace"
-                    ).strip()
-                    raise RuntimeError(
-                        f"git show HEAD:{rel_path} exited {source_result.returncode}: {stderr}"
-                    )
-                source_bytes = source_result.stdout
-            if Path(rel_path).suffix.lower() == ".py":
-                _decode_test_source(source_bytes, rel_path)
-            else:
-                source_bytes.decode("utf-8")
-        except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
-            report.errors.append(
-                SlopFinding(
-                    rule="diff_inspection_failed",
-                    severity="error",
-                    file=rel_path,
-                    line=0,
-                    snippet=type(exc).__name__,
-                    message=f"Unable to decode changed production source: {type(exc).__name__}: {exc}",
-                )
-            )
-
     report.files_changed = sorted(files_seen)
     report.test_files_changed = sorted(test_files_seen)
     report.dependency_files_touched = sorted(dep_files_seen)
 
     for rel_path, lines_with_nums in added_by_file.items():
-        post_image_lines = None
-        needs_python_assertion_inspection = _has_added_python_test_definition(
-            rel_path, lines_with_nums
+        statuses = None
+        is_python_test = (
+            is_test_file(rel_path) and Path(rel_path).suffix.lower() == ".py"
         )
-        needs_source_validation = (
-            is_test_file(rel_path) and rel_path in invalid_utf8_diff_files
-        )
-        if rel_path in decoded_untracked_python_tests:
-            post_image_lines = decoded_untracked_python_tests[rel_path]
-        elif needs_python_assertion_inspection or needs_source_validation:
+        if is_python_test and any(
+            _RE_PY_TEST_DEF.match(
+                line.removeprefix("\ufeff") if line_num == 1 else line
+            )
+            for line_num, line in lines_with_nums
+        ):
             try:
-                if include_working_tree:
-                    post_image_bytes = (workspace_path / rel_path).read_bytes()
-                else:
-                    source_res = subprocess.run(
-                        ["git", "show", f"HEAD:{rel_path}"],
-                        cwd=str(workspace_path),
-                        capture_output=True,
-                        timeout=10,
+                source = decoded_untracked_tests.get(rel_path)
+                if source is None:
+                    source = _decode_source(
+                        _read_post_image_bytes(
+                            workspace_path, rel_path, include_working_tree
+                        ),
+                        rel_path,
                     )
-                    if source_res.returncode != 0:
-                        stderr = source_res.stderr.decode(
-                            "utf-8", errors="replace"
-                        ).strip()
-                        raise RuntimeError(
-                            f"git show HEAD:{rel_path} exited {source_res.returncode}: {stderr}"
-                        )
-                    post_image_bytes = source_res.stdout
-                post_image_lines = _split_git_lines(
-                    _decode_test_source(post_image_bytes, rel_path)
-                )
-            except (
-                OSError,
-                UnicodeDecodeError,
-                SyntaxError,
-                subprocess.SubprocessError,
-                RuntimeError,
-            ) as exc:
-                report.errors.append(
-                    SlopFinding(
-                        rule="diff_inspection_failed",
-                        severity="error",
-                        file=rel_path,
-                        line=0,
-                        snippet=type(exc).__name__,
-                        message=f"Unable to inspect post-image test file: {type(exc).__name__}: {exc}",
-                    )
-                )
-        _scan_added_lines(
-            rel_path,
-            lines_with_nums,
-            report,
-            post_image_lines,
-        )
+                statuses = _python_test_statuses(source)
+            except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
+                _inspection_error(report, rel_path, exc)
+        _scan_added_lines(rel_path, lines_with_nums, report, statuses)
 
     # Spec "Do Not Touch" file boundary enforcement (including paths filtered by EXCLUDED_DIFF_PATHSPECS)
     dnt_patterns = extract_do_not_touch_patterns(spec_text)

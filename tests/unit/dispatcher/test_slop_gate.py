@@ -374,6 +374,26 @@ def test_directly_called_local_assertion_helper_satisfies_test(tmp_path: Path):
     )
 
 
+def test_helper_assertion_uses_its_definition_scope(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_scoped_helper():\n"
+        "    def verify():\n"
+        "        assert True\n"
+        "    def exercise():\n"
+        "        verify()\n"
+        "    def wrapper():\n"
+        "        def verify():\n"
+        "            pass\n"
+        "        exercise()\n"
+        "    wrapper()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [], "resolve a called helper in its lexical definition scope"
+    )
+
+
 def test_called_nested_local_assertion_helper_satisfies_test(tmp_path: Path):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(
