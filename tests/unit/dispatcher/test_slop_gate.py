@@ -222,6 +222,26 @@ _EAGER_FAILING_LINE = next(i for i, s in enumerate(_EAGER_TASK.splitlines()) if 
 _SHADOW_BASE = "def verify():\n    assert 1 == 1\n"
 _SHADOW_TASK = "def verify():\n    assert 1 == 1\n\ndef test_fixture_shadow(verify):\n    verify()\n    added = 1\n"
 _SHADOW_LINE = next(i for i, s in enumerate(_SHADOW_TASK.splitlines()) if s.startswith("def test_fixture_shadow")) + 1
+_REBIND_BASE = (
+    "def exercise():\n"
+    "    pass\n\n"
+    "def verify():\n"
+    "    assert 1 == 1\n\n"
+    "def check():\n"
+    "    assert 1 == 1\n\n"
+    "def noop():\n"
+    "    pass\n\n"
+    "exercise = verify\n"
+    "check = noop\n\n"
+    "def test_existing():\n"
+    "    exercise()\n"
+)
+_REBIND_TASK = _REBIND_BASE + (
+    "\ndef test_new_calls_check():\n"
+    "    check()\n"
+)
+_REBIND_EXISTING_LINE = next(i for i, s in enumerate(_REBIND_BASE.splitlines()) if s.startswith("def test_existing")) + 1
+_REBIND_NEW_LINE = next(i for i, s in enumerate(_REBIND_TASK.splitlines()) if s.startswith("def test_new_calls_check")) + 1
 _ALIAS_BASE = "def check():\n    assert 1 == 1\n\ndef noop():\n    pass\n\nrun_check = noop\nrun_check = check\n\nrun_noop = check\nrun_noop = noop\n\ndef test_passing():\n    run_check()\n    extra = 1\n\ndef test_failing():\n    run_noop()\n    extra = 1\n"
 _ALIAS_TASK = "def check():\n    assert 1 == 1\n\ndef noop():\n    pass\n\nrun_check = noop\nrun_check = check\n\nrun_noop = check\nrun_noop = noop\n\ndef test_passing():  # signature re-added\n    run_check()\n    extra = 1\n    added = 2\n\ndef test_failing():  # signature re-added\n    run_noop()\n    extra = 1\n    added = 2\n"
 _ALIAS_FAILING_LINE = next(i for i, s in enumerate(_ALIAS_TASK.splitlines()) if s.startswith("def test_failing")) + 1
@@ -275,6 +295,21 @@ TRACKED_CASES = {
     "alias-final-binding": (_ALIAS_BASE, _ALIAS_TASK, None, [("tests/test_app.py", _ALIAS_FAILING_LINE)]),
     "eager-alias-copy-order": (_EAGER_BASE, _EAGER_TASK, None, [("tests/test_app.py", _EAGER_FAILING_LINE)]),
     "fixture-param-shadows-module-helper": (_SHADOW_BASE, _SHADOW_TASK, None, [("tests/test_app.py", _SHADOW_LINE)]),
+    "def-rebind-beats-original": (
+        _REBIND_BASE,
+        _REBIND_BASE.replace(
+            "def test_existing():\n    exercise()\n",
+            "def test_existing():  # header re-added\n    exercise()\n    added = 1\n",
+        ),
+        None,
+        [],
+    ),
+    "def-rebind-new-test-flagged": (
+        _REBIND_BASE,
+        None,
+        _REBIND_TASK.split("def test_new_calls_check")[0] + "def test_new_calls_check():\n    check()\n",
+        [("tests/test_new.py", _REBIND_NEW_LINE)],
+    ),
     "unchanged-assertion-via-alias": (
         "def test_greet():\n    def verify(value):\n        assert value == 'hi'\n    run_check = verify\n    run_check('hi')\n",
         "def test_greet(value='hi'):\n    result = value\n    def verify(value):\n        assert value == 'hi'\n    run_check = verify\n    run_check(value)\n",
