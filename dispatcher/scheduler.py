@@ -52,7 +52,8 @@ from .config import (
     normalize_assignee,
 )
 from . import review_cap_arbitration as _cap_arb
-from .process_manager import is_process_group_alive
+from .process_manager import is_process_group_alive, is_signal_safe_target
+from .reaper import _current_worker_handle
 from .state_machine import transition_task
 
 
@@ -202,13 +203,39 @@ def _release_stale_claim(cursor, task_id, now):
         )
 
 
-def _previous_worker_group_is_alive(task_id: str, metadata: dict[str, Any]) -> bool:
-    """Probe the recorded worker group once before redispatching a recovered task."""
-    proc = _active_workers.get(task_id)
-    pid = metadata.get("worker_pid")
-    if proc is not None and proc.pid != pid:
-        pid = proc.pid
+def _previous_worker_group_is_alive(
+    task_id: str, metadata: dict[str, Any], worker_pid: int | None
+) -> bool:
+    """Reap a tracked child, then probe its validated group once before takeover."""
+    worker_meta = dict(metadata)
+    worker_meta["worker_pid"] = metadata.get("worker_pid") or worker_pid
+    proc, pid = _current_worker_handle(task_id, worker_meta)
+    if proc is not None and proc.poll() is not None:
+        if _active_workers.get(task_id) is proc:
+            _active_workers.pop(task_id, None)
+    if pid is None:
+        return False
+    if not is_signal_safe_target(pid):
+        return True
     return is_process_group_alive(pid)
+
+
+def _recovered_spawn_metadata(cursor, task_id: str, execution_id: str):
+    """Return metadata when Recover re-queued this exact in-flight spawn."""
+    try:
+        cursor.execute("SELECT status, metadata FROM tasks WHERE id = ?", (task_id,))
+        row = cursor.fetchone()
+        if row is None or row["status"] != "todo":
+            return None
+        recovered_meta = json.loads(row["metadata"] or "{}")
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    if (
+        isinstance(recovered_meta, dict)
+        and recovered_meta.get("recovered_worker_execution_id") == execution_id
+    ):
+        return recovered_meta
+    return None
 
 
 # Parks that wait on a person or the arbiter rather than on a parent task.
@@ -375,13 +402,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
 
                     try:
                         cursor.execute("""
-                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, repo_alias FROM tasks
+                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, repo_alias, worker_pid FROM tasks
                             WHERE status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator')
                             ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at ASC
                         """)
                     except sqlite3.OperationalError:
                         cursor.execute("""
-                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, NULL as repo_alias FROM tasks
+                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, NULL as repo_alias, NULL as worker_pid FROM tasks
                             WHERE status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator')
                             ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at ASC
                         """)
@@ -426,9 +453,12 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             _active_workers.get(task_id) is not None
                             or has_ongoing_session
                             or cand_meta.get("worker_pid") is not None
+                            or row["worker_pid"] is not None
                         )
                         if has_previous_worker:
-                            if _previous_worker_group_is_alive(task_id, cand_meta):
+                            if _previous_worker_group_is_alive(
+                                task_id, cand_meta, row["worker_pid"]
+                            ):
                                 log_step_state(
                                     "dispatch",
                                     task_id,
@@ -786,28 +816,38 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             continue
 
                         if pid and _spawned_worker_is_stale(cursor, task_id, assignee):
-                            # The row was re-routed while this worker was starting.
-                            # Attached anyway, its exit report is judged by the new
-                            # role: a builder parked as "Reviewer exited without
-                            # recording a verdict". Stop it and hand the row back.
-                            _log.warning(
-                                "Task %s was re-routed while a %s worker was spawning; stopping worker PID %s",
-                                task_id,
-                                assignee,
-                                pid,
+                            recovered_meta = _recovered_spawn_metadata(
+                                cursor, task_id, str(meta["worker_execution_id"])
                             )
-                            _disp.stop_task_worker(task_id, cursor, pid=pid)
-                            _release_stale_claim(cursor, task_id, now)
-                            cursor.execute(
-                                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'spawn_superseded', ?, ?)",
-                                (
+                            if recovered_meta is not None:
+                                # Recover won during startup. Keep this worker
+                                # attached so the queued task defers on its group.
+                                meta = recovered_meta
+                            else:
+                                # The row was re-routed while this worker was starting.
+                                # Attached anyway, its exit report is judged by the new
+                                # role: a builder parked as "Reviewer exited without
+                                # recording a verdict". Stop it and hand the row back.
+                                _log.warning(
+                                    "Task %s was re-routed while a %s worker was spawning; stopping worker PID %s",
                                     task_id,
-                                    f"Task re-routed during spawn; {assignee} worker PID {pid} was stopped and not attached",
-                                    now,
-                                ),
-                            )
-                            conn.commit()
-                            continue
+                                    assignee,
+                                    pid,
+                                )
+                                _disp.stop_task_worker(task_id, cursor, pid=pid)
+                                _release_stale_claim(cursor, task_id, now)
+                                cursor.execute(
+                                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'spawn_superseded', ?, ?)",
+                                    (
+                                        task_id,
+                                        f"Task re-routed during spawn; {assignee} worker PID {pid} was stopped and not attached",
+                                        now,
+                                    ),
+                                )
+                                conn.commit()
+                                continue
+                        if pid:
+                            meta.pop("recovered_worker_execution_id", None)
 
                         if pid:
                             for key in (

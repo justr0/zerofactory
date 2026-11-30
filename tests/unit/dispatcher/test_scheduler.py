@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sqlite3
 import sys
@@ -239,6 +240,183 @@ def test_dispatch_skips_recovered_task_while_worker_group_is_alive(tmp_path: Pat
         if worker.poll() is None:
             worker.terminate()
             worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_dispatch_waits_for_descendant_after_reaping_tracked_child(tmp_path: Path):
+    """An exited tracked parent does not permit takeover while its group survives."""
+    from dispatcher.config import _active_workers
+
+    db_path = tmp_path / "descendant-worker.db"
+    _init_test_db(db_path)
+    marker = tmp_path / "descendant-started"
+    child_code = "import time; time.sleep(30)"
+    parent_code = (
+        "import pathlib, subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"pathlib.Path({str(marker)!r}).touch(); time.sleep(0.2)"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-c", parent_code], start_new_session=True
+    )
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists()
+    time.sleep(0.3)
+    task_id = "t-descendant-worker"
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=worker.pid,
+        metadata=json.dumps(
+            {
+                "worker_pid": worker.pid,
+                "sessions": [{"session_id": "old-session", "status": "ongoing"}],
+            }
+        ),
+        updated_at=now,
+        created_at=now,
+    )
+    spawn = MagicMock(return_value=(8187, "new-session"))
+
+    try:
+        with (
+            patch.dict(_active_workers, {task_id: worker}),
+            patch("dispatcher.process_manager.os.killpg", wraps=os.killpg) as killpg,
+            _dispatch_context(db_path, tmp_path, spawn),
+        ):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+        spawn.assert_not_called()
+        assert worker.returncode is not None
+        assert killpg.call_args_list == [((worker.pid, 0),)]
+    finally:
+        try:
+            os.killpg(worker.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_dispatch_uses_column_only_worker_pid_for_liveness(tmp_path: Path):
+    """A live worker recorded only in tasks.worker_pid blocks replacement."""
+    db_path = tmp_path / "column-worker.db"
+    _init_test_db(db_path)
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    task_id = "t-column-worker"
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=worker.pid,
+        metadata=json.dumps(
+            {"sessions": [{"session_id": "old-session", "status": "ongoing"}]}
+        ),
+        updated_at=now,
+        created_at=now,
+    )
+    spawn = MagicMock(return_value=(8184, "new-session"))
+
+    try:
+        with _dispatch_context(db_path, tmp_path, spawn):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+        spawn.assert_not_called()
+        assert worker.poll() is None
+    finally:
+        if worker.poll() is None:
+            worker.terminate()
+        worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_dispatch_prefers_recorded_pid_over_mismatched_handle(tmp_path: Path):
+    """A stale local Popen handle cannot hide the persisted current worker."""
+    from dispatcher.config import _active_workers
+
+    db_path = tmp_path / "mismatched-worker.db"
+    _init_test_db(db_path)
+    stale_handle = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    current_worker = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    task_id = "t-mismatched-worker"
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=current_worker.pid,
+        metadata=json.dumps(
+            {
+                "worker_pid": current_worker.pid,
+                "sessions": [{"session_id": "old-session", "status": "ongoing"}],
+            }
+        ),
+        updated_at=now,
+        created_at=now,
+    )
+    spawn = MagicMock(return_value=(8185, "new-session"))
+
+    try:
+        with patch.dict(_active_workers, {task_id: stale_handle}):
+            with _dispatch_context(db_path, tmp_path, spawn):
+                assert run_dispatch_cycle(db_path)["ok"] is True
+            spawn.assert_not_called()
+            assert task_id not in _active_workers
+            assert stale_handle.poll() is None
+            assert current_worker.poll() is None
+    finally:
+        for worker in (stale_handle, current_worker):
+            if worker.poll() is None:
+                worker.terminate()
+            worker.wait(timeout=5)
+
+
+def test_dispatch_refuses_unsafe_persisted_worker_pid(tmp_path: Path):
+    """An unsafe persisted PID fails closed and is never passed to killpg."""
+    db_path = tmp_path / "unsafe-worker.db"
+    _init_test_db(db_path)
+    task_id = "t-unsafe-worker"
+    now = int(time.time())
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Recovered task",
+        status="todo",
+        assignee="zf-builder",
+        worker_pid=1,
+        metadata=json.dumps(
+            {"sessions": [{"session_id": "old-session", "status": "ongoing"}]}
+        ),
+        updated_at=now,
+        created_at=now,
+    )
+    spawn = MagicMock(return_value=(8186, "new-session"))
+
+    with (
+        patch("dispatcher.process_manager.os.killpg", create=True) as mock_killpg,
+        _dispatch_context(db_path, tmp_path, spawn),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    spawn.assert_not_called()
+    mock_killpg.assert_not_called()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")

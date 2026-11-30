@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Tuple, cast
 
 from paths import get_hermes_home
 
@@ -281,8 +281,9 @@ def is_pid_alive(pid: int | None) -> bool:
 
 def is_process_group_alive(pgid: object) -> bool:
     """Check for a live worker process group without signaling the group."""
-    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+    if not is_signal_safe_target(pgid):
         return False
+    pgid = cast(int, pgid)
     if IS_WINDOWS:
         return is_pid_alive(pgid)
     try:
