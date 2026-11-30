@@ -827,6 +827,8 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         "not-executable",
         "nul-argument",
         "unencodable-argument",
+        "oversized-argument",
+        "oversized-encoded-argument",
         "integer-limit-argument",
         "nested-json-argument",
     ],
@@ -880,6 +882,8 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         in (
             "nul-argument",
             "unencodable-argument",
+            "oversized-argument",
+            "oversized-encoded-argument",
             "integer-limit-argument",
             "nested-json-argument",
         )
@@ -890,11 +894,17 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         "not-executable": 13,
         "nul-argument": errno.EINVAL,
         "unencodable-argument": errno.EINVAL,
+        "oversized-argument": errno.EINVAL,
+        "oversized-encoded-argument": errno.EINVAL,
         "integer-limit-argument": errno.EINVAL,
         "nested-json-argument": errno.EINVAL,
         **dict.fromkeys(preparation_failures, 5),
     }.get(worker_kind, 2)
-    if worker_kind == "integer-limit-argument":
+    if worker_kind == "oversized-argument":
+        worker_args = '["' + "x" * (128 * 1024) + '"]'
+    elif worker_kind == "oversized-encoded-argument":
+        worker_args = json.dumps(["🙂" * 40_000], ensure_ascii=False)
+    elif worker_kind == "integer-limit-argument":
         max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
         if not max_digits:
             pytest.skip("Python JSON integer digit limit is disabled")
@@ -1022,6 +1032,8 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
         assert all(
             "encoded by the platform" in record.getMessage() for record in failure_logs
         )
+    if worker_kind in ("oversized-argument", "oversized-encoded-argument"):
+        assert all("size limit" in record.getMessage() for record in failure_logs)
     if worker_kind == "integer-limit-argument":
         assert all(
             "must be valid JSON" in record.getMessage() for record in failure_logs
