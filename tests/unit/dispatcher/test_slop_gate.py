@@ -356,6 +356,59 @@ def test_assertion_in_unused_nested_helper_does_not_satisfy_test(tmp_path: Path)
     )
 
 
+def test_called_noop_does_not_credit_unused_assertion_helper(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=(
+            "def test_greet():\n"
+            "    def exercise():\n"
+            "        pass\n"
+            "    def verify():\n"
+            "        assert False\n"
+            "    exercise()\n"
+        ),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(value=1):\n"
+        "    result = value\n"
+        "    def exercise():\n"
+        "        pass\n"
+        "    def verify():\n"
+        "        assert False\n"
+        "    exercise()\n"
+    )
+    (repo / "tests" / "test_new.py").write_text(
+        "def test_new_called_noop_with_unused_assertion():\n"
+        "    def exercise():\n"
+        "        pass\n"
+        "    def verify():\n"
+        "        assert False\n"
+        "    exercise()\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo,
+        [("tests/test_app.py", 1), ("tests/test_new.py", 1)],
+        "do not credit an unused assertion helper for a called no-op",
+    )
+
+
+def test_assert_in_print_string_is_not_assertion_evidence(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        base_test_source=("def test_greet():\n    print('assert')\n"),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_greet(value=1):\n    result = value\n    print('assert')\n"
+    )
+
+    assert_test_findings_in_both_modes(
+        repo, [("tests/test_app.py", 1)], "ignore assert text in call arguments"
+    )
+
+
 def test_modified_test_unrelated_call_does_not_reach_unused_helper(
     tmp_path: Path,
 ):

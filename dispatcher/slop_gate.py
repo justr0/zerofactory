@@ -256,64 +256,100 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
     parse_source = source.removeprefix("\ufeff")
     tree = ast.parse(parse_source)
     statuses: dict[int, bool] = {}
+
+    def _scope_nodes(statements: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        pending: list[ast.AST] = list(reversed(statements))
+        while pending:
+            node = pending.pop()
+            nodes.append(node)
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+        return nodes
+
+    def _is_assertion(node: ast.AST) -> bool:
+        if isinstance(node, ast.Assert):
+            return True
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Name):
+            return func.id == "expect"
+        if not isinstance(func, ast.Attribute):
+            return False
+        return (
+            func.attr.startswith("assert_")
+            or (
+                func.attr.startswith("assert")
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "self"
+            )
+            or (
+                func.attr in {"raises", "warns", "deprecated_call", "fail"}
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "pytest"
+            )
+            or func.attr
+            in {"toBe", "toEqual", "toThrow", "toHave", "toMatch", "toContain"}
+        )
+
+    def _scope_has_assertion(
+        scope: ast.FunctionDef | ast.AsyncFunctionDef,
+        outer_helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+        active: set[ast.AST],
+        lexical_environments: dict[
+            ast.AST, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+        ],
+    ) -> bool:
+        if scope in active:
+            return False
+        active.add(scope)
+        try:
+            nodes = _scope_nodes(scope.body)
+            local_helpers = {
+                node.name: node
+                for node in nodes
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            helpers = dict(outer_helpers)
+            helpers.update(local_helpers)
+            for node in nodes:
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                    helper = helpers.get(node.value.id)
+                    if helper is not None:
+                        helpers.update(
+                            (target.id, helper)
+                            for target in node.targets
+                            if isinstance(target, ast.Name)
+                        )
+            for helper in local_helpers.values():
+                lexical_environments.setdefault(helper, dict(helpers))
+
+            for node in nodes:
+                if _is_assertion(node):
+                    return True
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    helper = helpers.get(node.func.id)
+                    if helper is not None and _scope_has_assertion(
+                        helper,
+                        lexical_environments.get(helper, helpers),
+                        active,
+                        lexical_environments,
+                    ):
+                        return True
+            return False
+        finally:
+            active.remove(scope)
+
     for test in ast.walk(tree):
         if not isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
             test.name.startswith("test_")
         ):
             continue
-
-        # A direct assertion is sufficient. Local helper assertions count only
-        # when the test calls a locally defined helper (or its simple alias).
-        has_direct_assertion = False
-        has_direct_call = False
-        helper_names = {
-            node.name
-            for node in ast.walk(test)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node is not test
-        }
-        for node in ast.walk(test):
-            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Name):
-                continue
-            if node.value.id in helper_names:
-                helper_names.update(
-                    target.id for target in node.targets if isinstance(target, ast.Name)
-                )
-        pending: list[ast.AST] = list(test.body)
-        while pending:
-            node = pending.pop()
-            if isinstance(node, ast.Assert) or (
-                isinstance(node, ast.Call)
-                and _RE_ASSERTION.search(
-                    ast.get_source_segment(parse_source, node) or ""
-                )
-            ):
-                has_direct_assertion = True
-            if isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-            ):
-                continue
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in helper_names
-            ):
-                has_direct_call = True
-            pending.extend(ast.iter_child_nodes(node))
-        has_assertion = any(
-            isinstance(node, ast.Assert)
-            or (
-                isinstance(node, ast.Call)
-                and _RE_ASSERTION.search(
-                    ast.get_source_segment(parse_source, node) or ""
-                )
-            )
-            for statement in test.body
-            for node in ast.walk(statement)
-        )
-        statuses[test.lineno] = has_direct_assertion or (
-            has_direct_call and has_assertion
-        )
+        statuses[test.lineno] = _scope_has_assertion(test, {}, set(), {})
     return statuses
 
 
