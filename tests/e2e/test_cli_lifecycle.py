@@ -174,7 +174,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             launched[-1][1:] = [kwargs["env"], kwargs["cwd"]]
             # Hermes starts the worker session: a sessions row, and the submitted
             # prompt persisted as its first user message.
-            prompt_path = Path(argv[argv.index("--query-file") + 1])
+            prompt_path = (
+                self.fake_home / ".hermes" / "logs" / f"worker_{task_id}.prompt"
+            )
             prompt = prompt_path.read_text(encoding="utf-8")
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
@@ -185,7 +187,13 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     "INSERT INTO messages VALUES (?, 'user', ?)",
                     (starting["session"], prompt),
                 )
-            return SimpleNamespace(pid=424242, poll=lambda: 0)
+            return SimpleNamespace(
+                pid=424242,
+                poll=lambda: 0,
+                stdin=SimpleNamespace(
+                    write=lambda payload: len(payload), close=lambda: None
+                ),
+            )
 
         def tracked():
             """The task's status and metadata as the dispatcher tracks them."""
@@ -208,7 +216,10 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             # Only the process launch is stood in for: scheduler, spawner, git
             # helpers and the move route are the real ones.
             subprocess_stub = SimpleNamespace(
-                Popen=popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT
+                Popen=popen,
+                DEVNULL=subprocess.DEVNULL,
+                STDOUT=subprocess.STDOUT,
+                PIPE=subprocess.PIPE,
             )
             skip_spawn = os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
             try:
@@ -216,6 +227,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     patch.object(
                         spawner_mod, "build_shell_wrapper", worker_launch_marker
                     ),
+                    patch.object(spawner_mod, "_wait_for_worker_launch"),
                     patch.object(spawner_mod, "subprocess", subprocess_stub),
                 ):
                     dispatcher_mod.run_dispatch_cycle(self.db_path)
@@ -227,9 +239,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             token = tracked()[1]["worker_execution_id"]
             self.assertEqual(env["ZEROFACTORY_WORKER_EXECUTION_ID"], token)
             # The header sits above the untouched task body, as the parser expects.
-            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
-                encoding="utf-8"
-            )
+            prompt = (
+                self.fake_home / ".hermes" / "logs" / f"worker_{task_id}.prompt"
+            ).read_text(encoding="utf-8")
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token

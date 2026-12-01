@@ -46,8 +46,10 @@ def _prompt_from_spawn(mock_popen) -> str:
     mock_popen.return_value.stdin.close.assert_called_once_with()
     return _stdin_payload_from_spawn(mock_popen).decode("utf-8")
 
+
 def _accept_mock_pipe_writes(mock_proc: MagicMock) -> None:
     mock_proc.stdin.write.side_effect = lambda payload: len(payload)
+
 
 def _spawn_triage_prompt(
     tmp_path: Path,
@@ -287,7 +289,6 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     assert stdin_payload == prompt_path.read_bytes()
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
-
 
 
 def test_e2big_diagnostic_logs_sizes_without_argv_or_environment_values(

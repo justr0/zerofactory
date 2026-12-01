@@ -315,8 +315,6 @@ def _read_post_image_source(workspace: Path, rel_path: str, working_tree: bool) 
     return _read_git_source(workspace, "HEAD", rel_path)
 
 
-
-
 def _python_assertion(node: ast.AST) -> bool:
     if isinstance(node, ast.Assert):
         return True
@@ -424,7 +422,6 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
                     break
         statuses[test.lineno] = has_assertion
     return statuses
-
 
 
 def _python_test_definitions(
@@ -902,7 +899,6 @@ def analyze_workspace_diff(
             subprocess.TimeoutExpired,
         ) as exc:
             _inspection_error(report, rel_path, exc)
-
 
     # Also inspect untracked files during packaging (before `git add .`)
     if include_working_tree:

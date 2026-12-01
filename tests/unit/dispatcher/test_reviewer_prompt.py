@@ -50,6 +50,7 @@ def _reviewer_prompt(
         mock_proc = MagicMock()
         mock_proc.pid = 1234
         mock_proc.poll.return_value = None
+        mock_proc.stdin.write.side_effect = lambda payload: len(payload)
         mock_popen.return_value = mock_proc
         spawn_agent_worker(
             task_id="t1",
@@ -62,8 +63,9 @@ def _reviewer_prompt(
             board_slug="test-board",
             metadata=__import__("json").dumps(metadata or {}),
         )
-    cmd = mock_popen.call_args[0][0]
-    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+    return b"".join(
+        bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
+    ).decode("utf-8")
 
 
 def test_header_is_the_only_round_count(tmp_path, monkeypatch):

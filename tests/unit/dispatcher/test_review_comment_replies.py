@@ -157,6 +157,7 @@ class TestBuilderPromptInstructsCommentReplies:
             mock_proc = mock_popen.return_value
             mock_proc.pid = 42
             mock_proc.poll.return_value = None
+            mock_proc.stdin.write.side_effect = lambda payload: len(payload)
 
             pid, _ = spawn_agent_worker(
                 task_id="t1",
@@ -168,10 +169,9 @@ class TestBuilderPromptInstructsCommentReplies:
                 branch_name="task/t1",
             )
             assert pid == 42
-            cmd = mock_popen.call_args[0][0]
-            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
-                encoding="utf-8"
-            )
+            prompt = b"".join(
+                bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
+            ).decode("utf-8")
             assert "REPLY" in prompt.upper() or "reply to" in prompt.lower()
             assert "comments/<comment_id>/replies" in prompt
             # AI attribution line must survive the prompt.

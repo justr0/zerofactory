@@ -131,6 +131,7 @@ def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
     except OSError as exc:
         raise OSError(errno.EIO, str(exc)) from exc
 
+
 def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
     """Write and close a native worker's stdin pipe before launch supervision."""
     stream = proc.stdin
@@ -154,7 +155,9 @@ def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
                     ) from exc
                 raise
             if written is None or written <= 0 or written > len(view) - offset:
-                raise OSError(errno.EIO, "Worker stdin accepted an invalid prompt write")
+                raise OSError(
+                    errno.EIO, "Worker stdin accepted an invalid prompt write"
+                )
             offset += written
         stream.close()
     except BrokenPipeError as exc:
@@ -171,7 +174,9 @@ def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
         raise
 
 
-def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int, int, int, int, int]:
+def _spawn_size_metrics(
+    argv: list[str], env: dict[str, str]
+) -> tuple[int, int, int, int, int, int]:
     """Return size-only exec diagnostics without exposing arguments or env values."""
     argv_sizes = [len(os.fsencode(arg)) for arg in argv]
     env_sizes = [len(os.fsencode(f"{key}={value}")) for key, value in env.items()]
@@ -183,8 +188,6 @@ def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int,
         sum(env_sizes),
         max(env_sizes, default=0),
     )
-
-
 
 
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:

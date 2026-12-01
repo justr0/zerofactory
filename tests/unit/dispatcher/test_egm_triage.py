@@ -23,6 +23,12 @@ from dispatcher.scheduler import run_dispatch_cycle
 from dispatcher.worker_spawner import spawn_agent_worker
 
 
+def _mock_worker_prompt(mock_proc: MagicMock) -> str:
+    return b"".join(
+        bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
+    ).decode("utf-8")
+
+
 @pytest.fixture
 def test_db(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "zerofactory.db"
@@ -480,6 +486,7 @@ def test_goldfish_prompt_generation(tmp_path: Path):
         mock_proc = MagicMock()
         mock_proc.pid = 9999
         mock_proc.poll.return_value = None
+        mock_proc.stdin.write.side_effect = lambda payload: len(payload)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(
@@ -494,8 +501,7 @@ def test_goldfish_prompt_generation(tmp_path: Path):
             metadata=meta,
         )
         assert mock_popen.called
-        cmd = mock_popen.call_args[0][0]
-        prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+        prompt = _mock_worker_prompt(mock_proc)
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt
