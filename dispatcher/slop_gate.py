@@ -57,7 +57,7 @@ DEPENDENCY_FILENAMES = frozenset(
     }
 )
 
-_RE_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_RE_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _RE_DEBUG = re.compile(
     r"\b(?:breakpoint\s*\(|pdb\.set_trace\s*\(|import\s+pdb\b|debugger\s*;)"
 )
@@ -500,13 +500,13 @@ def _python_test_statuses(
                     pending.append((child, False))
 
     def _resolve_lambda(lam, bounds, scope_node, scope_keys):
-        """Edges for a lambda body against the given binding map."""
+        """Edges for eagerly executed lambda body calls against these bindings."""
         names = lambda_free_calls.get(id(lam))
         if names is None:
             names = []
             asserting = False
             lambda_params = _param_names(lam)
-            for sub in ast.walk(lam):
+            for sub in _walk_eager(lam.body):
                 if stats is not None:
                     stats["lambda_body_visits"] = stats.get("lambda_body_visits", 0) + 1
                 if _is_assertion(sub):
@@ -568,6 +568,42 @@ def _python_test_statuses(
         stale_lambdas: set[int] = set()
         name_watchers: dict[str, set[int]] = {}
         lambda_state: dict[int, list[int]] = {}
+        active_lambda_bindings: dict[int, int] = {}
+
+        def _same_binding(left, right) -> bool:
+            return left is right or (
+                isinstance(left, str) and isinstance(right, str) and left == right
+            )
+
+        def _unwatch_lambda(lam_id: int) -> None:
+            for name in set(lambda_free_calls.get(lam_id, ())):
+                watchers = name_watchers.get(name)
+                if watchers is not None:
+                    watchers.discard(lam_id)
+                    if not watchers:
+                        name_watchers.pop(name, None)
+            stale_lambdas.discard(lam_id)
+            lambda_state.pop(lam_id, None)
+
+        def _bind_local(name: str, bound: object) -> None:
+            old_bound = local_bounds.get(name)
+            if _same_binding(old_bound, bound):
+                return
+            if isinstance(old_bound, ast.Lambda):
+                old_id = id(old_bound)
+                refs = active_lambda_bindings[old_id] - 1
+                if refs:
+                    active_lambda_bindings[old_id] = refs
+                else:
+                    active_lambda_bindings.pop(old_id)
+                    _unwatch_lambda(old_id)
+            local_bounds[name] = bound
+            if isinstance(bound, ast.Lambda):
+                bound_id = id(bound)
+                active_lambda_bindings[bound_id] = (
+                    active_lambda_bindings.get(bound_id, 0) + 1
+                )
+            _mark_written(name)
 
         def _mark_written(name: str) -> None:
             watchers = name_watchers.get(name)
@@ -610,30 +646,45 @@ def _python_test_statuses(
                 if stats is not None:
                     stats["edges_appended"] = stats.get("edges_appended", 0) + 1
 
-        def _emit_call_evidence(callee_name):
-            """Edges for a call executed at this replay position."""
+        def _emit_call_evidence(call):
+            """Add evidence edges for a helper call at this replay position."""
             nonlocal has_assertion
-            if callee_name in params:
+            func = call.func
+            if isinstance(func, ast.Name):
+                callee_name = func.id
+                if callee_name in params:
+                    return
+                cb = local_bounds.get(callee_name)
+                if isinstance(cb, ast.Lambda):
+                    _merge_lambda_edges(cb)
+                    if lambda_asserting.get(id(cb)):
+                        has_assertion = True
+                elif isinstance(cb, ast.AST):
+                    _push_edge(id(cb))
+                elif cb is not _UNRESOLVED and callee_name not in local_keys:
+                    helper = _lookup(callee_name, scope)
+                    if helper is not None:
+                        _push_edge(id(helper))
                 return
-            cb = local_bounds.get(callee_name)
-            if isinstance(cb, ast.Lambda):
-                _merge_lambda_edges(cb)
-                if lambda_asserting.get(id(cb)):
-                    has_assertion = True
-            elif isinstance(cb, ast.AST):
-                _push_edge(id(cb))
-            elif cb is None and callee_name not in local_keys:
-                helper = _lookup(callee_name, scope)
-                if helper is not None:
-                    _push_edge(id(helper))
-
+            if not isinstance(func, ast.Attribute):
+                return
+            recv = func.value
+            if not (
+                isinstance(recv, ast.Name)
+                and recv.id in ("self", "cls")
+                and recv.id in params
+            ):
+                return
+            cls = _enclosing_class(scope)
+            method = class_methods.get(id(cls), {}).get(func.attr) if cls else None
+            if method is not None:
+                _push_edge(id(method))
         for node in nodes:
             if _is_assertion(node):
                 has_assertion = True
                 break
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                local_bounds[node.name] = node
-                _mark_written(node.name)
+                _bind_local(node.name, node)
                 continue
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and not (
                 isinstance(node, ast.AnnAssign) and node.value is None
@@ -648,12 +699,8 @@ def _python_test_statuses(
                 for sub in _walk_eager(value):
                     if _is_assertion(sub):
                         has_assertion = True
-                    elif (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id not in params
-                    ):
-                        _emit_call_evidence(sub.func.id)
+                    elif isinstance(sub, ast.Call):
+                        _emit_call_evidence(sub)
                 targets = (
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 )
@@ -686,51 +733,11 @@ def _python_test_statuses(
                             bound = _UNRESOLVED
                         resolved.append((sub_name, bound))
                     for sub_name, bound in resolved:
-                        local_bounds[sub_name] = bound
-                        _mark_written(sub_name)
+                        _bind_local(sub_name, bound)
                 continue
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                target_name = node.func.id
-                if target_name in params:
-                    # Shadowed by a parameter of this scope: no static edge.
-                    continue
-                bound = local_bounds.get(target_name)
-                if isinstance(bound, ast.Lambda):
-                    # A closure reads its captured names when called: resolve
-                    # the lambda body's calls against the bindings at this
-                    # point, not the scope's final ones.
-                    _merge_lambda_edges(bound)
-                    if lambda_asserting.get(id(bound)):
-                        has_assertion = True
-                    continue
-                if isinstance(bound, ast.AST):
-                    _push_edge(id(bound))
-                    continue
-                if bound is _UNRESOLVED or target_name in local_keys:
-                    # Overwritten by a non-helper value, or local but not yet
-                    # bound at this point: no static evidence here, and no
-                    # fall-through to a lexical helper.
-                    continue
-                helper = _lookup(target_name, scope)
-                if helper is not None:
-                    _push_edge(id(helper))
+            if isinstance(node, ast.Call):
+                _emit_call_evidence(node)
                 continue
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                # Only self.<helper>() / cls.<helper>() receivers resolve to
-                # static helpers: the attributes of an arbitrary object have
-                # no lexical binding to credit.
-                recv = node.func.value
-                if not (
-                    isinstance(recv, ast.Name)
-                    and recv.id in ("self", "cls")
-                    and recv.id in params
-                ):
-                    continue
-                attr = node.func.attr
-                cls = _enclosing_class(scope)
-                method = class_methods.get(id(cls), {}).get(attr) if cls else None
-                if method is not None:
-                    _push_edge(id(method))
         base_evidence[id(scope)] = has_assertion
         call_edges[id(scope)] = edges
 
@@ -775,6 +782,83 @@ def _python_test_statuses(
     if stats is not None:
         stats["visited_scopes"] = len(evidence)
     return statuses
+
+def _python_test_definitions(
+    source: str,
+) -> dict[int, tuple[str, tuple[tuple[str, str], ...]]]:
+    """Map test-definition lines to names and their lexical scope paths."""
+    tree = ast.parse(source.removeprefix("\ufeff"))
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+
+    definitions = {}
+    scope_types = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not (
+            node.name.startswith("test_")
+        ):
+            continue
+        path = []
+        parent = parents.get(id(node))
+        while parent is not None:
+            if isinstance(parent, scope_types):
+                path.append((type(parent).__name__, parent.name))
+            parent = parents.get(id(parent))
+        definitions[node.lineno] = (node.name, tuple(reversed(path)))
+    return definitions
+
+
+def _baseline_test_lines(
+    base_source: str,
+    post_source: str,
+    deleted_defs: list[tuple[int, int]],
+    added_defs: list[tuple[int, int]],
+) -> set[int]:
+    """Match replaced test headers only within their diff hunk and lexical scope."""
+    base_defs = _python_test_definitions(base_source)
+    post_defs = _python_test_definitions(post_source)
+    base_statuses = _python_test_statuses(base_source)
+    old_by_hunk: dict[int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = {}
+    new_by_hunk: dict[int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = {}
+    for hunk, line in deleted_defs:
+        definition = base_defs.get(line)
+        if definition is not None:
+            old_by_hunk.setdefault(hunk, {}).setdefault(definition, []).append(line)
+    for hunk, line in added_defs:
+        definition = post_defs.get(line)
+        if definition is not None:
+            new_by_hunk.setdefault(hunk, {}).setdefault(definition, []).append(line)
+
+    matched = set()
+    for hunk, new_definitions in new_by_hunk.items():
+        old_definitions = old_by_hunk.get(hunk, {})
+        for definition, new_lines in new_definitions.items():
+            old_lines = old_definitions.get(definition, ())
+            if (
+                len(old_lines) == len(new_lines) == 1
+                and base_statuses.get(old_lines[0]) is True
+            ):
+                matched.add(new_lines[0])
+    return matched
+
+
+def _read_merge_base_source(
+    workspace_path: Path, merge_base: str, rel_path: str
+) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{merge_base}:{rel_path}"],
+            cwd=str(workspace_path),
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return _decode_source(result.stdout, rel_path)
+    except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError):
+        pass
+    return None
 
 
 def _is_code_file(rel_path: str) -> bool:
@@ -1111,11 +1195,15 @@ def analyze_workspace_diff(
     prod_code_files_seen: set[str] = set()
     dep_files_seen: set[str] = set()
     added_by_file: dict[str, list[tuple[int, str]]] = {}
+    added_test_defs_by_file: dict[str, list[tuple[int, int]]] = {}
+    deleted_test_defs_by_file: dict[str, list[tuple[int, int]]] = {}
     invalid_diff_files: set[str] = set()
     decoded_untracked_tests: dict[str, str] = {}
 
     current_file: str | None = None
     current_line = 0
+    current_old_line = 0
+    current_hunk = 0
 
     for raw_line in raw_diff.split("\n"):
         if raw_line.startswith("+++ "):
@@ -1141,7 +1229,9 @@ def analyze_workspace_diff(
 
         m = _RE_HUNK.match(raw_line)
         if m:
-            current_line = int(m.group(1))
+            current_old_line = int(m.group(1))
+            current_line = int(m.group(2))
+            current_hunk += 1
             continue
 
         if current_file is None:
@@ -1155,18 +1245,39 @@ def analyze_workspace_diff(
             report.added_lines += 1
             if current_file in test_files_seen:
                 report.test_lines_added += 1
+                candidate = line_text.removeprefix("\ufeff") if current_line == 1 else line_text
+                if (
+                    Path(current_file).suffix.lower() == ".py"
+                    and _RE_PY_TEST_DEF.match(candidate)
+                ):
+                    added_test_defs_by_file.setdefault(current_file, []).append(
+                        (current_hunk, current_line)
+                    )
             elif current_file in prod_code_files_seen:
                 report.prod_code_lines_added += 1
             added_by_file.setdefault(current_file, []).append((current_line, line_text))
             current_line += 1
         elif raw_line.startswith("-"):
+            line_text = raw_line[1:]
             report.deleted_lines += 1
             if current_file in test_files_seen:
                 report.test_lines_deleted += 1
+                candidate = (
+                    line_text.removeprefix("\ufeff") if current_old_line == 1 else line_text
+                )
+                if (
+                    Path(current_file).suffix.lower() == ".py"
+                    and _RE_PY_TEST_DEF.match(candidate)
+                ):
+                    deleted_test_defs_by_file.setdefault(current_file, []).append(
+                        (current_hunk, current_old_line)
+                    )
             elif current_file in prod_code_files_seen:
                 report.prod_code_lines_deleted += 1
+            current_old_line += 1
         elif raw_line.startswith(" "):
             current_line += 1
+            current_old_line += 1
 
     for rel_path in invalid_diff_files:
         if not _is_code_file(rel_path):
@@ -1272,6 +1383,21 @@ def analyze_workspace_diff(
                         rel_path,
                     )
                 statuses = _python_test_statuses(source)
+                added_defs = added_test_defs_by_file.get(rel_path, [])
+                deleted_defs = deleted_test_defs_by_file.get(rel_path, [])
+                if added_defs and deleted_defs:
+                    base_source = _read_merge_base_source(
+                        workspace_path, merge_base, rel_path
+                    )
+                    if base_source is not None:
+                        existing_lines = _baseline_test_lines(
+                            base_source, source, deleted_defs, added_defs
+                        )
+                        statuses = {
+                            line: has_assertion
+                            for line, has_assertion in statuses.items()
+                            if line not in existing_lines
+                        }
             except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
                 _inspection_error(report, rel_path, exc)
         _scan_added_lines(rel_path, lines_with_nums, report, statuses)

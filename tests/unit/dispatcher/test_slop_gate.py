@@ -316,6 +316,27 @@ _SELF_METHOD_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n   
 _SELF_METHOD_APP = _SELF_METHOD_BASE.replace("def test_alpha(self):\n", "def test_alpha(self):  # header re-added\n").replace("def test_beta(self):\n", "def test_beta(self):  # header re-added\n").replace("        self.check_result()\n\n    def test_beta", "        self.check_result()\n        added = 1\n\n    def test_beta").replace("        self.check_result()\n", "        self.check_result()\n        added = 1\n")
 _SELF_METHOD_NEW = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def noop_result(self):\n        pass\n\n    def test_new_noop(self):\n        self.noop_result()\n"
 _SELF_METHOD_NEW_LINE = next(i for i, s in enumerate(_SELF_METHOD_NEW.splitlines()) if s.strip().startswith("def test_new_noop")) + 1
+_TRACKED_SELF_RHS_BASE = (
+    "import unittest\n\n"
+    "class TestGroup(unittest.TestCase):\n"
+    "    def check_result(self):\n"
+    "        self.assertEqual(1, 1)\n\n"
+    "    def test_existing(self):\n"
+    "        result = self.check_result()\n"
+)
+_TRACKED_SELF_RHS_APP = _TRACKED_SELF_RHS_BASE.replace(
+    "    def test_existing(self):\n", "    def test_existing(self, value=1):\n"
+) + (
+    "\n    def test_uninvoked_lambda(self):\n"
+    "        def verify():\n"
+    "            self.assertEqual(1, 1)\n"
+    "        callback = lambda: verify()\n"
+)
+_TRACKED_SELF_RHS_NEW_LINE = next(
+    i
+    for i, line in enumerate(_TRACKED_SELF_RHS_APP.splitlines(), 1)
+    if line.strip().startswith("def test_uninvoked_lambda")
+)
 _ARBITRARY_OBJ_NEW = "class Holder:\n    def verify(self):\n        assert True\n\ndef test_x():\n    holder = Holder()\n    holder.verify()\n    added = 1\n"
 _ARBITRARY_OBJ_NEW_LINE = next(i for i, s in enumerate(_ARBITRARY_OBJ_NEW.splitlines()) if s.startswith("def test_x")) + 1
 _BARE_LOCAL_SELF_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def test_alpha(self):\n        check_result = None\n        self.check_result()\n"
@@ -549,6 +570,12 @@ TRACKED_CASES = {
     "annassign-updates-binding": (_ANNASSIGN_BASE, _ANNASSIGN_APP, None, []),
     "annassign-overwrite-discards-evidence": (None, None, _ANNASSIGN_NEW, [("tests/test_new.py", _ANNASSIGN_NEW_LINE)]),
     "self-attribute-helper-evidence": (_SELF_METHOD_BASE, _SELF_METHOD_APP, None, []),
+    "assignment-rhs-baseline-and-uninvoked-lambda": (
+        _TRACKED_SELF_RHS_BASE,
+        _TRACKED_SELF_RHS_APP,
+        None,
+        [("tests/test_app.py", _TRACKED_SELF_RHS_NEW_LINE)],
+    ),
     "self-attribute-noop-new-flagged": (None, None, _SELF_METHOD_NEW, [("tests/test_new.py", _SELF_METHOD_NEW_LINE)]),
     "attribute-arbitrary-object-uncredited": (None, None, _ARBITRARY_OBJ_NEW, [("tests/test_new.py", _ARBITRARY_OBJ_NEW_LINE)]),
     "bare-local-does-not-shadow-self-attr": (_BARE_LOCAL_SELF_BASE, _BARE_LOCAL_SELF_APP, None, []),
@@ -815,6 +842,30 @@ def test_lambda_interleaved_writes_stay_bounded(monkeypatch):
     assert big <= 5 * small + 500, (
         f"interleaved writes must stay ~linear: 25={small}, 100={big}"
     )
+
+def test_lambda_equivalent_watched_writes_stay_bounded():
+    def source(n):
+        writes_and_calls = "".join("    check()\n    f = noop\n" for _ in range(n))
+        return (
+            "def noop():\n"
+            "    pass\n\n"
+            "def test_scaled():\n"
+            "    f = noop\n"
+            "    check = lambda: f()\n"
+            + writes_and_calls
+        )
+
+    small_stats = {}
+    _python_test_statuses(source(10), small_stats)
+    big_stats = {}
+    _python_test_statuses(source(100), big_stats)
+
+    assert small_stats["edge_attempts"] == big_stats["edge_attempts"] == 1
+    assert small_stats.get("lambda_invalidations", 0) == big_stats.get(
+        "lambda_invalidations", 0
+    ) == 0
+    assert big_stats["lambda_cache_hits"] == 99
+    assert big_stats["lambda_body_visits"] == small_stats["lambda_body_visits"]
 
 
 def test_multiline_javascript_template_title_is_detected(tmp_path):
