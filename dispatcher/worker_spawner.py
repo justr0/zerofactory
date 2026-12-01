@@ -131,6 +131,61 @@ def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
     except OSError as exc:
         raise OSError(errno.EIO, str(exc)) from exc
 
+def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
+    """Write and close a native worker's stdin pipe before launch supervision."""
+    stream = proc.stdin
+    if stream is None:
+        raise OSError(errno.EIO, "Worker stdin pipe was not created")
+
+    view = memoryview(prompt)
+    offset = 0
+    try:
+        while offset < len(view):
+            try:
+                written = stream.write(view[offset:])
+            except BrokenPipeError as exc:
+                try:
+                    stream.close()
+                except BrokenPipeError:
+                    pass
+                if proc.poll() is not None:
+                    raise OSError(
+                        errno.EPIPE, "Worker exited before receiving the full prompt"
+                    ) from exc
+                raise
+            if written is None or written <= 0 or written > len(view) - offset:
+                raise OSError(errno.EIO, "Worker stdin accepted an invalid prompt write")
+            offset += written
+        stream.close()
+    except BrokenPipeError as exc:
+        if proc.poll() is not None:
+            raise OSError(
+                errno.EPIPE, "Worker exited while closing prompt stdin"
+            ) from exc
+        raise
+    except BaseException:
+        try:
+            stream.close()
+        except OSError:
+            pass
+        raise
+
+
+def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int, int, int, int, int]:
+    """Return size-only exec diagnostics without exposing arguments or env values."""
+    argv_sizes = [len(os.fsencode(arg)) for arg in argv]
+    env_sizes = [len(os.fsencode(f"{key}={value}")) for key, value in env.items()]
+    return (
+        len(argv_sizes),
+        sum(argv_sizes),
+        max(argv_sizes, default=0),
+        len(env_sizes),
+        sum(env_sizes),
+        max(env_sizes, default=0),
+    )
+
+
+
 
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     """Wait until the wrapper reports the actual worker exec result."""
@@ -887,7 +942,8 @@ def spawn_agent_worker(
     log_dir = get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
     prompt_file_path = log_dir / f"worker_{task_id}.prompt"
-    prompt_bytes = len(prompt.encode("utf-8"))
+    prompt_payload = prompt.encode("utf-8")
+    prompt_bytes = len(prompt_payload)
 
     env = build_minimal_child_env(
         {
@@ -902,26 +958,33 @@ def spawn_agent_worker(
         env["ZEROFACTORY_WORKER_EXECUTION_ID"] = str(execution_id)
 
     proc = None
+    spawn_argv: list[str] | None = None
     try:
         cleanup_process_artifacts(task_id)
         _write_prompt_file(prompt_file_path, prompt)
 
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
-        if cmd is None:
+        native_hermes = cmd is None
+        if native_hermes:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
             if is_unattended_approvals_enabled():
                 cmd.extend(["--yolo", "--accept-hooks"])
-            cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
+            cmd.extend(["--cli", "chat", "--query-file", "-"])
 
         exit_prefix = log_dir / f"worker_{task_id}"
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
+        spawn_argv = wrapped_cmd
         spawn_status_path = Path(f"{exit_prefix}.spawn")
 
         with ExitStack() as streams:
             try:
                 log_f = streams.enter_context(open(log_file_path, "ab"))
-                prompt_f = streams.enter_context(prompt_file_path.open("rb"))
+                prompt_f = (
+                    None
+                    if native_hermes
+                    else streams.enter_context(prompt_file_path.open("rb"))
+                )
             except OSError as exc:
                 raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc
             try:
@@ -932,19 +995,22 @@ def spawn_agent_worker(
             proc = subprocess.Popen(
                 wrapped_cmd,
                 cwd=str(workdir),
-                stdin=prompt_f,
+                stdin=subprocess.PIPE if native_hermes else prompt_f,
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
                 env=env,
                 **detached_popen_kwargs(),
             )
         try:
+            if native_hermes:
+                _write_prompt_to_stdin(proc, prompt_payload)
             _wait_for_worker_launch(spawn_status_path, proc)
         except Exception:
             terminate_process_group(None, proc.pid, grace=1)
             proc.wait(timeout=5)
             proc = None
             raise
+
         _active_workers[task_id] = proc
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",
@@ -1012,6 +1078,30 @@ def spawn_agent_worker(
                 prompt_file_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        if isinstance(e, OSError) and e.errno == errno.E2BIG and spawn_argv is not None:
+            try:
+                (
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                ) = _spawn_size_metrics(spawn_argv, env)
+            except Exception:
+                _log.error("Worker E2BIG size diagnostics unavailable")
+            else:
+                _log.error(
+                    "Worker E2BIG size diagnostics: argv_count=%d "
+                    "argv_bytes=%d argv_max_bytes=%d env_count=%d "
+                    "env_bytes=%d env_max_entry_bytes=%d",
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                )
         if isinstance(e, OSError) and e.errno in (
             errno.E2BIG,
             errno.EINVAL,

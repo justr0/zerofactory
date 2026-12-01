@@ -294,17 +294,27 @@ def _decode_source(raw: bytes, rel_path: str) -> str:
     return raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0])
 
 
+def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{rel_path}"],
+        cwd=str(workspace),
+        capture_output=True,
+        timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"git show {revision}:{rel_path} failed with status {result.returncode}"
+        )
+    return _decode_source(result.stdout, rel_path)
+
+
 def _read_post_image_source(workspace: Path, rel_path: str, working_tree: bool) -> str:
     if working_tree:
         raw = (workspace / rel_path).read_bytes()
-    else:
-        result = subprocess.run(
-            ["git", "show", f"HEAD:{rel_path}"], cwd=str(workspace), capture_output=True
-        )
-        if result.returncode:
-            raise RuntimeError(f"git show HEAD:{rel_path} failed")
-        raw = result.stdout
-    return _decode_source(raw, rel_path)
+        return _decode_source(raw, rel_path)
+    return _read_git_source(workspace, "HEAD", rel_path)
+
+
 
 
 def _python_assertion(node: ast.AST) -> bool:
@@ -348,40 +358,63 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
         ) or not test.name.startswith("test_"):
             continue
         pending: list[ast.AST] = list(reversed(test.body))
-        helper_bodies: dict[str, list[ast.stmt]] = {}
-        called_helpers: set[str] = set()
+        helper_bodies: dict[str, tuple[list[ast.stmt], int]] = {}
+        called_helpers: dict[str, list[int]] = {}
+        rebindings: dict[str, list[int]] = {}
         has_assertion = False
+        for arg in (
+            *test.args.posonlyargs,
+            *test.args.args,
+            *test.args.kwonlyargs,
+        ):
+            rebindings.setdefault(arg.arg, []).append(test.lineno)
+        if test.args.vararg:
+            rebindings.setdefault(test.args.vararg.arg, []).append(test.lineno)
+        if test.args.kwarg:
+            rebindings.setdefault(test.args.kwarg.arg, []).append(test.lineno)
         while pending:
             node = pending.pop()
             if isinstance(
                 node,
                 (ast.FunctionDef, ast.AsyncFunctionDef),
             ):
-                helper_bodies[node.name] = node.body
+                helper_bodies[node.name] = (node.body, node.lineno)
                 continue
             if isinstance(node, (ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
                 continue
+            if isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                rebindings.setdefault(node.id, []).append(node.lineno)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    rebindings.setdefault(name, []).append(node.lineno)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                called_helpers.add(node.func.id)
+                called_helpers.setdefault(node.func.id, []).append(node.lineno)
             if _python_assertion(node):
                 has_assertion = True
                 break
             pending.extend(reversed(list(ast.iter_child_nodes(node))))
         if not has_assertion:
-            for name in called_helpers & helper_bodies.keys():
-                helper_pending: list[ast.AST] = list(reversed(helper_bodies[name]))
+            for name, call_lines in called_helpers.items():
+                helper = helper_bodies.get(name)
+                if helper is None:
+                    continue
+                helper_body, helper_line = helper
+                if not any(
+                    helper_line < call_line
+                    and not any(
+                        helper_line < rebinding < call_line
+                        for rebinding in rebindings.get(name, ())
+                    )
+                    for call_line in call_lines
+                ):
+                    continue
+                helper_pending: list[ast.AST] = list(reversed(helper_body))
                 while helper_pending:
                     node = helper_pending.pop()
-                    if isinstance(
-                        node,
-                        (
-                            ast.FunctionDef,
-                            ast.AsyncFunctionDef,
-                            ast.ClassDef,
-                            ast.Lambda,
-                            ast.GeneratorExp,
-                        ),
-                    ):
+                    if isinstance(node, (ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
                         continue
                     if _python_assertion(node):
                         has_assertion = True
@@ -391,6 +424,7 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
                     break
         statuses[test.lineno] = has_assertion
     return statuses
+
 
 
 def _python_test_definitions(
@@ -757,13 +791,31 @@ def analyze_workspace_diff(
     deleted_test_defs_by_file: dict[str, list[tuple[int, int]]] = {}
     invalid_diff_files: set[str] = set()
     decoded_untracked_tests: dict[str, str] = {}
+    old_path_by_file: dict[str, str | None] = {}
 
     current_file: str | None = None
+    pending_old_path: str | None = None
+    old_path_header_seen = False
     current_line = 0
     current_old_line = 0
     current_hunk = 0
 
     for raw_line in raw_diff.split("\n"):
+        if raw_line.startswith("diff --git "):
+            current_file = None
+            pending_old_path = None
+            old_path_header_seen = False
+            continue
+
+        if raw_line.startswith("--- "):
+            target = raw_line[4:].strip()
+            old_path_header_seen = True
+            if target == "/dev/null":
+                pending_old_path = None
+            else:
+                pending_old_path = target[2:] if target.startswith("a/") else target
+            continue
+
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
             if target == "/dev/null":
@@ -772,6 +824,9 @@ def analyze_workspace_diff(
             if target.startswith("b/"):
                 target = target[2:]
             current_file = target
+            old_path_by_file[target] = (
+                pending_old_path if old_path_header_seen else target
+            )
             files_seen.add(current_file)
             all_unexcluded_files.add(current_file)
             if is_test_file(current_file):
@@ -781,10 +836,6 @@ def analyze_workspace_diff(
             if is_dependency_file(current_file):
                 dep_files_seen.add(current_file)
             continue
-
-        if raw_line.startswith("--- ") or raw_line.startswith("diff --git "):
-            continue
-
         m = _RE_HUNK.match(raw_line)
         if m:
             current_old_line = int(m.group(1))
@@ -843,8 +894,15 @@ def analyze_workspace_diff(
             continue
         try:
             _read_post_image_source(workspace_path, rel_path, include_working_tree)
-        except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
+        except (
+            OSError,
+            UnicodeDecodeError,
+            SyntaxError,
+            RuntimeError,
+            subprocess.TimeoutExpired,
+        ) as exc:
             _inspection_error(report, rel_path, exc)
+
 
     # Also inspect untracked files during packaging (before `git add .`)
     if include_working_tree:
@@ -921,6 +979,9 @@ def analyze_workspace_diff(
     for rel_path, lines_with_nums in added_by_file.items():
         statuses = None
         if is_test_file(rel_path) and Path(rel_path).suffix.lower() == ".py":
+            added_defs = added_test_defs_by_file.get(rel_path, [])
+            deleted_defs = deleted_test_defs_by_file.get(rel_path, [])
+            inspection_failed = False
             try:
                 source = decoded_untracked_tests.get(rel_path)
                 if source is None:
@@ -928,24 +989,28 @@ def analyze_workspace_diff(
                         workspace_path, rel_path, include_working_tree
                     )
                 statuses = _python_test_statuses(source)
-                added_defs = added_test_defs_by_file.get(rel_path, [])
-                deleted_defs = deleted_test_defs_by_file.get(rel_path, [])
                 if added_defs and deleted_defs:
-                    base_result = subprocess.run(
-                        ["git", "show", f"{merge_base}:{rel_path}"],
-                        cwd=str(workspace_path),
-                        capture_output=True,
-                        timeout=5,
-                    )
-                    if base_result.returncode == 0:
-                        base_source = _decode_source(base_result.stdout, rel_path)
+                    base_path = old_path_by_file.get(rel_path, rel_path)
+                    if base_path is not None:
+                        base_source = _read_git_source(
+                            workspace_path, merge_base, base_path
+                        )
                         statuses.update(
                             _baseline_test_statuses(
                                 base_source, source, deleted_defs, added_defs
                             )
                         )
-            except (OSError, UnicodeDecodeError, SyntaxError, RuntimeError) as exc:
+            except (
+                OSError,
+                UnicodeDecodeError,
+                SyntaxError,
+                RuntimeError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                inspection_failed = True
                 _inspection_error(report, rel_path, exc)
+            if inspection_failed:
+                statuses = {line: True for _, line in added_defs}
         _scan_added_lines(rel_path, lines_with_nums, report, statuses)
 
     # Spec "Do Not Touch" file boundary enforcement (including paths filtered by EXCLUDED_DIFF_PATHSPECS)

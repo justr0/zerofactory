@@ -562,3 +562,165 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db: Path):
             author="alice",
         )
         assert trivial == []
+
+
+def test_renamed_test_signature_uses_original_preimage_path(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestCases(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    old_path = repo / "tests" / "test_app.py"
+    new_path = repo / "tests" / "test_after.py"
+    old_path.rename(new_path)
+    new_path.write_text(
+        base.replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_new_test_helper_heuristic_and_exact_finding_lines_both_modes(
+    tmp_path: Path,
+):
+    base_lines = [
+        "def test_existing():",
+        "    assert True",
+    ]
+    base_lines.extend("# baseline" for _ in range(52 - len(base_lines)))
+    repo = _init_repo(tmp_path, test_source="\n".join(base_lines) + "\n")
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text()
+        + "def test_asserting_helper():\n"  # 53
+        + "    def verify():\n"
+        + "        assert True\n"
+        + "    verify()\n"
+        + "\n"
+        + "def test_nested_helper_assertion():\n"  # 58
+        + "    def verify():\n"
+        + "        def nested():\n"
+        + "            assert True\n"
+        + "        nested()\n"
+        + "    verify()\n"
+        + "\n"
+        + "\n"
+        + "def test_rebound_noop():\n"  # 66
+        + "    def verify():\n"
+        + "        assert True\n"
+        + "    verify = lambda: None\n"
+        + "    verify()\n"
+        + "\n"
+        + "\n"
+        + "def test_no_assertion():\n"  # 73
+        + "    result = 1\n"
+    )
+    expected = [("tests/test_app.py", 66), ("tests/test_app.py", 73)]
+
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_new_same_named_test_does_not_borrow_baseline_exemption(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_duplicate():\n    assert True\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text() + "\ndef test_duplicate():\n    result = 1\n"
+    )
+
+    assert _findings_both_modes(repo) == [
+        [("tests/test_app.py", 4)],
+        [("tests/test_app.py", 4)],
+    ]
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_preimage_read_failure_reports_only_inspection_error_both_modes(
+    tmp_path: Path, monkeypatch, failure: str
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_greet():\n    result = 1\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text("def test_greet(value=1):\n    result = 1\n")
+    real_run = subprocess.run
+    failed_reads = []
+
+    def fail_preimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and ":" in command[2]
+            and not command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            failed_reads.append(command[2])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 128, b"", b"missing blob")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_preimage)
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
+        )
+        assert [
+            (finding.rule, finding.file, finding.line) for finding in report.errors
+        ] == [("diff_inspection_failed", "tests/test_app.py", 0)]
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise baseline read failure"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    assert len(failed_reads) == 2
+
+
+def test_committed_postimage_read_is_bounded_and_failure_suppresses_assertion(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_text("def test_no_assert():\n    result = 1\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add test for postimage inspection"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    real_run = subprocess.run
+
+    def fail_postimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_postimage)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+    assert [
+        (finding.rule, finding.file, finding.line) for finding in report.errors
+    ] == [("diff_inspection_failed", "tests/test_new.py", 0)]

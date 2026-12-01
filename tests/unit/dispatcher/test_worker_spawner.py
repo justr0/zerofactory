@@ -1,11 +1,12 @@
 """Unit tests for dispatcher/worker_spawner.py worker spawning and session isolation."""
 
 import contextlib
+import errno
 import json
 import os
 import sqlite3
-import sys
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -28,10 +29,25 @@ TRIAGE_COMMENT_HEADINGS = [
 ]
 
 
-def _prompt_from_command(cmd: list[str]) -> str:
-    """Read the prompt payload referenced by a native Hermes worker command."""
-    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+def _stdin_payload_from_proc(mock_proc: MagicMock) -> bytes:
+    """Return all prompt bytes written to a native worker's stdin pipe."""
+    writes = mock_proc.stdin.write.call_args_list
+    return b"".join(bytes(call.args[0]) for call in writes)
 
+
+def _stdin_payload_from_spawn(mock_popen) -> bytes:
+    return _stdin_payload_from_proc(mock_popen.return_value)
+
+
+def _prompt_from_spawn(mock_popen) -> str:
+    """Read the prompt sent through a native Hermes worker's stdin pipe."""
+    cmd = mock_popen.call_args.args[0]
+    assert cmd[cmd.index("--query-file") + 1] == "-"
+    mock_popen.return_value.stdin.close.assert_called_once_with()
+    return _stdin_payload_from_spawn(mock_popen).decode("utf-8")
+
+def _accept_mock_pipe_writes(mock_proc: MagicMock) -> None:
+    mock_proc.stdin.write.side_effect = lambda payload: len(payload)
 
 def _spawn_triage_prompt(
     tmp_path: Path,
@@ -91,6 +107,7 @@ def _spawn_triage_prompt(
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
+        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
         spawn_agent_worker(
             task_id="task-context",
@@ -105,7 +122,7 @@ def _spawn_triage_prompt(
                 or {"specification": "Draft specification", "revision_count": 1}
             ),
         )
-        prompt = _prompt_from_command(mock_popen.call_args.args[0])
+        prompt = _prompt_from_spawn(mock_popen)
     return prompt, debug_log
 
 
@@ -216,10 +233,12 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
 
     def fake_popen(cmd, **kwargs):
         received["cmd"] = cmd
-        received["stdin"] = kwargs["stdin"].read()
+        received["stdin_arg"] = kwargs["stdin"]
         proc = MagicMock()
         proc.pid = 777
         proc.poll.return_value = None
+        _accept_mock_pipe_writes(proc)
+        received["proc"] = proc
         return proc
 
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
@@ -255,15 +274,97 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     assert pid == 777
     cmd = received["cmd"]
     assert isinstance(cmd, list)
-    prompt_path = Path(cmd[cmd.index("--query-file") + 1])
+    assert cmd[cmd.index("--query-file") + 1] == "-"
+    prompt_path = hermes_home / "logs" / "worker_large-prompt.prompt"
     full_prompt = prompt_path.read_text(encoding="utf-8")
+    assert len(full_prompt.encode("utf-8")) > 131_072
     assert all(full_prompt not in arg for arg in cmd)
     assert large_description in full_prompt
-    stdin_payload = received["stdin"]
-    assert isinstance(stdin_payload, bytes)
+    proc = received["proc"]
+    assert isinstance(proc, MagicMock)
+    stdin_payload = _stdin_payload_from_proc(proc)
+    assert received["stdin_arg"] == subprocess.PIPE
     assert stdin_payload == prompt_path.read_bytes()
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+
+
+def test_e2big_diagnostic_logs_sizes_without_argv_or_environment_values(
+    tmp_path, monkeypatch
+):
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    spawn_error = OSError(errno.E2BIG, "Argument list too long")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(
+            worker_spawner,
+            "build_minimal_child_env",
+            return_value={"SENSITIVE_ENV_VALUE": "never-log-env-value"},
+        ),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner,
+            "build_shell_wrapper",
+            side_effect=lambda cmd, _prefix, **_kwargs: cmd,
+        ),
+        patch.object(worker_spawner, "cleanup_process_artifacts"),
+        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch("subprocess.Popen", side_effect=spawn_error),
+        patch.object(worker_spawner._log, "error") as error_log,
+    ):
+        with pytest.raises(OSError) as raised:
+            spawn_agent_worker(
+                task_id="e2big",
+                title="Private prompt text",
+                description="private prompt contents",
+                priority="P1",
+                assignee="zf-builder",
+                workspace_path=str(tmp_path),
+                branch_name="task/e2big",
+            )
+
+    assert raised.value is spawn_error
+    metrics = next(
+        call
+        for call in error_log.call_args_list
+        if "Worker E2BIG size diagnostics:" in call.args[0]
+    )
+    assert all(isinstance(value, int) for value in metrics.args[1:])
+    logged = repr(error_log.call_args_list)
+    assert "never-log-env-value" not in logged
+    assert "private prompt contents" not in logged
+    assert "Private prompt text" not in logged
+
+
+def test_prompt_pipe_handles_early_exit_and_propagates_unrelated_errors():
+    proc = MagicMock()
+    proc.poll.return_value = 1
+    proc.stdin.write.side_effect = BrokenPipeError("reader exited")
+    proc.stdin.close.side_effect = BrokenPipeError("reader exited")
+
+    with pytest.raises(OSError) as raised:
+        worker_spawner._write_prompt_to_stdin(proc, b"prompt")
+
+    assert raised.value.errno == errno.EPIPE
+    proc.stdin.close.assert_called_once_with()
+
+    proc = MagicMock()
+    proc.stdin.write.side_effect = ValueError("unrelated pipe failure")
+    with pytest.raises(ValueError, match="unrelated pipe failure"):
+        worker_spawner._write_prompt_to_stdin(proc, b"prompt")
+    proc.stdin.close.assert_called_once_with()
 
 
 def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
@@ -415,6 +516,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
             mock_proc = MagicMock()
             mock_proc.pid = 99999
             mock_proc.poll.return_value = None
+            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
 
             pid, sess = spawn_agent_worker(
@@ -448,13 +550,13 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path):
                 "--cli",
                 "chat",
                 "--query-file",
-                str(hermes_home / "logs" / "worker_zf-mine.prompt"),
+                "-",
             ]
-            assert _prompt_from_command(native_cmd) == prompt
+            assert _prompt_from_spawn(mock_popen) == prompt
             exit_prefix = hermes_home / "logs" / "worker_zf-mine"
             cmd = args[0]
             assert all(prompt not in arg for arg in cmd)
-            assert kwargs["stdin"].name == str(prompt_file_path)
+            assert kwargs["stdin"] == subprocess.PIPE
             if windows:
                 assert cmd == [
                     sys.executable,
@@ -508,6 +610,7 @@ def test_spawn_agent_worker_cleans_artifacts():
         mock_proc = MagicMock()
         mock_proc.pid = 1111
         mock_proc.poll.return_value = 0
+        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         spawn_agent_worker(
@@ -565,6 +668,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
             mock_proc = MagicMock()
             mock_proc.pid = 42424
             mock_proc.poll.return_value = None
+            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
 
             pid, _sess = spawn_agent_worker(
@@ -578,7 +682,7 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
             )
 
         assert pid == 42424
-        return _prompt_from_command(mock_popen.call_args[0][0])
+        return _prompt_from_spawn(mock_popen)
 
 
 def test_spawn_builder_precommit_failure_goal():
@@ -600,6 +704,16 @@ def test_spawn_builder_review_comments_goal():
     )
     assert "Your goal as Builder (Fix Review Comments)" in prompt
     assert "Your goal as Builder (Fix Precommit Failures)" not in prompt
+
+
+def test_spawn_builder_keeps_large_review_comment_context():
+    """A builder receives complete review comments rather than a truncated excerpt."""
+    comment = "[github pr] " + "full-review-context-" * 8_000 + "comment-tail-marker"
+    prompt = _spawn_builder_with_comment(comment, "zf-long-comment")
+
+    assert len(comment.encode("utf-8")) > 131_072
+    assert comment in prompt
+    assert "comment-tail-marker" in prompt
 
 
 def _spawn_builder_with_comments(
@@ -644,6 +758,7 @@ def _spawn_builder_with_comments(
             mock_proc = MagicMock()
             mock_proc.pid = 42424
             mock_proc.poll.return_value = None
+            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
 
             spawn_agent_worker(
@@ -657,7 +772,7 @@ def _spawn_builder_with_comments(
                 metadata=json.dumps(metadata or {}),
             )
 
-        return _prompt_from_command(mock_popen.call_args[0][0])
+        return _prompt_from_spawn(mock_popen)
 
 
 PRIOR_FINDINGS = [
@@ -786,6 +901,7 @@ def test_spawn_agent_worker_orchestrator_grill_with_docs():
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
+        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(
@@ -802,7 +918,7 @@ def test_spawn_agent_worker_orchestrator_grill_with_docs():
         assert mock_popen.called
         args, kwargs = mock_popen.call_args
         cmd = args[0]
-        prompt = _prompt_from_command(cmd)
+        prompt = _prompt_from_spawn(mock_popen)
 
         assert "Grill-with-Docs Triage Protocol" in prompt
         assert "stateless workers, stateful substrate" in prompt
@@ -834,6 +950,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
         mock_proc = MagicMock()
         mock_proc.pid = 54321
         mock_proc.poll.return_value = None
+        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(
@@ -851,7 +968,7 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
         assert pid == 54321
         assert mock_popen.called
         args, _ = mock_popen.call_args
-        prompt = _prompt_from_command(args[0])
+        prompt = _prompt_from_spawn(mock_popen)
 
         assert "Repository: api-gw" in prompt
         assert "SYSTEM ARCHITECTURE & MULTI-REPO TOPOLOGY" in prompt
