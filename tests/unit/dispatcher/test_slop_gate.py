@@ -287,6 +287,29 @@ def test_modified_test_keeps_unchanged_assertions(tmp_path: Path):
     assert _findings_both_modes(repo) == [[], []]
 
 
+def test_changed_guard_does_not_make_replaced_test_new(tmp_path: Path):
+    base = (
+        "import sys\n"
+        "def verify():\n"
+        "    assert True\n\n"
+        "if sys.version_info >= (3, 10):\n"
+        "    def test_guarded():\n"
+        "        verify()\n"
+        "else:\n"
+        "    def test_guarded():\n"
+        "        assert True\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace("(3, 10)", "(3, 11)").replace(
+            "    def test_guarded():\n        verify()",
+            "    def test_guarded(value=1):\n        result = value\n        verify()",
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
@@ -314,6 +337,28 @@ def test_new_python_test_assertion_status_both_modes(
 ):
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(source)
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "def test_new():\n    def verify():\n        assert True\n    verify()\n",
+            [],
+        ),
+        (
+            "def test_new():\n    def verify():\n        assert True\n    result = 1\n",
+            [("tests/test_new.py", 1)],
+        ),
+    ],
+    ids=["called-local-helper", "unused-local-helper"],
+)
+def test_new_test_counts_only_called_nested_assertion_helper(
+    tmp_path: Path, body: str, expected: list[tuple[str, int]]
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(body)
     assert _findings_both_modes(repo) == [expected, expected]
 
 
@@ -365,6 +410,17 @@ def test_assertion_free_finding_uses_post_image_line_with_context(
     monkeypatch.setattr(subprocess, "run", run_with_context)
     findings = [("tests/test_app.py", expected)]
     assert _findings_both_modes(repo) == [findings, findings]
+
+
+def test_untracked_unicode_separator_preserves_physical_line_numbers(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_unicode.py").write_text(
+        "# comment\u2028 still one physical line\n\n"
+        "def test_no_assert():\n"
+        "    result = 1\n"
+    )
+    expected = [("tests/test_unicode.py", 3)]
+    assert _findings_both_modes(repo) == [expected, expected]
 
 
 def test_slop_gate_untested_production_diff(tmp_path: Path, monkeypatch):

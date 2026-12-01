@@ -348,24 +348,47 @@ def _python_test_statuses(source: str) -> dict[int, bool]:
         ) or not test.name.startswith("test_"):
             continue
         pending: list[ast.AST] = list(reversed(test.body))
+        helper_bodies: dict[str, list[ast.stmt]] = {}
+        called_helpers: set[str] = set()
         has_assertion = False
         while pending:
             node = pending.pop()
             if isinstance(
                 node,
-                (
-                    ast.FunctionDef,
-                    ast.AsyncFunctionDef,
-                    ast.ClassDef,
-                    ast.Lambda,
-                    ast.GeneratorExp,
-                ),
+                (ast.FunctionDef, ast.AsyncFunctionDef),
             ):
+                helper_bodies[node.name] = node.body
                 continue
+            if isinstance(node, (ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                called_helpers.add(node.func.id)
             if _python_assertion(node):
                 has_assertion = True
                 break
             pending.extend(reversed(list(ast.iter_child_nodes(node))))
+        if not has_assertion:
+            for name in called_helpers & helper_bodies.keys():
+                helper_pending: list[ast.AST] = list(reversed(helper_bodies[name]))
+                while helper_pending:
+                    node = helper_pending.pop()
+                    if isinstance(
+                        node,
+                        (
+                            ast.FunctionDef,
+                            ast.AsyncFunctionDef,
+                            ast.ClassDef,
+                            ast.Lambda,
+                            ast.GeneratorExp,
+                        ),
+                    ):
+                        continue
+                    if _python_assertion(node):
+                        has_assertion = True
+                        break
+                    helper_pending.extend(reversed(list(ast.iter_child_nodes(node))))
+                if has_assertion:
+                    break
         statuses[test.lineno] = has_assertion
     return statuses
 
@@ -394,7 +417,7 @@ def _python_test_definitions(
                 path.append((type(parent).__name__, parent.name))
             elif isinstance(parent, ast.If):
                 branch = "body" if child in parent.body else "orelse"
-                path.append(("If", f"{ast.dump(parent.test)}:{branch}"))
+                path.append(("If", branch))
             child = parent
             parent = parents.get(id(parent))
         definitions[node.lineno] = (node.name, tuple(reversed(path)))
@@ -877,7 +900,9 @@ def analyze_workspace_diff(
                         prod_code_files_seen.add(rel)
                     if is_dependency_file(rel):
                         dep_files_seen.add(rel)
-                    file_lines = text.splitlines()
+                    file_lines = re.split(r"\r\n|\r|\n", text) if text else []
+                    if file_lines and not file_lines[-1]:
+                        file_lines.pop()
                     report.added_lines += len(file_lines)
                     if is_tf:
                         report.test_lines_added += len(file_lines)
