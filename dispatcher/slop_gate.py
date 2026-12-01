@@ -679,6 +679,7 @@ def _python_test_statuses(
             method = class_methods.get(id(cls), {}).get(func.attr) if cls else None
             if method is not None:
                 _push_edge(id(method))
+
         for node in nodes:
             if _is_assertion(node):
                 has_assertion = True
@@ -783,6 +784,7 @@ def _python_test_statuses(
         stats["visited_scopes"] = len(evidence)
     return statuses
 
+
 def _python_test_definitions(
     source: str,
 ) -> dict[int, tuple[str, tuple[tuple[str, str], ...]]]:
@@ -820,8 +822,12 @@ def _baseline_test_lines(
     base_defs = _python_test_definitions(base_source)
     post_defs = _python_test_definitions(post_source)
     base_statuses = _python_test_statuses(base_source)
-    old_by_hunk: dict[int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = {}
-    new_by_hunk: dict[int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = {}
+    old_by_hunk: dict[
+        int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]
+    ] = {}
+    new_by_hunk: dict[
+        int, dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]
+    ] = {}
     for hunk, line in deleted_defs:
         definition = base_defs.get(line)
         if definition is not None:
@@ -1245,10 +1251,11 @@ def analyze_workspace_diff(
             report.added_lines += 1
             if current_file in test_files_seen:
                 report.test_lines_added += 1
-                candidate = line_text.removeprefix("\ufeff") if current_line == 1 else line_text
-                if (
-                    Path(current_file).suffix.lower() == ".py"
-                    and _RE_PY_TEST_DEF.match(candidate)
+                candidate = (
+                    line_text.removeprefix("\ufeff") if current_line == 1 else line_text
+                )
+                if Path(current_file).suffix.lower() == ".py" and _RE_PY_TEST_DEF.match(
+                    candidate
                 ):
                     added_test_defs_by_file.setdefault(current_file, []).append(
                         (current_hunk, current_line)
@@ -1263,11 +1270,12 @@ def analyze_workspace_diff(
             if current_file in test_files_seen:
                 report.test_lines_deleted += 1
                 candidate = (
-                    line_text.removeprefix("\ufeff") if current_old_line == 1 else line_text
+                    line_text.removeprefix("\ufeff")
+                    if current_old_line == 1
+                    else line_text
                 )
-                if (
-                    Path(current_file).suffix.lower() == ".py"
-                    and _RE_PY_TEST_DEF.match(candidate)
+                if Path(current_file).suffix.lower() == ".py" and _RE_PY_TEST_DEF.match(
+                    candidate
                 ):
                     deleted_test_defs_by_file.setdefault(current_file, []).append(
                         (current_hunk, current_old_line)

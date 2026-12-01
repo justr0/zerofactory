@@ -843,6 +843,7 @@ def test_lambda_interleaved_writes_stay_bounded(monkeypatch):
         f"interleaved writes must stay ~linear: 25={small}, 100={big}"
     )
 
+
 def test_lambda_equivalent_watched_writes_stay_bounded():
     def source(n):
         writes_and_calls = "".join("    check()\n    f = noop\n" for _ in range(n))
@@ -851,8 +852,7 @@ def test_lambda_equivalent_watched_writes_stay_bounded():
             "    pass\n\n"
             "def test_scaled():\n"
             "    f = noop\n"
-            "    check = lambda: f()\n"
-            + writes_and_calls
+            "    check = lambda: f()\n" + writes_and_calls
         )
 
     small_stats = {}
@@ -861,9 +861,11 @@ def test_lambda_equivalent_watched_writes_stay_bounded():
     _python_test_statuses(source(100), big_stats)
 
     assert small_stats["edge_attempts"] == big_stats["edge_attempts"] == 1
-    assert small_stats.get("lambda_invalidations", 0) == big_stats.get(
-        "lambda_invalidations", 0
-    ) == 0
+    assert (
+        small_stats.get("lambda_invalidations", 0)
+        == big_stats.get("lambda_invalidations", 0)
+        == 0
+    )
     assert big_stats["lambda_cache_hits"] == 99
     assert big_stats["lambda_body_visits"] == small_stats["lambda_body_visits"]
 
