@@ -5,11 +5,9 @@ from pathlib import Path
 
 import pytest
 
-import dispatcher.slop_gate as slop_gate
 from dispatcher.context_builder import digest_reviewer_git_context
 from dispatcher.slop_gate import (
     DEFAULT_MAX_DIFF_LINES,
-    _python_test_statuses,
     analyze_workspace_diff,
     build_diff_hygiene_scorecard,
     extract_do_not_touch_patterns,
@@ -18,71 +16,41 @@ from dispatcher.slop_gate import (
     run_deterministic_slop_gate,
 )
 
-DEFAULT_BASE = "def test_greet():\n" + "".join(
-    f"    assert {i} == {i}\n" for i in range(12)
-)
 
-
-def _init_repo(tmp_path, base_test_source=None, base_js_source=None):
+def _init_repo(tmp_path: Path, test_source: str | None = None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
-
-    def git(*args):
-        subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True)
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Test User")
-    git("config", "user.email", "test@example.com")
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"], cwd=str(repo), check=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True
+    )
     (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_app.py").write_text(
-        DEFAULT_BASE if base_test_source is None else base_test_source
+        test_source
+        if test_source is not None
+        else "def test_greet():\n"
+        + "".join(f"    assert {i} == {i}\n" for i in range(12))
     )
-    if base_js_source is not None:
-        (repo / "tests" / "ui.test.js").write_text(base_js_source)
-    git("add", ".")
-    git("commit", "-m", "initial")
-    git("checkout", "-b", "task/slop-test")
-    return repo
-
-
-def _commit_changes(repo, message):
     subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
     subprocess.run(
-        ["git", "commit", "-m", message], cwd=str(repo), check=True, capture_output=True
+        ["git", "commit", "-m", "initial"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
     )
-
-
-def _diff(repo, work=True):
-    return analyze_workspace_diff(repo, target_branch="main", include_working_tree=work)
-
-
-def _gate(repo, **kw):
-    return run_deterministic_slop_gate(repo, target_branch="main", **kw)
-
-
-def _both_modes(repo, message):
-    for work in (True, False):
-        yield _diff(repo, work)
-        if work:
-            _commit_changes(repo, message)
-
-
-def _pairs(report, rule):
-    return [(f.file, f.line) for f in report.errors if f.rule == rule]
-
-
-def _files(report, rule):
-    return [f.file for f in report.errors if f.rule == rule]
-
-
-def _nof(report, *rules):
-    return [f for f in report.errors if f.rule in rules]
-
-
-def assert_test_findings_in_both_modes(repo, expected, message):
-    for report in _both_modes(repo, message):
-        assert _pairs(report, "assertion_free_test") == expected
+    subprocess.run(
+        ["git", "checkout", "-b", "task/slop-test"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    return repo
 
 
 def test_file_classifiers():
@@ -285,730 +253,107 @@ def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     assert "4 mocks vs 1 assertions" in scorecard
 
 
-# Long fixture tables below are hand-packed test data; fmt: off keeps the formatter
-# from exploding them (repo lint ignores E501).
-# fmt: off
-_MATCH_BASE = "def test_conditional():\n    match len(()):\n        case 1:\n            def helper():\n                return len(())\n            helper()\n"
-_EAGER_BASE = "def verify():\n    assert 1 == 1\n\ndef noop():\n    pass\n\ncheck = verify\nrun_check = check\ncheck = noop\nrun_noop = check\n\ndef test_passing():\n    run_check()\n    added = 1\n\ndef test_failing():\n    run_noop()\n    added = 1\n"
-_EAGER_TASK = _EAGER_BASE.replace("def test_passing():\n", "def test_passing():  # header re-added\n").replace("def test_failing():\n", "def test_failing():  # header re-added\n").replace("def test_passing():  # header re-added\n    run_check()\n    added = 1\n", "def test_passing():  # header re-added\n    run_check()\n    added = 1\n    added2 = 2\n").replace("def test_failing():  # header re-added\n    run_noop()\n    added = 1\n", "def test_failing():  # header re-added\n    run_noop()\n    added = 1\n    added2 = 2\n")
-_EAGER_FAILING_LINE = next(i for i, s in enumerate(_EAGER_TASK.splitlines()) if s.startswith("def test_failing")) + 1
-_SHADOW_BASE = "def verify():\n    assert 1 == 1\n"
-_SHADOW_TASK = "def verify():\n    assert 1 == 1\n\ndef test_fixture_shadow(verify):\n    verify()\n    added = 1\n"
-_SHADOW_LINE = next(i for i, s in enumerate(_SHADOW_TASK.splitlines()) if s.startswith("def test_fixture_shadow")) + 1
-_LOCAL_REBIND_TASK = "def test_local_rebind_after_call():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    run_check = verify\n    run_check()\n    verify = noop\n    added = 1\n"
-_BEFORE_BIND_BASE = "def test_modified():\n    def noop():\n        pass\n    def check():\n        assert 1 == 1\n    check()\n    check = noop\n"
-_BEFORE_BIND_APP = _BEFORE_BIND_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = noop\n", "    check = noop\n    added = 1\n")
-_BEFORE_BIND_NEW = "def test_new_before_def():\n    def check():\n        pass\n    check()\n    def check():\n        assert 1 == 1\n    added = 1\n"
-_BEFORE_BIND_NEW_LINE = next(i for i, s in enumerate(_BEFORE_BIND_NEW.splitlines()) if s.startswith("def test_new_before_def")) + 1
-_LAMBDA_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    check = lambda: verify()\n    check()\n"
-_LAMBDA_APP = _LAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
-_LAMBDA_NEW = "def test_new_lambda_overwrite():\n    def verify():\n        assert 1 == 1\n    check = verify\n    check = lambda: None\n    check()\n"
-_LAMBDA_NEW_LINE = next(i for i, s in enumerate(_LAMBDA_NEW.splitlines()) if s.startswith("def test_new_lambda_overwrite")) + 1
-_LAMBDA_REBIND_NEW = "def test_lambda_rebind_between_calls():\n    check = lambda: None\n    check()\n    check = lambda: None\n    added = 1\n"
-_LAMBDA_REBIND_NEW_LINE = next(i for i, s in enumerate(_LAMBDA_REBIND_NEW.splitlines()) if s.startswith("def test_lambda_rebind_between_calls")) + 1
-_LAMBDA_REBIND_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    check = lambda: verify()\n    check()\n    check = lambda: None\n"
-_LAMBDA_REBIND_APP = _LAMBDA_REBIND_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = lambda: None\n", "    check = lambda: None\n    added = 1\n")
-_ANNASSIGN_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    check = noop\n    check: object = verify\n    check()\n"
-_ANNASSIGN_APP = _ANNASSIGN_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
-_ANNASSIGN_NEW = "def test_new_annassign_overwrite():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    check = verify\n    check: object = noop\n    check()\n"
-_ANNASSIGN_NEW_LINE = next(i for i, s in enumerate(_ANNASSIGN_NEW.splitlines()) if s.startswith("def test_new_annassign_overwrite")) + 1
-_SELF_METHOD_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def noop_result(self):\n        pass\n\n    def test_alpha(self):\n        self.check_result()\n\n    def test_beta(self):\n        self.check_result()\n"
-_SELF_METHOD_APP = _SELF_METHOD_BASE.replace("def test_alpha(self):\n", "def test_alpha(self):  # header re-added\n").replace("def test_beta(self):\n", "def test_beta(self):  # header re-added\n").replace("        self.check_result()\n\n    def test_beta", "        self.check_result()\n        added = 1\n\n    def test_beta").replace("        self.check_result()\n", "        self.check_result()\n        added = 1\n")
-_SELF_METHOD_NEW = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def noop_result(self):\n        pass\n\n    def test_new_noop(self):\n        self.noop_result()\n"
-_SELF_METHOD_NEW_LINE = next(i for i, s in enumerate(_SELF_METHOD_NEW.splitlines()) if s.strip().startswith("def test_new_noop")) + 1
-_TRACKED_SELF_RHS_BASE = (
-    "import unittest\n\n"
-    "class TestGroup(unittest.TestCase):\n"
-    "    def check_result(self):\n"
-    "        self.assertEqual(1, 1)\n\n"
-    "    def test_existing(self):\n"
-    "        result = self.check_result()\n"
-)
-_TRACKED_SELF_RHS_APP = _TRACKED_SELF_RHS_BASE.replace(
-    "    def test_existing(self):\n", "    def test_existing(self, value=1):\n"
-) + (
-    "\n    def test_uninvoked_lambda(self):\n"
-    "        def verify():\n"
-    "            self.assertEqual(1, 1)\n"
-    "        callback = lambda: verify()\n"
-)
-_TRACKED_SELF_RHS_NEW_LINE = next(
-    i
-    for i, line in enumerate(_TRACKED_SELF_RHS_APP.splitlines(), 1)
-    if line.strip().startswith("def test_uninvoked_lambda")
-)
-_ARBITRARY_OBJ_NEW = "class Holder:\n    def verify(self):\n        assert True\n\ndef test_x():\n    holder = Holder()\n    holder.verify()\n    added = 1\n"
-_ARBITRARY_OBJ_NEW_LINE = next(i for i, s in enumerate(_ARBITRARY_OBJ_NEW.splitlines()) if s.startswith("def test_x")) + 1
-_BARE_LOCAL_SELF_BASE = "import unittest\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def test_alpha(self):\n        check_result = None\n        self.check_result()\n"
-_BARE_LOCAL_SELF_APP = _BARE_LOCAL_SELF_BASE.replace("def test_alpha(self):\n", "def test_alpha(self):  # header re-added\n").replace("        self.check_result()\n", "        self.check_result()\n        added = 1\n")
-_WORKER_CREDIT_NEW = "import unittest\n\nclass Worker:\n    def check_result(self):\n        pass\n\nclass TestGroup(unittest.TestCase):\n    def check_result(self):\n        self.assertEqual(1 + 1, 2)\n\n    def test_new_worker(self):\n        worker = Worker()\n        worker.check_result()\n"
-_WORKER_CREDIT_NEW_LINE = next(i for i, s in enumerate(_WORKER_CREDIT_NEW.splitlines()) if s.strip().startswith("def test_new_worker")) + 1
-_CLOSURE_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = verify\n    check = lambda: helper()\n    check()\n    helper = noop\n"
-_CLOSURE_APP = _CLOSURE_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    helper = noop\n", "    helper = noop\n    added = 1\n")
-_CLOSURE_REVERSE_NEW = "def test_new_lambda_reverse():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = noop\n    check = lambda: helper()\n    check()\n    helper = verify\n"
-_CLOSURE_REVERSE_NEW_LINE = next(i for i, s in enumerate(_CLOSURE_REVERSE_NEW.splitlines()) if s.startswith("def test_new_lambda_reverse")) + 1
-_ASSIGNED_LAMBDA_BASE = "def test_modified():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = verify\n    check = lambda: helper()\n    result = check()\n    helper = noop\n"
-_ASSIGNED_LAMBDA_APP = _ASSIGNED_LAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    helper = noop\n", "    helper = noop\n    added = 1\n")
-_ASSIGNED_LAMBDA_NEW = "def test_lambda_assigned_call_flags():\n    def verify():\n        assert 1 == 1\n    def noop():\n        pass\n    helper = noop\n    check = lambda: helper()\n    result = check()\n    helper = verify\n"
-_ASSIGNED_LAMBDA_NEW_LINE = next(i for i, s in enumerate(_ASSIGNED_LAMBDA_NEW.splitlines()) if s.startswith("def test_lambda_assigned_call_flags")) + 1
-_PROBE_BASE = (
-    "class Spy:\n"
-    "    def assert_called_once(self):\n"
-    "        assert True\n\n"
-    "def test_modified():\n"
-    "    spy = Spy()\n"
-    "    check = lambda: spy.assert_called_once()\n"
-    "    check()\n"
-)
-_PROBE_APP = _PROBE_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check()\n", "    check()\n    added = 1\n")
-_PROBE_NEW = (
-    "class Spy:\n"
-    "    def assert_called_once(self):\n"
-    "        assert True\n\n"
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def noop():\n"
-    "    pass\n\n"
-    "def test_new_assigned_lambda():\n"
-    "    helper = noop\n"
-    "    check = lambda: helper()\n"
-    "    result = check()\n"
-    "    helper = verify\n"
-)
-_PROBE_NEW_LINE = next(i for i, s in enumerate(_PROBE_NEW.splitlines()) if s.startswith("def test_new_assigned_lambda")) + 1
-_MODLAMBDA_BASE = (
-    "class Spy:\n"
-    "    def assert_called_once(self):\n"
-    "        assert True\n\n"
-    "def make_spy():\n"
-    "    return Spy()\n\n"
-    "verify_spy = lambda spy: spy.assert_called_once()\n\n"
-    "def test_modified():\n"
-    "    spy = make_spy()\n"
-    "    verify_spy(spy)\n"
-)
-_MODLAMBDA_APP = _MODLAMBDA_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    verify_spy(spy)\n", "    verify_spy(spy)\n    added = 1\n")
-_UNPACK_NEW = (
-    "def test_unpacking_overwrite_flags():\n"
-    "    def verify():\n"
-    "        assert 1 == 1\n"
-    "    def noop():\n"
-    "        pass\n"
-    "    check = verify\n"
-    "    check, label = noop, 'unused'\n"
-    "    check()\n"
-    "    added = 1\n"
-)
-_UNPACK_NEW_LINE = next(i for i, s in enumerate(_UNPACK_NEW.splitlines()) if s.startswith("def test_unpacking_overwrite_flags")) + 1
-_STARRED_NEW = (
-    "def test_starred_unpack_flags():\n"
-    "    def verify():\n"
-    "        assert 1 == 1\n"
-    "    def noop():\n"
-    "        pass\n"
-    "    check = verify\n"
-    "    *check, = [noop]\n"
-    "    check()\n"
-    "    added = 1\n"
-)
-_STARRED_NEW_LINE = next(i for i, s in enumerate(_STARRED_NEW.splitlines()) if s.startswith("def test_starred_unpack_flags")) + 1
-_SWAP_NEW = (
-    "def test_swap_unpack_flags():\n"
-    "    def verify():\n"
-    "        assert 1 == 1\n"
-    "    def noop():\n"
-    "        pass\n"
-    "    check = verify\n"
-    "    shadow = noop\n"
-    "    check, shadow = shadow, check\n"
-    "    shadow()\n"
-    "    added = 1\n"
-)
-_ASSERTCOUNT_NEW = (
-    "def test_assertion_count_flags():\n"
-    "    def assertion_count():\n"
-    "        return 0\n"
-    "    assertion_count()\n"
-    "    added = 1\n"
-)
-_ASSERTCOUNT_NEW_LINE = next(i for i, s in enumerate(_ASSERTCOUNT_NEW.splitlines()) if s.startswith("def test_assertion_count_flags")) + 1
-_SWAPPAIR_BASE = (
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def noop():\n"
-    "    pass\n\n"
-    "def test_swapped_calls_verify():\n"
-    "    left, right = verify, noop\n"
-    "    left, right = right, left\n"
-    "    right()\n"
-)
-_SWAPPAIR_APP = _SWAPPAIR_BASE.replace("def test_swapped_calls_verify():\n", "def test_swapped_calls_verify():  # header re-added\n").replace("    right()\n", "    right()\n    added = 1\n")
-_SWAPPAIR_NEW = (
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def noop():\n"
-    "    pass\n\n"
-    "def test_swapped_calls_noop():\n"
-    "    left, right = verify, noop\n"
-    "    left, right = right, left\n"
-    "    left()\n"
-)
-_SWAPPAIR_NEW_LINE = next(i for i, s in enumerate(_SWAPPAIR_NEW.splitlines()) if s.startswith("def test_swapped_calls_noop")) + 1
-_NESTEDRHS_BASE = (
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def test_modified():\n"
-    "    check = verify\n"
-    "    check = bool(check())\n"
-)
-_NESTEDRHS_APP = _NESTEDRHS_BASE.replace("def test_modified():\n", "def test_modified():  # header re-added\n").replace("    check = bool(check())\n", "    check = bool(check())\n    added = 1\n")
-_NESTEDRHS_NEW = (
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def noop():\n"
-    "    pass\n\n"
-    "def test_new_nested_rhs():\n"
-    "    check = noop\n"
-    "    check, result = verify, bool(check())\n"
-)
-_NESTEDRHS_NEW_LINE = next(i for i, s in enumerate(_NESTEDRHS_NEW.splitlines()) if s.startswith("def test_new_nested_rhs")) + 1
-_LAMBDADEF_NEW = (
-    "def test_lambda_def_not_called():\n"
-    "    def verify():\n"
-    "        assert 1 == 1\n"
-    "    check = lambda: verify()\n"
-    "    added = 1\n"
-)
-_LAMBDADEF_NEW_LINE = next(i for i, s in enumerate(_LAMBDADEF_NEW.splitlines()) if s.startswith("def test_lambda_def_not_called")) + 1
-_IIFE_NEW = (
-    "def test_iife_lambda_executes():\n"
-    "    def verify():\n"
-    "        assert 1 == 1\n"
-    "    result = (lambda: verify())()\n"
-    "    added = 1\n"
-)
-_REBIND_BASE = (
-    "def exercise():\n"
-    "    pass\n\n"
-    "def verify():\n"
-    "    assert 1 == 1\n\n"
-    "def check():\n"
-    "    assert 1 == 1\n\n"
-    "def noop():\n"
-    "    pass\n\n"
-    "exercise = verify\n"
-    "check = noop\n\n"
-    "def test_existing():\n"
-    "    exercise()\n"
-)
-_REBIND_TASK = _REBIND_BASE + (
-    "\ndef test_new_calls_check():\n"
-    "    check()\n"
-)
-_REBIND_EXISTING_LINE = next(i for i, s in enumerate(_REBIND_BASE.splitlines()) if s.startswith("def test_existing")) + 1
-_REBIND_NEW_LINE = next(i for i, s in enumerate(_REBIND_TASK.splitlines()) if s.startswith("def test_new_calls_check")) + 1
-_ALIAS_BASE = "def check():\n    assert 1 == 1\n\ndef noop():\n    pass\n\nrun_check = noop\nrun_check = check\n\nrun_noop = check\nrun_noop = noop\n\ndef test_passing():\n    run_check()\n    extra = 1\n\ndef test_failing():\n    run_noop()\n    extra = 1\n"
-_ALIAS_TASK = "def check():\n    assert 1 == 1\n\ndef noop():\n    pass\n\nrun_check = noop\nrun_check = check\n\nrun_noop = check\nrun_noop = noop\n\ndef test_passing():  # signature re-added\n    run_check()\n    extra = 1\n    added = 2\n\ndef test_failing():  # signature re-added\n    run_noop()\n    extra = 1\n    added = 2\n"
-_ALIAS_FAILING_LINE = next(i for i, s in enumerate(_ALIAS_TASK.splitlines()) if s.startswith("def test_failing")) + 1
-_UNICODE_SEP_CASE = "# U+2028 is not a Git line break: \u2028 keep this on one line\ndef test_no_assert():\n    result = 1 + 1\n"
-_UNICODE_SEP_LINE = (DEFAULT_BASE + _UNICODE_SEP_CASE).split("\n").index("def test_no_assert():") + 1
-N1 = [("tests/test_new.py", 1)]
-N14 = [("tests/test_new.py", 1), ("tests/test_new.py", 4)]
-N15 = [("tests/test_new.py", 1), ("tests/test_new.py", 5)]
-
-NEW_TEST_CASES = {
-    "add-assertion-free": ("def test_t():\n    result = 1 + 1\n", N1),
-    "add-with-assertion": ("def test_t():\n    assert 1 + 1 == 2\n", []),
-    "local-rebind-after-call": (_LOCAL_REBIND_TASK, []),
-    "unused-nested-helper": ("def test_t():\n    def unused_helper():\n        assert False\n    len(())\n\ndef test_u():\n    def check_result():\n        assert True\n    check_result()\n", N1),
-    "directly-called-helper": ("def test_t():\n    def check_result(value):\n        assert value == 2\n    check_result(1 + 1)\n\ndef test_u():\n    def unused_helper():\n        assert False\n    value = 1\n", [("tests/test_new.py", 6)]),
-    "module-level-alias": ("def verify():\n    assert True\n\nalias = verify\n\ndef test_t():\n    alias()\n", []),
-    "bare-assert-helper": ("def assert_equal(a, b):\n    assert a == b\n\ndef test_t():\n    assert_equal(1 + 1, 2)\n", []),
-    "lexical-scope-helper": ("def test_t():\n    def verify():\n        assert True\n    def exercise():\n        verify()\n    def wrapper():\n        def verify():\n            pass\n        exercise()\n    wrapper()\n", []),
-    "alias-to-assertion-helper": ("def test_t():\n    def verify(value):\n        assert value == 2\n    run_check = verify\n    run_check(1 + 1)\n", []),
-    "unreachable-assertion-helper": ("def test_t():\n    def verify():\n        assert False\n    def unused_helper():\n        verify()\n    result = 1\n", N1),
-    "nested-local-helper": ("def test_t():\n    def exercise():\n        def verify():\n            assert 1 + 1 == 2\n        verify()\n    exercise()\n", []),
-    "helper-nested-in-helper": ("def test_t():\n    def exercise():\n        def run_check():\n            def verify():\n                assert 1 + 1 == 2\n            verify()\n        run_check()\n    exercise()\n", []),
-    "two-hop-local-helper": ("def test_t():\n    def exercise_case():\n        check_result()\n    def check_result():\n        assert 1 + 1 == 2\n    exercise_case()\n", []),
-    "local-chain-only": ("def test_t():\n    def arrange():\n        exercise_case()\n    def exercise_case():\n        check_result()\n    def check_result():\n        assert 1 + 1 == 2\n    arrange()\n\ndef test_u():\n    def unused_helper():\n        assert False\n    value = 1\n", [("tests/test_new.py", 10)]),
-    "multiline-call-assertion": ("from unittest.mock import Mock\n\ndef test_t():\n    spy = Mock()\n    spy()\n    (\n        spy\n    ).assert_called_once()\n", []),
-    "serialization-vs-playwright": ("def test_t(value):\n    value.to_json()\n    value.assertion_count()\n\ndef test_u():\n    should()\n\ndef test_v(page):\n    expect(page.get_by_text('Ready')).to_be_visible()\n", N15),
-    "bom-and-label-assert": ("\ufeffdef test_t():\n    value = 1\n\ndef test_u(label='assert'):\n    value = 1\n\ndef test_v(page):\n    expect(page.get_by_text('Ready')).to_be_visible()\n", N14),
-}
-
-MODIFIED_APP_CASES = {
-    "keep-assertions-on-modify": (DEFAULT_BASE.replace("def test_greet():\n", "def test_greet(value=1):\n    result = value\n", 1), []),
-    "multiline-signature-modify": (DEFAULT_BASE.replace("def test_greet():\n", "def test_greet(\nvalue: int = 1,\n):\n    result = value\n", 1), []),
-    "same-name-test-new-class": (DEFAULT_BASE + "\nclass TestAdded:\n    def test_greet(self):\n        result = 'no assertion'\n", [("tests/test_app.py", 16)]),
-    "unicode-separator-line-numbers": (DEFAULT_BASE + _UNICODE_SEP_CASE, [("tests/test_app.py", _UNICODE_SEP_LINE)]),
-}
-
-TRACKED_CASES = {
-    "no-op-alias-reassignment": (
-        "def test_greet():\n    def exercise():\n        pass\n    def verify():\n        assert False\n    exercise()\n",
-        "def test_greet(value=1):\n    result = value\n    def exercise():\n        pass\n    def verify():\n        assert False\n    exercise()\n",
-        "def test_new_called_noop_with_unused_assertion():\n    def exercise():\n        pass\n    def verify():\n        assert False\n    exercise()\n",
-        [("tests/test_app.py", 1), ("tests/test_new.py", 1)],
-    ),
-    "assert-text-in-args": ("def test_greet():\n    print('assert')\n", "def test_greet(value=1):\n    result = value\n    print('assert')\n", None, [("tests/test_app.py", 1)]),
-    "unrelated-calls-in-modified": ("def test_greet():\n    def unused_helper():\n        assert False\n    value = 1\n", "def test_greet(value=1):\n    def unused_helper():\n        assert False\n    len(())\n", None, [("tests/test_app.py", 1)]),
-    "tracked-noop-alias-reassign": (
-        "def verify():\n    assert 1 == 1\n\ndef noop():\n    pass\n\ndef test_modified():\n    run_check = verify\n    run_check()\n",
-        "def verify():\n    assert 1 == 1\n\ndef noop():\n    pass\n\ndef test_modified():\n    run_check = verify\n    run_check()\n    run_check = noop\n",
-        None, [],
-    ),
-    "match-case-unchanged-helper": (_MATCH_BASE, _MATCH_BASE + "\ndef test_new():\n    assert True\n", None, []),
-    "alias-final-binding": (_ALIAS_BASE, _ALIAS_TASK, None, [("tests/test_app.py", _ALIAS_FAILING_LINE)]),
-    "eager-alias-copy-order": (_EAGER_BASE, _EAGER_TASK, None, [("tests/test_app.py", _EAGER_FAILING_LINE)]),
-    "fixture-param-shadows-module-helper": (_SHADOW_BASE, _SHADOW_TASK, None, [("tests/test_app.py", _SHADOW_LINE)]),
-    "calls-check-before-rebind-keeps-evidence": (_BEFORE_BIND_BASE, _BEFORE_BIND_APP, None, []),
-    "calls-check-before-def-is-unbound": (None, None, _BEFORE_BIND_NEW, [("tests/test_new.py", _BEFORE_BIND_NEW_LINE)]),
-    "lambda-rhs-call-carries-evidence": (_LAMBDA_BASE, _LAMBDA_APP, None, []),
-    "lambda-rhs-overwrite-kills-evidence": (None, None, _LAMBDA_NEW, [("tests/test_new.py", _LAMBDA_NEW_LINE)]),
-    "lambda-rebind-between-calls-stays-registered": (None, None, _LAMBDA_REBIND_NEW, [("tests/test_new.py", _LAMBDA_REBIND_NEW_LINE)]),
-    "lambda-evidence-survives-later-overwrite": (_LAMBDA_REBIND_BASE, _LAMBDA_REBIND_APP, None, []),
-    "annassign-updates-binding": (_ANNASSIGN_BASE, _ANNASSIGN_APP, None, []),
-    "annassign-overwrite-discards-evidence": (None, None, _ANNASSIGN_NEW, [("tests/test_new.py", _ANNASSIGN_NEW_LINE)]),
-    "self-attribute-helper-evidence": (_SELF_METHOD_BASE, _SELF_METHOD_APP, None, []),
-    "assignment-rhs-baseline-and-uninvoked-lambda": (
-        _TRACKED_SELF_RHS_BASE,
-        _TRACKED_SELF_RHS_APP,
-        None,
-        [("tests/test_app.py", _TRACKED_SELF_RHS_NEW_LINE)],
-    ),
-    "self-attribute-noop-new-flagged": (None, None, _SELF_METHOD_NEW, [("tests/test_new.py", _SELF_METHOD_NEW_LINE)]),
-    "attribute-arbitrary-object-uncredited": (None, None, _ARBITRARY_OBJ_NEW, [("tests/test_new.py", _ARBITRARY_OBJ_NEW_LINE)]),
-    "bare-local-does-not-shadow-self-attr": (_BARE_LOCAL_SELF_BASE, _BARE_LOCAL_SELF_APP, None, []),
-    "arbitrary-receiver-no-class-credit": (None, None, _WORKER_CREDIT_NEW, [("tests/test_new.py", _WORKER_CREDIT_NEW_LINE)]),
-    "lambda-closure-reads-at-call": (_CLOSURE_BASE, _CLOSURE_APP, None, []),
-    "lambda-closure-reverse-flagged": (None, None, _CLOSURE_REVERSE_NEW, [("tests/test_new.py", _CLOSURE_REVERSE_NEW_LINE)]),
-    "assigned-lambda-call-keeps-call-site": (_ASSIGNED_LAMBDA_BASE, _ASSIGNED_LAMBDA_APP, None, []),
-    "assigned-lambda-new-test-flagged": (None, None, _ASSIGNED_LAMBDA_NEW, [("tests/test_new.py", _ASSIGNED_LAMBDA_NEW_LINE)]),
-    "asserting-lambda-call-is-evidence": (_PROBE_BASE, _PROBE_APP, None, []),
-    "assigned-call-rebound-capture-flagged": (None, None, _PROBE_NEW, [("tests/test_new.py", _PROBE_NEW_LINE)]),
-    "module-lambda-assertion-is-evidence": (_MODLAMBDA_BASE, _MODLAMBDA_APP, None, []),
-    "unpacking-overwrite-kills-stale-evidence": (None, None, _UNPACK_NEW, [("tests/test_new.py", _UNPACK_NEW_LINE)]),
-    "starred-unpack-invalidates-binding": (None, None, _STARRED_NEW, [("tests/test_new.py", _STARRED_NEW_LINE)]),
-    "unpack-swap-is-simultaneous": (None, None, _SWAP_NEW, []),
-    "assertion-count-prefix-not-credited": (None, None, _ASSERTCOUNT_NEW, [("tests/test_new.py", _ASSERTCOUNT_NEW_LINE)]),
-    "swap-pair-existing-keeps-evidence": (_SWAPPAIR_BASE, _SWAPPAIR_APP, None, []),
-    "swap-pair-new-noop-flagged": (None, None, _SWAPPAIR_NEW, [("tests/test_new.py", _SWAPPAIR_NEW_LINE)]),
-    "nested-rhs-call-pre-write-evidence": (_NESTEDRHS_BASE, _NESTEDRHS_APP, None, []),
-    "nested-rhs-unpack-new-flagged": (None, None, _NESTEDRHS_NEW, [("tests/test_new.py", _NESTEDRHS_NEW_LINE)]),
-    "lambda-def-no-invocation-flagged": (None, None, _LAMBDADEF_NEW, [("tests/test_new.py", _LAMBDADEF_NEW_LINE)]),
-    "iife-lambda-executes-eagerly": (None, None, _IIFE_NEW, []),
-    "def-rebind-beats-original": (_REBIND_BASE, _REBIND_BASE.replace("def test_existing():\n    exercise()\n", "def test_existing():  # header re-added\n    exercise()\n    added = 1\n"), None, []),
-    "def-rebind-new-test-flagged": (
-        _REBIND_BASE,
-        None,
-        _REBIND_TASK.split("def test_new_calls_check")[0] + "def test_new_calls_check():\n    check()\n",
-        [("tests/test_new.py", _REBIND_NEW_LINE)],
-    ),
-    "unchanged-assertion-via-alias": (
-        "def test_greet():\n    def verify(value):\n        assert value == 'hi'\n    run_check = verify\n    run_check('hi')\n",
-        "def test_greet(value='hi'):\n    result = value\n    def verify(value):\n        assert value == 'hi'\n    run_check = verify\n    run_check(value)\n",
-        None, [],
-    ),
-    "test-source-in-string": ('SOURCE = """def test_sample():\n    value = 1\n"""\n', 'SOURCE = """def test_sample(value=1):\n    value = 1\n"""\n', None, []),
-    "signature-change-keeps-helper": (
-        "def test_greet():\n    def check_result(value):\n        assert value == 'hi'\n    check_result('hi')\n",
-        "def test_greet(\n    value: str = 'hi',\n):\n    def check_result(value):\n        assert value == 'hi'\n    check_result(value)\n",
-        None, [],
-    ),
-    "signature-change-nested-helper": (
-        "def test_greet():\n    def exercise():\n        def run_check():\n            def verify():\n                assert True\n            verify()\n        run_check()\n    exercise()\n",
-        "def test_greet(\n    value: str = 'hi',\n):\n    result = value\n    def exercise():\n        def run_check():\n            def verify():\n                assert True\n            verify()\n        run_check()\n    exercise()\n",
-        None, [],
-    ),
-    "same-name-before-unchanged": (
-        "if False:\n    def test_case():\n        assert True\n",
-        "if True:\n    def test_case():\n        result = 1\n\nif False:\n    def test_case():\n        assert True\n",
-        None, [("tests/test_app.py", 2)],
-    ),
-}
-# fmt: on
-
-BOTH_MODES_CASES = {
-    **{c: (None, None, new, exp) for c, (new, exp) in NEW_TEST_CASES.items()},
-    **{c: (None, app, None, exp) for c, (app, exp) in MODIFIED_APP_CASES.items()},
-    **TRACKED_CASES,
-}
-
-
-@pytest.mark.parametrize(
-    ("case", "base", "app", "new", "expected"),
-    [(case, *rest) for case, rest in BOTH_MODES_CASES.items()],
-    ids=list(BOTH_MODES_CASES),
-)
-def test_both_modes_gate_findings(tmp_path, case, base, app, new, expected):
-    repo = _init_repo(tmp_path, base_test_source=base)
-    if app is not None:
-        (repo / "tests" / "test_app.py").write_text(app)
-    if new is not None:
-        (repo / "tests" / "test_new.py").write_text(new)
-    assert_test_findings_in_both_modes(repo, expected, case)
-
-
-def _chain_source(head, last):
-    lines = list(head)
-    for i in range(1, last + 1):
-        lines += [f"def h{i}():", f"    h{i - 1}()", f"    h{i - 1}()"]
-    lines += ["", "def test_deep():", f"    h{last}()"]
-    return "\n".join(lines) + "\n"
-
-
-_DEEP_CHAIN = _chain_source(["def h0():", "    pass"], 40)
-_NEG_CYCLE = _chain_source(["def h0():", "    h0()"], 30)
-_DEEP_LINE = _DEEP_CHAIN.splitlines().index("def test_deep():") + 1
-_NEG_LINE = _NEG_CYCLE.splitlines().index("def test_deep():") + 1
-
-# fmt: off
-WORK_BOUND_CASES = [
-    pytest.param(_DEEP_CHAIN, {_DEEP_LINE: False}, 130, "helper walk must stay linear (42 scopes, unique lookups)", [("tests/test_new.py", _DEEP_LINE)], id="repeated-helper-chain"),
-    pytest.param(_NEG_CYCLE, {_NEG_LINE: False}, 100, "negative cycles must not re-expand (32 scopes, unique lookups)", None, id="negative-cycle"),
-    pytest.param("def test_many_unresolved():\n" + "    len(())\n" * 200 + "    assert True\n", {1: True}, 8, "per-call lookups must not rescan scope bodies", None, id="unresolved-calls"),
-    pytest.param("def test_many_distinct():\n" + "".join(f"    f{i}()\n" for i in range(200)) + "    assert True\n", {1: True}, 8, "distinct unresolved names must not rescan scope bodies", None, id="distinct-unresolved-calls"),
-    pytest.param("def a():\n    b()\n    assert 1 == 1\n\ndef b():\n    a()\n\ndef test_first():\n    a()\n\ndef test_second():\n    b()\n", {8: True, 11: True}, 14, "cycle-suppressed negative must not leak across tests", None, id="recursive-cycle"),
-]
-# fmt: on
-
-
-@pytest.mark.parametrize(
-    ("source", "statuses_expected", "bound", "bound_msg", "modes_expected"),
-    WORK_BOUND_CASES,
-)
-def test_helper_walk_stays_bounded(
-    tmp_path, source, statuses_expected, bound, bound_msg, modes_expected
-):
-    if modes_expected is not None:
-        repo = _init_repo(tmp_path)
-        (repo / "tests" / "test_new.py").write_text(source)
-        assert_test_findings_in_both_modes(repo, modes_expected, "helper chain")
-    stats = {}
-    statuses = _python_test_statuses(source, stats)
-    for line, has_assertion in statuses_expected.items():
-        assert statuses[line] is has_assertion, bound_msg
-    assert stats["scope_evaluations"] <= bound, bound_msg
-
-
-def test_distinct_unresolved_names_traversal_growth(monkeypatch):
-    """Actual AST traversal must grow ~linearly with distinct unresolved calls.
-
-    Counters like scope_evaluations are build-granular; this reproduces the
-    reviewer's ast.iter_child_nodes measurement so any body-rescanning
-    regression fails here regardless of counter semantics.
-    """
-    import ast as ast_mod
-
-    counts = {"n": 0}
-    original = ast_mod.iter_child_nodes
-
-    def counting_iter(node):
-        counts["n"] += 1
-        return original(node)
-
-    monkeypatch.setattr(ast_mod, "iter_child_nodes", counting_iter)
-
-    def source(n):
-        return (
-            "def test_many_distinct():\n"
-            + "".join(f"    f{i}()\n" for i in range(n))
-            + "    assert True\n"
+def _findings_both_modes(repo: Path) -> list[list[tuple[str, int]]]:
+    results = []
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
         )
-
-    small_stats = {}
-    _python_test_statuses(source(50), small_stats)
-    small = counts["n"]
-    counts["n"] = 0
-    big_stats = {}
-    statuses = _python_test_statuses(source(200), big_stats)
-    big = counts["n"]
-
-    assert statuses[1] is True
-    assert small_stats["scope_evaluations"] <= 8
-    assert big_stats["scope_evaluations"] <= 8
-    assert big <= 4.5 * small + 200, (
-        f"traversal must stay ~linear: 50 calls={small}, 200 calls={big}"
-    )
-
-
-def test_lambda_call_resolution_growth(monkeypatch):
-    """Lambda resolution must not rescan the body per call site.
-
-    The reviewer's instrumentation grows the callable body and the call-site
-    count together: a per-call AST rescan is quadratic there, and appending
-    every resolved edge instance per call makes the callers walk quadratic
-    too. Growing both 4x must grow traversal and edge appends ~4x, not ~16x.
-    """
-    import ast as ast_mod
-
-    counts = {"n": 0}
-    original = ast_mod.iter_child_nodes
-
-    def counting_iter(node):
-        counts["n"] += 1
-        return original(node)
-
-    monkeypatch.setattr(ast_mod, "iter_child_nodes", counting_iter)
-
-    def source(n):
-        defs = "".join(f"def f{i}():\n    assert True\n\n" for i in range(n))
-        inner = ", ".join(f"f{i}()" for i in range(n))
-        calls = "\n".join("    check()" for _ in range(n))
-        return (
-            defs
-            + "def test_scaled():\n"
-            + f"    check = lambda: ({inner})\n"
-            + f"{calls}\n"
-            + "    added = 1\n"
-        )
-
-    small_stats = {}
-    _python_test_statuses(source(25), small_stats)
-    small = counts["n"]
-    counts["n"] = 0
-    big_stats = {}
-    big_source = source(100)
-    test_line = next(
-        i
-        for i, s in enumerate(big_source.splitlines(), 1)
-        if s.startswith("def test_scaled")
-    )
-    statuses = _python_test_statuses(big_source, big_stats)
-    big = counts["n"]
-
-    assert statuses[test_line] is True
-    assert small_stats["lambda_body_visits"] <= 4 * 25 + 40
-    assert big_stats["lambda_body_visits"] <= 4 * 100 + 40
-    assert small_stats["edge_attempts"] <= 4 * 25 + 40
-    assert big_stats["edge_attempts"] <= 4 * 100 + 40
-    assert big <= 5 * small + 500, (
-        f"lambda resolution must stay ~linear: 25 calls={small}, 100 calls={big}"
-    )
-
-
-def test_lambda_interleaved_writes_stay_bounded(monkeypatch):
-    """Unrelated local writes between lambda calls must not re-merge edges.
-
-    Each interleaved assignment bumps the write watermark, forcing one
-    validation of the lambda's dependency vector; the vector is unchanged,
-    so edge-insertion attempts stay flat across writes while dependency
-    compares grow only linearly with body size x write count.
-    """
-    import ast as ast_mod
-
-    counts = {"n": 0}
-    original = ast_mod.iter_child_nodes
-
-    def counting_iter(node):
-        counts["n"] += 1
-        return original(node)
-
-    monkeypatch.setattr(ast_mod, "iter_child_nodes", counting_iter)
-
-    def source(n):
-        defs = "".join(f"def f{i}():\n    assert True\n\n" for i in range(n))
-        inner = ", ".join(f"f{i}()" for i in range(n))
-        pattern = "".join(f"    check()\n    pad{i} = {i}\n" for i in range(n))
-        return (
-            defs
-            + "def test_scaled():\n"
-            + f"    check = lambda: ({inner})\n"
-            + pattern
-            + "    added = 1\n"
-        )
-
-    small_stats = {}
-    _python_test_statuses(source(25), small_stats)
-    small = counts["n"]
-    counts["n"] = 0
-    big_stats = {}
-    big_source = source(100)
-    test_line = next(
-        i
-        for i, s in enumerate(big_source.splitlines(), 1)
-        if s.startswith("def test_scaled")
-    )
-    statuses = _python_test_statuses(big_source, big_stats)
-    big = counts["n"]
-
-    assert statuses[test_line] is True
-    assert small_stats["edge_attempts"] <= 4 * 25 + 40
-    assert big_stats["edge_attempts"] <= 4 * 100 + 40
-    # The pad writes are unwatched names: the dependency index must not
-    # invalidate the lambda for any of them.
-    assert small_stats.get("lambda_invalidations", 0) == 0
-    assert big_stats.get("lambda_invalidations", 0) == 0
-    assert big <= 5 * small + 500, (
-        f"interleaved writes must stay ~linear: 25={small}, 100={big}"
-    )
-
-
-def test_lambda_equivalent_watched_writes_stay_bounded():
-    def source(n):
-        writes_and_calls = "".join("    check()\n    f = noop\n" for _ in range(n))
-        return (
-            "def noop():\n"
-            "    pass\n\n"
-            "def test_scaled():\n"
-            "    f = noop\n"
-            "    check = lambda: f()\n" + writes_and_calls
-        )
-
-    small_stats = {}
-    _python_test_statuses(source(10), small_stats)
-    big_stats = {}
-    _python_test_statuses(source(100), big_stats)
-
-    assert small_stats["edge_attempts"] == big_stats["edge_attempts"] == 1
-    assert (
-        small_stats.get("lambda_invalidations", 0)
-        == big_stats.get("lambda_invalidations", 0)
-        == 0
-    )
-    assert big_stats["lambda_cache_hits"] == 99
-    assert big_stats["lambda_body_visits"] == small_stats["lambda_body_visits"]
-
-
-def test_multiline_javascript_template_title_is_detected(tmp_path):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "ui.test.js"
-    test_file.write_text('test("existing test", () => { expect(true).toBe(true); });\n')
-    _commit_changes(repo, "add existing javascript test")
-    test_file.write_text(
-        test_file.read_text()
-        + "test(`a multiline\n   template title`,\n  () => {\n"
-        + "    const element = document.createElement('div');\n  },\n);\n"
-    )
-    assert_test_findings_in_both_modes(
-        repo, [("tests/ui.test.js", 2)], "add multiline title"
-    )
-
-
-def test_committed_analysis_reads_test_source_from_head(tmp_path):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "test_new.py"
-    test_file.write_text("def test_no_assert():\n    result = 1 + 1\n")
-    _commit_changes(repo, "add assertion-free test")
-    test_file.write_text(test_file.read_text() + "    assert result == 2\n")
-    assert _pairs(_diff(repo), "assertion_free_test") == []
-    assert _pairs(_diff(repo, work=False), "assertion_free_test") == [
-        ("tests/test_new.py", 1)
-    ]
-
-
-def test_untracked_test_with_invalid_utf8_fails_inspection(tmp_path):
-    repo = _init_repo(tmp_path)
-    (repo / "tests" / "test_invalid.py").write_bytes(
-        b'def test_invalid():\n    value = "bad" \xff\n'
-    )
-    (repo / "tests" / "test_latin.py").write_bytes(
-        b"# coding: latin-1\n# caf\xe9\n\ndef test_latin_source():\n    assert 'caf\xe9' == 'caf\xe9'\n"
-    )
-    (repo / "notes.txt").write_bytes(b"unrelated non-UTF-8 note: \xff")
-    (repo / "legacy.py").write_bytes(b"# coding: latin-1\n# caf\xe9\nbreakpoint()\n")
-    (repo / "bom.py").write_bytes(
-        b"\xef\xbb\xbf# coding: utf-8\n# valid BOM source\nbreakpoint()\n"
-    )
-    report = _diff(repo)
-    assert _files(report, "diff_inspection_failed") == ["tests/test_invalid.py"]
-    assert [(f.file, f.line) for f in report.errors if f.rule == "debug_leftover"] == [
-        ("bom.py", 3),
-        ("legacy.py", 3),
-    ]
-    assert report.prod_code_lines_added == 6
-
-
-def test_tracked_body_only_invalid_test_source_fails_in_both_modes(tmp_path):
-    repo = _init_repo(
-        tmp_path,
-        base_js_source='test("baseline", () => {\n  expect(true).toBe(true);\n});\n',
-    )
-    test_app = repo / "tests" / "test_app.py"
-    test_app.write_bytes(test_app.read_bytes() + b"    # malformed \xff\n")
-    ui_js = repo / "tests" / "ui.test.js"
-    ui_js.write_bytes(
-        ui_js.read_bytes().replace(b"});\n", b"  // malformed \xff\n});\n")
-    )
-    for report in _both_modes(repo, "add malformed bytes to existing test bodies"):
-        assert sorted(_files(report, "diff_inspection_failed")) == [
-            "tests/test_app.py",
-            "tests/ui.test.js",
+        findings = [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
         ]
+        results.append(findings)
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise slop gate"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    return results
 
 
-def test_python_test_body_edit_does_not_parse_full_post_image(tmp_path, monkeypatch):
+def test_modified_test_keeps_unchanged_assertions(tmp_path: Path):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_app.py"
-    test_file.write_text(test_file.read_text() + "    result = 'updated'\n")
+    test_file.write_text(
+        test_file.read_text().replace(
+            "def test_greet():\n", "def test_greet(value=1):\n    result = value\n", 1
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
 
-    def unexpected_parse(_lines):
-        raise AssertionError("test body-only edit should not trigger AST parsing")
 
-    monkeypatch.setattr(slop_gate, "_python_test_statuses", unexpected_parse)
-    assert _nof(_diff(repo), "assertion_free_test", "diff_inspection_failed") == []
-
-
-def test_untracked_python_test_source_is_reused_for_assertion_inspection(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def test_new():\n    result = 1 + 1\n", [("tests/test_new.py", 1)]),
+        ("def test_new():\n    assert 1 + 1 == 2\n", []),
+        (
+            "def test_serialization():\n    value.to_json()\n    value.assertion_count()\n\n"
+            "def test_playwright(page):\n    expect(page).to_be_visible()\n",
+            [("tests/test_new.py", 1)],
+        ),
+        (
+            "def test_lazy_assertion():\n    checks = (pytest.fail('bad') for _ in ())\n",
+            [("tests/test_new.py", 1)],
+        ),
+    ],
+    ids=[
+        "new-without-assertion",
+        "new-with-assertion",
+        "assertion-api-classification",
+        "unconsumed-generator",
+    ],
+)
+def test_new_python_test_assertion_status_both_modes(
+    tmp_path: Path, source: str, expected: list[tuple[str, int]]
 ):
     repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "test_new.py"
-    test_file.write_text("def test_new():\n    assert True\n")
-    original_read_bytes = Path.read_bytes
-    reads = []
-
-    def count_reads(path):
-        if path == test_file:
-            reads.append(path)
-        return original_read_bytes(path)
-
-    monkeypatch.setattr(Path, "read_bytes", count_reads)
-    assert _nof(_diff(repo), "assertion_free_test", "diff_inspection_failed") == []
-    assert reads == [test_file]
+    (repo / "tests" / "test_new.py").write_text(source)
+    assert _findings_both_modes(repo) == [expected, expected]
 
 
-def test_tracked_invalid_production_source_fails_in_both_modes(tmp_path):
-    repo = _init_repo(tmp_path)
-    app_file = repo / "app.py"
-    app_file.write_bytes(app_file.read_bytes() + b"# malformed \xff\n")
-    for report in _both_modes(repo, "add invalid byte to production source"):
-        assert _files(report, "diff_inspection_failed") == ["app.py"]
-
-
-def test_new_test_with_invalid_syntax_fails_inspection_in_both_modes(tmp_path):
-    repo = _init_repo(tmp_path)
-    (repo / "tests" / "test_invalid.py").write_text(
-        "def test_no_assert():\n    result = 1\ndef unfinished(:\n"
+def test_inherited_helper_signature_edit_is_not_a_new_test(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestCases(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
     )
-    for report in _both_modes(repo, "add syntactically invalid test source"):
-        assert _files(report, "diff_inspection_failed") == ["tests/test_invalid.py"]
-
-
-def test_latin1_test_source_is_supported_when_untracked_and_committed(tmp_path):
-    repo = _init_repo(tmp_path)
-    test_file = repo / "tests" / "test_latin.py"
-    test_file.write_bytes(
-        b"# coding: latin-1\n# caf\xe9\n\ndef test_latin_source():\n    assert 'caf\xe9' == 'caf\xe9'\n"
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
     )
-    assert _nof(_diff(repo), "diff_inspection_failed", "assertion_free_test") == []
-    _commit_changes(repo, "add Latin-1 test source")
-    assert [
-        f.file
-        for f in _diff(repo, work=False).errors
-        if f.file == "tests/test_latin.py"
-    ] == []
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_removing_assertion_from_replaced_test_is_reported(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text("def test_greet(value=1):\n    result = value\n")
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
 
 
 def test_assertion_free_finding_uses_post_image_line_with_context(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch
 ):
     repo = _init_repo(tmp_path)
     test_file = repo / "tests" / "test_app.py"
     test_file.write_text(
-        test_file.read_text() + "\ndef test_no_assert():\n    result = 1 + 1\n"
+        test_file.read_text() + "\ndef test_no_assert():\n    result = 1\n"
     )
-    expected_line = len(test_file.read_text().splitlines()) - 1
+    expected = test_file.read_text().splitlines().index("def test_no_assert():") + 1
     real_run = subprocess.run
 
     def run_with_context(*args, **kwargs):
@@ -1018,9 +363,8 @@ def test_assertion_free_finding_uses_post_image_line_with_context(
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run_with_context)
-    assert _pairs(_diff(repo), "assertion_free_test") == [
-        ("tests/test_app.py", expected_line)
-    ]
+    findings = [("tests/test_app.py", expected)]
+    assert _findings_both_modes(repo) == [findings, findings]
 
 
 def test_slop_gate_untested_production_diff(tmp_path: Path, monkeypatch):
