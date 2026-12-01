@@ -23,10 +23,8 @@ from dispatcher.scheduler import run_dispatch_cycle
 from dispatcher.worker_spawner import spawn_agent_worker
 
 
-def _mock_worker_prompt(mock_proc: MagicMock) -> str:
-    return b"".join(
-        bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
-    ).decode("utf-8")
+def _mock_worker_prompt(prompt_path: Path) -> str:
+    return prompt_path.read_bytes().decode("utf-8")
 
 
 @pytest.fixture
@@ -480,13 +478,14 @@ def test_goldfish_prompt_generation(tmp_path: Path):
     with (
         patch("subprocess.Popen") as mock_popen,
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
+        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
+        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch.dict(os.environ, {}, clear=False),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
         mock_proc = MagicMock()
         mock_proc.pid = 9999
         mock_proc.poll.return_value = None
-        mock_proc.stdin.write.side_effect = lambda payload: len(payload)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(
@@ -501,7 +500,9 @@ def test_goldfish_prompt_generation(tmp_path: Path):
             metadata=meta,
         )
         assert mock_popen.called
-        prompt = _mock_worker_prompt(mock_proc)
+        prompt = _mock_worker_prompt(
+            tmp_path / "hermes" / "logs" / "worker_task-gold-p.prompt"
+        )
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt

@@ -2424,14 +2424,16 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
 
     mock_popen = MagicMock()
     mock_proc = MagicMock(pid=1, poll=lambda: None)
-    mock_proc.stdin.write.side_effect = lambda payload: len(payload)
     mock_popen.return_value = mock_proc
+    hermes_home = db_path.parent / "hermes-home"
     with (
         patch.object(
             dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], "")
         ),
         patch("subprocess.Popen", mock_popen),
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
+        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
         patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
@@ -2445,9 +2447,9 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
             branch_name=f"task/{task_id}",
             metadata=json.dumps({}),
         )
-    return b"".join(
-        bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
-    ).decode("utf-8")
+    return (
+        (hermes_home / "logs" / f"worker_{task_id}.prompt").read_bytes().decode("utf-8")
+    )
 
 
 @pytest.mark.parametrize(

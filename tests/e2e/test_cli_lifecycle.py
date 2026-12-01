@@ -155,6 +155,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         self.addCleanup(spawner_mod._active_workers.pop, task_id, None)
 
         launched = []
+        delivered_prompts = []
         real_popen = subprocess.Popen
         launch_marker = "zf-e2e-worker-launch"
         starting = {"session": None}
@@ -190,9 +191,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             return SimpleNamespace(
                 pid=424242,
                 poll=lambda: 0,
-                stdin=SimpleNamespace(
-                    write=lambda payload: len(payload), close=lambda: None
-                ),
+                stdin=SimpleNamespace(close=lambda: None),
             )
 
         def tracked():
@@ -212,6 +211,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     (task_id,),
                 )
             launched.clear()
+            delivered_prompts.clear()
             starting["session"] = session
             # Only the process launch is stood in for: scheduler, spawner, git
             # helpers and the move route are the real ones.
@@ -228,6 +228,13 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                         spawner_mod, "build_shell_wrapper", worker_launch_marker
                     ),
                     patch.object(spawner_mod, "_wait_for_worker_launch"),
+                    patch.object(
+                        spawner_mod,
+                        "_write_prompt_to_stdin",
+                        side_effect=lambda _proc, prompt: delivered_prompts.append(
+                            prompt
+                        ),
+                    ),
                     patch.object(spawner_mod, "subprocess", subprocess_stub),
                 ):
                     dispatcher_mod.run_dispatch_cycle(self.db_path)
@@ -242,6 +249,8 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             prompt = (
                 self.fake_home / ".hermes" / "logs" / f"worker_{task_id}.prompt"
             ).read_text(encoding="utf-8")
+
+            self.assertEqual(delivered_prompts, [prompt.encode("utf-8")])
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token

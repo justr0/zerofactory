@@ -130,19 +130,25 @@ GitHub issue sync is POST-only (`/boards/{slug}/sync-gh-issues`); the legacy GET
 form is no longer available.
 
 Workers default to Hermes. Prompts are written to a private UTF-8 file under
-`$HERMES_HOME/logs/worker_<task_id>.prompt` and supplied on stdin; Hermes reads
-the file with `--query-file`, so prompt size is not constrained by command-line
-argument limits. To use an external foreground worker, set
-`ZEROFACTORY_WORKER_COMMAND` to its executable and `ZEROFACTORY_WORKER_ARGS` to a
-JSON argv array. Supported placeholders are `{prompt_file}`, `{prompt}`,
-`{task_id}`, `{workspace}` and `{role}`. Prefer `{prompt_file}`; `{prompt}` remains
-as a legacy alias but now expands to the prompt file path, never the prompt text.
-The file is also available through the worker's stdin. For example, configure a
-worker that supports a prompt-file option with
-`ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]'`. The process exit
-status remains the completion signal and Zero Factory retains worktree, SQLite,
-timeout, reaping and recovery ownership; the adapter contract does not assume
-worker-specific session APIs.
+`$HERMES_HOME/logs/worker_<task_id>.prompt`. Native Hermes receives
+`--query-file -` on every platform and the prompt is never passed in `argv`.
+On Windows, the wrapper inherits the saved prompt file as binary stdin, so no
+prompt-file path crosses `hermes.cmd`; elsewhere the dispatcher writes the exact
+UTF-8 prompt bytes to a stdin pipe. The dispatcher waits for the wrapper's
+worker-launch status before sending pipe stdin, then bounds prompt delivery to
+five seconds. A live worker that does not read the prompt in time is terminated
+and the spawn fails; a launched worker that exits before or during delivery is
+preserved for normal reaping and retry or human-gate policy.
+To use an external foreground worker, set `ZEROFACTORY_WORKER_COMMAND` to its executable
+and `ZEROFACTORY_WORKER_ARGS` to a JSON argv array. Supported placeholders are
+`{prompt_file}`, `{prompt}`, `{task_id}`, `{workspace}` and `{role}`. Prefer
+`{prompt_file}`; `{prompt}` remains as a legacy alias but now expands to the
+prompt file path, never the prompt text. External adapters continue to receive
+the saved prompt file on stdin. For example, configure a worker that supports a
+prompt-file option with `ZEROFACTORY_WORKER_ARGS='["--prompt-file",
+"{prompt_file}"]'`. The process exit status remains the completion signal and
+Zero Factory retains worktree, SQLite, timeout, reaping and recovery ownership;
+the adapter contract does not assume worker-specific session APIs.
 
 ---
 
@@ -266,7 +272,7 @@ Zero Factory implements a **Session-per-Handoff (Stateless Workers, Stateful Sub
 ### How Sessions Work Across Handoffs
 
 1. **Initial Implementation (`zf-builder`)**:
-   - The dispatcher provisions an isolated Git worktree, writes the UTF-8 prompt to a private file, and executes `hermes -p zf-builder --cli --accept-hooks chat --query-file <prompt-file>` with the same prompt on stdin; prompt text is never placed in `argv`. External adapters receive `{prompt_file}` as the preferred path placeholder (`{prompt}` remains a path-valued compatibility alias). Hermes adds `--yolo` only when `allow_unattended_approvals` is explicitly enabled in Settings. Actual OS launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, or ENOENT, including missing executables and shebang interpreters) count toward the three-attempt budget; the wrapper reports launch errno separately, so a worker that exits 126/127 is not misclassified. After three deterministic failures the task parks in Human / blocked. `hermes zerofactory recover <task_id>` clears that budget and restores the original stage and assignee; reviewer recovery on the same PR also preserves cumulative review counters.
+   - The dispatcher provisions an isolated Git worktree and writes the UTF-8 prompt to a private file; native Hermes executes `hermes -p zf-builder --cli --accept-hooks chat --query-file -` on all platforms. On Windows, the wrapper inherits the saved prompt file as binary stdin; elsewhere the dispatcher sends the same bytes through a stdin pipe after the wrapper reports successful launch. Prompt text and its file path are never placed in native Hermes `argv`. External adapters receive `{prompt_file}` as the preferred path placeholder (`{prompt}` remains a path-valued compatibility alias). Hermes adds `--yolo` only when `allow_unattended_approvals` is explicitly enabled in Settings. Actual OS launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, or ENOENT, including missing executables and shebang interpreters) and non-Windows prompt-delivery timeouts (ETIMEDOUT) count toward the three-attempt budget; the wrapper reports launch errno separately, so a worker that exits 126/127 is not misclassified. A launched worker that exits before or during prompt delivery remains registered for ordinary reaping and retry or human-gate handling. After three deterministic failures the task parks in Human / blocked. `hermes zerofactory recover <task_id>` clears that budget and restores the original stage and assignee; reviewer recovery on the same PR also preserves cumulative review counters.
    - Hermes initializes a dedicated session recorded in `~/.hermes/profiles/zf-builder/state.db` and tracked in task metadata (`metadata["sessions"]`).
 2. **Review Handoff (`zf-reviewer`)**:
    - When implementation finishes, the dispatcher terminates the builder process (`SIGTERM`/`SIGKILL`), commits the branch, opens a GitHub Pull Request, and routes the ticket to `zf-reviewer`.

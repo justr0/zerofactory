@@ -143,6 +143,8 @@ class TestBuilderPromptInstructsCommentReplies:
         with (
             patch("subprocess.Popen") as mock_popen,
             patch("dispatcher.worker_spawner._wait_for_worker_launch"),
+            patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
+            patch("paths.get_hermes_home", return_value=tmp_path / "hermes-home"),
             patch.object(
                 dispatcher, "resolve_profile_state_db", return_value=tmp_path / "s.db"
             ),
@@ -157,7 +159,6 @@ class TestBuilderPromptInstructsCommentReplies:
             mock_proc = mock_popen.return_value
             mock_proc.pid = 42
             mock_proc.poll.return_value = None
-            mock_proc.stdin.write.side_effect = lambda payload: len(payload)
 
             pid, _ = spawn_agent_worker(
                 task_id="t1",
@@ -169,9 +170,11 @@ class TestBuilderPromptInstructsCommentReplies:
                 branch_name="task/t1",
             )
             assert pid == 42
-            prompt = b"".join(
-                bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
-            ).decode("utf-8")
+            prompt = (
+                (tmp_path / "hermes-home" / "logs" / "worker_t1.prompt")
+                .read_bytes()
+                .decode("utf-8")
+            )
             assert "REPLY" in prompt.upper() or "reply to" in prompt.lower()
             assert "comments/<comment_id>/replies" in prompt
             # AI attribution line must survive the prompt.

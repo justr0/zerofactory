@@ -306,7 +306,19 @@ does not spawn an agent, so the gate costs 0 tokens. The spawned scanner runs as
 
 ```mermaid
 flowchart TD
-    SP["spawn_agent_worker<br/>hermes -p PROFILE --yolo --cli --accept-hooks chat --query-file PROMPT_FILE"] --> META["write metadata:<br/>worker_pid / session_id / sessions[] ongoing"]
+    SP["spawn wrapper + Hermes<br/>--query-file -"] --> LAUNCH{"wrapper reports launch status"}
+    LAUNCH -->|"exec error"| SPFAIL["spawn failure<br/>existing retry handling"]
+    LAUNCH -->|"started"| NATIVE{"native Hermes?"}
+    NATIVE -->|"no"| ADAPTER["external adapter<br/>existing stdin + path-placeholder contract"]
+    NATIVE -->|"yes"| PLATFORM{"Windows?"}
+    PLATFORM -->|"yes"| FILE["saved prompt file as binary stdin<br/>inherited by wrapper and Hermes"]
+    PLATFORM -->|"no"| INPUT["send exact prompt bytes on stdin pipe<br/>maximum 5 seconds"]
+    ADAPTER --> META["register worker:<br/>worker_pid / session_id / sessions[] ongoing"]
+    FILE --> META
+    INPUT -->|"delivered"| META
+    INPUT -->|"worker exited before/during delivery"| META
+    INPUT -->|"delivery error or timeout while live"| STOP["terminate known dedicated process group"]
+    STOP --> SPFAIL
     META --> RUN["agentic session runs<br/>in worktree; logs to worker log"]
     RUN --> POLL{"reaper: proc.poll()"}
     POLL -->|"exit 0"| OK{"target status?"}
@@ -321,8 +333,7 @@ flowchart TD
     RUN -.->|"no proc, no live PID, no session,<br/>spawn grace expired"| ORPH["orphaned running -> todo<br/>activity worker_recovered"]
 ```
 
-- Spawn command: `hermes -p {zf-builder|zf-reviewer|zf-orchestrator} --yolo --cli --accept-hooks chat --query-file <prompt-file>`
-  with `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, `HERMES_HOME=~/.hermes/profiles/<p>`, and a per-dispatch `ZEROFACTORY_WORKER_EXECUTION_ID`. The UTF-8 prompt is stored in a private file under the profile logs directory and also supplied on stdin, avoiding argv size limits. External adapters can use `{prompt_file}` (preferred) or the legacy `{prompt}` alias, both of which expand to the file path; task metadata placeholders remain available. The same execution token is the first two lines of the prompt (`dispatcher/worker_handoff.py`: instruction line + `ZEROFACTORY_WORKER_EXECUTION_ID=<uuid4 hex>`, then the task header) — the prompt is the channel that actually reaches the worker, because its shell commands run in the Hermes gateway process and never see the worker's env.
+- Spawn command: `hermes -p {zf-builder|zf-reviewer|zf-orchestrator} --yolo --cli --accept-hooks chat --query-file -` on every platform, with `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, `HERMES_HOME=~/.hermes/profiles/<p>`, and a per-dispatch `ZEROFACTORY_WORKER_EXECUTION_ID`. The UTF-8 prompt is stored in a private file under the profile logs directory. On Windows, that file is opened in binary mode as wrapper stdin and inherited by native Hermes, avoiding any prompt-file path in `hermes.cmd` arguments; elsewhere the dispatcher writes the exact bytes to a pipe after the wrapper reports successful launch, with a fixed five-second delivery deadline. A live worker that does not read enough prompt data is terminated through its known dedicated process group and follows existing spawn-failure handling; if the launched worker exits before or during delivery, it remains registered for normal reaping and retry or human-gate policy. Exec failures are reported separately and never signal a process group. External adapters keep their existing file transport: the private prompt file is connected to stdin, while `{prompt_file}` (preferred) or legacy `{prompt}` expands to its path; task metadata placeholders remain available. The same execution token is the first two lines of the prompt (`dispatcher/worker_handoff.py`: instruction line + `ZEROFACTORY_WORKER_EXECUTION_ID=<uuid4 hex>`, then the task header) — the prompt is the channel that actually reaches the worker, because its shell commands run in the Hermes gateway process and never see the worker's env.
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
 - Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.

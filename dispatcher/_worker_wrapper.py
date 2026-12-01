@@ -24,7 +24,14 @@ def main() -> int:
     try:
         worker = subprocess.Popen(cmd)
     except OSError as exc:
-        status = {"errno": exc.errno, "error": str(exc)}
+        error_number = exc.errno
+        if (
+            not isinstance(error_number, int)
+            or isinstance(error_number, bool)
+            or error_number <= 0
+        ):
+            error_number = errno.EIO
+        status = {"started": False, "errno": error_number}
         rc = 126 if exc.errno in (errno.EACCES, errno.ENOEXEC) else 127
     else:
         status = {"started": True}

@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import time
@@ -25,15 +26,24 @@ from .config import (
 from .process_manager import (
     build_shell_wrapper,
     cleanup_process_artifacts,
+    is_signal_safe_target,
     terminate_process_group,
 )
 from .worker_handoff import with_execution_token
 from . import review_cap_arbitration as _cap_arb
 
 try:
-    from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
+    from zf_wincompat import (
+        IS_WINDOWS,
+        detached_popen_kwargs,
+        resolve_hermes_bin,
+    )
 except ImportError:  # package-mode import without plugin root on sys.path
-    from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
+    from ..zf_wincompat import (  # type: ignore
+        IS_WINDOWS,
+        detached_popen_kwargs,
+        resolve_hermes_bin,
+    )
 
 
 def _task_comments_context(task_id: str, role: str, heading: str) -> str:
@@ -122,56 +132,159 @@ def build_worker_command(
     return command
 
 
-def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
+def _write_prompt_file(prompt_path: Path, prompt: bytes) -> None:
     try:
         prompt_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
+        with os.fdopen(prompt_fd, "wb") as prompt_file:
             prompt_file.write(prompt)
     except OSError as exc:
         raise OSError(errno.EIO, str(exc)) from exc
 
 
+_PROMPT_STDIN_DELIVERY_TIMEOUT_SECONDS = 5
+
+
+def _terminate_detached_worker_group(pgid: int, proc: subprocess.Popen) -> None:
+    """Terminate only the detached launch group, never a recycled leader PID."""
+    if not is_signal_safe_target(pgid):
+        _log.warning(
+            "Refusing to terminate worker launch with unsafe process group %r", pgid
+        )
+        return
+    if IS_WINDOWS:
+        terminate_process_group(None, pgid)
+        return
+
+    try:
+        own_pgid = os.getpgrp()
+    except OSError:
+        own_pgid = None
+    if own_pgid == pgid:
+        _log.warning(
+            "Refusing to terminate worker launch in own process group %s", pgid
+        )
+        return
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        _log.debug("Could not probe worker process group %s: %s", pgid, exc)
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, OSError) as exc:
+        _log.debug("Could not send SIGTERM to worker process group %s: %s", pgid, exc)
+        return
+
+    grace_deadline = time.monotonic() + 2.0
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            break
+        remaining = grace_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError) as exc:
+        _log.debug("Could not send SIGKILL to worker process group %s: %s", pgid, exc)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _read_worker_launch_status(status_path: Path):
+    return json.loads(
+        status_path.read_text(encoding="utf-8"),
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
-    """Write and close a native worker's stdin pipe before launch supervision."""
+    """Write exact prompt bytes to a launched native worker, with a hard timeout."""
     stream = proc.stdin
     if stream is None:
         raise OSError(errno.EIO, "Worker stdin pipe was not created")
 
+    try:
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+    except (AttributeError, OSError, NotImplementedError) as exc:
+        raise OSError(
+            errno.EIO, f"Worker stdin cannot be made nonblocking: {exc}"
+        ) from exc
+
+    deadline = time.monotonic() + _PROMPT_STDIN_DELIVERY_TIMEOUT_SECONDS
     view = memoryview(prompt)
     offset = 0
+    failure: BaseException | None = None
     try:
         while offset < len(view):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = OSError(
+                    errno.ETIMEDOUT, "Timed out delivering worker prompt on stdin"
+                )
+                break
             try:
-                written = stream.write(view[offset:])
+                written = os.write(fd, view[offset:])
+            except BlockingIOError:
+                time.sleep(min(0.01, remaining))
+                continue
             except BrokenPipeError as exc:
-                try:
-                    stream.close()
-                except BrokenPipeError:
-                    pass
                 if proc.poll() is not None:
-                    raise OSError(
+                    failure = OSError(
                         errno.EPIPE, "Worker exited before receiving the full prompt"
-                    ) from exc
-                raise
+                    )
+                    failure.__cause__ = exc
+                else:
+                    failure = exc
+                break
             if written is None or written <= 0 or written > len(view) - offset:
-                raise OSError(
+                failure = OSError(
                     errno.EIO, "Worker stdin accepted an invalid prompt write"
                 )
+                break
             offset += written
-        stream.close()
-    except BrokenPipeError as exc:
-        if proc.poll() is not None:
-            raise OSError(
-                errno.EPIPE, "Worker exited while closing prompt stdin"
-            ) from exc
-        raise
-    except BaseException:
+    except BaseException as exc:
+        failure = exc
+
+    if failure is None:
         try:
             stream.close()
-        except OSError:
-            pass
-        raise
+        except BrokenPipeError as exc:
+            if proc.poll() is not None:
+                failure = OSError(
+                    errno.EPIPE, "Worker exited while closing prompt stdin"
+                )
+                failure.__cause__ = exc
+            else:
+                failure = exc
+        except BaseException as exc:
+            failure = exc
+
+    if failure is not None:
+        raise failure
 
 
 def _spawn_size_metrics(
@@ -190,12 +303,16 @@ def _spawn_size_metrics(
     )
 
 
+class _WorkerExecFailure(OSError):
+    """A valid launch report explicitly says the worker exec failed."""
+
+
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     """Wait until the wrapper reports the actual worker exec result."""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
-            status = json.loads(status_path.read_text(encoding="utf-8"))
+            status = _read_worker_launch_status(status_path)
             break
         except FileNotFoundError:
             if proc.poll() is not None:
@@ -203,7 +320,7 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
                 # and observing its exit. Re-read before treating that race as
                 # a missing launch report.
                 try:
-                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    status = _read_worker_launch_status(status_path)
                     break
                 except FileNotFoundError:
                     raise OSError(
@@ -224,13 +341,22 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     else:
         raise OSError(errno.EIO, "Timed out waiting for worker launch status")
 
-    if isinstance(status, dict) and "errno" in status:
+    if isinstance(status, dict):
+        if len(status) == 1 and status.get("started") is True:
+            return
         error_number = status.get("errno")
-        message = str(status.get("error") or "worker executable could not be launched")
-        if not isinstance(error_number, int):
-            error_number = errno.EIO
-        proc.wait(timeout=5)
-        raise OSError(error_number, message)
+        if (
+            len(status) == 2
+            and status.get("started") is False
+            and isinstance(error_number, int)
+            and not isinstance(error_number, bool)
+            and error_number > 0
+        ):
+            proc.wait(timeout=5)
+            raise _WorkerExecFailure(
+                error_number, "worker executable could not be launched"
+            )
+    raise OSError(errno.EIO, "Worker launch status was malformed or unknown")
 
 
 def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -964,10 +1090,11 @@ def spawn_agent_worker(
     spawn_argv: list[str] | None = None
     try:
         cleanup_process_artifacts(task_id)
-        _write_prompt_file(prompt_file_path, prompt)
+        _write_prompt_file(prompt_file_path, prompt_payload)
 
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         native_hermes = cmd is None
+        native_prompt_on_stdin = native_hermes
         if native_hermes:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
@@ -975,17 +1102,20 @@ def spawn_agent_worker(
                 cmd.extend(["--yolo", "--accept-hooks"])
             cmd.extend(["--cli", "chat", "--query-file", "-"])
 
+        worker_started = False
+
         exit_prefix = log_dir / f"worker_{task_id}"
         wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
         spawn_argv = wrapped_cmd
         spawn_status_path = Path(f"{exit_prefix}.spawn")
+        exit_status_path = Path(f"{exit_prefix}.exit")
 
         with ExitStack() as streams:
             try:
                 log_f = streams.enter_context(open(log_file_path, "ab"))
                 prompt_f = (
                     None
-                    if native_hermes
+                    if native_prompt_on_stdin and not IS_WINDOWS
                     else streams.enter_context(prompt_file_path.open("rb"))
                 )
             except OSError as exc:
@@ -998,21 +1128,66 @@ def spawn_agent_worker(
             proc = subprocess.Popen(
                 wrapped_cmd,
                 cwd=str(workdir),
-                stdin=subprocess.PIPE if native_hermes else prompt_f,
+                stdin=(
+                    subprocess.PIPE
+                    if native_prompt_on_stdin and not IS_WINDOWS
+                    else prompt_f
+                ),
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
                 env=env,
                 **detached_popen_kwargs(),
             )
         try:
-            if native_hermes:
-                _write_prompt_to_stdin(proc, prompt_payload)
             _wait_for_worker_launch(spawn_status_path, proc)
-        except Exception:
-            terminate_process_group(None, proc.pid, grace=1)
-            proc.wait(timeout=5)
-            proc = None
-            raise
+            worker_started = True
+            if native_prompt_on_stdin and not IS_WINDOWS:
+                _write_prompt_to_stdin(proc, prompt_payload)
+        except Exception as exc:
+            exit_marker_published = False
+            if worker_started and isinstance(exc, OSError) and exc.errno == errno.EPIPE:
+                try:
+                    exit_marker_published = exit_status_path.exists()
+                except OSError:
+                    pass
+            preserve_for_reaping = exit_marker_published
+            if not preserve_for_reaping and not isinstance(exc, _WorkerExecFailure):
+                # The detached Popen PID is the known process-group ID on POSIX. Pass
+                # it directly: proc may already have been reaped, so never resolve its
+                # group with getpgid().
+                if is_signal_safe_target(proc.pid):
+                    try:
+                        _terminate_detached_worker_group(proc.pid, proc)
+                    except Exception:
+                        _log.exception(
+                            "Failed to terminate worker process group after "
+                            "launch/prompt failure"
+                        )
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if preserve_for_reaping:
+                _log.warning(
+                    "Worker for task %s exited before/during prompt delivery; "
+                    "preserving it for reaping",
+                    task_id,
+                )
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except BaseException:
+                    try:
+                        proc.kill()
+                    except BaseException:
+                        pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except BaseException:
+                        pass
+                proc = None
+                raise
 
         _active_workers[task_id] = proc
         _log.info(
@@ -1083,17 +1258,17 @@ def spawn_agent_worker(
                 pass
         if isinstance(e, OSError) and e.errno == errno.E2BIG and spawn_argv is not None:
             try:
-                (
-                    argv_count,
-                    argv_bytes,
-                    argv_max_bytes,
-                    env_count,
-                    env_bytes,
-                    env_max_bytes,
-                ) = _spawn_size_metrics(spawn_argv, env)
-            except Exception:
-                _log.error("Worker E2BIG size diagnostics unavailable")
-            else:
+                argv_lengths = [len(os.fsencode(arg)) for arg in spawn_argv]
+                env_lengths = [
+                    len(os.fsencode(key)) + len(os.fsencode(value))
+                    for key, value in env.items()
+                ]
+                argv_count = len(spawn_argv)
+                argv_bytes = sum(length + 1 for length in argv_lengths)
+                argv_max_bytes = max(argv_lengths, default=0)
+                env_count = len(env)
+                env_bytes = sum(length + 2 for length in env_lengths)
+                env_max_bytes = max(env_lengths, default=0)
                 _log.error(
                     "Worker E2BIG size diagnostics: argv_count=%d "
                     "argv_bytes=%d argv_max_bytes=%d env_count=%d "
@@ -1105,6 +1280,8 @@ def spawn_agent_worker(
                     env_bytes,
                     env_max_bytes,
                 )
+            except Exception:
+                _log.debug("Could not calculate worker E2BIG size diagnostics")
         if isinstance(e, OSError) and e.errno in (
             errno.E2BIG,
             errno.EINVAL,
@@ -1112,6 +1289,7 @@ def spawn_agent_worker(
             errno.ENOEXEC,
             errno.ENOENT,
             errno.EIO,
+            errno.ETIMEDOUT,
         ):
             _log.error(
                 "Deterministic spawn failure for %s worker task %s "

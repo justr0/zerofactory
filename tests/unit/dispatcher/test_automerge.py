@@ -14,10 +14,8 @@ from dispatcher.github_pr import attempt_pr_automerge, is_task_automerge_enabled
 from dispatcher.worker_spawner import spawn_agent_worker
 
 
-def _mock_worker_prompt(mock_proc: MagicMock) -> str:
-    return b"".join(
-        bytes(call.args[0]) for call in mock_proc.stdin.write.call_args_list
-    ).decode("utf-8")
+def _mock_worker_prompt(prompt_path: Path) -> str:
+    return prompt_path.read_bytes().decode("utf-8")
 
 
 def test_is_task_automerge_enabled_board_default():
@@ -135,6 +133,8 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
     with (
         patch("subprocess.Popen") as mock_popen,
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
+        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
+        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
@@ -143,7 +143,6 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
         mock_proc = MagicMock()
         mock_proc.pid = 1234
         mock_proc.poll.return_value = None
-        mock_proc.stdin.write.side_effect = lambda payload: len(payload)
         mock_popen.return_value = mock_proc
 
         # 1. zf-builder prompt with automerge=True
@@ -157,12 +156,13 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_builder = _mock_worker_prompt(mock_proc)
+        prompt_builder = _mock_worker_prompt(
+            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
+        )
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_builder
         assert "This task is operating in Auto-Merge mode" in prompt_builder
 
         # 2. zf-reviewer prompt with automerge=True
-        mock_proc.stdin.write.reset_mock()
         spawn_agent_worker(
             task_id="t1",
             title="Fix bug",
@@ -173,7 +173,9 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_reviewer = _mock_worker_prompt(mock_proc)
+        prompt_reviewer = _mock_worker_prompt(
+            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
+        )
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_reviewer
         assert (
             "This PR will be automatically merged into the target branch"
@@ -186,7 +188,6 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
         conn.commit()
         conn.close()
 
-        mock_proc.stdin.write.reset_mock()
         spawn_agent_worker(
             task_id="t1",
             title="Fix bug",
@@ -197,7 +198,9 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_no_automerge = _mock_worker_prompt(mock_proc)
+        prompt_no_automerge = _mock_worker_prompt(
+            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
+        )
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" not in prompt_no_automerge
 
 
