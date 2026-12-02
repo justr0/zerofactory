@@ -1162,6 +1162,59 @@ def test_renamed_test_signature_uses_original_preimage_path(tmp_path: Path):
     assert _findings_both_modes(repo) == [[], []]
 
 
+def test_renamed_enclosing_class_preserves_existing_test(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestOriginal(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace("class TestOriginal", "class TestRenamed").replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_large_test_file_mapping_scans_source_linearly(tmp_path: Path, monkeypatch):
+    from dispatcher import slop_gate
+
+    prefix = "".join(f"VALUE_{index} = {index}\n" for index in range(2_000))
+    base = prefix + "def test_case():\n    assert True\n"
+    repo = _init_repo(tmp_path, test_source=base)
+    post = prefix + "def test_case(value=1):\n    result = value\n    assert True\n"
+    (repo / "tests" / "test_app.py").write_text(post)
+
+    scanned_characters = 0
+    original = slop_gate._python_git_changed_lines
+
+    def count_scans(source, changed_lines_by_hunk):
+        nonlocal scanned_characters
+        scanned_characters += len(source)
+        return original(source, changed_lines_by_hunk)
+
+    monkeypatch.setattr(slop_gate, "_python_git_changed_lines", count_scans)
+    assert _findings_both_modes(repo) == [[], []]
+    assert scanned_characters <= 12 * (len(base) + len(post))
+
+
+def test_replacing_a_test_cannot_hide_removed_assertions(tmp_path: Path):
+    repo = _init_repo(tmp_path, test_source="def test_case():\n    assert True\n")
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_case(value=1):\n    result = value\n"
+    )
+
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
 def test_new_same_named_test_does_not_borrow_baseline_exemption(tmp_path: Path):
     repo = _init_repo(
         tmp_path,

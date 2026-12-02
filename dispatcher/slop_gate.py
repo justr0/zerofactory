@@ -612,7 +612,7 @@ def _python_assertion_call(node: ast.Call) -> bool:
 
 
 PythonScopeAnchor = tuple[tuple[str, str, tuple[int, ...], tuple[int, ...] | None], ...]
-PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None]
+PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
 
 
 def _python_function_has_assertion(
@@ -670,7 +670,7 @@ def _python_function_has_added_body_line(
 
 PythonScopeComponent = tuple[str, str, tuple[int, ...], tuple[int, ...] | None]
 PythonScopeAnchor = tuple[PythonScopeComponent, ...]
-PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None]
+PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
 
 
 def _python_test_definitions(
@@ -731,12 +731,25 @@ def _python_test_definitions(
                     assertion_status = _python_function_has_assertion(node, added_lines)
                 else:
                     assertion_status = None
+                body_lines = (
+                    (
+                        min(statement.lineno for statement in node.body),
+                        max(
+                            getattr(statement, "end_lineno", statement.lineno)
+                            for statement in node.body
+                        ),
+                    )
+                    if node.body
+                    else (node.lineno, node.lineno)
+                )
                 definitions[node.lineno] = (
                     node.name,
                     materialize_scope(scope)
                     if scope_lines is None or node.lineno in scope_lines
                     else (),
                     assertion_status,
+                    body_lines,
+                    _python_function_has_assertion(node),
                 )
             owner = _statement_header_anchor(tokens, node) or ()
             function_scope = child_scope(
@@ -916,6 +929,9 @@ def _paired_python_test_lines(
     ) -> PythonScopeAnchor | None:
         mapped: list[tuple[str, str, tuple[int, ...], tuple[int, ...] | None]] = []
         for kind, branch, owner, branch_anchor in scope:
+            if kind == "ClassDef":
+                mapped.append((kind, "<class>", (), None))
+                continue
             mapped_owner = map_anchor(owner)
             if mapped_owner is None:
                 return None
@@ -933,10 +949,17 @@ def _paired_python_test_lines(
         definition = base_definitions.get(line)
         if definition is not None and all(
             owner and (branch is None or branch)
-            for _, _, owner, branch in definition[1]
+            for kind, _, owner, branch in definition[1]
+            if kind != "ClassDef"
         ):
+            old_scope = tuple(
+                (component[0], "<class>", (), None)
+                if component[0] == "ClassDef"
+                else component
+                for component in definition[1]
+            )
             old_by_hunk.setdefault(hunk, {}).setdefault(
-                (definition[0], definition[1]), []
+                (definition[0], old_scope), []
             ).append(line)
     for hunk, line in added_defs:
         definition = post_definitions.get(line)
@@ -964,6 +987,25 @@ def _paired_python_test_lines(
         new_line
         for old_line, new_line in candidates
         if len(old_matches[old_line]) == len(new_matches[new_line]) == 1
+        and (
+            all(
+                old_component[1] == new_component[1]
+                for old_component, new_component in zip(
+                    base_definitions[old_line][1], post_definitions[new_line][1]
+                )
+                if old_component[0] == new_component[0] == "ClassDef"
+            )
+            or any(
+                base_definitions[old_line][3][0]
+                <= old_body
+                <= base_definitions[old_line][3][1]
+                and post_definitions[new_line][3][0]
+                <= new_body
+                <= post_definitions[new_line][3][1]
+                for old_body, new_body in unchanged_line_mapping.items()
+            )
+        )
+        and not (base_definitions[old_line][4] and not post_definitions[new_line][4])
     }
 
 
@@ -1528,20 +1570,19 @@ def analyze_workspace_diff(
                     git_line_mapping = _git_unchanged_line_mapping(
                         workspace_path, diff_ref, base_path, rel_path
                     )
-                    unchanged_line_mapping: dict[int, int] = {}
-                    for old_line, new_line in git_line_mapping.items():
-                        old_source_lines = _python_git_changed_lines(
-                            base_source, [(-1, old_line)]
+                    line_pairs = list(git_line_mapping.items())
+                    old_source_lines = _python_git_changed_lines(
+                        base_source, [(-1, old) for old, _ in line_pairs]
+                    )
+                    new_source_lines = _python_git_changed_lines(
+                        source, [(-1, new) for _, new in line_pairs]
+                    )
+                    unchanged_line_mapping = {
+                        old_line: new_line
+                        for (_, old_line), (_, new_line) in zip(
+                            old_source_lines, new_source_lines
                         )
-                        new_source_lines = _python_git_changed_lines(
-                            source, [(-1, new_line)]
-                        )
-                        unchanged_line_mapping.update(
-                            (old_source_line, new_source_line)
-                            for (_, old_source_line), (_, new_source_line) in zip(
-                                old_source_lines, new_source_lines
-                            )
-                        )
+                    }
                     base_definitions = _python_test_definitions(
                         base_source, scope_lines=set()
                     )
@@ -1551,11 +1592,17 @@ def analyze_workspace_diff(
                     }
                     for line in candidate_definition_lines:
                         definition = definitions.get(line)
-                        previous = base_definitions.get(post_to_pre.get(line))
+                        pre_line = post_to_pre.get(line)
+                        previous = (
+                            base_definitions.get(pre_line)
+                            if pre_line is not None
+                            else None
+                        )
                         if (
                             definition is not None
                             and previous is not None
                             and definition[0] == previous[0]
+                            and definition[4]
                         ):
                             statuses[line] = True
                     if deleted_defs:
