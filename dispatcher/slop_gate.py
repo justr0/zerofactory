@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
+import io
 import os
 import re
 import subprocess
+import tokenize
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,7 +58,7 @@ DEPENDENCY_FILENAMES = frozenset(
     }
 )
 
-_RE_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_RE_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _RE_DEBUG = re.compile(
     r"\b(?:breakpoint\s*\(|pdb\.set_trace\s*\(|import\s+pdb\b|debugger\s*;)"
 )
@@ -285,10 +289,737 @@ def _resolve_merge_base(workspace_path: Path, target_branch: str | None = None) 
     return base_ref
 
 
+def _decode_source(raw: bytes, rel_path: str) -> str:
+    if Path(rel_path).suffix.lower() != ".py":
+        return raw.decode("utf-8")
+    return raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0])
+
+
+def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{rel_path}"],
+        cwd=str(workspace),
+        capture_output=True,
+        timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"git show {revision}:{rel_path} failed with status {result.returncode}"
+        )
+    return _decode_source(result.stdout, rel_path)
+
+
+def _read_post_image_source(workspace: Path, rel_path: str, working_tree: bool) -> str:
+    if working_tree:
+        raw = (workspace / rel_path).read_bytes()
+        return _decode_source(raw, rel_path)
+    return _read_git_source(workspace, "HEAD", rel_path)
+
+
+def _unchanged_line_mapping_from_diff(raw_diff: str) -> dict[int, int]:
+    """Map preimage lines to postimage lines using unified-diff context."""
+    mapping: dict[int, int] = {}
+    old_line = new_line = 0
+    in_hunk = False
+    for raw_line in raw_diff.split("\n"):
+        match = _RE_HUNK.match(raw_line)
+        if match:
+            old_line = int(match.group(1))
+            new_line = int(match.group(2))
+            in_hunk = True
+            continue
+        if not in_hunk or raw_line.startswith("\\"):
+            continue
+        if raw_line.startswith(" "):
+            mapping[old_line] = new_line
+            old_line += 1
+            new_line += 1
+        elif raw_line.startswith("-"):
+            old_line += 1
+        elif raw_line.startswith("+"):
+            new_line += 1
+    return mapping
+
+
+def _git_unchanged_line_mapping(
+    workspace: Path, diff_ref: str, old_path: str, new_path: str
+) -> dict[int, int]:
+    """Get exact unchanged-line anchors for a single Python test file."""
+    command = [
+        "git",
+        "--literal-pathspecs",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.interHunkContext=0",
+        "diff",
+        "--no-ext-diff",
+        "--unified=2147483647",
+        diff_ref,
+        "--",
+        old_path,
+    ]
+    if new_path != old_path:
+        command.append(new_path)
+    result = subprocess.run(
+        command,
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        errors="surrogateescape",
+        timeout=15,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"git diff for unchanged-line mapping failed with status {result.returncode}"
+        )
+    return _unchanged_line_mapping_from_diff(result.stdout)
+
+
+def _suite_end_line(statements: list[ast.stmt], fallback: int) -> int:
+    return max(
+        (
+            getattr(statement, "end_lineno", statement.lineno)
+            for statement in statements
+        ),
+        default=fallback,
+    )
+
+
+def _normalize_python_source(source: str) -> str:
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _python_git_changed_lines(
+    source: str, changed_lines_by_hunk: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Translate Git's LF-delimited line numbers to Python physical lines."""
+    source_lines = source.split("\n")
+    if source.endswith("\n"):
+        source_lines.pop()
+    git_line_ranges: list[tuple[int, int]] = []
+    next_source_line = 1
+    for line in source_lines:
+        lone_crs = line.count("\r") - line.endswith("\r")
+        line_end = next_source_line + lone_crs
+        git_line_ranges.append((next_source_line, line_end))
+        next_source_line = line_end + 1
+
+    translated: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for hunk, git_line in changed_lines_by_hunk:
+        if 1 <= git_line <= len(git_line_ranges):
+            first, last = git_line_ranges[git_line - 1]
+            for source_line in range(first, last + 1):
+                change = (hunk, source_line)
+                if change not in seen:
+                    seen.add(change)
+                    translated.append(change)
+    return translated
+
+
+def _tokenize_python(source: str) -> list[tokenize.TokenInfo]:
+    return list(tokenize.generate_tokens(io.StringIO(source).readline))
+
+
+@dataclass(frozen=True)
+class _PythonTokenIndex:
+    tokens: list[tokenize.TokenInfo]
+    positions: dict[tuple[int, int], int]
+    next_colons: list[int | None]
+    by_keyword: dict[str, list[tuple[int, int, int]]]
+    decorator_markers: dict[int, list[tuple[int, int]]]
+
+
+def _index_python_tokens(source: str) -> _PythonTokenIndex:
+    """Index token positions and logical-header endings in linear time."""
+    tokens = _tokenize_python(source)
+    positions: dict[tuple[int, int], int] = {}
+    by_keyword: dict[str, list[tuple[int, int, int]]] = {}
+    decorator_markers: dict[int, list[tuple[int, int]]] = {}
+    depths: list[int] = []
+    lambda_stacks: dict[int, list[int]] = {}
+    lambda_colons: set[int] = set()
+    delimiter_depth = 0
+
+    for index, token in enumerate(tokens):
+        positions[token.start] = index
+        if token.type == tokenize.OP and token.string == "@":
+            decorator_markers.setdefault(token.start[1], []).append(
+                (token.start[0], index)
+            )
+        if token.type == tokenize.NAME:
+            by_keyword.setdefault(token.string, []).append(
+                (token.start[0], token.start[1], index)
+            )
+        depths.append(delimiter_depth)
+        if token.type == tokenize.NAME and token.string == "lambda":
+            lambda_stacks.setdefault(delimiter_depth, []).append(index)
+        elif token.type == tokenize.OP:
+            if token.string == ":":
+                stack = lambda_stacks.get(delimiter_depth)
+                if stack:
+                    stack.pop()
+                    lambda_colons.add(index)
+            elif token.string in "([{":
+                delimiter_depth += 1
+            elif token.string in ")]}":
+                delimiter_depth -= 1
+
+    next_by_depth: dict[int, int] = {}
+    next_colons: list[int | None] = [None] * len(tokens)
+    for index in range(len(tokens) - 1, -1, -1):
+        depth = depths[index]
+        next_colons[index] = next_by_depth.get(depth)
+        token = tokens[index]
+        if (
+            index not in lambda_colons
+            and token.type == tokenize.OP
+            and token.string == ":"
+        ):
+            next_by_depth[depth] = index
+
+    return _PythonTokenIndex(
+        tokens, positions, next_colons, by_keyword, decorator_markers
+    )
+
+
+def _logical_header_anchor(
+    token_index: _PythonTokenIndex, start_index: int
+) -> tuple[int, ...] | None:
+    """Return every physical line of a compound statement's logical header."""
+    colon_index = token_index.next_colons[start_index]
+    if colon_index is None:
+        return None
+    start_line = token_index.tokens[start_index].start[0]
+    return tuple(range(start_line, token_index.tokens[colon_index].end[0] + 1))
+
+
+def _header_anchor_at(
+    token_index: _PythonTokenIndex,
+    line: int,
+    column: int,
+    keywords: tuple[str, ...],
+) -> tuple[int, ...] | None:
+    index = token_index.positions.get((line, column))
+    if index is None:
+        return None
+    token = token_index.tokens[index]
+    if token.type == tokenize.NAME and token.string in keywords:
+        return _logical_header_anchor(token_index, index)
+    return None
+
+
+def _statement_header_anchor(
+    token_index: _PythonTokenIndex, node: ast.AST
+) -> tuple[int, ...] | None:
+    keywords: tuple[str, ...]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        keywords = ("async", "def")
+    elif isinstance(node, ast.ClassDef):
+        keywords = ("class",)
+    elif isinstance(node, ast.If):
+        keywords = ("if", "elif")
+    elif isinstance(node, ast.For):
+        keywords = ("for",)
+    elif isinstance(node, ast.AsyncFor):
+        keywords = ("async",)
+    elif isinstance(node, ast.While):
+        keywords = ("while",)
+    elif isinstance(node, ast.With):
+        keywords = ("with",)
+    elif isinstance(node, ast.AsyncWith):
+        keywords = ("async",)
+    elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+        keywords = ("try",)
+    elif isinstance(node, ast.Match):
+        keywords = ("match",)
+    elif isinstance(node, ast.ExceptHandler):
+        keywords = ("except",)
+    else:
+        return None
+    return _header_anchor_at(token_index, node.lineno, node.col_offset, keywords)
+
+
+def _suite_header_anchor(
+    token_index: _PythonTokenIndex,
+    after_line: int,
+    suite: list[ast.stmt],
+    keywords: tuple[str, ...],
+    *,
+    column: int | None = None,
+    min_column: int | None = None,
+) -> tuple[int, ...] | None:
+    """Find a complete tokenized branch header immediately preceding a suite."""
+    if not suite:
+        return None
+    first_line = suite[0].lineno
+    first_index: int | None = None
+    for keyword in keywords:
+        entries = token_index.by_keyword.get(keyword, ())
+        start = bisect_left(entries, (after_line + 1, 0, 0))
+        end = bisect_left(entries, (first_line + 1, 0, 0))
+        for candidate in range(start, end):
+            line, token_column, index = entries[candidate]
+            if column is not None and token_column != column:
+                continue
+            if min_column is not None and token_column < min_column:
+                continue
+            if first_index is None or index < first_index:
+                first_index = index
+            break
+    if first_index is None:
+        return None
+    return _logical_header_anchor(token_index, first_index)
+
+
+def _is_pytest_helper(node: ast.AST, names: set[str]) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "pytest"
+        and node.func.attr in names
+    )
+
+
+def _python_assertion_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id.startswith("assert_")
+    if not isinstance(func, ast.Attribute):
+        return False
+    if func.attr.startswith("assert_"):
+        return True
+    if (
+        func.attr.startswith("assert")
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "self"
+    ):
+        return True
+    if isinstance(func.value, ast.Name) and func.value.id == "pytest":
+        return func.attr in {"raises", "warns", "deprecated_call", "fail"}
+    if (
+        func.attr.startswith(("to_", "not_to_"))
+        and isinstance(func.value, ast.Call)
+        and isinstance(func.value.func, ast.Name)
+        and func.value.func.id == "expect"
+    ):
+        return True
+    return func.attr == "match" and _is_pytest_helper(func.value, {"raises"})
+
+
+PythonScopeAnchor = tuple[tuple[str, str, tuple[int, ...], tuple[int, ...] | None], ...]
+PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
+
+
+def _python_function_has_assertion(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    added_lines: set[int] | None = None,
+) -> bool:
+    """Return whether the function body has an assertion on an added line."""
+    pending = list(reversed(function.body))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Assert):
+            if added_lines is None or node.lineno in added_lines:
+                return True
+        if isinstance(node, ast.Call) and _python_assertion_call(node):
+            # The call begins at its receiver, which may be added while the
+            # assertion method/name remains unchanged on a later line.
+            assertion_line = getattr(node.func, "end_lineno", node.func.lineno)
+            if added_lines is None or assertion_line in added_lines:
+                return True
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+    return False
+
+
+def _python_function_has_added_body_line(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    added_body_lines: list[int],
+    token_index: _PythonTokenIndex,
+) -> bool:
+    if not function.body:
+        return False
+
+    def statement_body_start(statement: ast.stmt) -> int:
+        decorators = getattr(statement, "decorator_list", ())
+        if not decorators:
+            return statement.lineno
+        markers = token_index.decorator_markers.get(statement.col_offset, ())
+        start_lines = []
+        for decorator in decorators:
+            marker_index = (
+                bisect_right(markers, (decorator.lineno, len(token_index.tokens))) - 1
+            )
+            start_lines.append(
+                markers[marker_index][0] if marker_index >= 0 else decorator.lineno
+            )
+        return min(start_lines)
+
+    body_start = min(statement_body_start(statement) for statement in function.body)
+    body_end = max(
+        getattr(statement, "end_lineno", statement.lineno)
+        for statement in function.body
+    )
+    candidate = bisect_left(added_body_lines, body_start)
+    return candidate < len(added_body_lines) and added_body_lines[candidate] <= body_end
+
+
+PythonScopeComponent = tuple[str, str, tuple[int, ...], tuple[int, ...] | None]
+PythonScopeAnchor = tuple[PythonScopeComponent, ...]
+PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
+
+
+def _python_test_definitions(
+    source: str,
+    added_lines: set[int] | None = None,
+    scope_lines: set[int] | None = None,
+) -> dict[int, PythonTestDefinition]:
+    """Parse tests once, recording anchored lexical scopes and assertion syntax."""
+    normalized_source = _normalize_python_source(source.removeprefix("\ufeff"))
+    tree = ast.parse(normalized_source)
+    tokens = _index_python_tokens(normalized_source)
+    source_lines = normalized_source.split("\n")
+    comment_columns = {
+        token.start[0]: token.start[1]
+        for token in tokens.tokens
+        if token.type == tokenize.COMMENT
+    }
+    added_body_lines = (
+        sorted(
+            line
+            for line in added_lines
+            if 1 <= line <= len(source_lines)
+            and source_lines[line - 1].strip()
+            and comment_columns.get(line)
+            != len(source_lines[line - 1]) - len(source_lines[line - 1].lstrip())
+        )
+        if added_lines is not None
+        else None
+    )
+    definitions: dict[int, PythonTestDefinition] = {}
+    scope_records: list[tuple[int | None, PythonScopeComponent]] = []
+    pending: list[tuple[ast.AST, int | None]] = [(tree, None)]
+
+    def child_scope(parent: int | None, component: PythonScopeComponent) -> int:
+        scope_records.append((parent, component))
+        return len(scope_records) - 1
+
+    def materialize_scope(scope: int | None) -> PythonScopeAnchor:
+        path: list[PythonScopeComponent] = []
+        while scope is not None:
+            scope, component = scope_records[scope]
+            path.append(component)
+        path.reverse()
+        return tuple(path)
+
+    def push_suite(statements: list[ast.stmt], scope: int | None) -> None:
+        pending.extend((statement, scope) for statement in reversed(statements))
+
+    while pending:
+        node, scope = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                if added_lines is None:
+                    assertion_status: bool | None = _python_function_has_assertion(node)
+                elif added_body_lines and _python_function_has_added_body_line(
+                    node, added_body_lines, tokens
+                ):
+                    assertion_status = _python_function_has_assertion(node, added_lines)
+                else:
+                    assertion_status = None
+                body_lines = (
+                    (
+                        min(statement.lineno for statement in node.body),
+                        max(
+                            getattr(statement, "end_lineno", statement.lineno)
+                            for statement in node.body
+                        ),
+                    )
+                    if node.body
+                    else (node.lineno, node.lineno)
+                )
+                definitions[node.lineno] = (
+                    node.name,
+                    materialize_scope(scope)
+                    if scope_lines is None or node.lineno in scope_lines
+                    else (),
+                    assertion_status,
+                    body_lines,
+                    _python_function_has_assertion(node),
+                )
+            owner = _statement_header_anchor(tokens, node) or ()
+            function_scope = child_scope(
+                scope, (type(node).__name__, node.name, owner, None)
+            )
+            push_suite(node.body, function_scope)
+            continue
+        if isinstance(node, ast.ClassDef):
+            owner = _statement_header_anchor(tokens, node) or ()
+            class_scope = child_scope(scope, ("ClassDef", node.name, owner, None))
+            push_suite(node.body, class_scope)
+            continue
+        if isinstance(node, ast.If):
+            owner = _statement_header_anchor(tokens, node) or ()
+            body_scope = child_scope(scope, ("If", "body", owner, None))
+            push_suite(node.body, body_scope)
+            if node.orelse:
+                branch = (
+                    _suite_header_anchor(
+                        tokens,
+                        _suite_end_line(node.body, node.lineno),
+                        node.orelse,
+                        ("else", "elif"),
+                        column=node.col_offset,
+                    )
+                    or ()
+                )
+                orelse_scope = child_scope(scope, ("If", "orelse", owner, branch))
+                push_suite(node.orelse, orelse_scope)
+            continue
+        if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            try_kind = type(node).__name__
+            owner = _statement_header_anchor(tokens, node) or ()
+            try_scope = child_scope(scope, (try_kind, "body", owner, None))
+            push_suite(node.body, try_scope)
+            for handler in reversed(node.handlers):
+                branch = _statement_header_anchor(tokens, handler) or ()
+                handler_scope = child_scope(scope, (try_kind, "handler", owner, branch))
+                push_suite(handler.body, handler_scope)
+            if node.orelse:
+                previous = node.handlers[-1].body if node.handlers else node.body
+                branch = (
+                    _suite_header_anchor(
+                        tokens,
+                        _suite_end_line(previous, node.lineno),
+                        node.orelse,
+                        ("else",),
+                        column=node.col_offset,
+                    )
+                    or ()
+                )
+                else_scope = child_scope(scope, (try_kind, "else", owner, branch))
+                push_suite(node.orelse, else_scope)
+            if node.finalbody:
+                previous = node.orelse or (
+                    node.handlers[-1].body if node.handlers else node.body
+                )
+                branch = (
+                    _suite_header_anchor(
+                        tokens,
+                        _suite_end_line(previous, node.lineno),
+                        node.finalbody,
+                        ("finally",),
+                        column=node.col_offset,
+                    )
+                    or ()
+                )
+                finally_scope = child_scope(scope, (try_kind, "finally", owner, branch))
+                push_suite(node.finalbody, finally_scope)
+            continue
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            loop_kind = type(node).__name__
+            owner = _statement_header_anchor(tokens, node) or ()
+            body_scope = child_scope(scope, (loop_kind, "body", owner, None))
+            push_suite(node.body, body_scope)
+            if node.orelse:
+                branch = (
+                    _suite_header_anchor(
+                        tokens,
+                        _suite_end_line(node.body, node.lineno),
+                        node.orelse,
+                        ("else",),
+                        column=node.col_offset,
+                    )
+                    or ()
+                )
+                else_scope = child_scope(scope, (loop_kind, "else", owner, branch))
+                push_suite(node.orelse, else_scope)
+            continue
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            owner = _statement_header_anchor(tokens, node) or ()
+            with_kind = type(node).__name__
+            with_scope = child_scope(scope, (with_kind, "body", owner, None))
+            push_suite(node.body, with_scope)
+            continue
+        if isinstance(node, ast.Match):
+            owner = _statement_header_anchor(tokens, node) or ()
+            after_line = owner[-1] if owner else node.lineno
+            case_anchors: list[tuple[ast.match_case, tuple[int, ...]]] = []
+            for case in node.cases:
+                branch = (
+                    _suite_header_anchor(
+                        tokens,
+                        after_line,
+                        case.body,
+                        ("case",),
+                        min_column=node.col_offset + 1,
+                    )
+                    or ()
+                )
+                case_anchors.append((case, branch))
+                after_line = _suite_end_line(case.body, after_line)
+            for case, branch in reversed(case_anchors):
+                case_scope = child_scope(scope, ("Match", "case", owner, branch))
+                push_suite(case.body, case_scope)
+            continue
+        pending.extend(
+            (child, scope) for child in reversed(list(ast.iter_child_nodes(node)))
+        )
+    return definitions
+
+
+def _python_test_definition_hunks(
+    source: str, changed_lines_by_hunk: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Map changed logical test headers to their AST definition line and hunk."""
+    normalized_source = _normalize_python_source(source.removeprefix("\ufeff"))
+    tree = ast.parse(normalized_source)
+    tokens = _index_python_tokens(normalized_source)
+    hunks_by_line: dict[int, set[int]] = {}
+    for hunk, line in _python_git_changed_lines(source, changed_lines_by_hunk):
+        hunks_by_line.setdefault(line, set()).add(hunk)
+
+    definitions: list[tuple[int, int]] = []
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                header = _statement_header_anchor(tokens, node) or ()
+                for hunk in sorted(
+                    {hunk for line in header for hunk in hunks_by_line.get(line, ())}
+                ):
+                    definitions.append((hunk, node.lineno))
+        pending.extend(ast.iter_child_nodes(node))
+    return definitions
+
+
+def _paired_python_test_lines(
+    base_source: str,
+    post_definitions: dict[int, PythonTestDefinition],
+    deleted_defs: list[tuple[int, int]],
+    added_defs: list[tuple[int, int]],
+    unchanged_line_mapping: dict[int, int],
+) -> set[int]:
+    """Pair unique same-name, same-anchored-scope replacements within one hunk."""
+    base_definitions = _python_test_definitions(
+        base_source, scope_lines={line for _, line in deleted_defs}
+    )
+    post_to_pre: dict[int, int] = {}
+    ambiguous_post_lines: set[int] = set()
+    for old_line, new_line in unchanged_line_mapping.items():
+        if new_line in post_to_pre:
+            ambiguous_post_lines.add(new_line)
+        else:
+            post_to_pre[new_line] = old_line
+    for new_line in ambiguous_post_lines:
+        post_to_pre.pop(new_line, None)
+
+    def map_anchor(anchor: tuple[int, ...]) -> tuple[int, ...] | None:
+        if not anchor or any(line not in post_to_pre for line in anchor):
+            return None
+        return tuple(post_to_pre[line] for line in anchor)
+
+    def map_scope(
+        scope: PythonScopeAnchor,
+    ) -> PythonScopeAnchor | None:
+        mapped: list[tuple[str, str, tuple[int, ...], tuple[int, ...] | None]] = []
+        for kind, branch, owner, branch_anchor in scope:
+            if kind == "ClassDef":
+                mapped.append((kind, "<class>", (), None))
+                continue
+            mapped_owner = map_anchor(owner)
+            if mapped_owner is None:
+                return None
+            mapped_branch = (
+                map_anchor(branch_anchor) if branch_anchor is not None else None
+            )
+            if branch_anchor is not None and mapped_branch is None:
+                return None
+            mapped.append((kind, branch, mapped_owner, mapped_branch))
+        return tuple(mapped)
+
+    old_by_hunk: dict[int, dict[tuple[str, PythonScopeAnchor], list[int]]] = {}
+    new_by_hunk: dict[int, dict[tuple[str, PythonScopeAnchor], list[int]]] = {}
+    for hunk, line in deleted_defs:
+        definition = base_definitions.get(line)
+        if definition is not None and all(
+            owner and (branch is None or branch)
+            for kind, _, owner, branch in definition[1]
+            if kind != "ClassDef"
+        ):
+            old_scope = tuple(
+                (component[0], "<class>", (), None)
+                if component[0] == "ClassDef"
+                else component
+                for component in definition[1]
+            )
+            old_by_hunk.setdefault(hunk, {}).setdefault(
+                (definition[0], old_scope), []
+            ).append(line)
+    for hunk, line in added_defs:
+        definition = post_definitions.get(line)
+        if definition is not None:
+            mapped_scope = map_scope(definition[1])
+            if mapped_scope is not None:
+                new_by_hunk.setdefault(hunk, {}).setdefault(
+                    (definition[0], mapped_scope), []
+                ).append(line)
+
+    candidates: set[tuple[int, int]] = set()
+    for hunk, new_definitions in new_by_hunk.items():
+        old_definitions = old_by_hunk.get(hunk, {})
+        for key, new_lines in new_definitions.items():
+            old_lines = old_definitions.get(key, [])
+            if len(old_lines) == len(new_lines) == 1:
+                candidates.add((old_lines[0], new_lines[0]))
+
+    old_matches: dict[int, set[int]] = {}
+    new_matches: dict[int, set[int]] = {}
+    for old_line, new_line in candidates:
+        old_matches.setdefault(old_line, set()).add(new_line)
+        new_matches.setdefault(new_line, set()).add(old_line)
+    return {
+        new_line
+        for old_line, new_line in candidates
+        if len(old_matches[old_line]) == len(new_matches[new_line]) == 1
+        and (
+            all(
+                old_component[1] == new_component[1]
+                for old_component, new_component in zip(
+                    base_definitions[old_line][1], post_definitions[new_line][1]
+                )
+                if old_component[0] == new_component[0] == "ClassDef"
+            )
+            or any(
+                base_definitions[old_line][3][0]
+                <= old_body
+                <= base_definitions[old_line][3][1]
+                and post_definitions[new_line][3][0]
+                <= new_body
+                <= post_definitions[new_line][3][1]
+                for old_body, new_body in unchanged_line_mapping.items()
+            )
+        )
+        and not (base_definitions[old_line][4] and not post_definitions[new_line][4])
+    }
+
+
+def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) -> None:
+    report.errors.append(
+        SlopFinding("diff_inspection_failed", "error", rel_path, 0, "", str(exc))
+    )
+
+
 def _scan_added_lines(
     rel_path: str,
     lines_with_nums: list[tuple[int, str]],
     report: DiffHygieneReport,
+    python_test_statuses: dict[int, bool] | None = None,
 ) -> None:
     if not _is_code_file(rel_path):
         return
@@ -328,6 +1059,20 @@ def _scan_added_lines(
             active_has_body = False
             active_has_assert = False
 
+        added_line_numbers = {line_num for line_num, _ in lines_with_nums}
+        if is_python and python_test_statuses is not None:
+            for test_line, has_assert in python_test_statuses.items():
+                if has_assert is False and test_line not in added_line_numbers:
+                    report.errors.append(
+                        SlopFinding(
+                            rule="assertion_free_test",
+                            severity="error",
+                            file=rel_path,
+                            line=test_line,
+                            snippet="",
+                            message="Newly added test function contains no assertions; add behavioural assertions.",
+                        )
+                    )
         for line_num, content in lines_with_nums:
             stripped = content.strip()
             if _RE_TEST_SKIP.search(content):
@@ -351,13 +1096,46 @@ def _scan_added_lines(
             has_assert_on_line = bool(_RE_ASSERTION.search(content))
             if has_assert_on_line:
                 assert_count += 1
+            if (
+                is_python
+                and python_test_statuses is not None
+                and line_num in python_test_statuses
+            ):
+                if python_test_statuses[line_num] is False:
+                    report.errors.append(
+                        SlopFinding(
+                            rule="assertion_free_test",
+                            severity="error",
+                            file=rel_path,
+                            line=line_num,
+                            snippet=stripped[:120],
+                            message="Newly added test function contains no assertions; add behavioural assertions.",
+                        )
+                    )
+                continue
 
+            candidate_content = (
+                content.removeprefix("\ufeff") if line_num == 1 else content
+            )
             test_def_m = (
-                _RE_PY_TEST_DEF.match(content)
+                _RE_PY_TEST_DEF.match(candidate_content)
                 if is_python
                 else (_RE_JS_TEST_DEF.match(content) if is_js_ts else None)
             )
             if test_def_m:
+                if is_python and python_test_statuses is not None:
+                    if python_test_statuses.get(line_num) is False:
+                        report.errors.append(
+                            SlopFinding(
+                                rule="assertion_free_test",
+                                severity="error",
+                                file=rel_path,
+                                line=line_num,
+                                snippet=stripped[:120],
+                                message="Newly added test function contains no assertions; add behavioural assertions.",
+                            )
+                        )
+                    continue
                 _finalize_active_test()
                 active_test_line = line_num
                 active_test_indent = len(test_def_m.group(1))
@@ -504,6 +1282,10 @@ def analyze_workspace_diff(
         "git",
         "-c",
         "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.interHunkContext=0",
         "diff",
         "-U0",
         diff_ref,
@@ -518,6 +1300,7 @@ def analyze_workspace_diff(
             cwd=str(workspace_path),
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=15,
         )
         if res.returncode == 0:
@@ -551,11 +1334,35 @@ def analyze_workspace_diff(
     prod_code_files_seen: set[str] = set()
     dep_files_seen: set[str] = set()
     added_by_file: dict[str, list[tuple[int, str]]] = {}
+    added_python_changes_by_file: dict[str, list[tuple[int, int]]] = {}
+    deleted_python_changes_by_file: dict[str, list[tuple[int, int]]] = {}
+    invalid_diff_files: set[str] = set()
+    decoded_untracked_tests: dict[str, str] = {}
+    old_path_by_file: dict[str, str | None] = {}
 
     current_file: str | None = None
+    pending_old_path: str | None = None
+    old_path_header_seen = False
     current_line = 0
+    current_old_line = 0
+    current_hunk = 0
 
-    for raw_line in raw_diff.splitlines():
+    for raw_line in raw_diff.split("\n"):
+        if raw_line.startswith("diff --git "):
+            current_file = None
+            pending_old_path = None
+            old_path_header_seen = False
+            continue
+
+        if raw_line.startswith("--- "):
+            target = raw_line[4:].strip()
+            old_path_header_seen = True
+            if target == "/dev/null":
+                pending_old_path = None
+            else:
+                pending_old_path = target[2:] if target.startswith("a/") else target
+            continue
+
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
             if target == "/dev/null":
@@ -564,6 +1371,9 @@ def analyze_workspace_diff(
             if target.startswith("b/"):
                 target = target[2:]
             current_file = target
+            old_path_by_file[target] = (
+                pending_old_path if old_path_header_seen else target
+            )
             files_seen.add(current_file)
             all_unexcluded_files.add(current_file)
             if is_test_file(current_file):
@@ -573,23 +1383,28 @@ def analyze_workspace_diff(
             if is_dependency_file(current_file):
                 dep_files_seen.add(current_file)
             continue
-
-        if raw_line.startswith("--- ") or raw_line.startswith("diff --git "):
-            continue
-
         m = _RE_HUNK.match(raw_line)
         if m:
-            current_line = int(m.group(1))
+            current_old_line = int(m.group(1))
+            current_line = int(m.group(2))
+            current_hunk += 1
             continue
 
         if current_file is None:
             continue
+
+        if any(0xDC80 <= ord(char) <= 0xDCFF for char in raw_line):
+            invalid_diff_files.add(current_file)
 
         if raw_line.startswith("+"):
             line_text = raw_line[1:]
             report.added_lines += 1
             if current_file in test_files_seen:
                 report.test_lines_added += 1
+                if Path(current_file).suffix.lower() == ".py":
+                    added_python_changes_by_file.setdefault(current_file, []).append(
+                        (current_hunk, current_line)
+                    )
             elif current_file in prod_code_files_seen:
                 report.prod_code_lines_added += 1
             added_by_file.setdefault(current_file, []).append((current_line, line_text))
@@ -598,8 +1413,30 @@ def analyze_workspace_diff(
             report.deleted_lines += 1
             if current_file in test_files_seen:
                 report.test_lines_deleted += 1
+                if Path(current_file).suffix.lower() == ".py":
+                    deleted_python_changes_by_file.setdefault(current_file, []).append(
+                        (current_hunk, current_old_line)
+                    )
             elif current_file in prod_code_files_seen:
                 report.prod_code_lines_deleted += 1
+            current_old_line += 1
+        elif raw_line.startswith(" "):
+            current_line += 1
+            current_old_line += 1
+
+    for rel_path in invalid_diff_files:
+        if not _is_code_file(rel_path):
+            continue
+        try:
+            _read_post_image_source(workspace_path, rel_path, include_working_tree)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            SyntaxError,
+            RuntimeError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            _inspection_error(report, rel_path, exc)
 
     # Also inspect untracked files during packaging (before `git add .`)
     if include_working_tree:
@@ -628,19 +1465,34 @@ def analyze_workspace_diff(
                         raw_bytes = fp.read_bytes()
                         if b"\x00" in raw_bytes[:1024]:
                             continue
-                        text = raw_bytes.decode("utf-8", errors="replace")
-                    except Exception:
+                        is_python_test = (
+                            is_test_file(rel) and Path(rel).suffix.lower() == ".py"
+                        )
+                        text = (
+                            _decode_source(raw_bytes, rel)
+                            if is_python_test
+                            else raw_bytes.decode("utf-8", errors="replace")
+                        )
+                    except Exception as exc:
+                        if is_test_file(rel) and Path(rel).suffix.lower() == ".py":
+                            _inspection_error(report, rel, exc)
+                            files_seen.add(rel)
+                            test_files_seen.add(rel)
                         continue
                     files_seen.add(rel)
                     is_tf = is_test_file(rel)
                     is_prod = _is_code_file(rel) and not is_tf
                     if is_tf:
                         test_files_seen.add(rel)
+                        if Path(rel).suffix.lower() == ".py":
+                            decoded_untracked_tests[rel] = text
                     elif is_prod:
                         prod_code_files_seen.add(rel)
                     if is_dependency_file(rel):
                         dep_files_seen.add(rel)
-                    file_lines = text.splitlines()
+                    file_lines = re.split(r"\r\n|\r|\n", text) if text else []
+                    if file_lines and not file_lines[-1]:
+                        file_lines.pop()
                     report.added_lines += len(file_lines)
                     if is_tf:
                         report.test_lines_added += len(file_lines)
@@ -657,7 +1509,116 @@ def analyze_workspace_diff(
     report.dependency_files_touched = sorted(dep_files_seen)
 
     for rel_path, lines_with_nums in added_by_file.items():
-        _scan_added_lines(rel_path, lines_with_nums, report)
+        statuses = None
+        if is_test_file(rel_path) and Path(rel_path).suffix.lower() == ".py":
+            added_changes = added_python_changes_by_file.get(rel_path, [])
+            deleted_changes = deleted_python_changes_by_file.get(rel_path, [])
+            added_defs: list[tuple[int, int]] = []
+            try:
+                source = decoded_untracked_tests.get(rel_path)
+                is_untracked_test = source is not None
+                if source is None:
+                    source = _read_post_image_source(
+                        workspace_path, rel_path, include_working_tree
+                    )
+                base_path = (
+                    None
+                    if is_untracked_test
+                    else old_path_by_file.get(rel_path, rel_path)
+                )
+                raw_added_lines = {line for line, _ in lines_with_nums}
+                added_lines = (
+                    raw_added_lines
+                    if is_untracked_test
+                    else {
+                        line
+                        for _, line in _python_git_changed_lines(
+                            source, [(0, line) for line in raw_added_lines]
+                        )
+                    }
+                )
+                added_defs = _python_test_definition_hunks(source, added_changes)
+                candidate_definition_lines = {line for _, line in added_defs}
+                base_source = None
+                deleted_defs: list[tuple[int, int]] = []
+                if added_defs and base_path is not None and deleted_changes:
+                    base_source = _read_git_source(
+                        workspace_path, merge_base, base_path
+                    )
+                    deleted_defs = _python_test_definition_hunks(
+                        base_source, deleted_changes
+                    )
+                can_pair = bool(deleted_defs)
+                scope_lines = candidate_definition_lines if can_pair else set()
+                definitions = _python_test_definitions(
+                    source, added_lines, scope_lines=scope_lines
+                )
+                statuses = (
+                    {line: definition[2] for line, definition in definitions.items()}
+                    if is_untracked_test
+                    else {
+                        line: definitions[line][2]
+                        for line in candidate_definition_lines
+                        if line in definitions
+                    }
+                )
+                if added_defs and base_path is not None:
+                    if base_source is None:
+                        base_source = _read_git_source(
+                            workspace_path, merge_base, base_path
+                        )
+                    git_line_mapping = _git_unchanged_line_mapping(
+                        workspace_path, diff_ref, base_path, rel_path
+                    )
+                    line_pairs = list(git_line_mapping.items())
+                    old_source_lines = _python_git_changed_lines(
+                        base_source, [(-1, old) for old, _ in line_pairs]
+                    )
+                    new_source_lines = _python_git_changed_lines(
+                        source, [(-1, new) for _, new in line_pairs]
+                    )
+                    unchanged_line_mapping = {
+                        old_line: new_line
+                        for (_, old_line), (_, new_line) in zip(
+                            old_source_lines, new_source_lines
+                        )
+                    }
+                    base_definitions = _python_test_definitions(
+                        base_source, scope_lines=set()
+                    )
+                    post_to_pre = {
+                        post_line: pre_line
+                        for pre_line, post_line in unchanged_line_mapping.items()
+                    }
+                    for line in candidate_definition_lines:
+                        definition = definitions.get(line)
+                        pre_line = post_to_pre.get(line)
+                        previous = (
+                            base_definitions.get(pre_line)
+                            if pre_line is not None
+                            else None
+                        )
+                        if (
+                            definition is not None
+                            and previous is not None
+                            and definition[0] == previous[0]
+                            and definition[4]
+                        ):
+                            statuses[line] = True
+                    if deleted_defs:
+                        paired_lines = _paired_python_test_lines(
+                            base_source,
+                            definitions,
+                            deleted_defs,
+                            added_defs,
+                            unchanged_line_mapping,
+                        )
+                        for line in paired_lines:
+                            statuses[line] = True
+            except Exception as exc:
+                _inspection_error(report, rel_path, exc)
+                statuses = {line: True for _, line in added_defs}
+        _scan_added_lines(rel_path, lines_with_nums, report, statuses)
 
     # Spec "Do Not Touch" file boundary enforcement (including paths filtered by EXCLUDED_DIFF_PATHSPECS)
     dnt_patterns = extract_do_not_touch_patterns(spec_text)

@@ -1,11 +1,17 @@
 """Unit tests for dispatcher/slop_gate.py: deterministic anti-slop gate and Diff Hygiene Scorecard."""
 
+import ast
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from dispatcher.context_builder import digest_reviewer_git_context
 from dispatcher.slop_gate import (
     DEFAULT_MAX_DIFF_LINES,
+    _paired_python_test_lines,
+    _python_function_has_assertion,
+    _python_test_definitions,
     analyze_workspace_diff,
     build_diff_hygiene_scorecard,
     extract_do_not_touch_patterns,
@@ -15,7 +21,7 @@ from dispatcher.slop_gate import (
 )
 
 
-def _init_repo(tmp_path: Path) -> Path:
+def _init_repo(tmp_path: Path, test_source: str | None = None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(
@@ -30,7 +36,10 @@ def _init_repo(tmp_path: Path) -> Path:
     (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_app.py").write_text(
-        "def test_greet():\n" + "".join(f"    assert {i} == {i}\n" for i in range(12))
+        test_source
+        if test_source is not None
+        else "def test_greet():\n"
+        + "".join(f"    assert {i} == {i}\n" for i in range(12))
     )
     subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
     subprocess.run(
@@ -248,6 +257,746 @@ def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     assert "4 mocks vs 1 assertions" in scorecard
 
 
+def _findings_both_modes(repo: Path) -> list[list[tuple[str, int]]]:
+    results = []
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
+        )
+        findings = [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ]
+        results.append(findings)
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise slop gate"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    return results
+
+
+def test_modified_test_keeps_unchanged_assertions(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text().replace(
+            "def test_greet():\n", "def test_greet(value=1):\n    result = value\n", 1
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_guarded_modified_test_pairs_after_new_sibling_statement(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "FLAG = True\nif FLAG:\n    def test_case():\n        old_call()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "FLAG = True\n"
+        "if FLAG:\n"
+        "    setup()\n"
+        "    def test_case(value=1):\n"
+        "        new_call(value)\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_modified_test_pairs_with_backslash_continued_signature(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=("def test_case  \\\n    (value=0):\n    assert value >= 0\n"),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_case \\\n    (value=0):\n    result = value\n    assert value >= 0\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_continued_test_header_is_dispatched_from_added_continuation(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source=("def \\\n    helper():\n    old_call()\n"),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def \\\n    test_new():\n    result = value\n"
+    )
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_modified_test_pairing_is_stable_with_suppressed_blank_context(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "\n\nclass TestGroup:\n    def test_case():\n        old_call()\n"
+        ),
+    )
+    subprocess.run(
+        ["git", "config", "diff.suppressBlankEmpty", "true"],
+        cwd=str(repo),
+        check=True,
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "\n\nclass TestGroup:\n    def test_case(value=1):\n        result = value\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_diff_commands_pin_blank_context_settings(tmp_path: Path, monkeypatch):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "class TestGroup:\n"
+            "    def test_case(value=0):\n"
+            "\n"
+            "        assert value >= 0\n"
+        ),
+    )
+    subprocess.run(
+        ["git", "config", "diff.suppressBlankEmpty", "true"],
+        cwd=str(repo),
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "diff.interHunkContext", "1"],
+        cwd=str(repo),
+        check=True,
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "class TestGroup:\n"
+        "    def test_case(value=1):\n"
+        "\n"
+        "        result = value\n"
+        "        assert value >= 0\n"
+    )
+    real_run = subprocess.run
+    diff_commands = []
+
+    def record_diff_commands(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if command[0] == "git" and "diff" in command:
+            diff_commands.append(command)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record_diff_commands)
+    assert _findings_both_modes(repo) == [[], []]
+
+    primary = [command for command in diff_commands if "-U0" in command]
+    anchors = [
+        command for command in diff_commands if "--unified=2147483647" in command
+    ]
+    assert primary and anchors
+    for command in primary + anchors:
+        pairs = [command[index : index + 2] for index in range(len(command) - 1)]
+        assert ["-c", "diff.suppressBlankEmpty=false"] in pairs
+        assert ["-c", "diff.interHunkContext=0"] in pairs
+
+
+def test_replacement_mapping_uses_literal_filename_pathspec(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    subprocess.run(
+        ["git", "checkout", "main"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    (repo / "tests" / "test_[x].py").write_text(
+        "class TestBracket:\n    def test_case():\n        old_call()\n"
+    )
+    (repo / "tests" / "test_x.py").write_text(
+        "class TestOther:\n    def test_existing():\n        assert True\n"
+    )
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add filename fixtures"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "task/slop-test"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "merge", "--ff-only", "main"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+    (repo / "tests" / "test_[x].py").write_text(
+        "class TestBracket:\n    def test_case(value=1):\n        result = value\n"
+    )
+    (repo / "tests" / "test_x.py").write_text(
+        "# added prefix shifts this file's anchors\n"
+        "class TestOther:\n"
+        "    def test_existing():\n"
+        "        assert True\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_test_replacement_in_try_does_not_pair_with_except_suite(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "try:\n"
+            "    def test_case():\n"
+            "        old_body()\n"
+            "except ValueError:\n"
+            "    old_handler()\n"
+        ),
+    )
+    post = (
+        "try:\n"
+        "    new_try_body()\n"
+        "except TypeError:\n"
+        "    def test_case(value=1):\n"
+        "        new_body(value)\n"
+    )
+    (repo / "tests" / "test_app.py").write_text(post)
+    expected = [("tests/test_app.py", 4)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_identical_conditional_suites_pair_by_unchanged_headers(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "FLAG = True\n"
+            "if FLAG:\n"
+            "    def test_case():\n"
+            "        old_first()\n"
+            "if FLAG:\n"
+            "    def test_case():\n"
+            "        old_second()\n"
+        ),
+    )
+    post = (
+        "FLAG = True\n"
+        "if FLAG:\n"
+        "    def test_case():\n"
+        "        old_first()\n"
+        "if FLAG:\n"
+        "    def test_case(value=2):\n"
+        "        new_second(value)\n"
+    )
+    (repo / "tests" / "test_app.py").write_text(post)
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_sibling_try_suites_have_distinct_anchors(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "try:\n"
+            "    def test_case():\n"
+            "        old_first()\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "try:\n"
+            "    def test_case():\n"
+            "        old_second()\n"
+            "except ValueError:\n"
+            "    pass\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "try:\n"
+        "    def test_case(value=1):\n"
+        "        new_first(value)\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "try:\n"
+        "    def test_case(value=2):\n"
+        "        new_second(value)\n"
+        "except ValueError:\n"
+        "    pass\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_loop_and_match_branches_have_distinct_anchors(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "for item in ():\n"
+            "    def test_loop():\n"
+            "        old_body()\n"
+            "else:\n"
+            "    def test_loop():\n"
+            "        old_else()\n"
+            "match 0:\n"
+            "    case 0:\n"
+            "        def test_match():\n"
+            "            old_first()\n"
+            "    case _:\n"
+            "        def test_match():\n"
+            "            old_second()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "for item in ():\n"
+        "    def test_loop(value=1):\n"
+        "        new_body(value)\n"
+        "else:\n"
+        "    def test_loop(value=2):\n"
+        "        new_else(value)\n"
+        "match 0:\n"
+        "    case 0:\n"
+        "        def test_match(value=3):\n"
+        "            new_first(value)\n"
+        "    case _:\n"
+        "        def test_match(value=4):\n"
+        "            new_second(value)\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_changed_multiline_if_header_does_not_pair_replaced_test(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=("if (\n    FLAG\n):\n    def test_case():\n        old_call()\n"),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "if (\n    OTHER\n):\n    def test_case(value=1):\n        new_call(value)\n"
+    )
+    expected = [("tests/test_app.py", 4)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_inserted_if_cannot_reuse_unchanged_else_branch(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "if FIRST:\n"
+            "    old_body()\n"
+            "else:\n"
+            "    def test_case():\n"
+            "        old_call()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "if FIRST:\n"
+        "    old_body()\n"
+        "if SECOND:\n"
+        "    setup()\n"
+        "else:\n"
+        "    def test_case(value=1):\n"
+        "        new_call(value)\n"
+    )
+    expected = [("tests/test_app.py", 6)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_multiline_case_header_pairs_replaced_test(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "match value:\n"
+            "    case [\n"
+            "        1,\n"
+            "        2,\n"
+            "    ]:\n"
+            "        def test_case():\n"
+            "            old_call()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "match value:\n"
+        "    case [\n"
+        "        1,\n"
+        "        2,\n"
+        "    ]:\n"
+        "        def test_case(value=1):\n"
+        "            new_call(value)\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_unicode_line_separator_in_inserted_comment_keeps_guard_mapping(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source=("if FLAG:\n    def test_case():\n        old_call()\n"),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "# added comment\u2028 remains one physical line\n"
+        "if FLAG:\n"
+        "    def test_case(value=1):\n"
+        "        new_call(value)\n"
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_multiline_assertion_counts_only_when_assertion_name_is_added(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "def test_old():\n    (\n        self\n        .assertEqual(1, 1)\n    )\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_new():\n"
+        "    (\n"
+        "        self  # changed receiver line\n"
+        "        .assertEqual(1, 1)\n"
+        "    )\n"
+    )
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_parenthesized_nested_decorator_marker_starts_test_body():
+    source = (
+        "def test_outer():\n"
+        "    @(\n"
+        "        decorate(\n"
+        "            value\n"
+        "        )\n"
+        "    )\n"
+        "    def helper():\n"
+        "        pass\n"
+    )
+    definitions = _python_test_definitions(source, {2})
+    assert definitions[1][2] is False
+
+
+def test_hash_line_inside_triple_quoted_body_is_not_a_comment():
+    source = 'def test_new():\n    value = """\n# string content\n"""\n    pass\n'
+    definitions = _python_test_definitions(source, {3})
+    assert definitions[1][2] is False
+
+
+def test_nested_decorator_assertion_counts_as_test_body_assertion():
+    source = (
+        "def test_outer():\n"
+        "    @decorate(assert_result())\n"
+        "    def helper():\n"
+        "        pass\n"
+    )
+    definitions = _python_test_definitions(source, {2})
+    assert definitions[1][2] is True
+
+
+def test_python_test_scope_handles_deep_predicate_without_recursion():
+    predicate = " + ".join("FLAG" for _ in range(1200))
+    definitions = _python_test_definitions(
+        f"if {predicate}:\n    def test_deep():\n        pass\n"
+    )
+    assert list(definitions) == [2]
+
+
+def test_python_test_scope_indexes_many_definition_headers():
+    source = "".join(f"def test_case_{index}():\n    pass\n" for index in range(2000))
+    assert len(_python_test_definitions(source)) == 2000
+
+
+def test_python_added_body_lines_are_indexed_once_for_many_tests():
+    class CountingSet(set):
+        def __init__(self, values):
+            super().__init__(values)
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    source = "".join(f"def test_case_{index}():\n    pass\n" for index in range(300))
+    added_lines = CountingSet(range(1, len(source.splitlines()) + 1))
+
+    definitions = _python_test_definitions(source, added_lines)
+
+    assert len(definitions) == 300
+    assert added_lines.iterations == 1
+
+
+def test_renamed_test_requires_assertion_on_added_body_line(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "def test_old():\n    def helper():\n        assert True\n    old_call()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_new():\n    def helper():\n        assert True\n    new_call()\n"
+    )
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    "nested_definition",
+    [
+        "    def helper():\n        pass\n",
+        "    class Helper:\n        pass\n",
+    ],
+)
+def test_added_nested_decorator_counts_as_test_body_line(nested_definition: str):
+    source = "def test_outer():\n    @decorate\n" + nested_definition
+    definitions = _python_test_definitions(source, {2})
+    assert definitions[1][2] is False
+
+
+def test_added_test_decorator_is_not_a_body_line():
+    source = "@decorate\ndef test_outer():\n    pass\n"
+    definitions = _python_test_definitions(source, {1})
+    assert definitions[2][2] is None
+
+
+def test_test_renamed_from_helper_without_added_body_is_not_flagged(
+    tmp_path: Path,
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def helper():\n    assert True\n",
+    )
+    (repo / "tests" / "test_app.py").write_text("def test_case():\n    assert True\n")
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_python_assertion_search_handles_deep_ast_iteratively():
+    function = ast.parse("def test_deep():\n    pass\n").body[0]
+    expression: ast.expr = ast.Constant(value=0)
+    for _ in range(2000):
+        expression = ast.BinOp(
+            left=expression,
+            op=ast.Add(),
+            right=ast.Constant(value=1),
+        )
+    function.body = [
+        ast.Expr(value=expression),
+        ast.Assert(test=ast.Constant(value=True), lineno=1),
+    ]
+    assert _python_function_has_assertion(function, {1})
+
+
+def test_python_test_scope_handles_deep_elif_chain_iteratively():
+    source = "if FLAG:\n    pass\n"
+    source += "elif FLAG:\n    pass\n" * 1100
+    source += "elif FLAG:\n    def test_deep():\n        pass\n"
+    expected_line = source.split("\n").index("    def test_deep():") + 1
+    definitions = _python_test_definitions(source)
+    assert list(definitions) == [expected_line]
+    assert len(definitions[expected_line][1]) > 1000
+
+
+def test_test_scope_paths_are_materialized_only_for_pairing_candidates():
+    source = "if FLAG:\n"
+    indent = "    "
+    for _ in range(80):
+        source += f"{indent}if FLAG:\n"
+        indent += "    "
+    lines = []
+    for index in range(30):
+        lines.append(source.count("\n") + 1)
+        source += f"{indent}def test_case_{index}():\n{indent}    pass\n"
+
+    target_line = lines[-1]
+    definitions = _python_test_definitions(
+        source,
+        {line for line in range(1, len(source.splitlines()) + 1)},
+        scope_lines={target_line},
+    )
+    assert len(definitions[target_line][1]) == 81
+    assert all(
+        definition[1] == ()
+        for line, definition in definitions.items()
+        if line != target_line
+    )
+
+
+def test_old_test_cannot_pair_to_new_tests_in_separate_hunks():
+    base_source = "def test_case(value=0):\n    old_call()\n"
+    post_source = (
+        "def test_case(value=1):\n"
+        "    first_call()\n"
+        "def test_case(value=2):\n"
+        "    second_call()\n"
+    )
+    post_definitions = _python_test_definitions(post_source)
+
+    paired = _paired_python_test_lines(
+        base_source,
+        post_definitions,
+        deleted_defs=[(1, 1), (2, 1)],
+        added_defs=[(1, 1), (2, 3)],
+        unchanged_line_mapping={},
+    )
+
+    assert paired == set()
+
+
+def test_added_assertion_call_inside_unchanged_assert_is_found():
+    function = ast.parse(
+        "def test_nested():\n    assert (\n        assert_result()\n    )\n"
+    ).body[0]
+    assert _python_function_has_assertion(function, {3})
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "def test_new():\n    result = 1\n",
+            [("tests/test_new.py", 1)],
+        ),
+        ("def test_new():\n    assert 1 + 1 == 2\n", []),
+        (
+            "from helpers import assert_result\n\n"
+            "def test_new():\n    assert_result(1)\n",
+            [],
+        ),
+        (
+            "def test_new(self):\n    self.assertEqual(1, 1)\n",
+            [],
+        ),
+        (
+            "def test_new(page):\n    expect(page).to_be_visible()\n",
+            [],
+        ),
+        (
+            "def test_new(page):\n    expect(page).not_to_be_visible()\n",
+            [],
+        ),
+        (
+            "def test_new(page):\n    expect(page)\n",
+            [("tests/test_new.py", 1)],
+        ),
+        (
+            "def test_new():\n    pytest.raises(ValueError, run).match('bad')\n",
+            [],
+        ),
+        (
+            "def test_new():\n    value.assertion_count()\n    result = 1\n",
+            [("tests/test_new.py", 1)],
+        ),
+        (
+            "@assert_result()\n"
+            "def test_new(value=assert_result()):\n"
+            "    # assert True\n"
+            "    text = 'assert True'\n"
+            "    result = 1\n",
+            [("tests/test_new.py", 2)],
+        ),
+        (
+            "def test_new():\n    def verify():\n        assert True\n    result = 1\n",
+            [],
+        ),
+    ],
+    ids=[
+        "new-without-assertion",
+        "direct-assert",
+        "explicit-assertion-import",
+        "unittest-assertion",
+        "playwright-expect",
+        "playwright-not-to-expect",
+        "bare-expect-is-not-an-assertion",
+        "nested-pytest-raises-match",
+        "assertion-like-method-name",
+        "signature-decorator-comment-and-string-do-not-count",
+        "lexical-nested-helper",
+    ],
+)
+def test_new_python_test_assertion_status_both_modes(
+    tmp_path: Path, source: str, expected: list[tuple[str, int]]
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(source)
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    ("base", "post", "line"),
+    [
+        (
+            "class TestOld:\n    def test_case(self):\n        self.check_result()\n",
+            "class TestNew:\n"
+            "    def test_case(self, value=1):\n"
+            "        result = value\n",
+            2,
+        ),
+        (
+            "FLAG = True\nif FLAG:\n    def test_case():\n        run()\n",
+            "FLAG = True\n"
+            "if OTHER:\n"
+            "    def test_case(value=1):\n"
+            "        result = value\n",
+            3,
+        ),
+    ],
+    ids=["different-class", "different-conditional-scope"],
+)
+def test_same_named_test_in_different_scope_is_new(
+    tmp_path: Path, base: str, post: str, line: int
+):
+    repo = _init_repo(tmp_path, test_source=base)
+    (repo / "tests" / "test_app.py").write_text(post)
+    expected = [("tests/test_app.py", line)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_ambiguous_duplicate_replacements_fail_closed(tmp_path: Path):
+    base = "def test_case(value=0):\n    pass\ndef test_case(value=1):\n    pass\n"
+    repo = _init_repo(tmp_path, test_source=base)
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_case(value=2):\n    result = value\n"
+    )
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_assertion_free_finding_uses_post_image_line_with_context(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text() + "\ndef test_no_assert():\n    result = 1\n"
+    )
+    expected = test_file.read_text().splitlines().index("def test_no_assert():") + 1
+    real_run = subprocess.run
+
+    def run_with_context(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if "-U0" in command:
+            command = ["-U2" if part == "-U0" else part for part in command]
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_with_context)
+    findings = [("tests/test_app.py", expected)]
+    assert _findings_both_modes(repo) == [findings, findings]
+
+
+def test_untracked_unicode_separator_preserves_physical_line_numbers(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_unicode.py").write_text(
+        "# comment\u2028 still one physical line\n\n"
+        "def test_no_assert():\n"
+        "    result = 1\n"
+    )
+    expected = [("tests/test_unicode.py", 3)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
 def test_slop_gate_untested_production_diff(tmp_path: Path, monkeypatch):
     repo = _init_repo(tmp_path)
     # Docs-only change (>20 lines) does NOT trigger untested_production_diff
@@ -387,3 +1136,263 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db: Path):
             author="alice",
         )
         assert trivial == []
+
+
+def test_renamed_test_signature_uses_original_preimage_path(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestCases(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    old_path = repo / "tests" / "test_app.py"
+    new_path = repo / "tests" / "test_after.py"
+    old_path.rename(new_path)
+    new_path.write_text(
+        base.replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_renamed_enclosing_class_preserves_existing_test(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestOriginal(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace("class TestOriginal", "class TestRenamed").replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_large_test_file_mapping_scans_source_linearly(tmp_path: Path, monkeypatch):
+    from dispatcher import slop_gate
+
+    prefix = "".join(f"VALUE_{index} = {index}\n" for index in range(2_000))
+    base = prefix + "def test_case():\n    assert True\n"
+    repo = _init_repo(tmp_path, test_source=base)
+    post = prefix + "def test_case(value=1):\n    result = value\n    assert True\n"
+    (repo / "tests" / "test_app.py").write_text(post)
+
+    scanned_characters = 0
+    original = slop_gate._python_git_changed_lines
+
+    def count_scans(source, changed_lines_by_hunk):
+        nonlocal scanned_characters
+        scanned_characters += len(source)
+        return original(source, changed_lines_by_hunk)
+
+    monkeypatch.setattr(slop_gate, "_python_git_changed_lines", count_scans)
+    assert _findings_both_modes(repo) == [[], []]
+    assert scanned_characters <= 12 * (len(base) + len(post))
+
+
+def test_replacing_a_test_cannot_hide_removed_assertions(tmp_path: Path):
+    repo = _init_repo(tmp_path, test_source="def test_case():\n    assert True\n")
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_case(value=1):\n    result = value\n"
+    )
+
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_new_same_named_test_does_not_borrow_baseline_exemption(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_duplicate():\n    assert True\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text() + "\ndef test_duplicate():\n    result = 1\n"
+    )
+
+    assert _findings_both_modes(repo) == [
+        [("tests/test_app.py", 4)],
+        [("tests/test_app.py", 4)],
+    ]
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_preimage_read_failure_reports_only_inspection_error_both_modes(
+    tmp_path: Path, monkeypatch, failure: str
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_greet():\n    result = 1\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text("def test_greet(value=1):\n    result = 1\n")
+    real_run = subprocess.run
+    failed_reads = []
+
+    def fail_preimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and ":" in command[2]
+            and not command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            failed_reads.append(command[2])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 128, b"", b"missing blob")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_preimage)
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
+        )
+        assert [
+            (finding.rule, finding.file, finding.line) for finding in report.errors
+        ] == [("diff_inspection_failed", "tests/test_app.py", 0)]
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise baseline read failure"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    assert len(failed_reads) == 2
+
+
+def test_committed_postimage_read_is_bounded_and_failure_suppresses_assertion(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_text("def test_no_assert():\n    result = 1\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add test for postimage inspection"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    real_run = subprocess.run
+
+    def fail_postimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_postimage)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+    assert [
+        (finding.rule, finding.file, finding.line) for finding in report.errors
+    ] == [("diff_inspection_failed", "tests/test_new.py", 0)]
+
+
+def test_additive_multiline_signature_preserves_existing_test(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=("def test_case(\n    value=0,\n):\n    assert value >= 0\n"),
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        "def test_case(\n"
+        "    value=0,\n"
+        "    extra=1,\n"
+        "):\n"
+        "    result = extra\n"
+        "    assert value >= 0\n"
+    )
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_trailing_comment_after_multiline_string_is_added_body_line():
+    source = (
+        "def test_no_assert():\n"
+        '    """\n'
+        '# string content """ # trailing comment\n'
+        "    result = 1\n"
+    )
+
+    assert _python_test_definitions(source, {3})[1][2] is False
+
+
+def test_untracked_cr_only_test_uses_physical_source_lines(tmp_path: Path):
+    from dispatcher import slop_gate
+
+    repo = _init_repo(tmp_path)
+    source = "VALUE = 1\rdef test_no_assert():\r    result = 1"
+    (repo / "tests" / "test_cr.py").write_bytes(source.encode())
+
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=True
+    )
+    assert [
+        (finding.file, finding.line)
+        for finding in report.errors
+        if finding.rule == "assertion_free_test"
+    ] == [("tests/test_cr.py", 2)]
+    assert slop_gate._python_test_definition_hunks(source, [(0, 1)]) == [(0, 2)]
+
+
+def test_new_tracked_file_does_not_materialize_unpairable_scopes(
+    tmp_path: Path, monkeypatch
+):
+    from dispatcher import slop_gate
+
+    repo = _init_repo(tmp_path)
+    source = "".join(
+        ("if FLAG:\n" if index == 0 else "elif FLAG:\n")
+        + f"    def test_case_{index}():\n"
+        + "        pass\n"
+        for index in range(40)
+    )
+    (repo / "tests" / "test_many.py").write_text(source)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add tests without a preimage"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+    observed_scope_lines = []
+    original = slop_gate._python_test_definitions
+
+    def observe_scopes(source, added_lines=None, scope_lines=None):
+        if added_lines is not None:
+            observed_scope_lines.append(scope_lines)
+        return original(source, added_lines, scope_lines)
+
+    monkeypatch.setattr(slop_gate, "_python_test_definitions", observe_scopes)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+
+    assert observed_scope_lines == [set()]
+    assert sum(finding.rule == "assertion_free_test" for finding in report.errors) == 40
