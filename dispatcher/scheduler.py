@@ -685,7 +685,6 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 errno.ENOEXEC,
                                 errno.ENOENT,
                                 errno.EIO,
-                                errno.ETIMEDOUT,
                             ):
                                 retries = int(meta.get("spawn_failure_retries", 0)) + 1
                                 if retries == 1:

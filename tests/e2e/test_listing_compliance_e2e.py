@@ -299,46 +299,14 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
     # Requirement 1, 5, 8: spawn_agent_worker -> stub hermes -> reaper -> issue import
     res_flow = _run_py(
         f"""
-        import errno, json, os, sqlite3, time
+        import json, os, sqlite3, time
         from pathlib import Path
         from dashboard.db import init_db
-        import dispatcher.worker_spawner as worker_spawner
         from dispatcher.worker_spawner import spawn_agent_worker
         from dispatcher.reaper import reap_active_workers
         from dispatcher.github_pr import is_task_automerge_enabled
         from issues.base import ExternalIssue
         from issues.importer import import_external_issue
-
-        wait_for_launch = worker_spawner._wait_for_worker_launch
-        def wait_for_worker_exit(status_path, proc):
-            wait_for_launch(status_path, proc)
-            proc.wait(timeout=30)
-        worker_spawner._wait_for_worker_launch = wait_for_worker_exit
-
-        exit_marker = (
-            Path(os.environ["HERMES_HOME"])
-            / "logs"
-            / "worker_t-yolo-check.exit"
-        )
-        if os.name == "posix":
-            write_prompt = worker_spawner._write_prompt_to_stdin
-
-            observed_epipe = []
-            observed_exit_marker = []
-            epipe_poll_restore = []
-
-            def deliver_prompt_after_exit(proc, prompt):
-                observed_exit_marker.append(exit_marker.is_file())
-                original_poll = proc.poll
-                proc.poll = lambda: None
-                epipe_poll_restore.append((proc, original_poll))
-                try:
-                    write_prompt(proc, prompt)
-                except OSError as exc:
-                    observed_epipe.append(exc.errno)
-                    raise
-                observed_epipe.append(None)
-            worker_spawner._write_prompt_to_stdin = deliver_prompt_after_exit
 
         init_db()
         db = Path(os.environ["ZEROFACTORY_DB"])
@@ -373,25 +341,22 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
             board_slug="b1",
         )
         assert pid is not None
-        if os.name == "posix":
-            for exited_proc, original_poll in epipe_poll_restore:
-                exited_proc.poll = original_poll
-            assert observed_epipe == [errno.EPIPE]
-            assert observed_exit_marker == [True]
-        assert exit_marker.read_text() == "1"
 
-        # Wait for the stub's captured argv and redirected output to be flushed.
-        # The worker process has already exited, so the reaper sees its approval
-        # failure instead of racing the child still writing its log.
+        # Wait for stub hermes to finish and write capture + log. The child's stdout
+        # is redirected straight into the worker log, so the "approval" line lands
+        # while the interpreter is still tearing down; reaping in that window sees a
+        # live PID and leaves the task running. Wait for the process to have exited
+        # (long window: concurrent gate runs on a saturated box slow start-up).
         capture_path = Path({str(capture_file)!r})
         log_path = Path(os.environ["HERMES_HOME"]) / "logs" / "worker_t-yolo-check.log"
         from dispatcher.worker_spawner import _active_workers
 
         stub_proc = _active_workers.get("t-yolo-check")
-        assert stub_proc is not None and stub_proc.poll() is not None
         for _ in range(300):
+            stub_exited = stub_proc is None or stub_proc.poll() is not None
             if (
-                capture_path.exists()
+                stub_exited
+                and capture_path.exists()
                 and log_path.exists()
                 and "approval" in log_path.read_text(encoding="utf-8")
             ):

@@ -14,10 +14,6 @@ from dispatcher.github_pr import attempt_pr_automerge, is_task_automerge_enabled
 from dispatcher.worker_spawner import spawn_agent_worker
 
 
-def _mock_worker_prompt(prompt_path: Path) -> str:
-    return prompt_path.read_bytes().decode("utf-8")
-
-
 def test_is_task_automerge_enabled_board_default():
     """Board default automerge=True enables auto-merge when no task tags or labels override it."""
     task = {"tags": [], "metadata": {}}
@@ -133,8 +129,6 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
     with (
         patch("subprocess.Popen") as mock_popen,
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
@@ -156,9 +150,10 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_builder = _mock_worker_prompt(
-            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
-        )
+        cmd_builder = mock_popen.call_args[0][0]
+        prompt_builder = Path(
+            cmd_builder[cmd_builder.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_builder
         assert "This task is operating in Auto-Merge mode" in prompt_builder
 
@@ -173,9 +168,10 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_reviewer = _mock_worker_prompt(
-            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
-        )
+        cmd_reviewer = mock_popen.call_args[0][0]
+        prompt_reviewer = Path(
+            cmd_reviewer[cmd_reviewer.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_reviewer
         assert (
             "This PR will be automatically merged into the target branch"
@@ -198,9 +194,10 @@ def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
             branch_name="task/t1",
             board_slug="test-board",
         )
-        prompt_no_automerge = _mock_worker_prompt(
-            tmp_path / "hermes" / "logs" / "worker_t1.prompt"
-        )
+        cmd_no_automerge = mock_popen.call_args[0][0]
+        prompt_no_automerge = Path(
+            cmd_no_automerge[cmd_no_automerge.index("--query-file") + 1]
+        ).read_text(encoding="utf-8")
         assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" not in prompt_no_automerge
 
 

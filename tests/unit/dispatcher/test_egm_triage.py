@@ -23,10 +23,6 @@ from dispatcher.scheduler import run_dispatch_cycle
 from dispatcher.worker_spawner import spawn_agent_worker
 
 
-def _mock_worker_prompt(prompt_path: Path) -> str:
-    return prompt_path.read_bytes().decode("utf-8")
-
-
 @pytest.fixture
 def test_db(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "zerofactory.db"
@@ -478,8 +474,6 @@ def test_goldfish_prompt_generation(tmp_path: Path):
     with (
         patch("subprocess.Popen") as mock_popen,
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch.dict(os.environ, {}, clear=False),
     ):
         os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
@@ -500,9 +494,8 @@ def test_goldfish_prompt_generation(tmp_path: Path):
             metadata=meta,
         )
         assert mock_popen.called
-        prompt = _mock_worker_prompt(
-            tmp_path / "hermes" / "logs" / "worker_task-gold-p.prompt"
-        )
+        cmd = mock_popen.call_args[0][0]
+        prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt

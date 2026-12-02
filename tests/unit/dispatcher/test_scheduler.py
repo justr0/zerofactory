@@ -834,35 +834,6 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     assert json.loads(row["metadata"])["spawn_failure_retries"] == 3
 
 
-def test_prompt_delivery_timeouts_exhaust_worker_spawn_retry_budget(tmp_path: Path):
-    db_path = tmp_path / "spawn-timeout.db"
-    _init_test_db(db_path)
-    _insert_task(
-        db_path,
-        id="t-spawn-timeout",
-        title="Worker prompt timeout",
-        status="todo",
-        assignee="zf-builder",
-        metadata="{}",
-        updated_at=1000,
-        created_at=1000,
-    )
-    spawn = MagicMock(
-        side_effect=OSError(errno.ETIMEDOUT, "Timed out delivering worker prompt")
-    )
-
-    with _dispatch_context(db_path, tmp_path, spawn):
-        assert _run_dispatch_cycles(db_path, 3)
-
-    row = _read_task(db_path, "t-spawn-timeout")
-    metadata = json.loads(row["metadata"])
-    assert (row["status"], row["assignee"]) == ("blocked", "human")
-    assert "3 attempts" in row["blocked_reason"]
-    assert metadata["spawn_failure_retries"] == 3
-    assert metadata["last_spawn_failure"]["errno"] == errno.ETIMEDOUT
-    assert spawn.call_count == 3
-
-
 def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
     tmp_path: Path,
 ):

@@ -42,8 +42,6 @@ def _reviewer_prompt(
     with (
         patch("subprocess.Popen") as mock_popen,
         patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
         patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
@@ -64,9 +62,8 @@ def _reviewer_prompt(
             board_slug="test-board",
             metadata=__import__("json").dumps(metadata or {}),
         )
-    return (
-        (tmp_path / "hermes" / "logs" / "worker_t1.prompt").read_bytes().decode("utf-8")
-    )
+    cmd = mock_popen.call_args[0][0]
+    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
 
 
 def test_header_is_the_only_round_count(tmp_path, monkeypatch):

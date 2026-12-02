@@ -143,8 +143,6 @@ class TestBuilderPromptInstructsCommentReplies:
         with (
             patch("subprocess.Popen") as mock_popen,
             patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-            patch("dispatcher.worker_spawner._write_prompt_to_stdin"),
-            patch("paths.get_hermes_home", return_value=tmp_path / "hermes-home"),
             patch.object(
                 dispatcher, "resolve_profile_state_db", return_value=tmp_path / "s.db"
             ),
@@ -170,10 +168,9 @@ class TestBuilderPromptInstructsCommentReplies:
                 branch_name="task/t1",
             )
             assert pid == 42
-            prompt = (
-                (tmp_path / "hermes-home" / "logs" / "worker_t1.prompt")
-                .read_bytes()
-                .decode("utf-8")
+            cmd = mock_popen.call_args[0][0]
+            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
+                encoding="utf-8"
             )
             assert "REPLY" in prompt.upper() or "reply to" in prompt.lower()
             assert "comments/<comment_id>/replies" in prompt

@@ -155,7 +155,6 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         self.addCleanup(spawner_mod._active_workers.pop, task_id, None)
 
         launched = []
-        delivered_prompts = []
         real_popen = subprocess.Popen
         launch_marker = "zf-e2e-worker-launch"
         starting = {"session": None}
@@ -175,9 +174,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             launched[-1][1:] = [kwargs["env"], kwargs["cwd"]]
             # Hermes starts the worker session: a sessions row, and the submitted
             # prompt persisted as its first user message.
-            prompt_path = (
-                self.fake_home / ".hermes" / "logs" / f"worker_{task_id}.prompt"
-            )
+            prompt_path = Path(argv[argv.index("--query-file") + 1])
             prompt = prompt_path.read_text(encoding="utf-8")
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
@@ -188,11 +185,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     "INSERT INTO messages VALUES (?, 'user', ?)",
                     (starting["session"], prompt),
                 )
-            return SimpleNamespace(
-                pid=424242,
-                poll=lambda: 0,
-                stdin=SimpleNamespace(close=lambda: None),
-            )
+            return SimpleNamespace(pid=424242, poll=lambda: 0)
 
         def tracked():
             """The task's status and metadata as the dispatcher tracks them."""
@@ -211,29 +204,17 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     (task_id,),
                 )
             launched.clear()
-            delivered_prompts.clear()
             starting["session"] = session
             # Only the process launch is stood in for: scheduler, spawner, git
             # helpers and the move route are the real ones.
             subprocess_stub = SimpleNamespace(
-                Popen=popen,
-                DEVNULL=subprocess.DEVNULL,
-                STDOUT=subprocess.STDOUT,
-                PIPE=subprocess.PIPE,
+                Popen=popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT
             )
             skip_spawn = os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
             try:
                 with (
                     patch.object(
                         spawner_mod, "build_shell_wrapper", worker_launch_marker
-                    ),
-                    patch.object(spawner_mod, "_wait_for_worker_launch"),
-                    patch.object(
-                        spawner_mod,
-                        "_write_prompt_to_stdin",
-                        side_effect=lambda _proc, prompt: delivered_prompts.append(
-                            prompt
-                        ),
                     ),
                     patch.object(spawner_mod, "subprocess", subprocess_stub),
                 ):
@@ -246,11 +227,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             token = tracked()[1]["worker_execution_id"]
             self.assertEqual(env["ZEROFACTORY_WORKER_EXECUTION_ID"], token)
             # The header sits above the untouched task body, as the parser expects.
-            prompt = (
-                self.fake_home / ".hermes" / "logs" / f"worker_{task_id}.prompt"
-            ).read_text(encoding="utf-8")
-
-            self.assertEqual(delivered_prompts, [prompt.encode("utf-8")])
+            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
+                encoding="utf-8"
+            )
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token
