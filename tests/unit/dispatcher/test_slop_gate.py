@@ -21,7 +21,12 @@ from dispatcher.slop_gate import (
 )
 
 
-def _init_repo(tmp_path: Path, test_source: str | None = None) -> Path:
+def _init_repo(
+    tmp_path: Path,
+    test_source: str | None = None,
+    *,
+    source_path: str = "tests/test_app.py",
+) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(
@@ -35,7 +40,7 @@ def _init_repo(tmp_path: Path, test_source: str | None = None) -> Path:
     )
     (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
     (repo / "tests").mkdir()
-    (repo / "tests" / "test_app.py").write_text(
+    (repo / source_path).write_text(
         test_source
         if test_source is not None
         else "def test_greet():\n"
@@ -842,7 +847,7 @@ def test_old_test_cannot_pair_to_new_tests_in_separate_hunks():
         unchanged_line_mapping={},
     )
 
-    assert paired == set()
+    assert paired == {}
 
 
 def test_added_assertion_call_inside_unchanged_assert_is_found():
@@ -1282,6 +1287,113 @@ def test_renamed_enclosing_class_preserves_existing_test(tmp_path: Path):
     assert _findings_both_modes(repo) == [[], []]
 
 
+@pytest.mark.parametrize("destination", ["TestNew", "TestOld"])
+def test_moved_test_is_not_paired_across_classes(tmp_path: Path, destination: str):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "class TestOld:\n"
+            "    greeting = 'old'\n"
+            "    def test_case(self):\n"
+            "        setup()\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "class TestOld:\n"
+        "    greeting = 'old'\n"
+        "\n"
+        f"class {destination}:\n"
+        "    def test_case(self, mode=1):\n"
+        "        setup()\n"
+        "        run(mode)\n"
+    )
+    expected = [("tests/test_app.py", 5)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_unchanged_definition_line_does_not_justify_class_move(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source=(
+            "class TestOld:\n"
+            "    greeting = 'old'\n"
+            "    def test_case(\n"
+            "        self,\n"
+            "    ):\n"
+            "        setup()\n"
+            "        assert True\n"
+        ),
+    )
+    (repo / "tests" / "test_app.py").write_text(
+        "class TestOld:\n"
+        "    greeting = 'old'\n"
+        "\n"
+        "class TestNew:\n"
+        "    def test_case(\n"
+        "        self,\n"
+        "        mode=1,\n"
+        "    ):\n"
+        "        setup()\n"
+        "        run(mode)\n"
+        "        assert True\n"
+    )
+    expected = [("tests/test_app.py", 5)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_duplicate_class_name_does_not_hide_an_anchored_edit(tmp_path: Path):
+    base = (
+        "class TestGroup:\n"
+        "    def test_case(self):\n"
+        "        run_first()\n"
+        "\n"
+        "class TestGroup:\n"
+        "    def test_case(self):\n"
+        "        run_second()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    (repo / "tests" / "test_app.py").write_text(
+        base.replace(
+            "def test_case(self):\n        run_second()",
+            "def test_case(self, mode=1):\n        run_second(mode)",
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_rewritten_class_declaration_pairs_with_unchanged_test_body(tmp_path: Path):
+    base = (
+        "class TestGroup(OldBase):\n"
+        "    def test_case(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    (repo / "tests" / "test_app.py").write_text(
+        base.replace("OldBase", "NewBase").replace(
+            "def test_case(self):", "def test_case(self, mode=1):\n        prepare(mode)"
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["rename", "copy"])
+def test_new_test_file_cannot_borrow_cross_file_exemption(tmp_path: Path, copy: bool):
+    old_rel = "tests/test_app.py" if copy else "tools.py"
+    base = "".join(f"# unchanged context {index}\n" for index in range(20))
+    base += "def test_connection():\n    run()\n"
+    repo = _init_repo(tmp_path, test_source=base, source_path=old_rel)
+    old_path = repo / old_rel
+    new_path = repo / "tests/test_tools.py"
+    if not copy:
+        old_path.rename(new_path)
+    new_path.write_text(
+        base.replace("test_connection():\n    run()", "test_connection(t=1):\n    run(t)")
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    expected = [("tests/test_tools.py", 21)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
 def test_large_test_file_mapping_scans_source_linearly(tmp_path: Path, monkeypatch):
     from dispatcher import slop_gate
 
@@ -1428,6 +1540,28 @@ def test_additive_multiline_signature_preserves_existing_test(tmp_path: Path):
     )
 
     assert _findings_both_modes(repo) == [[], []]
+
+
+@pytest.mark.parametrize(
+    ("old_body", "new_body", "expect_error"),
+    [
+        ("        self.check_result()\n", "        prepare(extra)\n", False),
+        ("        assert True\n        self.check_result()\n", "", True),
+    ],
+    ids=["keep-existing-helper", "remove-existing-assertion"],
+)
+def test_additive_method_signature_checks_preimage(
+    tmp_path: Path, old_body: str, new_body: str, expect_error: bool
+):
+    header = "class TestGroup:\n    def test_case(\n        self,\n    ):\n"
+    repo = _init_repo(tmp_path, test_source=header + old_body)
+    (repo / "tests" / "test_app.py").write_text(
+        header.replace("    ):\n", "        extra=1,\n    ):\n")
+        + new_body
+        + "        self.check_result()\n"
+    )
+    expected = [("tests/test_app.py", 2)] if expect_error else []
+    assert _findings_both_modes(repo) == [expected, expected]
 
 
 def test_trailing_comment_after_multiline_string_is_added_body_line():

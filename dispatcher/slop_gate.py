@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import fnmatch
 import io
 import os
 import re
+import stat
 import subprocess
 import tokenize
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,7 +61,24 @@ DEPENDENCY_FILENAMES = frozenset(
     }
 )
 
-_RE_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_RE_HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_PATCH_DIFF_ARGS = (
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.interHunkContext=0",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--submodule=short",
+    "--ignore-submodules=none",
+    "--find-renames=50%",
+)
+_REGULAR_GIT_MODES = {b"100644", b"100755"}
 _RE_DEBUG = re.compile(
     r"\b(?:breakpoint\s*\(|pdb\.set_trace\s*\(|import\s+pdb\b|debugger\s*;)"
 )
@@ -121,6 +141,20 @@ DEFAULT_MAX_DIFF_LINES = 800
 DEFAULT_UNTESTED_PROD_LINE_THRESHOLD = 20
 
 
+def _diagnostic_text(text: str) -> str:
+    """Render repository text as printable, UTF-8-safe diagnostic data."""
+    if not text or text.isprintable():
+        return text
+    return "".join(
+        char
+        if char.isprintable()
+        else f"\\x{ord(char) - 0xDC00:02x}"
+        if 0xDC80 <= ord(char) <= 0xDCFF
+        else ascii(char)[1:-1]
+        for char in text
+    )
+
+
 @dataclass
 class SlopFinding:
     rule: str
@@ -129,6 +163,11 @@ class SlopFinding:
     line: int
     snippet: str
     message: str
+
+    def __post_init__(self) -> None:
+        self.file = _diagnostic_text(self.file)
+        self.snippet = _diagnostic_text(self.snippet)
+        self.message = _diagnostic_text(self.message)
 
 
 @dataclass
@@ -203,16 +242,11 @@ def extract_do_not_touch_patterns(spec_text: str | None) -> list[str]:
 
 
 def _matches_do_not_touch(rel_path: str, pattern: str) -> bool:
-    norm_rel = rel_path.replace("\\", "/").lstrip("./")
-    norm_pat = pattern.replace("\\", "/").lstrip("./")
-    if not norm_rel or not norm_pat:
-        return False
-    if norm_rel == norm_pat:
+    if rel_path == pattern:
         return True
-    dir_prefix = norm_pat.rstrip("/") + "/"
-    if norm_rel.startswith(dir_prefix):
-        return True
-    return fnmatch.fnmatch(norm_rel, norm_pat)
+    return rel_path.startswith(pattern.rstrip("/") + "/") or fnmatch.fnmatch(
+        rel_path, pattern
+    )
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -242,9 +276,8 @@ def _is_code_file(rel_path: str) -> bool:
 
 
 def _is_excluded_untracked(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/")
-    name = Path(norm).name
-    if norm.startswith("dashboard/dist/"):
+    name = Path(rel_path).name
+    if rel_path.startswith("dashboard/dist/"):
         return True
     if name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"):
         return True
@@ -298,53 +331,193 @@ def _resolve_merge_base(workspace_path: Path, target_branch: str | None = None) 
 def _decode_source(raw: bytes, rel_path: str) -> str:
     if Path(rel_path).suffix.lower() != ".py":
         return raw.decode("utf-8")
-    return raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0])
+    # Normalize only the lines used for cookie detection, not the decoded
+    # source: Git/Python line mapping needs the original terminators.
+    lines = re.finditer(br"[^\r\n]*(?:\r\n?|\n|$)", raw)
+
+    def readline() -> bytes:
+        match = next(lines, None)
+        if match is None:
+            return b""
+        line = match[0]
+        return line[:-1] + b"\n" if line.endswith(b"\r") else line
+
+    try:
+        encoding, _ = tokenize.detect_encoding(readline)
+        return raw.decode(encoding)
+    except LookupError as exc:
+        raise SyntaxError(f"Unsupported Python source encoding: {exc}") from exc
 
 
-def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
+def _read_git_blob(workspace: Path, object_name: str) -> bytes:
     result = subprocess.run(
-        ["git", "show", f"{revision}:{rel_path}"],
+        ["git", "show", object_name],
         cwd=str(workspace),
         capture_output=True,
         timeout=5,
     )
     if result.returncode:
         raise RuntimeError(
-            f"git show {revision}:{rel_path} failed with status {result.returncode}"
+            f"git show {object_name} failed with status {result.returncode}"
         )
-    return _decode_source(result.stdout, rel_path)
+    return result.stdout
+
+
+def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
+    return _decode_source(_read_git_blob(workspace, f"{revision}:{rel_path}"), rel_path)
+
+
+def _read_regular_worktree_file(workspace: Path, rel_path: str) -> bytes:
+    parts = Path(rel_path).parts
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY
+        parent_fd = os.open(workspace, dir_flags)
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags | os.O_NOFOLLOW, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = next_fd
+            # Reject symlinks and don't block opening a FIFO.
+            fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=parent_fd,
+            )
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise OSError(f"Not a regular worktree file: {rel_path}")
+                return source.read()
+        finally:
+            os.close(parent_fd)
+
+    path = workspace
+    for part in parts[:-1]:
+        path /= part
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            raise OSError(f"Not a worktree directory: {path}")
+    path /= parts[-1]
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError(f"Not a regular worktree file: {rel_path}")
+    return path.read_bytes()
+
+
+def _read_post_image_bytes(workspace: Path, rel_path: str, working_tree: bool) -> bytes:
+    if not working_tree:
+        return _read_git_blob(workspace, f"HEAD:{rel_path}")
+    try:
+        return _read_regular_worktree_file(workspace, rel_path)
+    except FileNotFoundError:
+        entry = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                "ls-files",
+                "-t",
+                "--stage",
+                "-z",
+                "--",
+                rel_path,
+            ],
+            cwd=str(workspace),
+            capture_output=True,
+            timeout=5,
+        )
+        if entry.returncode:
+            raise RuntimeError(f"git ls-files failed with status {entry.returncode}")
+        metadata, _, filename = entry.stdout.partition(b"\t")
+        fields = metadata.split()
+        if (
+            filename != os.fsencode(rel_path) + b"\0"
+            or len(fields) != 4
+            or fields[0] != b"S"
+            or fields[1] not in (b"100644", b"100755")
+            or fields[3] != b"0"
+        ):
+            raise
+        # An absent skip-worktree file represents its stage-0 index blob,
+        # which can differ from both the merge base and HEAD.
+        return _read_git_blob(workspace, fields[2].decode("ascii"))
 
 
 def _read_post_image_source(workspace: Path, rel_path: str, working_tree: bool) -> str:
-    if working_tree:
-        raw = (workspace / rel_path).read_bytes()
-        return _decode_source(raw, rel_path)
-    return _read_git_source(workspace, "HEAD", rel_path)
+    return _decode_source(
+        _read_post_image_bytes(workspace, rel_path, working_tree), rel_path
+    )
 
 
-def _unchanged_line_mapping_from_diff(raw_diff: str) -> dict[int, int]:
-    """Map preimage lines to postimage lines using unified-diff context."""
-    mapping: dict[int, int] = {}
-    old_line = new_line = 0
-    in_hunk = False
-    for raw_line in raw_diff.split("\n"):
-        match = _RE_HUNK.match(raw_line)
-        if match:
-            old_line = int(match.group(1))
-            new_line = int(match.group(2))
-            in_hunk = True
-            continue
-        if not in_hunk or raw_line.startswith("\\"):
-            continue
-        if raw_line.startswith(" "):
-            mapping[old_line] = new_line
-            old_line += 1
-            new_line += 1
-        elif raw_line.startswith("-"):
-            old_line += 1
-        elif raw_line.startswith("+"):
-            new_line += 1
-    return mapping
+def _git_paths(raw: bytes) -> Iterator[str]:
+    for path in raw.split(b"\0"):
+        if path:
+            yield os.fsdecode(path)
+
+
+def _raw_diff_entries(raw: bytes) -> Iterator[tuple[bytes, bytes, bytes, str, str]]:
+    """Read NUL-delimited --raw records preceding the patch."""
+    if not raw:
+        return
+    fields = iter(raw.removesuffix(b"\0").split(b"\0"))
+    for header in fields:
+        old_mode, new_mode, _, _, status = header[1:].split()
+        old_path = os.fsdecode(next(fields))
+        new_path = os.fsdecode(next(fields)) if status[:1] in (b"R", b"C") else old_path
+        yield old_mode, new_mode, status[:1], old_path, new_path
+
+
+def _diff_header_path(header: bytes) -> str | None:
+    # Git appends a tab to ---/+++ names containing spaces, inside or outside
+    # C quotes. All literal tabs in names are C-quoted.
+    path = header.removesuffix(b"\t")
+    if path == b"/dev/null":
+        return None
+    if path.startswith(b'"'):
+        path = codecs.escape_decode(path[1:-1])[0]
+    return os.fsdecode(path[2:])  # explicit a/ or b/ prefix
+
+
+def _patch_hunk_lines(
+    patch: bytes,
+) -> Iterator[tuple[str | None, str | None, int, int | None, int | None, bytes]]:
+    """Yield payload and line numbers; hunk counts distinguish data from headers."""
+    old_path = new_path = None
+    old_line = new_line = old_remaining = new_remaining = hunk = 0
+    for raw in io.BytesIO(patch):
+        line = raw.removesuffix(b"\n")
+        if old_remaining or new_remaining:
+            marker = line[:1]
+            if marker in (b"+", b"-", b" "):
+                pre = old_line if marker != b"+" else None
+                post = new_line if marker != b"-" else None
+                if pre is not None:
+                    old_line += 1
+                    old_remaining -= 1
+                if post is not None:
+                    new_line += 1
+                    new_remaining -= 1
+                yield old_path, new_path, hunk, pre, post, line[1:]
+            continue  # "\ No newline at end of file" is not payload
+        if line.startswith(b"diff --git "):
+            old_path = new_path = None
+        elif line.startswith(b"--- "):
+            old_path = _diff_header_path(line[4:])
+        elif line.startswith(b"+++ "):
+            new_path = _diff_header_path(line[4:])
+        elif match := _RE_HUNK.match(line):
+            old_start, old_count, new_start, new_count = match.groups()
+            old_line, new_line = int(old_start), int(new_start)
+            old_remaining = int(old_count or b"1")
+            new_remaining = int(new_count or b"1")
+            hunk += 1
+
+
+def _unchanged_line_mapping_from_diff(
+    patch: bytes, old_path: str, new_path: str
+) -> dict[int, int]:
+    """Map unchanged lines from only the requested old/new patch pair."""
+    return {
+        pre: post
+        for old, new, _, pre, post, _ in _patch_hunk_lines(patch)
+        if old == old_path and new == new_path and pre is not None and post is not None
+    }
 
 
 def _git_unchanged_line_mapping(
@@ -354,14 +527,7 @@ def _git_unchanged_line_mapping(
     command = [
         "git",
         "--literal-pathspecs",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.suppressBlankEmpty=false",
-        "-c",
-        "diff.interHunkContext=0",
-        "diff",
-        "--no-ext-diff",
+        *_PATCH_DIFF_ARGS,
         "--unified=2147483647",
         diff_ref,
         "--",
@@ -379,9 +545,7 @@ def _git_unchanged_line_mapping(
         raise RuntimeError(
             f"git diff for unchanged-line mapping failed with status {result.returncode}"
         )
-    return _unchanged_line_mapping_from_diff(
-        result.stdout.decode("utf-8", "surrogateescape")
-    )
+    return _unchanged_line_mapping_from_diff(result.stdout, old_path, new_path)
 
 
 def _suite_end_line(statements: list[ast.stmt], fallback: int) -> int:
@@ -627,10 +791,6 @@ def _python_assertion_call(node: ast.Call) -> bool:
     return func.attr == "match" and _is_pytest_helper(func.value, {"raises"})
 
 
-PythonScopeAnchor = tuple[tuple[str, str, tuple[int, ...], tuple[int, ...] | None], ...]
-PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
-
-
 def _python_function_has_assertion(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     added_lines: set[int] | None = None,
@@ -690,7 +850,7 @@ def _python_function_has_added_body_line(
 
 PythonScopeComponent = tuple[str, str, tuple[int, ...], tuple[int, ...] | None]
 PythonScopeAnchor = tuple[PythonScopeComponent, ...]
-PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, int], bool]
+PythonTestDefinition = tuple[str, PythonScopeAnchor, bool | None, tuple[int, ...], bool]
 
 
 def _python_test_definitions(
@@ -743,33 +903,34 @@ def _python_test_definitions(
         node, scope = pending.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("test_"):
+                has_assertion = _python_function_has_assertion(node)
                 if added_lines is None:
-                    assertion_status: bool | None = _python_function_has_assertion(node)
+                    assertion_status: bool | None = has_assertion
                 elif added_body_lines and _python_function_has_added_body_line(
                     node, added_body_lines, tokens
                 ):
-                    assertion_status = _python_function_has_assertion(node, added_lines)
+                    assertion_status = has_assertion and _python_function_has_assertion(
+                        node, added_lines
+                    )
                 else:
                     assertion_status = None
-                body_lines = (
-                    (
-                        min(statement.lineno for statement in node.body),
-                        max(
-                            getattr(statement, "end_lineno", statement.lineno)
-                            for statement in node.body
-                        ),
-                    )
-                    if node.body
-                    else (node.lineno, node.lineno)
+                test_scope = (
+                    materialize_scope(scope)
+                    if scope_lines is None or node.lineno in scope_lines
+                    else ()
                 )
                 definitions[node.lineno] = (
                     node.name,
-                    materialize_scope(scope)
-                    if scope_lines is None or node.lineno in scope_lines
-                    else (),
+                    test_scope,
                     assertion_status,
-                    body_lines,
-                    _python_function_has_assertion(node),
+                    tuple(
+                        statement.lineno
+                        for statement in node.body
+                        if not isinstance(statement, ast.Pass)
+                    )
+                    if any(component[0] == "ClassDef" for component in test_scope)
+                    else (),
+                    has_assertion,
                 )
             owner = _statement_header_anchor(tokens, node) or ()
             function_scope = child_scope(
@@ -924,11 +1085,8 @@ def _paired_python_test_lines(
     deleted_defs: list[tuple[int, int]],
     added_defs: list[tuple[int, int]],
     unchanged_line_mapping: dict[int, int],
-) -> set[int]:
-    """Pair unique same-name, same-anchored-scope replacements within one hunk."""
-    base_definitions = _python_test_definitions(
-        base_source, scope_lines={line for _, line in deleted_defs}
-    )
+) -> dict[int, bool]:
+    """Return assertion statuses for tests with a uniquely anchored preimage."""
     post_to_pre: dict[int, int] = {}
     ambiguous_post_lines: set[int] = set()
     for old_line, new_line in unchanged_line_mapping.items():
@@ -937,20 +1095,45 @@ def _paired_python_test_lines(
         else:
             post_to_pre[new_line] = old_line
     for new_line in ambiguous_post_lines:
-        post_to_pre.pop(new_line, None)
+        post_to_pre.pop(new_line)
 
-    def map_anchor(anchor: tuple[int, ...]) -> tuple[int, ...] | None:
-        if not anchor or any(line not in post_to_pre for line in anchor):
+    candidate_lines = {line for _, line in added_defs}
+    base_scope_lines = {line for _, line in deleted_defs} | {
+        post_to_pre[line] for line in candidate_lines if line in post_to_pre
+    }
+    base_definitions = _python_test_definitions(
+        base_source, scope_lines=base_scope_lines
+    )
+
+    def test_key(
+        definition: PythonTestDefinition | None, postimage: bool
+    ) -> tuple[str, PythonScopeAnchor] | None:
+        if definition is None:
             return None
-        return tuple(post_to_pre[line] for line in anchor)
 
-    def map_scope(
-        scope: PythonScopeAnchor,
-    ) -> PythonScopeAnchor | None:
-        mapped: list[tuple[str, str, tuple[int, ...], tuple[int, ...] | None]] = []
+        def map_anchor(anchor: tuple[int, ...]) -> tuple[int, ...] | None:
+            if not anchor:
+                return None
+            if not postimage:
+                return anchor
+            if any(line not in post_to_pre for line in anchor):
+                return None
+            return tuple(post_to_pre[line] for line in anchor)
+
+        name, scope, _, _, _ = definition
+        mapped: list[PythonScopeComponent] = []
         for kind, branch, owner, branch_anchor in scope:
+            if not owner:
+                return None
             if kind == "ClassDef":
-                mapped.append((kind, "<class>", (), None))
+                # Identify a surviving class by its declaration, not its name.
+                # Two rewritten declarations require independent body evidence.
+                line = owner[0]
+                if postimage:
+                    anchor = post_to_pre.get(line)
+                else:
+                    anchor = line if line in unchanged_line_mapping else None
+                mapped.append((kind, "", (anchor,) if anchor is not None else (), None))
                 continue
             mapped_owner = map_anchor(owner)
             if mapped_owner is None:
@@ -961,77 +1144,77 @@ def _paired_python_test_lines(
             if branch_anchor is not None and mapped_branch is None:
                 return None
             mapped.append((kind, branch, mapped_owner, mapped_branch))
-        return tuple(mapped)
+        return name, tuple(mapped)
 
-    old_by_hunk: dict[int, dict[tuple[str, PythonScopeAnchor], list[int]]] = {}
-    new_by_hunk: dict[int, dict[tuple[str, PythonScopeAnchor], list[int]]] = {}
+    old_keys = {
+        line: test_key(base_definitions.get(line), False) for line in base_scope_lines
+    }
+    new_keys = {
+        line: test_key(post_definitions.get(line), True) for line in candidate_lines
+    }
+    candidates = {
+        (old_line, new_line)
+        for new_line, new_key in new_keys.items()
+        if new_key is not None
+        and (old_line := post_to_pre.get(new_line)) is not None
+        and old_keys.get(old_line) == new_key
+    }
+
+    old_by_hunk: dict[tuple[int, str, PythonScopeAnchor], list[int]] = {}
+    new_by_hunk: dict[tuple[int, str, PythonScopeAnchor], list[int]] = {}
     for hunk, line in deleted_defs:
-        definition = base_definitions.get(line)
-        if definition is not None and all(
-            owner and (branch is None or branch)
-            for kind, _, owner, branch in definition[1]
-            if kind != "ClassDef"
-        ):
-            old_scope = tuple(
-                (component[0], "<class>", (), None)
-                if component[0] == "ClassDef"
-                else component
-                for component in definition[1]
-            )
-            old_by_hunk.setdefault(hunk, {}).setdefault(
-                (definition[0], old_scope), []
-            ).append(line)
+        key = old_keys[line]
+        if key is not None and line not in unchanged_line_mapping:
+            old_by_hunk.setdefault((hunk, *key), []).append(line)
     for hunk, line in added_defs:
-        definition = post_definitions.get(line)
-        if definition is not None:
-            mapped_scope = map_scope(definition[1])
-            if mapped_scope is not None:
-                new_by_hunk.setdefault(hunk, {}).setdefault(
-                    (definition[0], mapped_scope), []
-                ).append(line)
-
-    candidates: set[tuple[int, int]] = set()
-    for hunk, new_definitions in new_by_hunk.items():
-        old_definitions = old_by_hunk.get(hunk, {})
-        for key, new_lines in new_definitions.items():
-            old_lines = old_definitions.get(key, [])
-            if len(old_lines) == len(new_lines) == 1:
-                candidates.add((old_lines[0], new_lines[0]))
+        key = new_keys[line]
+        if (
+            key is not None
+            and line not in post_to_pre
+            and line not in ambiguous_post_lines
+        ):
+            new_by_hunk.setdefault((hunk, *key), []).append(line)
+    for key, new_lines in new_by_hunk.items():
+        old_lines = old_by_hunk.get(key, [])
+        if len(old_lines) == len(new_lines) == 1:
+            candidates.add((old_lines[0], new_lines[0]))
 
     old_matches: dict[int, set[int]] = {}
     new_matches: dict[int, set[int]] = {}
     for old_line, new_line in candidates:
         old_matches.setdefault(old_line, set()).add(new_line)
         new_matches.setdefault(new_line, set()).add(old_line)
-    return {
-        new_line
-        for old_line, new_line in candidates
-        if len(old_matches[old_line]) == len(new_matches[new_line]) == 1
-        and (
-            all(
-                old_component[1] == new_component[1]
-                for old_component, new_component in zip(
-                    base_definitions[old_line][1], post_definitions[new_line][1]
-                )
-                if old_component[0] == new_component[0] == "ClassDef"
+
+    statuses: dict[int, bool] = {}
+    for old_line, new_line in candidates:
+        if len(old_matches[old_line]) != 1 or len(new_matches[new_line]) != 1:
+            continue
+        _, old_scope, _, old_body, old_assertion = base_definitions[old_line]
+        _, new_scope, _, new_body, new_assertion = post_definitions[new_line]
+        if any(
+            kind == "ClassDef"
+            and (old_owner[0] not in unchanged_line_mapping or old_name != new_name)
+            for (kind, old_name, old_owner, _), (_, new_name, _, _) in zip(
+                old_scope, new_scope
             )
-            or any(
-                base_definitions[old_line][3][0]
-                <= old_body
-                <= base_definitions[old_line][3][1]
-                and post_definitions[new_line][3][0]
-                <= new_body
-                <= post_definitions[new_line][3][1]
-                for old_body, new_body in unchanged_line_mapping.items()
-            )
-        )
-        and not (base_definitions[old_line][4] and not post_definitions[new_line][4])
-    }
+        ):
+            old_body_lines = set(old_body)
+            if not any(post_to_pre.get(line) in old_body_lines for line in new_body):
+                continue
+        statuses[new_line] = new_assertion or not old_assertion
+    return statuses
 
 
 def _inspection_error(report: DiffHygieneReport, rel_path: str, exc: Exception) -> None:
     report.errors.append(
-        SlopFinding("diff_inspection_failed", "error", rel_path, 0, "", str(exc))
+        SlopFinding(
+            "diff_inspection_failed",
+            "error",
+            rel_path,
+            0,
+            "",
+            f"{type(exc).__name__}: {exc}",
+        )
     )
 
 
@@ -1040,6 +1223,7 @@ def _scan_added_lines(
     lines_with_nums: list[tuple[int, str]],
     report: DiffHygieneReport,
     python_test_statuses: dict[int, bool] | None = None,
+    display_lines: list[str] | None = None,
 ) -> None:
     if not _is_code_file(rel_path):
         return
@@ -1050,6 +1234,11 @@ def _scan_added_lines(
     is_js_ts = suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
     prev_was_except = False
     prev_line_num = -1
+
+    def snippet_at(line: int, fallback: str) -> str:
+        if display_lines is not None and 0 < line <= len(display_lines):
+            return display_lines[line - 1].strip()[:120]
+        return fallback[:120]
 
     if test_file:
         mock_count = 0
@@ -1071,7 +1260,7 @@ def _scan_added_lines(
                         severity="error",
                         file=rel_path,
                         line=active_test_line,
-                        snippet=active_test_snippet[:120],
+                        snippet=snippet_at(active_test_line, active_test_snippet),
                         message="Newly added test function contains no assertions; add behavioural assertions.",
                     )
                 )
@@ -1102,7 +1291,7 @@ def _scan_added_lines(
                         severity="error",
                         file=rel_path,
                         line=line_num,
-                        snippet=stripped[:120],
+                        snippet=snippet_at(line_num, stripped),
                         message="Skipped/disabled test added; fix the test instead of skipping it.",
                     )
                 )
@@ -1128,7 +1317,7 @@ def _scan_added_lines(
                             severity="error",
                             file=rel_path,
                             line=line_num,
-                            snippet=stripped[:120],
+                            snippet=snippet_at(line_num, stripped),
                             message="Newly added test function contains no assertions; add behavioural assertions.",
                         )
                     )
@@ -1151,7 +1340,7 @@ def _scan_added_lines(
                                 severity="error",
                                 file=rel_path,
                                 line=line_num,
-                                snippet=stripped[:120],
+                                snippet=snippet_at(line_num, stripped),
                                 message="Newly added test function contains no assertions; add behavioural assertions.",
                             )
                         )
@@ -1212,7 +1401,7 @@ def _scan_added_lines(
                     severity="error",
                     file=rel_path,
                     line=line_num,
-                    snippet=stripped[:120],
+                    snippet=snippet_at(line_num, stripped),
                     message="Debugger statement left in production code.",
                 )
             )
@@ -1223,7 +1412,7 @@ def _scan_added_lines(
                     severity="error",
                     file=rel_path,
                     line=line_num,
-                    snippet=stripped[:120],
+                    snippet=snippet_at(line_num, stripped),
                     message="Unfinished placeholder comment added in production code.",
                 )
             )
@@ -1234,7 +1423,7 @@ def _scan_added_lines(
                     severity="warning",
                     file=rel_path,
                     line=line_num,
-                    snippet=stripped[:120],
+                    snippet=snippet_at(line_num, stripped),
                     message="Lint or type-check suppressor added; verify it is justified.",
                 )
             )
@@ -1246,7 +1435,7 @@ def _scan_added_lines(
                         severity="warning",
                         file=rel_path,
                         line=line_num,
-                        snippet=stripped[:120],
+                        snippet=snippet_at(line_num, stripped),
                         message="Silent `except: pass` added; verify failure is not swallowed.",
                     )
                 )
@@ -1296,24 +1485,18 @@ def analyze_workspace_diff(
 
     merge_base = _resolve_merge_base(workspace_path, target_branch=target_branch)
     diff_ref = merge_base if include_working_tree else f"{merge_base}..HEAD"
-    # Do not let diff.mnemonicPrefix rewrite the standard b/<path> header;
-    # the parser below relies on that stable format for worktree paths.
     diff_cmd = [
         "git",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.suppressBlankEmpty=false",
-        "-c",
-        "diff.interHunkContext=0",
-        "diff",
+        *_PATCH_DIFF_ARGS,
+        "--raw",
+        "-z",
         "-U0",
         diff_ref,
         "--",
         *EXCLUDED_DIFF_PATHSPECS,
     ]
 
-    raw_diff = ""
+    raw_diff = b""
     try:
         res = subprocess.run(
             diff_cmd,
@@ -1322,8 +1505,7 @@ def analyze_workspace_diff(
             timeout=15,
         )
         if res.returncode == 0:
-            # Git frames patches with LF; text mode would turn source CRs into framing.
-            raw_diff = res.stdout.decode("utf-8", "surrogateescape")
+            raw_diff = res.stdout
         else:
             stderr = res.stderr.decode("utf-8", "surrogateescape").strip()
             report.errors.append(
@@ -1360,121 +1542,109 @@ def analyze_workspace_diff(
     decoded_untracked_tests: dict[str, str] = {}
     old_path_by_file: dict[str, str | None] = {}
 
-    current_file: str | None = None
-    pending_old_path: str | None = None
-    old_path_header_seen = False
-    current_line = 0
-    current_old_line = 0
-    current_hunk = 0
-
-    for raw_line in raw_diff.split("\n"):
-        if raw_line.startswith("diff --git "):
-            current_file = None
-            pending_old_path = None
-            old_path_header_seen = False
-            continue
-
-        if raw_line.startswith("--- "):
-            target = raw_line[4:].strip()
-            old_path_header_seen = True
-            if target == "/dev/null":
-                pending_old_path = None
-            else:
-                pending_old_path = target[2:] if target.startswith("a/") else target
-            continue
-
-        if raw_line.startswith("+++ "):
-            target = raw_line[4:].strip()
-            if target == "/dev/null":
-                current_file = None
-                continue
-            if target.startswith("b/"):
-                target = target[2:]
-            current_file = target
-            old_path_by_file[target] = (
-                pending_old_path if old_path_header_seen else target
+    # Git prefixes the patch with exact paths and modes in --raw -z format.
+    # A type change can emit two distinct patches, so track modes by side.
+    raw_entries, _, patch = raw_diff.partition(b"\0\0")
+    regular_old_paths: set[str] = set()
+    regular_new_paths: set[str] = set()
+    old_tests: set[str] = set()
+    old_prod: set[str] = set()
+    for old_mode, new_mode, status, old_path, new_path in _raw_diff_entries(raw_entries):
+        files_seen.add(new_path)
+        all_unexcluded_files.add(new_path)
+        if old_mode in _REGULAR_GIT_MODES:
+            regular_old_paths.add(old_path)
+            if is_test_file(old_path):
+                old_tests.add(old_path)
+            elif _is_code_file(old_path):
+                old_prod.add(old_path)
+        if new_mode in _REGULAR_GIT_MODES:
+            regular_new_paths.add(new_path)
+            old_path_by_file[new_path] = (
+                old_path
+                if old_mode in _REGULAR_GIT_MODES and status in (b"M", b"R")
+                else None
             )
-            files_seen.add(current_file)
-            all_unexcluded_files.add(current_file)
-            if is_test_file(current_file):
-                test_files_seen.add(current_file)
-            elif _is_code_file(current_file):
-                prod_code_files_seen.add(current_file)
-            if is_dependency_file(current_file):
-                dep_files_seen.add(current_file)
-            continue
-        m = _RE_HUNK.match(raw_line)
-        if m:
-            current_old_line = int(m.group(1))
-            current_line = int(m.group(2))
-            current_hunk += 1
-            continue
+        file_is_regular = new_mode in _REGULAR_GIT_MODES or (
+            new_mode == b"000000" and old_mode in _REGULAR_GIT_MODES
+        )
+        if file_is_regular:
+            if is_test_file(new_path):
+                test_files_seen.add(new_path)
+            elif _is_code_file(new_path):
+                prod_code_files_seen.add(new_path)
+            if is_dependency_file(new_path):
+                dep_files_seen.add(new_path)
 
-        if current_file is None:
-            continue
-
-        if any(0xDC80 <= ord(char) <= 0xDCFF for char in raw_line):
-            invalid_diff_files.add(current_file)
-
-        if raw_line.startswith("+"):
-            line_text = raw_line[1:]
+    for old_path, new_path, hunk, pre, post, payload in _patch_hunk_lines(patch):
+        if post is not None:
+            if pre is not None or new_path is None or new_path not in regular_new_paths:
+                continue
+            line_text = payload.decode("utf-8", "surrogateescape")
+            if any(0xDC80 <= ord(char) <= 0xDCFF for char in line_text):
+                invalid_diff_files.add(new_path)
             report.added_lines += 1
-            if current_file in test_files_seen:
+            if new_path in test_files_seen:
                 report.test_lines_added += 1
-                if Path(current_file).suffix.lower() == ".py":
-                    added_python_changes_by_file.setdefault(current_file, []).append(
-                        (current_hunk, current_line)
+                if new_path.lower().endswith(".py"):
+                    added_python_changes_by_file.setdefault(new_path, []).append(
+                        (hunk, post)
                     )
-            elif current_file in prod_code_files_seen:
+            elif new_path in prod_code_files_seen:
                 report.prod_code_lines_added += 1
-            added_by_file.setdefault(current_file, []).append((current_line, line_text))
-            current_line += 1
-        elif raw_line.startswith("-"):
+            added_by_file.setdefault(new_path, []).append((post, line_text))
+        elif pre is not None and old_path is not None and old_path in regular_old_paths:
             report.deleted_lines += 1
-            if current_file in test_files_seen:
+            if old_path in old_tests:
                 report.test_lines_deleted += 1
-                if Path(current_file).suffix.lower() == ".py":
-                    deleted_python_changes_by_file.setdefault(current_file, []).append(
-                        (current_hunk, current_old_line)
+                if (
+                    new_path is not None
+                    and new_path in test_files_seen
+                    and old_path.lower().endswith(".py")
+                    and new_path.lower().endswith(".py")
+                ):
+                    deleted_python_changes_by_file.setdefault(new_path, []).append(
+                        (hunk, pre)
                     )
-            elif current_file in prod_code_files_seen:
+            elif old_path in old_prod:
                 report.prod_code_lines_deleted += 1
-            current_old_line += 1
-        elif raw_line.startswith(" "):
-            current_line += 1
-            current_old_line += 1
 
+    decoded_post_images: dict[str, str | None] = {}
+    diagnostic_lines: dict[str, list[str]] = {}
     for rel_path in invalid_diff_files:
         if not _is_code_file(rel_path):
             continue
         try:
-            _read_post_image_source(workspace_path, rel_path, include_working_tree)
+            raw = _read_post_image_bytes(workspace_path, rel_path, include_working_tree)
+            source = _decode_source(raw, rel_path)
+            decoded_post_images[rel_path] = source
+            if rel_path in added_by_file and raw.count(b"\n") == source.count("\n"):
+                # Use the real encoding for human-facing snippets only.
+                # Diff coordinates and rule matching still use the patch lines.
+                diagnostic_lines[rel_path] = source.split("\n")
         except (
             OSError,
-            UnicodeDecodeError,
+            UnicodeError,
             SyntaxError,
             RuntimeError,
             subprocess.TimeoutExpired,
         ) as exc:
             _inspection_error(report, rel_path, exc)
+            decoded_post_images[rel_path] = None
 
     # Also inspect untracked files during packaging (before `git add .`)
     if include_working_tree:
         try:
             untracked_res = subprocess.run(
-                ["git", "ls-files", "--others", "--exclude-standard"],
+                ["git", "ls-files", "-z", "--others", "--exclude-standard"],
                 cwd=str(workspace_path),
                 capture_output=True,
-                text=True,
                 timeout=10,
             )
             if untracked_res.returncode == 0:
-                for rel in untracked_res.stdout.splitlines():
-                    rel = rel.strip()
-                    if not rel:
-                        continue
+                for rel in _git_paths(untracked_res.stdout):
                     all_unexcluded_files.add(rel)
-                    if rel in files_seen or _is_excluded_untracked(rel):
+                    if rel in regular_new_paths or _is_excluded_untracked(rel):
                         continue
                     fp = workspace_path / rel
                     if not fp.is_file() or fp.is_symlink():
@@ -1530,7 +1700,11 @@ def analyze_workspace_diff(
 
     for rel_path, lines_with_nums in added_by_file.items():
         statuses = None
+        display_lines = diagnostic_lines.get(rel_path)
         if is_test_file(rel_path) and Path(rel_path).suffix.lower() == ".py":
+            if rel_path in decoded_post_images and decoded_post_images[rel_path] is None:
+                _scan_added_lines(rel_path, lines_with_nums, report, {}, display_lines)
+                continue
             added_changes = added_python_changes_by_file.get(rel_path, [])
             deleted_changes = deleted_python_changes_by_file.get(rel_path, [])
             added_defs: list[tuple[int, int]] = []
@@ -1538,9 +1712,11 @@ def analyze_workspace_diff(
                 source = decoded_untracked_tests.get(rel_path)
                 is_untracked_test = source is not None
                 if source is None:
-                    source = _read_post_image_source(
-                        workspace_path, rel_path, include_working_tree
-                    )
+                    source = decoded_post_images.get(rel_path)
+                    if source is None:
+                        source = _read_post_image_source(
+                            workspace_path, rel_path, include_working_tree
+                        )
                 base_path = (
                     None
                     if is_untracked_test
@@ -1562,19 +1738,15 @@ def analyze_workspace_diff(
                 except SyntaxError:
                     if not _is_non_test_python_fixture(rel_path, source):
                         raise
-                    _scan_added_lines(rel_path, lines_with_nums, report, {})
+                    _scan_added_lines(rel_path, lines_with_nums, report, {}, display_lines)
                     continue
                 candidate_definition_lines = {line for _, line in added_defs}
-                base_source = None
-                deleted_defs: list[tuple[int, int]] = []
-                if added_defs and base_path is not None and deleted_changes:
-                    base_source = _read_git_source(
-                        workspace_path, merge_base, base_path
-                    )
-                    deleted_defs = _python_test_definition_hunks(
-                        base_source, deleted_changes
-                    )
-                can_pair = bool(deleted_defs)
+                can_pair = (
+                    bool(candidate_definition_lines)
+                    and base_path is not None
+                    and is_test_file(base_path)
+                    and Path(base_path).suffix.lower() == ".py"
+                )
                 scope_lines = candidate_definition_lines if can_pair else set()
                 definitions = _python_test_definitions(
                     source, added_lines, scope_lines=scope_lines
@@ -1583,84 +1755,75 @@ def analyze_workspace_diff(
                     {line: definition[2] for line, definition in definitions.items()}
                     if is_untracked_test
                     else {
-                        line: definitions[line][2]
+                        line: (
+                            definitions[line][2]
+                            if definitions[line][2] is not None
+                            else definitions[line][4]
+                        )
                         for line in candidate_definition_lines
                         if line in definitions
                     }
                 )
-                if added_defs and base_path is not None:
-                    if base_source is None:
-                        base_source = _read_git_source(
-                            workspace_path, merge_base, base_path
-                        )
+                if can_pair and base_path is not None:
+                    base_source = _read_git_source(workspace_path, merge_base, base_path)
+                    deleted_defs = (
+                        _python_test_definition_hunks(base_source, deleted_changes)
+                        if deleted_changes
+                        else []
+                    )
                     git_line_mapping = _git_unchanged_line_mapping(
                         workspace_path, diff_ref, base_path, rel_path
                     )
-                    line_pairs = list(git_line_mapping.items())
                     old_source_lines = _python_git_changed_lines(
-                        base_source, [(-1, old) for old, _ in line_pairs]
+                        base_source, [(old, old) for old in git_line_mapping]
                     )
                     new_source_lines = _python_git_changed_lines(
-                        source, [(-1, new) for _, new in line_pairs]
+                        source, list(git_line_mapping.items())
                     )
                     unchanged_line_mapping = {
                         old_line: new_line
-                        for (_, old_line), (_, new_line) in zip(
-                            old_source_lines, new_source_lines
+                        for (old_git_line, old_line), (new_git_line, new_line) in zip(
+                            old_source_lines, new_source_lines, strict=True
                         )
+                        if old_git_line == new_git_line
                     }
-                    base_definitions = _python_test_definitions(
-                        base_source, scope_lines=set()
+                    paired_lines = _paired_python_test_lines(
+                        base_source,
+                        definitions,
+                        deleted_defs,
+                        added_defs,
+                        unchanged_line_mapping,
                     )
-                    post_to_pre = {
-                        post_line: pre_line
-                        for pre_line, post_line in unchanged_line_mapping.items()
-                    }
-                    for line in candidate_definition_lines:
-                        definition = definitions.get(line)
-                        pre_line = post_to_pre.get(line)
-                        previous = (
-                            base_definitions.get(pre_line)
-                            if pre_line is not None
-                            else None
-                        )
-                        if (
-                            definition is not None
-                            and previous is not None
-                            and definition[0] == previous[0]
-                            and definition[4]
-                        ):
-                            statuses[line] = True
-                    if deleted_defs:
-                        paired_lines = _paired_python_test_lines(
-                            base_source,
-                            definitions,
-                            deleted_defs,
-                            added_defs,
-                            unchanged_line_mapping,
-                        )
-                        for line in paired_lines:
-                            statuses[line] = True
+                    statuses.update(paired_lines)
             except Exception as exc:
                 _inspection_error(report, rel_path, exc)
                 statuses = {line: True for _, line in added_defs}
-        _scan_added_lines(rel_path, lines_with_nums, report, statuses)
+        _scan_added_lines(rel_path, lines_with_nums, report, statuses, display_lines)
 
     # Spec "Do Not Touch" file boundary enforcement (including paths filtered by EXCLUDED_DIFF_PATHSPECS)
     dnt_patterns = extract_do_not_touch_patterns(spec_text)
     if dnt_patterns:
         try:
             names_res = subprocess.run(
-                ["git", "diff", "--name-only", diff_ref],
+                [
+                    "git",
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-relative",
+                    "--ignore-submodules=none",
+                    diff_ref,
+                    "--",
+                ],
                 cwd=str(workspace_path),
                 capture_output=True,
-                text=True,
                 timeout=5,
             )
             if names_res.returncode == 0:
-                for p in names_res.stdout.splitlines():
-                    if p.strip():
-                        all_unexcluded_files.add(p.strip())
+                all_unexcluded_files.update(_git_paths(names_res.stdout))
         except Exception:
             pass
         for rel_path in sorted(all_unexcluded_files):
@@ -1816,7 +1979,9 @@ def build_diff_hygiene_scorecard(
     ]
 
     if report.dependency_files_touched:
-        deps = ", ".join(f"`{f}`" for f in report.dependency_files_touched)
+        deps = ", ".join(
+            f"`{_diagnostic_text(f)}`" for f in report.dependency_files_touched
+        )
         lines.append(
             f"- **⚠️ Dependency Manifests Modified:** {deps} (verify Rung 3/5 — no unnecessary packages)"
         )
