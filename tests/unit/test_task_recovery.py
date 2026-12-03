@@ -234,7 +234,7 @@ class TestTaskRecovery(unittest.TestCase):
                 ),
                 patch(
                     "dispatcher.reaper._terminate_exited_worker_group",
-                    return_value=(True, False),
+                    return_value=True,
                 ),
                 patch(
                     "dispatcher.reaper.transition_task",

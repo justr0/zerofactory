@@ -1,5 +1,6 @@
 """Source decoding and diagnostic transport regressions for the slop gate."""
 
+import json
 import os
 import shlex
 import sqlite3
@@ -32,6 +33,68 @@ def test_cr_only_untracked_python_accepts_second_line_cookie(tmp_path):
 
     assert report.test_lines_added == 4
     assert report.errors == []
+
+
+
+@pytest.mark.parametrize(
+    ("encoding", "codec", "failure"),
+    [
+        ("CP1252", "cp1252", False),
+        ("UTF-16LE", "utf-16-le", False),
+        ("US-ASCII", "cp1252", True),  # Non-ASCII bytes cannot be transcoded.
+        ("UTF-16LE", "utf-16", True),  # UTF-16LE explicitly forbids a BOM.
+    ],
+)
+def test_untracked_python_uses_git_worktree_encoding(tmp_path, encoding, codec, failure):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_encoded.py"
+    # Working-tree attributes override the indexed copy. The normalized blob
+    # must not go through the clean filter or inherit the text/EOL conversion.
+    attrs = repo / ".gitattributes"
+    attrs.write_text(f"{path} working-tree-encoding=UTF-8\n")
+    _git(repo, "add", "--", ".gitattributes")
+    attrs.write_text(
+        f"{path} working-tree-encoding={encoding} filter=untracked text eol=lf\n"
+    )
+    _git(repo, "config", "filter.untracked.clean", "exit 1")
+    _git(repo, "config", "filter.untracked.required", "true")
+    source = (
+        "# café\rdef test_asserted():\r\n    assert 'é'\n"
+        "def test_unasserted():\r    value = 'é'"
+    )
+    raw = source.encode(codec)
+    (repo / path).write_bytes(raw)
+    index = (repo / ".git/index").read_bytes()
+    objects = set((repo / ".git/objects").rglob("*"))
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert (repo / path).read_bytes() == raw
+    assert (repo / ".git/index").read_bytes() == index
+    assert set((repo / ".git/objects").rglob("*")) == objects
+    assert report.test_files_changed == [path]
+    assert [(e.rule, e.file, e.line) for e in report.errors] == (
+        [("diff_inspection_failed", path, 0)]
+        if failure
+        else [("assertion_free_test", path, 4)]
+    )
+    if failure:
+        assert encoding in report.errors[0].message
+    else:
+        assert report.test_lines_added == 5
+
+
+def test_untracked_python_diagnostics_use_git_worktree_encoding(tmp_path):
+    repo = _init_repo(tmp_path)
+    path = "other.py"
+    (repo / ".gitattributes").write_text(f"{path} working-tree-encoding=CP1252\n")
+    (repo / path).write_bytes(b"# comment\r\n# TODO caf\xe9\n")
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert [(e.rule, e.file, e.line, e.snippet) for e in report.errors] == [
+        ("placeholder_todo", path, 2, "# TODO café")
+    ]
 
 
 @pytest.mark.parametrize("staged", [True, False])
@@ -231,25 +294,29 @@ def _assert_unstored_destination(repo: Path, source: bytes, status: bytes) -> No
     records = [line.split(None, 5) for line in raw.splitlines()]
     assert any(fields[3] == oid and fields[4].startswith(status) for fields in records)
     probe = subprocess.run(
-        ["git", "cat-file", "-e", oid.decode("ascii")], cwd=repo, capture_output=True
+        ["git", "cat-file", "-e", oid.decode("ascii")],
+        cwd=repo,
+        env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+        capture_output=True,
     )
     assert probe.returncode != 0
 
 
 @pytest.mark.parametrize("asserted", [True, False])
 @pytest.mark.parametrize(
-    "filtered",
+    "mode",
     [
-        False,
+        "ordinary",
+        "partial",
         pytest.param(
-            True,
+            "filtered",
             marks=pytest.mark.skipif(
                 os.name != "posix", reason="clean driver uses POSIX shell quoting"
             ),
         ),
     ],
 )
-def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, filtered):
+def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, mode):
     repo = _init_repo(tmp_path)
     old = "tests/test_app.py"
     new = "tests/test_after.py"
@@ -262,6 +329,26 @@ def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, f
     )
     (repo / old).write_bytes(base)
     _git(repo, "commit", "-am", "record CRLF preimage")
+    if mode == "partial":
+        _git(repo, "config", "uploadpack.allowFilter", "true")
+        _git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+        clone = tmp_path / "partial"
+        _git(
+            tmp_path,
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--no-local",
+            "--filter=blob:none",
+            "--single-branch",
+            "--branch",
+            "main",
+            str(repo),
+            str(clone),
+        )
+        repo = clone
+        _git(repo, "config", "core.autocrlf", "false")
+        assert list((repo / ".git/objects/pack").glob("*.promisor"))
     _git(repo, "checkout", "-B", "task/slop-test")
     staged = base.replace(b"context 1\r\n", b"staged context 1\r\n")
     (repo / old).write_bytes(staged)
@@ -272,7 +359,7 @@ def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, f
         b"assert '\xe9'" if asserted else b"result = '\xe9'"
     )
     physical = dirty
-    if filtered:
+    if mode == "filtered":
         prefix = b"not a Python file!\r\n"
         driver = (
             "import sys; "
@@ -284,6 +371,10 @@ def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, f
         physical = prefix + dirty
     (repo / new).write_bytes(physical)
     _assert_unstored_destination(repo, dirty, b"R")
+    trace = tmp_path / "trace.json"
+    if mode == "partial":
+        # There must be no fetch attempt at all for the synthetic hash.
+        monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
 
     diffs = []
     real_run = subprocess.run
@@ -297,6 +388,11 @@ def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, f
     report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
 
     assert len(diffs) == 1  # Pairing must not rerun the diff/clean conversion.
+    if mode == "partial":
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert not any(
+            event["event"] == "child_start" and "fetch" in event["argv"] for event in events
+        )
     assert report.test_files_changed == [new]
     assert [(e.rule, e.file, e.line) for e in report.errors] == (
         [] if asserted else [("assertion_free_test", new, 25)]
@@ -336,7 +432,7 @@ def test_missing_staged_or_committed_blob_is_an_inspection_error(
     real_run = subprocess.run
 
     def remove_before_read(command, *args, **kwargs):
-        if command == ["git", "cat-file", "blob", oid]:
+        if command == ["git", "cat-file", "blob", oid] and blob.exists():
             # Let Git generate the complete patch, then lose the stored blob.
             blob.unlink()
         return real_run(command, *args, **kwargs)

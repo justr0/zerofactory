@@ -1,5 +1,6 @@
 """Unit tests for dispatcher.scanner.reap_active_scanners."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -512,6 +513,9 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
             patch.object(scanner, "sync_repo_main"),
             patch.object(
                 scanner, "_linux_scanner_scope_manager_available", return_value=True
+            ),
+            patch.object(
+                scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
             ),
             patch.object(scanner, "capture_scanner_process_identity", return_value=False),
             patch.object(
@@ -1250,6 +1254,21 @@ def test_first_windows_scanner_launch_succeeds_without_job_or_marker(tmp_path):
         _active_scanners.clear()
 
 
+@pytest.fixture
+def scanner_scope_runner_version(monkeypatch):
+    paths = {
+        "systemd-run": "/usr/bin/systemd-run",
+        "systemctl": "/usr/bin/systemctl",
+    }
+
+    def version_probe(command, **_kwargs):
+        assert command == [paths["systemd-run"], "--version"]
+        return subprocess.CompletedProcess(command, 0, stdout="systemd 254\n")
+
+    monkeypatch.setattr(scanner.shutil, "which", paths.get)
+    monkeypatch.setattr(scanner.subprocess, "run", version_probe)
+
+
 def test_existing_windows_job_marker_keeps_fail_closed_state(tmp_path):
     marker = tmp_path / "ambiguous.done"
     marker.write_text("reservation")
@@ -1265,7 +1284,9 @@ def test_existing_windows_job_marker_keeps_fail_closed_state(tmp_path):
     active.assert_called_once_with(token, database)
 
 
-def test_spawn_board_scanner_ignores_reused_pid_file(tmp_path, monkeypatch):
+def test_spawn_board_scanner_ignores_reused_pid_file(
+    tmp_path, monkeypatch, scanner_scope_runner_version
+):
     _active_scanners.clear()
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
@@ -1326,7 +1347,7 @@ def test_spawn_board_scanner_ignores_reused_pid_file(tmp_path, monkeypatch):
 
 
 def test_spawn_board_scanner_reads_approvals_from_explicit_database(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, scanner_scope_runner_version
 ):
     _active_scanners.clear()
     default_database = tmp_path / "default.sqlite"
@@ -1701,6 +1722,9 @@ def test_spawn_board_scanner_closes_log_when_popen_raises(tmp_path, monkeypatch)
                 scanner, "_linux_scanner_scope_manager_available", return_value=True
             ),
             patch.object(
+                scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
+            ),
+            patch.object(
                 scanner.subprocess,
                 "Popen",
                 side_effect=FileNotFoundError("systemd-run missing"),
@@ -1972,7 +1996,7 @@ def test_persisted_pid_stop_retains_scanner_with_sigterm_resistant_child(
 
 
 def test_scanner_launch_fails_closed_when_reservation_cannot_be_persisted(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, scanner_scope_runner_version
 ):
     _active_scanners.clear()
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
@@ -1995,13 +2019,14 @@ def test_scanner_launch_fails_closed_when_reservation_cannot_be_persisted(
             scanner,
             "_reserve_scanner_launch",
             side_effect=OSError("reservation not durable"),
-        ),
+        ) as reserve,
         patch.object(scanner.subprocess, "Popen") as popen,
     ):
         assert scanner.spawn_board_scanner(
             "board-a", tmp_path, db_path=database
         ) is None
 
+    reserve.assert_called_once()
     popen.assert_not_called()
     assert not scanner._scanner_pid_file_path(
         tmp_path / "logs", "board-a", database
@@ -2306,6 +2331,8 @@ def _require_linux_scanner_scope_support():
         token,
         [sys.executable, "-c", "import time; time.sleep(0.05)"],
     )
+    if command is None:
+        pytest.skip("Unable to detect systemd-run support for literal scanner arguments")
     try:
         result = subprocess.run(
             command,
@@ -2526,31 +2553,174 @@ def test_linux_scanner_scope_contains_escaped_setsid_descendant(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
-def test_linux_scope_status_query_failure_preserves_scanner_guard(tmp_path):
-    database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+@pytest.mark.parametrize(
+    ("version", "expansion_option"),
+    [
+        ("systemd 253 (253.28-1)\n", []),
+        ("systemd 254 (254.1-1)\n", ["--expand-environment=no"]),
+        ("systemd 259.1 (v259.1)\n", ["--expand-environment=no"]),
+        ("unknown version\n", None),
+    ],
+)
+def test_linux_scope_passes_wrapper_arguments_literally(
+    tmp_path, version, expansion_option
+):
+    runner = "/usr/bin/systemd-run"
     token = uuid.uuid4().hex
-    identity = _pid_identity(424242, "board-a", database, token=token)
-    scanner._write_scanner_pid_file(
-        pid_file,
-        424242,
-        identity,
-        job_token=token,
-        scope_managed=True,
-    )
+    literal = ["hermes", "${HOME}/$var", "$$"]
+    wrapper = build_shell_wrapper(literal, tmp_path / "logs" / "prefix")
+    assert "${prefix}.exit.tmp" in wrapper[2]
+    with (
+        patch.object(scanner.shutil, "which", return_value=runner),
+        patch.object(
+            scanner.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=version),
+        ) as probe,
+    ):
+        command = scanner._linux_scanner_scope_command(token, wrapper)
 
+    probe.assert_called_once_with(
+        [runner, "--version"], capture_output=True, text=True, timeout=1, check=False
+    )
+    if expansion_option is None:
+        assert command is None
+    else:
+        assert command == [
+            runner,
+            "--user",
+            "--scope",
+            f"--unit=zf-scanner-{token}.scope",
+            "--property=KillMode=control-group",
+            "--collect",
+            "--quiet",
+            *expansion_option,
+            "--",
+            *wrapper,
+        ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
+@pytest.mark.parametrize("startup_wait", [True, False])
+def test_linux_scope_checks_inactivity_after_poll(tmp_path, startup_wait):
+    proc = MagicMock(pid=424242)
+    token = uuid.uuid4().hex
+    scanner._tag_linux_scanner_scope_process(proc, token)
+    registered = False
+    descendants_active = True
+
+    def poll():
+        nonlocal registered
+        # The runner registers, spawns a descendant, and exits between an
+        # early manager observation and the first local wait.
+        registered = True
+        return 0
+
+    def query_scope(queried_token):
+        assert queried_token == token
+        if registered and descendants_active:
+            return "loaded", "active"
+        return "not-found", "inactive"
+
+    def state():
+        if startup_wait:
+            return scanner._wait_for_linux_scanner_scope(proc, token, timeout=0)
+        return scanner._linux_scanner_scope_tree_state(
+            proc,
+            proc.pid,
+            job_token=token,
+            db_path=tmp_path / "shared.sqlite",
+            identity=None,
+            scope_managed=True,
+        )
+
+    proc.poll.side_effect = poll
+    with patch.object(scanner, "_query_linux_scanner_scope", side_effect=query_scope):
+        assert state() == ("active" if startup_wait else "unknown")
+        descendants_active = False
+        assert state() == ("complete" if startup_wait else "gone")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
+@pytest.mark.parametrize(
+    ("runner", "scope_status", "query_count"),
+    [
+        ("gone", None, 2),
+        ("gone", ("loaded", "active"), 2),
+        ("inaccessible", ("not-found", "inactive"), 0),
+        ("running", ("not-found", "inactive"), 0),
+        ("wrong-namespace", ("not-found", "inactive"), 0),
+        ("invalid-identity", ("not-found", "inactive"), 0),
+        ("missing-identity", ("not-found", "inactive"), 0),
+    ],
+)
+def test_linux_scope_cleanup_requires_runner_and_manager_evidence(
+    tmp_path, monkeypatch, runner, scope_status, query_count
+):
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
+    pid = 424242
+    token = uuid.uuid4().hex
+    boot_id = "01234567-89ab-cdef-0123-456789abcdef"
+    identity = _pid_identity(pid, "board-a", database, token=token)
+    identity["boot_id"] = boot_id
+    if runner == "invalid-identity":
+        identity.pop("start_time")
+    elif runner == "missing-identity":
+        identity = None
+        pid_file = scanner._scanner_legacy_pid_file_path(tmp_path / "logs", "board-a")
+    scanner._write_scanner_pid_file(
+        pid_file, pid, identity, job_token=token, scope_managed=True
+    )
+    poller = MagicMock()
+    poller.poll.return_value = []
     with (
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-        patch.object(scanner, "_query_linux_scanner_scope", return_value=None),
+        patch.object(scanner, "_kernel_boot_id", return_value=boot_id),
+        patch.object(
+            scanner,
+            "_procfs_matches_pid_namespace",
+            return_value=runner != "wrong-namespace",
+        ),
+        patch.object(
+            scanner.os,
+            "pidfd_open",
+            create=True,
+            return_value=123,
+            side_effect={
+                "gone": ProcessLookupError(errno.ESRCH, "PID absent"),
+                "inaccessible": PermissionError(errno.EACCES, "PID inaccessible"),
+            }.get(runner),
+        ) as open_pidfd,
+        patch.object(scanner.select, "poll", return_value=poller),
+        patch.object(scanner.os, "close") as close_pidfd,
+        patch.object(
+            scanner, "_query_linux_scanner_scope", return_value=scope_status
+        ) as query,
+        patch.object(scanner, "_legacy_pid_is_confirmed_absent") as legacy,
+        patch.object(scanner, "cleanup_process_artifacts") as cleanup,
     ):
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": 424242
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": pid}
         assert scanner.reap_active_scanners(db_path=database) == 0
 
     assert pid_file.exists()
+    legacy.assert_not_called()
+    cleanup.assert_not_called()
+    if runner in {"gone", "inaccessible", "running"}:
+        assert open_pidfd.call_count == 2
+        open_pidfd.assert_called_with(pid)
+    else:
+        open_pidfd.assert_not_called()
+    if runner == "running":
+        poller.register.assert_called_with(123, scanner.select.POLLIN)
+        poller.poll.assert_called_with(0)
+        close_pidfd.assert_called_with(123)
+    else:
+        close_pidfd.assert_not_called()
+    assert query.call_count == query_count
+    if query_count:
+        query.assert_called_with(token)
 
 
 
@@ -2601,7 +2771,12 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_runner = fake_bin / "systemd-run"
-    fake_runner.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_runner.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "--version" ]; then echo "systemd 254"; exit 0; fi\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
     fake_runner.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
@@ -2655,7 +2830,10 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
-def test_linux_scanner_scope_launch_succeeds_with_hidepid(tmp_path, monkeypatch):
+@pytest.mark.parametrize("remove_by", ["occupancy", "reap", "kill"])
+def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
+    tmp_path, monkeypatch, remove_by
+):
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     monkeypatch.delenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", raising=False)
     monkeypatch.setattr(scanner, "_active_scanners", {})
@@ -2667,17 +2845,23 @@ def test_linux_scanner_scope_launch_succeeds_with_hidepid(tmp_path, monkeypatch)
 
     def read_proc(path):
         if path == Path("/proc/self/mountinfo"):
-            return b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1\n"
+            return b"1 0 0:1 / /proc rw - proc proc rw,hidepid=ptraceable\n"
         return read_bytes(path)
 
+    runner_visible = True
+
     def runner_stat(pid):
-        return (1, pid, pid) if pid in (proc.pid, os.getpid()) else None
+        if pid == os.getpid() or (runner_visible and pid == proc.pid):
+            return (1, pid, pid)
+        return process_manager._PROC_STAT_UNKNOWN
 
     monkeypatch.setattr(Path, "read_bytes", read_proc)
     monkeypatch.setattr(process_manager, "_proc_self_resolves_to_pid", lambda _pid: True)
     monkeypatch.setattr(process_manager, "_proc_stat_identity", runner_stat)
     monkeypatch.setattr(process_manager, "_pid_namespace_identity", lambda _pid: (1, 2))
-    monkeypatch.setattr(process_manager, "_kernel_boot_id", lambda: "test-boot")
+    boot_id = "01234567-89ab-cdef-0123-456789abcdef"
+    monkeypatch.setattr(process_manager, "_kernel_boot_id", lambda: boot_id)
+    monkeypatch.setattr(scanner, "_kernel_boot_id", lambda: boot_id)
     assert not process_manager.worker_identity_capture_supported()
 
     with (
@@ -2714,6 +2898,52 @@ def test_linux_scanner_scope_launch_succeeds_with_hidepid(tmp_path, monkeypatch)
     query.assert_called_once_with(record.job_token)
     stop.assert_not_called()
     assert popen.call_args.args[0] == ["systemd-run"]
+
+    # Restart drops the Popen handle. Procfs may hide PID entries, so only
+    # the kernel's PID lookup (or a readable pidfd) is accepted as runner exit.
+    scanner._active_scanners.clear()
+    runner_visible = False
+    poller = MagicMock()
+    poller.poll.return_value = [(123, scanner.select.POLLIN | scanner.select.POLLHUP)]
+    with (
+        patch.object(scanner, "get_hermes_home", return_value=tmp_path),
+        patch.object(scanner, "scanner_process_tree_state") as census,
+        patch.object(
+            scanner.os,
+            "pidfd_open",
+            create=True,
+            return_value=123,
+            side_effect=None if remove_by == "reap" else ProcessLookupError,
+        ) as open_pidfd,
+        patch.object(scanner.select, "poll", return_value=poller),
+        patch.object(scanner.os, "close") as close_pidfd,
+        patch.object(scanner, "_stop_linux_scanner_scope") as scope_stop,
+        patch.object(scanner, "terminate_scanner_process") as process_stop,
+        patch.object(scanner, "cleanup_process_artifacts"),
+        patch.object(scanner, "_query_linux_scanner_scope") as scope_query,
+    ):
+        def inactive_scope(token):
+            assert token == record.job_token
+            open_pidfd.assert_called_once_with(proc.pid)
+            if remove_by == "reap":
+                poller.register.assert_called_once_with(123, scanner.select.POLLIN)
+                poller.poll.assert_called_once_with(0)
+                close_pidfd.assert_called_once_with(123)
+            return "not-found", "inactive"
+
+        scope_query.side_effect = inactive_scope
+        if remove_by == "occupancy":
+            assert scanner.get_active_scanner_pids(db_path=database) == {}
+        elif remove_by == "reap":
+            assert scanner.reap_active_scanners(db_path=database) == 1
+        else:
+            assert scanner.kill_board_scanner("board-a", db_path=database)
+
+    scope_query.assert_called_once_with(record.job_token)
+    census.assert_not_called()
+    scope_stop.assert_not_called()
+    process_stop.assert_not_called()
+    assert not pid_file.exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")

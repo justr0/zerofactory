@@ -235,6 +235,79 @@ def _task_quarantined_worker_execution_ids(cursor: Any, task_id: str) -> list[An
     ).fetchall()
     return [row[0] for row in rows]
 
+
+_DETACHED_LEGACY_HANDOFF_KEYS = (
+    "legacy_packaging_worker_detached",
+    "reviewer_handoff_pending",
+    "reviewer_handoff_worker_stop_unconfirmed",
+    "last_reviewer_handoff_error",
+)
+
+
+def _has_detached_legacy_handoff(
+    task: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> bool:
+    """Recognize reaper proof without any newer worker occupancy evidence."""
+    status = task["status"]
+    sessions = meta.get("sessions")
+    return (
+        meta.get("legacy_packaging_worker_detached") is True
+        and (
+            (status == "running" and meta.get("awaiting_pr") is True)
+            # Older Move-to-Todo calls removed awaiting_pr but left the handoff.
+            or (
+                status == "todo"
+                and "awaiting_pr" not in meta
+                and meta.get("reviewer_handoff_pending") is True
+            )
+        )
+        and bool(task["pr_url"])
+        and normalize_assignee(task["assignee"])
+        not in {"human", "zf-reviewer", "zf-orchestrator"}
+        and "worker_pid" in task.keys()
+        and "started_at" in task.keys()
+        and task["worker_pid"] is None
+        and task["started_at"] is None
+        and all(
+            meta.get(key) is None
+            for key in (
+                "worker_pid",
+                "worker_process_identity",
+                "worker_execution_id",
+                "session_id",
+                "started_at",
+                "spawning_at",
+            )
+        )
+        and not any(
+            key in meta
+            for key in ("pending_worker_transition", "pending_worker_timeout")
+        )
+        and not any(
+            meta.get(key)
+            for key in (
+                "worker_teardown_unconfirmed",
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "superseded_worker_stop_pending",
+            )
+        )
+        and (
+            sessions is None
+            or (
+                isinstance(sessions, list)
+                and all(
+                    isinstance(session, dict)
+                    and session.get("status") != "ongoing"
+                    # A prior move may have aborted an ongoing record without
+                    # verifying its worker was gone.
+                    and (status != "todo" or session.get("status") != "aborted")
+                    for session in sessions
+                )
+            )
+        )
+    )
+
+
 def _require_matching_quarantine_for_current_worker(
     current_worker_stop: tuple[Any, Any, Any],
     resolved_quarantines: list[tuple[int, dict[str, Any], str]],
@@ -1881,6 +1954,19 @@ def move_task(
         new_status = (
             "running" if (req.status == "done" and wants_packaging) else req.status
         )
+        # Test the original locked evidence, before requeue removes awaiting_pr
+        # or changes session state.
+        clear_legacy_handoff = (
+            new_status == "todo"
+            and not is_agent_actor
+            and not quarantine_execution_ids
+            and _has_detached_legacy_handoff(curr, meta)
+        )
+        if clear_legacy_handoff:
+            for key in _DETACHED_LEGACY_HANDOFF_KEYS:
+                meta.pop(key, None)
+            meta_updated = True
+
         if req.status == "done":
             if wants_packaging:
                 if not meta.get("awaiting_pr"):
@@ -2201,6 +2287,10 @@ def move_task(
                 meta.pop("reviewer_handoff_worker_stop_unconfirmed", None)
                 meta.pop("worker_teardown_unconfirmed", None)
             transition_metadata_patch = dict(meta)
+            if clear_legacy_handoff:
+                transition_metadata_patch.update(
+                    dict.fromkeys(_DETACHED_LEGACY_HANDOFF_KEYS)
+                )
             if unconfirmed_worker_occupancy:
                 transition_metadata_patch[
                     "reviewer_handoff_worker_stop_unconfirmed"
@@ -3020,62 +3110,12 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         if not resume_reviewer_pr:
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
-        # A reaper-proven legacy detachment can have no finished session for
-        # the scheduler's stale-handoff cleanup. Supersede it in this same
-        # locked requeue, but not if there is any newer occupancy evidence.
-        sessions = meta.get("sessions")
+        # Supersede a reaper-proven detachment in this same locked requeue.
         if (
-            meta.get("legacy_packaging_worker_detached") is True
-            and meta.get("awaiting_pr") is True
-            and task.get("status") == "running"
-            and task.get("pr_url")
-            and normalize_assignee(task.get("assignee"))
-            not in {"human", "zf-reviewer", "zf-orchestrator"}
-            and "worker_pid" in task
-            and "started_at" in task
-            and task["worker_pid"] is None
-            and task["started_at"] is None
-            and all(
-                meta.get(key) is None
-                for key in (
-                    "worker_pid",
-                    "worker_process_identity",
-                    "worker_execution_id",
-                    "session_id",
-                    "started_at",
-                    "spawning_at",
-                )
-            )
-            and not any(
-                key in meta
-                for key in ("pending_worker_transition", "pending_worker_timeout")
-            )
-            and not any(
-                meta.get(key)
-                for key in (
-                    "worker_teardown_unconfirmed",
-                    "reviewer_handoff_worker_stop_unconfirmed",
-                    "superseded_worker_stop_pending",
-                )
-            )
-            and (
-                sessions is None
-                or (
-                    isinstance(sessions, list)
-                    and all(
-                        isinstance(session, dict) and session.get("status") != "ongoing"
-                        for session in sessions
-                    )
-                )
-            )
+            _has_detached_legacy_handoff(task, meta)
             and not _task_quarantined_worker_execution_ids(cursor, task_id)
         ):
-            for key in (
-                "legacy_packaging_worker_detached",
-                "reviewer_handoff_pending",
-                "reviewer_handoff_worker_stop_unconfirmed",
-                "last_reviewer_handoff_error",
-            ):
+            for key in _DETACHED_LEGACY_HANDOFF_KEYS:
                 meta.pop(key, None)
         meta.pop("awaiting_pr", None)
         meta.pop("spawn_failure_origin", None)

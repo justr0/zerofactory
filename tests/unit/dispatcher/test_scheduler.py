@@ -1734,7 +1734,7 @@ def test_successful_spawn_clears_failure_origin_before_reviewer_recovery(
                 patch("dispatcher.reaper.cleanup_process_artifacts"),
                 patch(
                     "dispatcher.reaper._terminate_exited_worker_group",
-                    return_value=(True, False),
+                    return_value=True,
                 ),
             ):
                 assert reap_active_workers(conn.cursor(), now=now + 10) == 1
@@ -5199,7 +5199,9 @@ def test_quarantine_keeps_unattached_verdict_bound_until_reaper_commits(
                 callbacks = []
                 with (
                     patch.object(reaper, "_probe_worker", return_value=(0, None)),
-                    patch.object(reaper, "_terminate_exited_worker_group", return_value=(True, False)),
+                    patch.object(
+                        reaper, "_terminate_exited_worker_group", return_value=True
+                    ),
                     patch.object(reaper, "_has_deliberate_stop", return_value=True),
                 ):
                     ready = scheduler._retry_superseded_worker_stops(cursor, 102, db_path)

@@ -122,10 +122,10 @@ def database_path_for_connection(
 _WORKER_DB_PATH_ATTR = "_zerofactory_worker_db_path"
 
 
-def _proc_stat_identity(
+def _proc_stat(
     pid: int,
-) -> tuple[int, int, int] | None | object:
-    """Return proc identity, None if gone, or an unknown sentinel on read errors."""
+) -> tuple[tuple[int, int, int], bytes, int | None] | None | object:
+    """Read identity, leader state, and thread count from one Linux stat sample."""
     try:
         data = Path(f"/proc/{pid}/stat").read_bytes()
     except FileNotFoundError:
@@ -136,13 +136,25 @@ def _proc_stat_identity(
     if end < 0:
         return _PROC_STAT_UNKNOWN
     fields = data[end + 1 :].split()
-    # Fields after comm start at field 3; starttime is field 22.
-    if len(fields) <= 19:
+    # Fields after comm start at field 3; num_threads is field 20 and
+    # starttime is field 22.
+    if len(fields) <= 19 or len(fields[0]) != 1:
         return _PROC_STAT_UNKNOWN
     try:
-        return int(fields[19]), int(fields[2]), int(fields[3])
-    except (ValueError, IndexError):
+        identity = int(fields[19]), int(fields[2]), int(fields[3])
+    except ValueError:
         return _PROC_STAT_UNKNOWN
+    try:
+        threads = int(fields[17])
+    except ValueError:
+        threads = None
+    return identity, fields[0], threads
+
+
+def _proc_stat_identity(pid: int) -> tuple[int, int, int] | None | object:
+    """Return proc identity, None if gone, or an unknown sentinel on read errors."""
+    proc_stat = _proc_stat(pid)
+    return proc_stat[0] if isinstance(proc_stat, tuple) else proc_stat
 
 
 def _kernel_boot_id() -> str | None:
@@ -233,20 +245,26 @@ def _procfs_mount_allows_complete_census() -> bool:
     except OSError:
         return False
 
+    mounts: dict[bytes, tuple[bytes, bytes]] = {}
+    pid_mounts: list[bytes] = []
     proc_mounts: dict[bytes, tuple[bytes, bytes, bytes, bytes, bytes]] = {}
     for line in mountinfo.splitlines():
         mount_fields = line.split(None, 5)
-        if len(mount_fields) < 5:
+        if (
+            len(mount_fields) < 6
+            or not mount_fields[0].isdigit()
+            or not mount_fields[1].isdigit()
+            or mount_fields[0] in mounts
+        ):
             return False
-        mountpoint = mount_fields[4]
+        mount_id, parent_id, _, _, mountpoint, _ = mount_fields
+        mounts[mount_id] = parent_id, mountpoint
         if mountpoint != b"/proc":
-            # A mount over a PID directory or its files can mask a live
-            # process's evidence while leaving procfs and /proc/self usable.
             if (
                 mountpoint.startswith(b"/proc/")
                 and mountpoint[6:].split(b"/", 1)[0].isdigit()
             ):
-                return False
+                pid_mounts.append(mount_id)
             continue
         mount, separator, filesystem = line.partition(b" - ")
         mount_fields = mount.split()
@@ -255,9 +273,6 @@ def _procfs_mount_allows_complete_census() -> bool:
             not separator
             or len(mount_fields) < 6
             or len(filesystem_fields) != 3
-            or not mount_fields[0].isdigit()
-            or not mount_fields[1].isdigit()
-            or mount_fields[0] in proc_mounts
         ):
             return False
 
@@ -279,8 +294,26 @@ def _procfs_mount_allows_complete_census() -> bool:
         if mount_id not in proc_mounts:
             return False
         mount_id = proc_mounts[mount_id][0]
-    if mount_id in proc_mounts:
+    if mount_id in mounts and mounts[mount_id][1] != b"/":
         return False
+
+    # A PID submount on a covered /proc is hidden from path lookup. Reject
+    # masks on the exposed mount and anything not traceable to this stack.
+    for mount_id in pid_mounts:
+        seen: set[bytes] = set()
+        while mount_id not in proc_mounts:
+            if mount_id in seen or mount_id not in mounts:
+                return False
+            seen.add(mount_id)
+            parent_id, path = mounts[mount_id]
+            parent = mounts.get(parent_id)
+            if parent is None or not (
+                path == parent[1] or path.startswith(parent[1].rstrip(b"/") + b"/")
+            ):
+                return False
+            mount_id = parent_id
+        if mount_id == top:
+            return False
 
     _, root, mount_options, fstype, super_options = proc_mounts[top]
     if root != b"/" or fstype != b"proc":
@@ -299,7 +332,7 @@ def _procfs_mount_allows_complete_census() -> bool:
     return hidepid in (b"0", b"off") or (
         # The kernel ignores the group exemption for ptraceable-only mounts.
         hidepid in (b"1", b"noaccess", b"2", b"invisible")
-        and _procfs_group_exempts_current_thread(proc_options.get(b"gid", b""))
+        and _procfs_group_exempts_current_thread(proc_options.get(b"gid", b"0"))
     )
 
 
@@ -2587,16 +2620,6 @@ def _process_has_group_token(pid: int, token: str) -> bool | None:
     return expected in environ.split(b"\0")
 
 
-def _proc_process_is_zombie(pid: int) -> bool:
-    try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith("State:"):
-                return "Z" in line
-    except OSError:
-        return False
-    return False
-
-
 def _snapshot_owned_process_group(
     identity: Mapping[str, Any] | None,
 ) -> tuple[str, list[tuple[int, int]], int | None]:
@@ -2636,18 +2659,28 @@ def _snapshot_owned_process_group(
         if not entry.name.isdecimal():
             continue
         member_pid = int(entry.name)
-        stat_identity = _proc_stat_identity(member_pid)
-        if stat_identity is _PROC_STAT_UNKNOWN:
+        proc_stat = _proc_stat(member_pid)
+        if not isinstance(proc_stat, tuple):
+            if proc_stat is None:
+                continue
             return "unknown", [], pgid
-        if stat_identity is None:
-            continue
+        stat_identity, leader_state, threads = proc_stat
         member_start, _member_pgid, member_session = stat_identity
+        if member_session < 0:
+            if _proc_stat_identity(member_pid) is None:
+                continue
+            return "unknown", [], pgid
         if member_session != pgid:
             continue
+        if leader_state == b"Z":
+            # /proc enumerates thread-group leaders, not the live threads
+            # that can outlast them. A zombie leader cannot prove its group's
+            # absence unless it is the group's only remaining thread.
+            if threads == 1:
+                continue
+            return "unknown", [], pgid
         if _pid_namespace_identity(member_pid) != namespace:
             return "unknown", [], pgid
-        if _proc_process_is_zombie(member_pid):
-            continue
         token_match = _process_has_group_token(member_pid, token)
         if token_match is not True:
             if _proc_stat_identity(member_pid) is None:
@@ -2826,12 +2859,12 @@ def _wait_for_worker_group_gone(
     timeout: float,
     sig: int | None = None,
     *,
+    signal_sent: bool = False,
     signaled_members: set[tuple[int, int]] | None = None,
     _signal_started: list[bool] | None = None,
 ) -> bool:
     deadline = time.monotonic() + max(0.0, timeout)
     absent_samples = 0
-    signal_sent = False
     try:
         while True:
             state, members, _pgid = _snapshot_owned_process_group(identity)
@@ -2855,11 +2888,12 @@ def _wait_for_worker_group_gone(
                             )
                         return False
             else:
-                if signal_sent:
-                    raise ProcessGroupSignalSentUnconfirmed(
-                        "A worker signal was sent but group identity became unknown"
-                    )
-                return False
+                if not signal_sent:
+                    return False
+                # An exiting member can lose its token before stat reports
+                # the zombie. Wait for fresh proof without signaling anything
+                # from an uncertain sample or counting it toward absence.
+                absent_samples = 0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if signal_sent:
@@ -3025,6 +3059,7 @@ def terminate_process_group(
                     identity,
                     max(0.0, grace),
                     signal.SIGTERM,
+                    signal_sent=signal_sent,
                     signaled_members=signaled_members,
                     _signal_started=_signal_started,
                 ):
@@ -3035,7 +3070,7 @@ def terminate_process_group(
         state, members, _pgid = _snapshot_owned_process_group(identity)
         if state == "gone":
             if _wait_for_worker_group_gone(
-                identity, _GROUP_ABSENCE_POLL_SECONDS, sig=None
+                identity, _GROUP_ABSENCE_POLL_SECONDS, sig=None, signal_sent=signal_sent
             ):
                 return True
             if signal_sent:
@@ -3060,7 +3095,11 @@ def terminate_process_group(
             return False
         try:
             if _wait_for_worker_group_gone(
-                identity, 5.0, signal.SIGKILL, _signal_started=_signal_started
+                identity,
+                5.0,
+                signal.SIGKILL,
+                signal_sent=signal_sent,
+                _signal_started=_signal_started,
             ):
                 return True
         except ProcessGroupSignalSentUnconfirmed:

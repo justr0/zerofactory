@@ -18,16 +18,6 @@ from .process_manager import (
 )
 
 
-def _positive_legacy_worker_pid(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        return None
-    try:
-        pid = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return pid if pid > 1 else None
-
-
 VALID_TRANSITIONS: dict[str, set[str]] = {
     "triage": {"todo", "running", "blocked", "done"},
     "todo": {"running", "blocked", "triage"},
@@ -63,7 +53,6 @@ def transition_task(
     finalize_worker_session: bool = False,
     expected_assignee: Optional[str] = None,
     caller_managed_transaction: bool = False,
-    legacy_worker_absence_confirmed: bool = False,
 ) -> dict[str, Any]:
     """Execute a task state transition with process teardown and atomic DB commit.
 
@@ -96,12 +85,6 @@ def transition_task(
 
     if worker_teardown_snapshot is not None and not worker_teardown_done:
         raise ValueError("Worker teardown snapshot requires confirmed teardown")
-    if legacy_worker_absence_confirmed and (
-        not worker_teardown_done or worker_teardown_snapshot is None
-    ):
-        raise ValueError(
-            "Legacy worker absence requires a confirmed teardown snapshot"
-        )
     if expected_assignee is not None and not isinstance(expected_assignee, str):
         raise ValueError("Expected assignee must be a string")
     if caller_managed_transaction:
@@ -328,32 +311,10 @@ def transition_task(
                 or worker_execution_id == teardown_execution_id
             )
         )
-        legacy_column_pid = _positive_legacy_worker_pid(current_worker_pid)
-        legacy_metadata_pid = _positive_legacy_worker_pid(
-            current_meta.get("worker_pid")
-        )
-        legacy_snapshot_pid = _positive_legacy_worker_pid(
-            worker_teardown_snapshot.get("worker_pid")
-            if worker_teardown_snapshot is not None
-            else None
-        )
-        legacy_absence_matches = (
-            legacy_worker_absence_confirmed
-            and worker_teardown_done
-            and snapshot_is_full
-            and not pending_outcome
-            and current_status == "running"
-            and worker_execution_id is None
-            and "worker_execution_id" not in current_meta
-            and "worker_process_identity" not in current_meta
-            and legacy_column_pid is not None
-            and legacy_metadata_pid == legacy_column_pid
-            and legacy_snapshot_pid == legacy_column_pid
-        )
         externally_confirmed_teardown = (
             worker_teardown_done
             and snapshot_is_full
-            and (exact_execution_matches or legacy_absence_matches)
+            and exact_execution_matches
         )
         if (
             (pending_outcome and evidence_replaced_or_removed)

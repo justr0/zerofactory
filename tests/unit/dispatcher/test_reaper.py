@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -626,7 +625,7 @@ def test_reaper_defers_untracked_pending_outcome_and_recovers_sibling(
 
 
 @pytest.mark.parametrize("retcode", [None, 7])
-def test_reaper_allows_legacy_recovery_after_proven_worker_absence(
+def test_reaper_keeps_numeric_only_worker_after_unverified_exit(
     tmp_path: Path, retcode: int | None
 ):
     now = 5000
@@ -680,25 +679,23 @@ def test_reaper_allows_legacy_recovery_after_proven_worker_absence(
                 "dispatcher.reaper._probe_worker",
                 return_value=(retcode, ProcessState.CRASHED),
             ),
-            patch("dispatcher.reaper._legacy_worker_tree_gone", return_value=True),
-            patch("dispatcher.reaper._has_deliberate_stop", return_value=False),
+            patch("dispatcher.terminate_worker_process") as stop,
         ):
             reaped = reap_active_workers(
                 conn.cursor(), now=now, db_path=tmp_path / "legacy-board.db"
             )
         conn.commit()
 
-        assert reaped == 1
+        stop.assert_not_called()
+        assert reaped == 0
         row = conn.execute(
             "SELECT status, worker_pid, metadata FROM tasks "
             "WHERE id = 't-legacy-absence'"
         ).fetchone()
-        assert row["status"] == "todo"
-        assert row["worker_pid"] is None
-        saved_metadata = json.loads(row["metadata"])
-        assert saved_metadata["legacy"] == "keep"
-        assert "worker_pid" not in saved_metadata
-        assert "worker_execution_id" not in saved_metadata
+        assert row["status"] == "running"
+        assert row["worker_pid"] == pid
+        assert json.loads(row["metadata"]) == metadata
+        assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -5958,150 +5955,6 @@ def test_worker_loss_transition_deferral_preserves_identity_and_exit_evidence(
         conn.close()
 
 
-def _mock_legacy_proc_snapshot(
-    monkeypatch, process_stats: dict[int, object], process_pids: list[int]
-):
-    import dispatcher.reaper as reaper_module
-
-    namespace = (17, 23)
-    monkeypatch.setattr(
-        reaper_module, "_pid_namespace_identity", lambda _pid: namespace
-    )
-    monkeypatch.setattr(
-        reaper_module,
-        "_procfs_matches_pid_namespace",
-        lambda candidate: candidate == namespace,
-    )
-    monkeypatch.setattr(reaper_module, "_procfs_is_fully_visible", lambda: True)
-    original_iterdir = Path.iterdir
-
-    def fake_iterdir(path: Path):
-        if path == Path("/proc"):
-            return iter(Path("/proc") / str(pid) for pid in process_pids)
-        return original_iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
-    monkeypatch.setattr(
-        reaper_module,
-        "_proc_stat_identity",
-        lambda pid: process_stats.get(pid),
-    )
-    return reaper_module
-
-
-def test_legacy_worker_tree_gone_requires_a_complete_empty_session(monkeypatch):
-    import sys
-
-    if (
-        os.name != "posix"
-        or sys.platform != "linux"
-        or not Path("/proc").is_dir()
-    ):
-        pytest.skip("legacy session proof requires Linux procfs")
-
-    worker_pid = 990000001
-    process_stats = {
-        101: (1, 101, 101),
-        202: (2, 202, 202),
-    }
-    reaper_module = _mock_legacy_proc_snapshot(
-        monkeypatch, process_stats, [101, 202]
-    )
-    assert reaper_module._legacy_worker_tree_gone(worker_pid) is True
-
-    # An unreadable leader on the final check is not proof it stayed absent.
-    with patch.object(
-        reaper_module,
-        "_proc_stat_identity",
-        side_effect=[None, *process_stats.values(), reaper_module._PROC_STAT_UNKNOWN],
-    ) as stat:
-        assert reaper_module._legacy_worker_tree_gone(worker_pid) is False
-        assert stat.call_args.args == (worker_pid,)
-        assert stat.call_count == 4
-
-    # A PID reuse or any surviving member of the original session makes the
-    # legacy row ambiguous, even when the recorded leader itself is absent.
-    process_stats[worker_pid] = (3, worker_pid, worker_pid)
-    assert reaper_module._legacy_worker_tree_gone(worker_pid) is False
-    del process_stats[worker_pid]
-    process_stats[202] = (2, 202, worker_pid)
-    assert reaper_module._legacy_worker_tree_gone(worker_pid) is False
-
-    process_stats[202] = reaper_module._PROC_STAT_UNKNOWN
-    assert reaper_module._legacy_worker_tree_gone(worker_pid) is False
-
-
-def test_procfs_visibility_rejects_filtered_process_mount(monkeypatch):
-    import dispatcher.reaper as reaper_module
-
-    visible_mount = (
-        "36 25 0:32 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
-    )
-    hidden_mount = (
-        "36 25 0:32 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n"
-    )
-    original_read_text = Path.read_text
-
-    def read_mountinfo(path: Path, *args, **kwargs):
-        if path == Path("/proc/self/mountinfo"):
-            return hidden_mount
-        return original_read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", read_mountinfo)
-    assert reaper_module._procfs_is_fully_visible() is False
-
-    monkeypatch.setattr(
-        Path,
-        "read_text",
-        lambda path, *args, **kwargs: (
-            visible_mount
-            if path == Path("/proc/self/mountinfo")
-            else original_read_text(path, *args, **kwargs)
-        ),
-    )
-    assert reaper_module._procfs_is_fully_visible() is True
-
-
-def test_reaper_recovers_provably_dead_legacy_worker_without_signaling(
-    tmp_path: Path, monkeypatch
-):
-    conn = _running_task_conn()
-    task_id = "t-dead-legacy-worker"
-    pid = 990000002
-    now = 5000
-    metadata = _insert_live_reaper_task(conn, task_id, pid, now)
-    conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
-    conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
-    conn.execute("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT")
-    conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, task_id))
-    conn.commit()
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    monkeypatch.setattr(
-        "dispatcher.reaper.get_process_exit_code",
-        lambda *_args, **_kwargs: (ProcessState.CRASHED, -1),
-    )
-    monkeypatch.setattr(
-        "dispatcher.reaper._legacy_worker_tree_gone", lambda _pid: True
-    )
-
-    with patch("dispatcher.terminate_worker_process") as terminate_worker:
-        assert reap_active_workers(conn.cursor(), now=now) == 1
-
-    terminate_worker.assert_not_called()
-    conn.commit()
-    row = conn.execute(
-        "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    assert row["status"] == "todo"
-    assert json.loads(row["metadata"])["worker_failure_retries"] == 1
-    assert conn.execute(
-        "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'worker_lost'",
-        (task_id,),
-    ).fetchone()[0] == 1
-    assert "worker_process_identity" not in metadata
-    conn.close()
-
-
 def test_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path, monkeypatch):
     conn = _running_task_conn()
     task_id = "t-ambiguous-legacy-worker"
@@ -6114,16 +5967,10 @@ def test_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path, monkeypatc
         lambda *_args, **_kwargs: (ProcessState.CRASHED, -1),
     )
 
-    with (
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=False
-        ) as absence_proof,
-        patch("dispatcher.terminate_worker_process") as terminate_worker,
-    ):
+    with patch("dispatcher.terminate_worker_process") as terminate_worker:
         assert reap_active_workers(conn.cursor(), now=now) == 0
 
     terminate_worker.assert_not_called()
-    absence_proof.assert_not_called()
     row = conn.execute(
         "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
@@ -6135,7 +5982,7 @@ def test_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path, monkeypatc
     conn.close()
 
 
-def test_reaper_defers_conflicting_legacy_pids_before_absence_proof(
+def test_reaper_defers_conflicting_legacy_pids_before_probing(
     tmp_path: Path, monkeypatch
 ):
     conn = _running_task_conn()
@@ -6158,15 +6005,11 @@ def test_reaper_defers_conflicting_legacy_pids_before_absence_proof(
             "dispatcher.reaper.get_process_exit_code",
             return_value=(ProcessState.CRASHED, -1),
         ) as probe,
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=True
-        ) as absence_proof,
         patch("dispatcher.terminate_worker_process") as terminate_worker,
     ):
         assert reap_active_workers(conn.cursor(), now=now) == 0
 
     probe.assert_not_called()
-    absence_proof.assert_not_called()
     terminate_worker.assert_not_called()
     row = conn.execute(
         "SELECT status, metadata, worker_pid FROM tasks WHERE id = ?", (task_id,)
@@ -6201,7 +6044,7 @@ def test_reaper_defers_conflicting_legacy_pids_before_absence_proof(
         ),
     ],
 )
-def test_manual_reaper_defers_legacy_absence_with_pending_outcomes(
+def test_manual_reaper_defers_unidentified_worker_with_pending_outcomes(
     tmp_path: Path, monkeypatch, pending_key: str, pending_value: dict
 ):
     db_file = _reaper_db_file(tmp_path)
@@ -6235,15 +6078,9 @@ def test_manual_reaper_defers_legacy_absence_with_pending_outcomes(
         ],
     )
 
-    with (
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=True
-        ) as absence_proof,
-        patch("dispatcher.terminate_worker_process") as terminate_worker,
-    ):
+    with patch("dispatcher.terminate_worker_process") as terminate_worker:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
 
-    absence_proof.assert_called_once_with(pid)
     terminate_worker.assert_not_called()
     assert result["reaped_count"] == 0
     assert result["deferred_count"] == 1
@@ -6259,20 +6096,23 @@ def test_manual_reaper_defers_legacy_absence_with_pending_outcomes(
     assert activity_count == 0
 
 
-def test_manual_legacy_reap_cas_includes_started_at(tmp_path: Path, monkeypatch):
+def test_manual_reap_cas_includes_started_at(tmp_path: Path, monkeypatch):
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
-    task_id = "t-manual-legacy-start-timestamp-race"
+    task_id = "t-manual-start-timestamp-race"
     pid = 990000011
     started_at = now - 100_000
     replacement_started_at = started_at + 1
-    metadata = _insert_stuck_reaper_task(db_file, task_id, pid, now)
+    metadata = json.loads(_insert_stuck_reaper_task(db_file, task_id, pid, now))
+    identity = _worker_identity(pid, db_file, task_id)
+    metadata["worker_process_identity"] = identity
+    raw_metadata = json.dumps(metadata)
     with sqlite3.connect(db_file) as conn:
         conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
         conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
         conn.execute(
-            "UPDATE tasks SET worker_pid = ?, started_at = ? WHERE id = ?",
-            (pid, started_at, task_id),
+            "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ? WHERE id = ?",
+            (pid, started_at, raw_metadata, task_id),
         )
     monkeypatch.setattr(
         "dispatcher.check_stuck_tasks",
@@ -6290,7 +6130,7 @@ def test_manual_legacy_reap_cas_includes_started_at(tmp_path: Path, monkeypatch)
         ],
     )
 
-    def change_started_at(_pid):
+    def change_started_at(*_args, **_kwargs):
         with sqlite3.connect(db_file) as conn:
             conn.execute(
                 "UPDATE tasks SET started_at = ? WHERE id = ?",
@@ -6299,10 +6139,11 @@ def test_manual_legacy_reap_cas_includes_started_at(tmp_path: Path, monkeypatch)
         return True
 
     with patch(
-        "dispatcher.reaper._legacy_worker_tree_gone",
+        "dispatcher.terminate_worker_process",
         side_effect=change_started_at,
-    ):
+    ) as stop:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
+    stop.assert_called_once()
 
     assert result["reaped_count"] == 0
     assert result["deferred_count"] == 1
@@ -6314,24 +6155,23 @@ def test_manual_legacy_reap_cas_includes_started_at(tmp_path: Path, monkeypatch)
         activity_count = conn.execute(
             "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
         ).fetchone()[0]
-    assert row == ("running", pid, replacement_started_at, metadata)
+    assert row == ("running", pid, replacement_started_at, raw_metadata)
     assert activity_count == 0
 
 
-
-def test_manual_legacy_reap_uses_raw_started_at_probe_snapshot(
-    tmp_path: Path, monkeypatch
-):
+def test_manual_reap_uses_raw_started_at_probe_snapshot(tmp_path: Path, monkeypatch):
     from dispatcher.reaper import check_stuck_tasks
 
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
-    task_id = "t-manual-legacy-raw-start-snapshot"
+    task_id = "t-manual-raw-start-snapshot"
     pid = 990000012
     raw_started_at = now - 100_000
     updated_at = raw_started_at + 5_000
     metadata = json.loads(_insert_stuck_reaper_task(db_file, task_id, pid, now))
     metadata.pop("started_at")
+    identity = _worker_identity(pid, db_file, task_id)
+    metadata["worker_process_identity"] = identity
     with sqlite3.connect(db_file) as conn:
         conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
         conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
@@ -6355,17 +6195,16 @@ def test_manual_legacy_reap_uses_raw_started_at_probe_snapshot(
             "dispatcher._compute_stuck_state",
             return_value=(True, "timed out", 0),
         ),
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=True
-        ) as absence_proof,
-        patch("dispatcher.terminate_worker_process") as terminate_worker,
+        patch("dispatcher.is_pid_alive", return_value=False),
+        patch("dispatcher.terminate_worker_process", return_value=True) as stop,
+        patch("dispatcher.reaper._cleanup_reaped_worker"),
     ):
         result = reap_stuck_tasks(db_path=db_file)
 
     assert probed_items[0]["started_at"] == updated_at
     assert probed_items[0]["snapshot_started_at_column"] == raw_started_at
-    absence_proof.assert_called_once_with(pid)
-    terminate_worker.assert_not_called()
+    stop.assert_called_once()
+    assert stop.call_args.kwargs["identity"] == identity
     assert result["reaped_count"] == 1
     with sqlite3.connect(db_file) as conn:
         row = conn.execute(
@@ -6377,37 +6216,41 @@ def test_manual_legacy_reap_uses_raw_started_at_probe_snapshot(
     assert row[2] == raw_started_at
     assert "worker_pid" not in json.loads(row[3])
 
-def test_manual_reaper_recovers_provably_dead_legacy_worker_without_signaling(
-    tmp_path: Path, monkeypatch
-):
+
+def test_manual_reaper_defers_numeric_only_worker(tmp_path: Path, monkeypatch):
     db_file = _reaper_db_file(tmp_path)
-    task_id = "t-manual-dead-legacy-worker"
+    task_id = "t-manual-numeric-only-worker"
     pid = 990000004
     now = int(time.time())
-    metadata = _insert_stuck_reaper_task(db_file, task_id, pid, now)
+    metadata = json.loads(_insert_stuck_reaper_task(db_file, task_id, pid, now))
+    metadata.pop("worker_execution_id")
+    raw_metadata = json.dumps(metadata)
     with sqlite3.connect(db_file) as conn:
         conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
         conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
         conn.execute(
-            "UPDATE tasks SET worker_pid = ?, started_at = ? WHERE id = ?",
-            (pid, json.loads(metadata)["started_at"], task_id),
+            "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ? WHERE id = ?",
+            (pid, metadata["started_at"], raw_metadata, task_id),
         )
     monkeypatch.setattr(
-        "dispatcher.reaper._legacy_worker_tree_gone", lambda _pid: True
+        "dispatcher._compute_stuck_state", lambda **_kwargs: (True, "timed out", 0)
     )
 
     with patch("dispatcher.terminate_worker_process") as terminate_worker:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
 
     terminate_worker.assert_not_called()
-    assert result["reaped_count"] == 1
+    assert result["reaped_count"] == 0
+    assert result["deferred_tasks"] == [
+        {"id": task_id, "reason": "Worker stop identity is missing"}
+    ]
     with sqlite3.connect(db_file) as conn:
         row = conn.execute(
-            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+            "SELECT status, worker_pid, started_at, metadata FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
-    assert row[0] == "blocked"
-    assert "worker_pid" not in json.loads(row[1])
-    assert json.loads(metadata)["worker_pid"] == pid
+        assert row == ("running", pid, metadata["started_at"], raw_metadata)
+        assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0
 
 
 def test_manual_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path):
@@ -6416,15 +6259,9 @@ def test_manual_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path):
     pid = 990000005
     now = int(time.time())
     metadata = _insert_stuck_reaper_task(db_file, task_id, pid, now)
-    with (
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=False
-        ) as absence_proof,
-        patch("dispatcher.terminate_worker_process") as terminate_worker,
-    ):
+    with patch("dispatcher.terminate_worker_process") as terminate_worker:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
 
-    absence_proof.assert_not_called()
     terminate_worker.assert_not_called()
     assert result["reaped_count"] == 0
     assert result["deferred_count"] == 1
@@ -6439,9 +6276,7 @@ def test_manual_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path):
     assert activity_count == 0
 
 
-def test_manual_reaper_defers_conflicting_legacy_pids_before_absence_proof(
-    tmp_path: Path
-):
+def test_manual_reaper_defers_conflicting_legacy_pids(tmp_path: Path):
     db_file = _reaper_db_file(tmp_path)
     task_id = "t-manual-conflicting-legacy-pids"
     dead_metadata_pid = 990000008
@@ -6454,15 +6289,9 @@ def test_manual_reaper_defers_conflicting_legacy_pids_before_absence_proof(
             "UPDATE tasks SET worker_pid = ? WHERE id = ?",
             (live_column_pid, task_id),
         )
-    with (
-        patch(
-            "dispatcher.reaper._legacy_worker_tree_gone", return_value=True
-        ) as absence_proof,
-        patch("dispatcher.terminate_worker_process") as terminate_worker,
-    ):
+    with patch("dispatcher.terminate_worker_process") as terminate_worker:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
 
-    absence_proof.assert_not_called()
     terminate_worker.assert_not_called()
     assert result["reaped_count"] == 0
     assert result["deferred_count"] == 1
@@ -6476,6 +6305,8 @@ def test_manual_reaper_defers_conflicting_legacy_pids_before_absence_proof(
         ).fetchone()[0]
     assert row == ("running", metadata, live_column_pid)
     assert activity_count == 0
+
+
 def _insert_blocked_reviewer_handoff_reaper_task(
     db_file: Path, task_id: str, now: int
 ) -> tuple[int, str, dict]:
@@ -6665,23 +6496,10 @@ def test_manual_reap_blocked_reviewer_handoff_keeps_evidence_on_commit_failure(
     assert saved["sessions"][0]["status"] == "ongoing"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="legacy proof needs Linux procfs")
-@pytest.mark.parametrize(
-    "evidence",
-    [
-        "absent",
-        "no-history",
-        "leader",
-        "descendant",
-        "vanished-after-fork",
-        "unreadable",
-        "conflicting-pid",
-        "conflicting-session",
-        "replacement",
-    ],
-)
-def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
-    tmp_path: Path, monkeypatch, evidence
+@pytest.mark.parametrize("session_history", [False, True])
+@pytest.mark.parametrize("already_detached", [False, True])
+def test_reaper_preserves_legacy_packaging_attachment_state(
+    tmp_path: Path, monkeypatch, session_history: bool, already_detached: bool
 ):
     from dispatcher.scheduler import _count_running_agent_tasks
 
@@ -6701,35 +6519,30 @@ def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
         "packaging_retries": 2,
         "packaging_notes": "keep",
     }
-    if evidence != "no-history":
+    if session_history:
         metadata["sessions"] = [
             {
                 "session_id": "packaging-session",
-                "pid": pid + int(evidence == "conflicting-session"),
+                "pid": pid,
                 "started_at": started_at,
-                "status": "ongoing",
+                "status": "finished" if already_detached else "ongoing",
             }
         ]
-    process_stats: dict[int, object] = {101: (1, 101, 101)}
-    if evidence in {"descendant", "vanished-after-fork"}:
-        process_stats[101] = (1, 101, pid)
-    elif evidence == "leader":
-        process_stats[pid] = (1, pid, pid)
-    reaper_module = _mock_legacy_proc_snapshot(monkeypatch, process_stats, [101])
-    if evidence == "unreadable":
-        process_stats[101] = reaper_module._PROC_STAT_UNKNOWN
-    elif evidence == "vanished-after-fork":
-        # The enumerated parent forks and exits before its stat can be read.
-        # The child is in the original worker session but not in the listing.
-        def stat_after_fork(process_pid):
-            if process_pid == 101 and 101 in process_stats:
-                del process_stats[101]
-                process_stats[102] = (2, 101, pid)
-            return process_stats.get(process_pid)
-
-        monkeypatch.setattr(reaper_module, "_proc_stat_identity", stat_after_fork)
+        if already_detached:
+            metadata["sessions"][0]["ended_at"] = now
+    if already_detached:
+        for key in (
+            "worker_pid",
+            "started_at",
+            "spawning_at",
+            "session_id",
+            "reviewer_handoff_worker_stop_unconfirmed",
+        ):
+            metadata.pop(key)
+        metadata["legacy_packaging_worker_detached"] = True
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    column_pid = pid + int(evidence == "conflicting-pid")
+    column_pid = None if already_detached else pid
+    column_started_at = None if already_detached else started_at
     db_path = tmp_path / "board.db"
 
     with closing(_running_task_conn(db_path)) as conn:
@@ -6740,68 +6553,42 @@ def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
             "created_at, worker_pid, started_at, pr_url) "
             "VALUES (?, ?, 'running', 'zf-builder', ?, ?, ?, ?, ?, ?)",
             (
-                task_id, task_id, json.dumps(metadata), started_at, started_at,
-                column_pid, started_at, "https://example.test/pull/1",
+                task_id,
+                task_id,
+                json.dumps(metadata),
+                started_at,
+                started_at,
+                column_pid,
+                column_started_at,
+                "https://example.test/pull/1",
             ),
         )
         conn.commit()
-        if evidence == "replacement":
-            real_proof = reaper_module._legacy_worker_tree_gone
-
-            def proof_after_worker_changed(worker_pid):
-                assert real_proof(worker_pid)
-                conn.execute(
-                    "UPDATE tasks SET started_at = ? WHERE id = ?",
-                    (now, task_id),
-                )
-                return True
-
-            monkeypatch.setattr(
-                reaper_module, "_legacy_worker_tree_gone", proof_after_worker_changed
-            )
-
-        detached = evidence in {"absent", "no-history"}
-        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == 1
+        occupancy = int(not already_detached)
+        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == occupancy
         with (
             patch("dispatcher.terminate_worker_process") as terminate_worker,
             patch("dispatcher.reaper.get_process_exit_code") as exit_probe,
             patch("os.kill") as signal_pid,
-            patch("os.killpg") as signal_group,
+            patch("os.killpg", create=True) as signal_group,
         ):
-            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == int(detached)
+            # Even after spawn grace, neither PID-only evidence nor an existing
+            # detached marker should cause a requeue or a new detachment.
+            assert reap_active_workers(
+                conn.cursor(), now=now + 10_000, db_path=db_path
+            ) == 0
             conn.commit()
-            if detached:
-                # Packaging can outlive spawn grace; a later reap must not requeue it.
-                assert reap_active_workers(conn.cursor(), now=now + 10000, db_path=db_path) == 0
             terminate_worker.assert_not_called()
             exit_probe.assert_not_called()
             signal_pid.assert_not_called()
             signal_group.assert_not_called()
 
-        if evidence == "vanished-after-fork":
-            assert process_stats == {102: (2, 101, pid)}
-
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         assert row["status"] == "running"
         assert row["assignee"] == "zf-builder"
         assert row["pr_url"] == "https://example.test/pull/1"
-        assert row["worker_pid"] == (None if detached else column_pid)
-        expected_start = now if evidence == "replacement" else started_at
-        assert row["started_at"] == (None if detached else expected_start)
-        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == (
-            0 if detached else 1
-        )
-        if detached:
-            for key in (
-                "worker_pid",
-                "started_at",
-                "spawning_at",
-                "session_id",
-                "reviewer_handoff_worker_stop_unconfirmed",
-            ):
-                metadata.pop(key)
-            if "sessions" in metadata:
-                metadata["sessions"][0].update(status="finished", ended_at=now)
-            metadata["legacy_packaging_worker_detached"] = True
+        assert row["worker_pid"] == column_pid
+        assert row["started_at"] == column_started_at
+        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == occupancy
         assert json.loads(row["metadata"]) == metadata
         assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0

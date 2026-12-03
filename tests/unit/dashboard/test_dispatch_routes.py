@@ -1095,28 +1095,40 @@ def test_recover_serializes_with_current_worker_ownership(
 
 
 @pytest.mark.parametrize(
-    "evidence",
+    ("route", "starting_status", "evidence"),
     [
-        "exact",
-        "missing_proof",
-        "worker_pid",
-        "new_claim",
-        "ongoing",
-        "unconfirmed",
-        "ledger",
+        ("recover", "running", "exact"),
+        ("recover", "running", "missing_proof"),
+        ("recover", "running", "worker_pid"),
+        ("recover", "running", "new_claim"),
+        ("recover", "running", "ongoing"),
+        ("recover", "running", "unconfirmed"),
+        ("recover", "running", "ledger"),
+        ("recover", "todo", "exact"),
+        ("move", "running", "exact"),
+        ("move", "running", "missing_proof"),
+        ("move", "running", "ongoing"),
+        ("move", "running", "unconfirmed"),
+        ("move", "todo", "exact"),
+        ("move", "todo", "missing_proof"),
+        ("move", "todo", "aborted"),
     ],
 )
-def test_recover_clears_only_the_reaper_proven_legacy_handoff(
-    api_client, default_board, initialized_db, monkeypatch, evidence
+def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
+    api_client, default_board, monkeypatch, route, starting_status, evidence
 ):
     import json
+    from unittest.mock import Mock
 
+    import dispatcher
     from dashboard.db import get_db_conn
     from dispatcher.scheduler import _ensure_superseded_worker_stop_table
 
     monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    stop_worker = Mock(side_effect=AssertionError("No worker stop expected"))
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
 
-    task_id = "zf-recover-legacy-handoff"
+    task_id = "zf-requeue-legacy-handoff"
     pr_url = "https://github.com/justr0/zerofactory/pull/164"
     metadata = {
         "awaiting_pr": True,
@@ -1124,6 +1136,8 @@ def test_recover_clears_only_the_reaper_proven_legacy_handoff(
         "reviewer_handoff_pending": True,
         "last_reviewer_handoff_error": "Previously unable to complete the handoff.",
     }
+    if starting_status == "todo":
+        metadata.pop("awaiting_pr")
     worker_pid = None
     if evidence == "missing_proof":
         metadata.pop("legacy_packaging_worker_detached")
@@ -1131,8 +1145,8 @@ def test_recover_clears_only_the_reaper_proven_legacy_handoff(
         worker_pid = 4242
     elif evidence == "new_claim":
         metadata.update(worker_execution_id="new-execution", spawning_at=2)
-    elif evidence == "ongoing":
-        metadata["sessions"] = [{"status": "ongoing", "pid": 4242}]
+    elif evidence in {"ongoing", "aborted"}:
+        metadata["sessions"] = [{"status": evidence, "pid": 4242}]
     elif evidence == "unconfirmed":
         metadata["reviewer_handoff_worker_stop_unconfirmed"] = True
 
@@ -1140,8 +1154,15 @@ def test_recover_clears_only_the_reaper_proven_legacy_handoff(
         conn.execute(
             "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
             "created_at, updated_at, pr_url, worker_pid) "
-            "VALUES (?, ?, 'Legacy packaging', 'running', 'zf-builder', ?, 1, 1, ?, ?)",
-            (task_id, default_board, json.dumps(metadata), pr_url, worker_pid),
+            "VALUES (?, ?, 'Legacy packaging', ?, 'zf-builder', ?, 1, 1, ?, ?)",
+            (
+                task_id,
+                default_board,
+                starting_status,
+                json.dumps(metadata),
+                pr_url,
+                worker_pid,
+            ),
         )
         if evidence == "ledger":
             _ensure_superseded_worker_stop_table(conn.cursor())
@@ -1153,11 +1174,17 @@ def test_recover_clears_only_the_reaper_proven_legacy_handoff(
             )
         conn.commit()
 
+    payload = {"actor": "user"}
+    if route == "move":
+        payload["status"] = "todo"
     response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "user"}
+        f"/api/plugins/zerofactory/tasks/{task_id}/{route}", json=payload
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "todo"
+    stop_worker.assert_not_called()
+    unconfirmed_move = route == "move" and evidence == "unconfirmed"
+    assert response.status_code == (409 if unconfirmed_move else 200), response.text
+    expected_status = starting_status if unconfirmed_move else "todo"
+    assert response.json()["status"] == expected_status
 
     with get_db_conn() as conn:
         row = conn.execute(
@@ -1165,25 +1192,35 @@ def test_recover_clears_only_the_reaper_proven_legacy_handoff(
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
-        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert (row["status"], row["assignee"]) == (expected_status, "zf-builder")
         assert (row["pr_url"], row["worker_pid"], row["started_at"]) == (
             pr_url,
             worker_pid,
             None,
         )
         saved = json.loads(row["metadata"])
+        if unconfirmed_move:
+            assert saved == metadata
+            return
         assert "awaiting_pr" not in saved
         if evidence == "exact":
             for key in (
                 "legacy_packaging_worker_detached",
                 "reviewer_handoff_pending",
                 "last_reviewer_handoff_error",
+                "reviewer_handoff_worker_stop_unconfirmed",
                 "sessions",
             ):
                 assert key not in saved
         else:
-            assert {key: saved[key] for key in metadata if key != "awaiting_pr"} == {
-                key: value for key, value in metadata.items() if key != "awaiting_pr"
+            retained_keys = set(metadata) - {"awaiting_pr"}
+            if route == "move" and evidence == "ongoing":
+                # Ordinary requeue may close a session record; it must not
+                # mistake that change for prior evidence of detachment.
+                assert saved["sessions"][0]["status"] == "aborted"
+                retained_keys.remove("sessions")
+            assert {key: saved[key] for key in retained_keys} == {
+                key: metadata[key] for key in retained_keys
             }
         if evidence == "ledger":
             assert conn.execute(

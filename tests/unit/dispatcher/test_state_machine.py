@@ -296,10 +296,7 @@ def test_transition_aborts_when_worker_teardown_is_unconfirmed(db_conn):
     ).fetchone()[0] == 0
 
 
-
-def test_legacy_worker_cleanup_requires_proven_absence_and_matching_snapshot(
-    db_conn,
-):
+def test_numeric_legacy_worker_cannot_be_cleared_with_only_a_row_snapshot(db_conn):
     metadata = {"worker_pid": 1234, "legacy_state": "preserve"}
     raw_metadata = json.dumps(metadata)
     db_conn.execute(
@@ -337,23 +334,11 @@ def test_legacy_worker_cleanup_requires_proven_absence_and_matching_snapshot(
     assert unchanged["worker_pid"] == 1234
     assert json.loads(unchanged["metadata"]) == metadata
 
-    result = transition_task(
-        db_conn,
-        "t-legacy-cleanup",
-        "todo",
-        worker_teardown_done=True,
-        worker_teardown_snapshot=snapshot,
-        legacy_worker_absence_confirmed=True,
-    )
+    assert db_conn.execute(
+        "SELECT COUNT(*) FROM task_activity WHERE task_id = 't-legacy-cleanup'"
+    ).fetchone()[0] == 0
 
-    assert result["status"] == "todo"
-    saved = db_conn.execute(
-        "SELECT status, worker_pid, metadata FROM tasks "
-        "WHERE id = 't-legacy-cleanup'"
-    ).fetchone()
-    assert saved["status"] == "todo"
-    assert saved["worker_pid"] is None
-    assert json.loads(saved["metadata"]) == {"legacy_state": "preserve"}
+
 def test_worker_block_is_persisted_until_worker_teardown_is_confirmed(db_conn):
     identity = {
         "version": 1,

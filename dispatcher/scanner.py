@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import sys
 import tempfile
 import shutil
@@ -45,7 +46,10 @@ from .process_manager import (
     _WORKER_IDENTITY_ATTR,
     _WORKER_JOB_TOKEN_ATTR,
     _identity_group_state,
+    _identity_matches_database,
+    _identity_pid_namespace,
     _kernel_boot_id,
+    _procfs_matches_pid_namespace,
     _spawn_windows_job_process,
     _windows_boot_identity,
     _windows_close_handle,
@@ -139,6 +143,22 @@ def _linux_scanner_scope_command(
     runner = shutil.which("systemd-run")
     if not _linux_scanner_scope_platform() or runner is None:
         return None
+    try:
+        result = subprocess.run(
+            [runner, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None
+    version = re.match(r"systemd ([0-9]+)(?=\s|[.\-~]|$)", result.stdout)
+    if result.returncode != 0 or version is None:
+        return None
+    # Scope runners before v254 passed argv literally and lack this option.
+    # Newer ones must leave shell variables (e.g. ${prefix}) to the wrapper.
+    expansion_options = ["--expand-environment=no"] if int(version[1]) >= 254 else []
     return [
         runner,
         "--user",
@@ -147,6 +167,7 @@ def _linux_scanner_scope_command(
         "--property=KillMode=control-group",
         "--collect",
         "--quiet",
+        *expansion_options,
         "--",
         *command,
     ]
@@ -228,6 +249,43 @@ def _tag_linux_scanner_scope_process(proc: subprocess.Popen, token: str) -> bool
     return True
 
 
+def _linux_scanner_runner_is_gone(identity: Mapping[str, Any]) -> bool:
+    """Prove runner exit independently of how much of procfs can be read."""
+    boot_id = identity.get("boot_id")
+    current_boot_id = _scanner_current_boot_id()
+    if (
+        current_boot_id is None
+        or not isinstance(boot_id, str)
+        or not _LINUX_BOOT_ID_PATTERN.fullmatch(boot_id)
+    ):
+        return False
+    if boot_id != current_boot_id:
+        return True
+    namespace = _identity_pid_namespace(identity)
+    if namespace is None or not _procfs_matches_pid_namespace(namespace):
+        return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        return False
+    try:
+        pidfd = pidfd_open(identity["pid"])
+    except ProcessLookupError:
+        # Unlike missing /proc/<pid> entries, ESRCH is independent of hidepid.
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+    try:
+        # A still-live occupant of this PID is not proof, even if its procfs
+        # files are missing. A readable pidfd means the process has exited.
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        return any(events & select.POLLIN for _, events in poller.poll(0))
+    except OSError:
+        return False
+    finally:
+        os.close(pidfd)
+
+
 def _linux_scanner_scope_tree_state(
     proc: subprocess.Popen | None,
     pid: int,
@@ -252,37 +310,29 @@ def _linux_scanner_scope_tree_state(
         and vars(proc).get(_SCANNER_SCOPE_TOKEN_ATTR) == job_token
     )
     if identity is not None and (
-        identity.get("pid") != pid
-        or identity.get("token") != job_token
-        or not _scanner_identity_matches_database(identity, database)
-    ):
-        return "unknown"
-    if not local_owner and (
         not isinstance(identity, Mapping)
         or identity.get("pid") != pid
         or identity.get("token") != job_token
-        or not _scanner_identity_matches_database(identity, database)
-    ):
-        return "unknown"
-    if not _linux_scanner_scope_is_inactive(
-        _query_linux_scanner_scope(job_token)
+        or not isinstance(identity.get("db_path"), str)
+        or not _identity_matches_database(identity, database)
     ):
         return "unknown"
     if local_owner:
         try:
-            return "gone" if proc.poll() is not None else "unknown"
+            if proc.poll() is None:
+                return "unknown"
         except Exception:
             return "unknown"
+    elif (
+        proc is not None
+        or identity is None
+        or not _linux_scanner_runner_is_gone(identity)
+    ):
+        return "unknown"
+    # Until the runner exits, an inactive scope may just be unregistered.
     return (
         "gone"
-        if scanner_process_tree_state(
-            None,
-            pid,
-            job_token=job_token,
-            db_path=database,
-            identity=identity,
-        )
-        == "gone"
+        if _linux_scanner_scope_is_inactive(_query_linux_scanner_scope(job_token))
         else "unknown"
     )
 
@@ -293,15 +343,15 @@ def _wait_for_linux_scanner_scope(
     """Wait for confirmed activation or a completed runner; never launch bare."""
     deadline = time.monotonic() + timeout
     while True:
+        try:
+            runner_exited = proc.poll() is not None
+        except Exception:
+            return "unknown"
         status = _query_linux_scanner_scope(token)
         if status is not None and status[0] == "loaded" and status[1] == "active":
             return "active"
-        if _linux_scanner_scope_is_inactive(status):
-            try:
-                if proc.poll() is not None:
-                    return "complete"
-            except Exception:
-                return "unknown"
+        if runner_exited and _linux_scanner_scope_is_inactive(status):
+            return "complete"
         if time.monotonic() >= deadline:
             return "unknown"
         time.sleep(0.025)
@@ -801,6 +851,7 @@ def _get_active_pid_from_file(
                     continue
                 return 0
             raise OSError(f"Malformed scanner PID record: {pid_file}")
+        proc = _scanner_local_process(slug, database) if record.scope_managed else None
         if record.identity is None:
             state = _identityless_scanner_tree_state(
                 record.pid,
@@ -808,6 +859,7 @@ def _get_active_pid_from_file(
                 database,
                 record.job_token,
                 scope_managed=record.scope_managed,
+                proc=proc,
             )
             if state != "gone":
                 return record.pid
@@ -823,7 +875,7 @@ def _get_active_pid_from_file(
         if not _valid_scanner_job_token(token):
             return record.pid
         state = _scanner_tree_state(
-            None,
+            proc,
             record.pid,
             job_token=token,
             db_path=database,
@@ -1395,6 +1447,7 @@ def reap_active_scanners(
             if (
                 legacy_record is not None
                 and legacy_record.pid == pid
+                and legacy_record.scope_managed == scope_managed
                 and legacy_record.identity == identity
                 and _scanner_identity_matches_database(
                     legacy_record.identity, database
@@ -1438,7 +1491,7 @@ def reap_active_scanners(
                 reaped += 1
             continue
         if record.identity is None:
-            if pid_file.parent == logs_dir:
+            if pid_file.parent == logs_dir and not record.scope_managed:
                 if not _legacy_pid_is_confirmed_absent(record.pid):
                     continue
                 if _unlink_legacy_scanner_pid_file(pid_file, record):

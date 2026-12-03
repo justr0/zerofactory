@@ -39,6 +39,7 @@ from dispatcher.process_manager import (
     _pid_namespace_identity,
     _pidfd_signal_verified_member,
     _proc_stat_identity,
+    _procfs_mount_allows_complete_census,
     _stop_marker_locations,
     _stop_marker_path,
     _worker_identity_for_process,
@@ -59,6 +60,7 @@ from dispatcher.process_manager import (
     is_pid_alive,
     mark_deliberate_stop,
     process_matches_identity,
+    scanner_process_tree_state,
     stop_task_worker,
     _register_active_worker,
     _set_active_worker_db_identity,
@@ -141,13 +143,20 @@ def _procfs_host():
         ),
     )
 
-def test_proc_stat_identity_parses_non_ascii_comm_as_bytes(monkeypatch):
+def _linux_proc_stat_line(
+    pid, start_time, pgid, sid, *, state=b"S", threads=b"1", comm=b"worker"
+):
     fields = [b"0"] * 20
-    fields[0] = b"S"
-    fields[2] = b"321"
-    fields[3] = b"321"
-    fields[19] = b"777"
-    data = b"123 (worker)\xff) S " + b" ".join(fields[1:])
+    fields[0] = state
+    fields[2] = str(pgid).encode("ascii")
+    fields[3] = str(sid).encode("ascii")
+    fields[17] = threads
+    fields[19] = str(start_time).encode("ascii")
+    return str(pid).encode("ascii") + b" (" + comm + b") " + b" ".join(fields)
+
+
+def test_proc_stat_identity_parses_non_ascii_comm_as_bytes(monkeypatch):
+    data = _linux_proc_stat_line(123, 777, 321, 321, comm=b"worker)\xff")
     monkeypatch.setattr(Path, "read_bytes", lambda _path: data)
 
     assert _proc_stat_identity(123) == (777, 321, 321)
@@ -224,7 +233,7 @@ def test_snapshot_never_treats_unreadable_proc_stat_as_process_absence(
     monkeypatch.setattr("dispatcher.process_manager._kernel_boot_id", lambda: "test-boot")
     monkeypatch.setattr(Path, "iterdir", lambda _path: [Path("/proc/456")])
     monkeypatch.setattr(
-        "dispatcher.process_manager._proc_stat_identity",
+        "dispatcher.process_manager._proc_stat",
         lambda pid: stat_result if pid == 456 else None,
     )
 
@@ -251,15 +260,12 @@ def test_snapshot_uses_readable_self_namespace_without_reading_pid1(
     )
     monkeypatch.setattr(Path, "iterdir", lambda _path: [Path("/proc/123")])
     monkeypatch.setattr(
-        "dispatcher.process_manager._proc_stat_identity",
-        lambda pid: (1, 123, 123) if pid == 123 else _PROC_STAT_UNKNOWN,
+        "dispatcher.process_manager._proc_stat",
+        lambda pid: ((1, 123, 123), b"S", 1) if pid == 123 else _PROC_STAT_UNKNOWN,
     )
     monkeypatch.setattr(
         "dispatcher.process_manager._process_has_group_token",
         lambda _pid, _token: True,
-    )
-    monkeypatch.setattr(
-        "dispatcher.process_manager._proc_process_is_zombie", lambda _pid: False
     )
 
     assert _snapshot_owned_process_group(identity) == ("owned", [(123, 1)], 123)
@@ -268,7 +274,7 @@ def test_snapshot_includes_live_session_descendant_after_process_group_change(
     monkeypatch, _mock_procfs_mountinfo
 ):
     identity = _identity_for_test(123)
-    stat_by_pid = {123: (1, 123, 123), 124: (2, 456, 123)}
+    stat_by_pid = {1: (9, 0, 0), 123: (1, 123, 123), 124: (2, 456, 123)}
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
     monkeypatch.setattr(
         "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
@@ -280,14 +286,13 @@ def test_snapshot_includes_live_session_descendant_after_process_group_change(
         "dispatcher.process_manager._pid_namespace_identity", lambda _pid: (1, 2)
     )
     monkeypatch.setattr(
-        Path, "iterdir", lambda _path: [Path("/proc/123"), Path("/proc/124")]
+        Path,
+        "iterdir",
+        lambda _path: [Path("/proc/1"), Path("/proc/123"), Path("/proc/124")],
     )
     monkeypatch.setattr(
-        "dispatcher.process_manager._proc_stat_identity",
-        lambda pid: stat_by_pid.get(pid),
-    )
-    monkeypatch.setattr(
-        "dispatcher.process_manager._proc_process_is_zombie", lambda _pid: False
+        "dispatcher.process_manager._proc_stat",
+        lambda pid: (stat_by_pid[pid], b"S", 1),
     )
     has_token = lambda _pid, _token: True
     monkeypatch.setattr(
@@ -306,6 +311,97 @@ def test_snapshot_includes_live_session_descendant_after_process_group_change(
     )
     assert _snapshot_owned_process_group(identity) == ("unknown", [], 123)
 
+
+@pytest.mark.parametrize(
+    ("thread_count", "state"),
+    [
+        (b"1", "gone"),
+        (b"2", "unknown"),
+        (b"0", "unknown"),
+        (b"?", "unknown"),
+        (b"", "unknown"),
+    ],
+)
+def test_zombie_session_member_requires_proof_no_live_threads(
+    monkeypatch, _mock_procfs_mountinfo, tmp_path, thread_count, state
+):
+    db_path = tmp_path / "state.sqlite"
+    identity = _identity_for_test(123, db_path)
+    member_stat = Path("/proc/456/stat")
+    member_status = Path("/proc/456/status")
+    read_bytes = Path.read_bytes
+    read_text = Path.read_text
+    iterdir = Path.iterdir
+
+    def proc_bytes(path):
+        if path == member_stat:
+            return _linux_proc_stat_line(
+                456, 7, 123, 123, state=b"Z", threads=thread_count
+            )
+        if path == Path("/proc/123/stat"):
+            raise FileNotFoundError(path)
+        return read_bytes(path)
+
+    def proc_text(path, *args, **kwargs):
+        if path == member_status:
+            return "State:\tZ (zombie)\nThreads:\t" + thread_count.decode("ascii") + "\n"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
+    )
+    monkeypatch.setattr(
+        "dispatcher.process_manager._pid_namespace_identity", lambda _pid: (1, 2)
+    )
+    monkeypatch.setattr("dispatcher.process_manager._kernel_boot_id", lambda: "test-boot")
+    monkeypatch.setattr("dispatcher.process_manager._pid_is_ancestor", lambda _pid: False)
+    monkeypatch.setattr(os, "getsid", lambda _pid: 999, raising=False)
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        lambda path: iter([member_stat.parent]) if path == Path("/proc") else iterdir(path),
+    )
+    monkeypatch.setattr(Path, "read_bytes", proc_bytes)
+    monkeypatch.setattr(Path, "read_text", proc_text)
+    monkeypatch.setattr(
+        "dispatcher.process_manager.get_zerofactory_stop_marker_root",
+        lambda: tmp_path / "markers",
+    )
+    signal_members = MagicMock(return_value=(False, False))
+    monkeypatch.setattr("dispatcher.process_manager._signal_owned_group", signal_members)
+
+    assert _snapshot_owned_process_group(identity) == (state, [], 123)
+    assert scanner_process_tree_state(
+        None, 123, job_token=identity["token"], db_path=db_path, identity=identity
+    ) == state
+    assert _worker_process_group_gone(None, 123, identity) is (state == "gone")
+    assert terminate_worker_process(
+        None, 123, "zombie-descendant", db_path=db_path, identity=identity, cleanup_only=True
+    ) is (state == "gone")
+    signal_members.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (b"Gid:\t44\t41\t45\t0\nGroups:\t43\n", True),
+        (b"Gid:\t44\t41\t45\t41\nGroups:\t0 43\n", True),
+        (b"Gid:\t0\t0\t0\t41\nGroups:\t43\n", False),
+    ],
+)
+def test_procfs_omitted_hidepid_exemption_gid_defaults_to_root(
+    monkeypatch, _mock_procfs_mountinfo, status, expected
+):
+    _mock_procfs_mountinfo.return_value = b"1 0 0:1 / /proc rw - proc proc rw,hidepid=2\n"
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda path: status if path == Path("/proc/thread-self/status") else read_bytes(path),
+    )
+
+    assert _procfs_mount_allows_complete_census() is expected
 
 
 
@@ -395,6 +491,32 @@ def test_worker_identity_admission_does_not_require_pid1_namespace_access(
             b"2 1 0:2 / /proc rw - proc proc rw\n"
             b"1 0 0:1 / /proc ro - proc proc rw,hidepid=2\n",
             True,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"3 4 0:3 / /proc/123/stat ro - tmpfs tmpfs ro\n"
+            + b"2 1 0:2 / /proc rw - proc proc rw\n"
+            + b"4 1 0:4 / /proc/123 ro - tmpfs tmpfs ro\n",
+            True,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"2 1 0:2 / /proc rw - proc proc rw\n"
+            + b"3 2 0:3 / /proc/123/stat ro - tmpfs tmpfs ro\n",
+            False,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"2 1 0:2 / /proc rw - proc proc rw\n"
+            + b"3 99 0:3 / /proc/123/stat ro - tmpfs tmpfs ro\n",
+            False,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"2 1 0:2 / /proc rw - proc proc rw\n"
+            + b"3 4 0:3 / /proc/123/stat ro - tmpfs tmpfs ro\n"
+            + b"4 3 0:4 / /proc/123/stat ro - tmpfs tmpfs ro\n",
+            False,
         ),
         (
             _UNRESTRICTED_PROC_MOUNT + b"2 1 0:2 / /proc rw - proc proc rw,hidepid=2\n",
@@ -544,8 +666,8 @@ def test_snapshot_defers_when_group_member_namespace_mismatches(
     )
     monkeypatch.setattr(Path, "iterdir", lambda _path: [Path("/proc/123")])
     monkeypatch.setattr(
-        "dispatcher.process_manager._proc_stat_identity",
-        lambda _pid: (1, 123, 123),
+        "dispatcher.process_manager._proc_stat",
+        lambda _pid: ((1, 123, 123), b"S", 1),
     )
 
     assert _snapshot_owned_process_group(identity) == ("unknown", [], 123)
@@ -1382,6 +1504,38 @@ def test_group_gone_requires_stable_absence_after_fork_race():
 
     assert snapshot.call_count == 4
     assert sleep.call_count == 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process identity")
+def test_group_termination_waits_for_stable_absence_after_sigkill():
+    identity = _identity_for_test(4321)
+    member = (4322, 77)
+    owned = ("owned", [member], 4321)
+    gone = ("gone", [], 4321)
+    unknown = ("unknown", [], 4321)
+    # The worker ignores SIGTERM. After SIGKILL some snapshots can race
+    # genuine exit, but only consecutive proven absence can complete stop.
+    snapshots = [owned, owned, owned, unknown, gone, unknown, gone, gone]
+    with (
+        patch("dispatcher.process_manager.os.getsid", return_value=9999),
+        patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
+        patch(
+            "dispatcher.process_manager._snapshot_owned_process_group",
+            side_effect=snapshots,
+        ) as snapshot,
+        patch(
+            "dispatcher.process_manager._pidfd_signal_verified_member",
+            return_value=True,
+        ) as signal_member,
+        patch("dispatcher.process_manager.time.sleep"),
+    ):
+        assert terminate_process_group(None, 4321, grace=0, identity=identity)
+
+    assert snapshot.call_count == len(snapshots)
+    assert [call.args for call in signal_member.call_args_list] == [
+        (identity, *member, signal.SIGTERM),
+        (identity, *member, signal.SIGKILL),
+    ]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process identity")

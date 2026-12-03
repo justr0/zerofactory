@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import sys
 import time
 from contextlib import closing, suppress
 from pathlib import Path
@@ -34,10 +32,6 @@ from .process_manager import (
     get_process_exit_code,
     get_worker_process_identity,
     resolve_quarantined_worker_stop,
-    _PROC_STAT_UNKNOWN,
-    _pid_namespace_identity,
-    _proc_stat_identity,
-    _procfs_matches_pid_namespace,
 )
 
 from .state_machine import transition_task
@@ -52,97 +46,10 @@ def _canonical_path(path: str | Path | None) -> Path | None:
         return None
 
 
-def _procfs_is_fully_visible() -> bool:
-    """Require an unfiltered procfs mount before treating a session scan as complete."""
-    try:
-        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="ascii")
-    except (OSError, UnicodeError):
-        return False
-
-    found_proc = False
-    for line in mountinfo.splitlines():
-        fields = line.split()
-        if len(fields) <= 4 or fields[4] != "/proc":
-            continue
-        try:
-            separator = fields.index("-")
-        except ValueError:
-            return False
-        if (
-            separator + 3 >= len(fields)
-            or fields[separator + 1] != "proc"
-        ):
-            return False
-        found_proc = True
-        options = fields[5].split(",") + fields[separator + 3].split(",")
-        if any(
-            option == "hidepid"
-            or (
-                option.startswith("hidepid=")
-                and option.partition("=")[2] != "0"
-            )
-            for option in options
-        ):
-            return False
-    return found_proc
-
-
-def _legacy_worker_tree_gone(pid: int | str | None) -> bool:
-    """Prove a pre-identity Linux worker session is empty without signaling it."""
-    if os.name != "posix" or sys.platform != "linux":
-        return False
-    try:
-        worker_pid = int(pid) if pid is not None else None
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if worker_pid is None or worker_pid <= 1:
-        return False
-
-    try:
-        namespace = _pid_namespace_identity(os.getpid())
-        if (
-            namespace is None
-            or not _procfs_matches_pid_namespace(namespace)
-            or not _procfs_is_fully_visible()
-        ):
-            return False
-
-        # The original worker was a session leader (setsid); a reused numeric
-        # PID is ambiguous, even if it is not currently in that session.
-        if _proc_stat_identity(worker_pid) is not None:
-            return False
-        try:
-            entries = list(Path("/proc").iterdir())
-        except OSError:
-            return False
-        for entry in entries:
-            if not entry.name.isdecimal():
-                continue
-            member = _proc_stat_identity(int(entry.name))
-            # A vanished member could have forked after enumeration. Its
-            # absence cannot rule out a child missing from this census.
-            if (
-                member is None
-                or member is _PROC_STAT_UNKNOWN
-                or member[2] == worker_pid
-            ):
-                return False
-
-        # Revalidate the view and leader after the scan to fail closed across
-        # procfs remounts and PID reuse during enumeration.
-        return (
-            _procfs_matches_pid_namespace(namespace)
-            and _procfs_is_fully_visible()
-            and _proc_stat_identity(worker_pid) is None
-        )
-    except (OSError, TypeError, ValueError, OverflowError):
-        return False
-
-
 def _legacy_pid_evidence_agrees(
     metadata_pid: int | str | None, column_pid: int | str | None
 ) -> bool:
-    """Require matching, valid persisted PIDs before legacy absence recovery."""
+    """Check for conflicting or invalid persisted worker PID evidence."""
     if not (
         isinstance(metadata_pid, (int, str)) and isinstance(column_pid, (int, str))
     ):
@@ -882,30 +789,15 @@ def _terminate_exited_worker_group(
     pid: int | None,
     meta: dict[str, Any],
     db_path: str | Path,
-    *,
-    task_worker_pid: int | str | None = None,
-) -> tuple[bool, bool]:
-    """Remove residual descendants and report trusted legacy absence proof."""
+) -> bool:
+    """Remove residual descendants; a dead PID alone cannot prove teardown."""
     identity = _worker_process_identity(task_id, meta, pid, db_path)
     if identity is None:
-        if (
-            "worker_process_identity" not in meta
-            and not meta.get("awaiting_pr")
-            and _legacy_pid_evidence_agrees(
-                meta.get("worker_pid"), task_worker_pid
-            )
-            and _legacy_worker_tree_gone(pid)
-        ):
-            _log.info(
-                "Reaper: confirmed legacy worker tree for task %s is gone",
-                task_id,
-            )
-            return True, True
         _log.warning(
             "Reaper: deferring task %s because worker process identity is unknown",
             task_id,
         )
-        return False, False
+        return False
     try:
         terminated = _d().terminate_worker_process(
             proc,
@@ -929,14 +821,14 @@ def _terminate_exited_worker_group(
             task_id,
             exc,
         )
-        return False, False
+        return False
     if terminated is not True:
         _log.warning(
             "Reaper: deferring task %s because process-group cleanup was not confirmed",
             task_id,
         )
-        return False, False
-    return True, False
+        return False
+    return True
 
 def _clear_superseded_pending_verdict(
     conn: sqlite3.Connection, task_id: str
@@ -1406,68 +1298,16 @@ def reap_active_workers(
             and "worker_process_identity" not in meta
             and (metadata_pid is not None or column_pid is not None)
         ):
-            # The legacy builder already requested packaging. Its absent process
-            # is not a lost-worker outcome, and no persisted identity can authorize
-            # a stop. Detach only the exact row for which the whole session is gone.
-            sessions = meta.get("sessions")
-            if (
-                not _legacy_pid_evidence_agrees(metadata_pid, column_pid)
-                or meta.get("superseded_worker_stop_pending")
-                or "pending_worker_transition" in meta
-                or "pending_worker_timeout" in meta
-                or (
-                    isinstance(sessions, list)
-                    and any(
-                        isinstance(session, dict)
-                        and session.get("status") == "ongoing"
-                        and session.get("pid") is not None
-                        and not _legacy_pid_evidence_agrees(session["pid"], column_pid)
-                        for session in sessions
-                    )
-                )
-            ):
-                continue
-            try:
-                registered_identity = get_worker_process_identity(
-                    task_id, db_path=marker_db_path
-                )
-            except (OSError, ValueError):
-                continue
-            if registered_identity is not None or not _legacy_worker_tree_gone(column_pid):
-                continue
-            _mark_task_session_ended(meta, now)
-            for key in (
-                "worker_pid",
-                "started_at",
-                "session_id",
-                "spawning_at",
-                "worker_teardown_unconfirmed",
-                "reviewer_handoff_worker_stop_unconfirmed",
-            ):
-                meta.pop(key, None)
-            meta["legacy_packaging_worker_detached"] = True
-            clear_started_at = (
-                ", started_at = NULL"
-                if "started_at" in timeout_snapshot_columns
-                else ""
+            # A numeric PID does not identify an owned scope. Even a complete
+            # procfs view is not an atomic census: a worker can fork behind the
+            # PID cursor and exit before being listed. An empty original process
+            # group would not rule out descendants in other groups or sessions.
+            # Keep the attachment until teardown can be independently verified.
+            _log.warning(
+                "Reaper: preserving legacy packaging worker for task %s; "
+                "teardown requires verified worker ownership, not PID absence",
+                task_id,
             )
-            cursor.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = ?, worker_pid = NULL"
-                + clear_started_at
-                + " WHERE "
-                + timeout_snapshot_where,
-                (
-                    json.dumps(meta),
-                    now,
-                    task_id,
-                    *(row[column] for column in timeout_snapshot_columns),
-                ),
-            )
-            if cursor.rowcount == 1:
-                reaped += 1
-                _log.info(
-                    "Reaper: detached absent legacy packaging worker for %s", task_id
-                )
             continue
 
         worker_execution_id = _worker_execution_id(meta)
@@ -1553,17 +1393,9 @@ def reap_active_workers(
         if retcode is not None:
             # A completed wrapper can leave descendants in its process group.
             # Only its persisted identity may authorize group teardown.
-            teardown_confirmed, legacy_absence_confirmed = (
-                _terminate_exited_worker_group(
-                    task_id,
-                    proc,
-                    pid,
-                    meta,
-                    marker_db_path,
-                    task_worker_pid=column_pid,
-                )
-            )
-            if not teardown_confirmed:
+            if not _terminate_exited_worker_group(
+                task_id, proc, pid, meta, marker_db_path
+            ):
                 continue
 
             try:
@@ -1751,7 +1583,6 @@ def reap_active_workers(
                     worker_teardown_done=True,
                     worker_teardown_snapshot=teardown_snapshot,
                     worker_execution_id=worker_execution_id,
-                    legacy_worker_absence_confirmed=legacy_absence_confirmed,
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
@@ -1816,7 +1647,6 @@ def reap_active_workers(
                         worker_teardown_done=True,
                         worker_teardown_snapshot=teardown_snapshot,
                         worker_execution_id=worker_execution_id,
-                        legacy_worker_absence_confirmed=legacy_absence_confirmed,
                         comment=f"Blocked: {reason}",
                     ):
                         continue
@@ -1860,7 +1690,6 @@ def reap_active_workers(
                             worker_teardown_done=True,
                             worker_teardown_snapshot=teardown_snapshot,
                             worker_execution_id=worker_execution_id,
-                            legacy_worker_absence_confirmed=legacy_absence_confirmed,
                         ):
                             continue
                     else:
@@ -1877,7 +1706,6 @@ def reap_active_workers(
                             worker_teardown_done=True,
                             worker_teardown_snapshot=teardown_snapshot,
                             worker_execution_id=worker_execution_id,
-                            legacy_worker_absence_confirmed=legacy_absence_confirmed,
                             comment=f"Blocked: {reason}",
                         ):
                             continue
@@ -1921,7 +1749,6 @@ def reap_active_workers(
                         worker_teardown_done=True,
                         worker_teardown_snapshot=teardown_snapshot,
                         worker_execution_id=worker_execution_id,
-                        legacy_worker_absence_confirmed=legacy_absence_confirmed,
                         comment=f"Retrying: {reason}",
                     ):
                         continue
@@ -1946,17 +1773,9 @@ def reap_active_workers(
             continue
         elif proc is None and pid:
             if proc_state == ProcessState.CRASHED:
-                teardown_confirmed, legacy_absence_confirmed = (
-                    _terminate_exited_worker_group(
-                        task_id,
-                        None,
-                        pid,
-                        meta,
-                        marker_db_path,
-                        task_worker_pid=column_pid,
-                    )
-                )
-                if not teardown_confirmed:
+                if not _terminate_exited_worker_group(
+                    task_id, None, pid, meta, marker_db_path
+                ):
                     continue
                 try:
                     deliberate_stop = (
@@ -2077,7 +1896,6 @@ def reap_active_workers(
                             worker_teardown_done=True,
                             worker_teardown_snapshot=teardown_snapshot,
                             worker_execution_id=worker_execution_id,
-                            legacy_worker_absence_confirmed=legacy_absence_confirmed,
                         ):
                             continue
                     else:
@@ -2094,7 +1912,6 @@ def reap_active_workers(
                             worker_teardown_done=True,
                             worker_teardown_snapshot=teardown_snapshot,
                             worker_execution_id=worker_execution_id,
-                            legacy_worker_absence_confirmed=legacy_absence_confirmed,
                             comment=f"Blocked: {reason}",
                         ):
                             continue
@@ -2128,7 +1945,6 @@ def reap_active_workers(
                         worker_teardown_done=True,
                         worker_teardown_snapshot=teardown_snapshot,
                         worker_execution_id=worker_execution_id,
-                        legacy_worker_absence_confirmed=legacy_absence_confirmed,
                         comment=f"Retrying: {reason}",
                     ):
                         continue
@@ -2787,9 +2603,6 @@ def reap_stuck_tasks(
                             original_assignee = item.get(
                                 "snapshot_assignee", _row["assignee"]
                             )
-                            original_started_at = item.get(
-                                "snapshot_started_at_column", _row["started_at"]
-                            )
                             _meta = _parse_task_metadata(original_metadata)
                             metadata_pid = _meta.get("worker_pid")
                             column_pid = item.get(
@@ -3024,69 +2837,6 @@ def reap_stuck_tasks(
                                 )
                                 continue
 
-                            legacy_current_gone = False
-                            if (
-                                current_pid is not None
-                                and current_identity is None
-                                and "worker_process_identity" not in _meta
-                                and _legacy_pid_evidence_agrees(
-                                    metadata_pid, column_pid
-                                )
-                            ):
-                                try:
-                                    has_quarantine = cursor.execute(
-                                        "SELECT 1 FROM superseded_worker_stops "
-                                        "WHERE task_id = ? LIMIT 1",
-                                        (t_id,),
-                                    ).fetchone()
-                                except sqlite3.OperationalError as exc:
-                                    has_quarantine = (
-                                        True
-                                        if "no such table" not in str(exc).lower()
-                                        else None
-                                    )
-                                legacy_current_gone = (
-                                    has_quarantine is None
-                                    and _legacy_worker_tree_gone(current_pid)
-                                )
-                                if legacy_current_gone and (
-                                    not has_started_at_column
-                                    or original_started_at is None
-                                    or (
-                                        "snapshot_started_at_column" not in item
-                                        and "started_at" not in item
-                                    )
-                                    or item.get(
-                                        "snapshot_started_at_column",
-                                        item.get("started_at"),
-                                    )
-                                    != original_started_at
-                                ):
-                                    deferred_tasks.append(
-                                        {
-                                            "id": t_id,
-                                            "reason": (
-                                                "Worker start timestamp changed "
-                                                "or is missing"
-                                            ),
-                                        }
-                                    )
-                                    continue
-                                if legacy_current_gone and (
-                                    _meta.get("pending_worker_transition") is not None
-                                    or _meta.get("pending_worker_timeout") is not None
-                                ):
-                                    deferred_tasks.append(
-                                        {
-                                            "id": t_id,
-                                            "reason": (
-                                                "Pending worker outcome requires "
-                                                "a tracked transition"
-                                            ),
-                                        }
-                                    )
-                                    continue
-
                             current_worker_evidence = (
                                 current_pid is not None
                                 or current_identity is not None
@@ -3140,11 +2890,7 @@ def reap_stuck_tasks(
                                 )
                                 continue
                             stop_targets = list(quarantine_targets)
-                            if (
-                                current_is_distinct
-                                and not quarantine_conflict
-                                and not legacy_current_gone
-                            ):
+                            if current_is_distinct and not quarantine_conflict:
                                 if (
                                     current_pid is None
                                     or current_identity is None

@@ -10,6 +10,7 @@ import io
 import os
 import re
 import subprocess
+import tempfile
 import tokenize
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
@@ -351,10 +352,81 @@ def _decode_source(raw: bytes, rel_path: str) -> str:
         raise SyntaxError(f"Unsupported Python source encoding: {exc}") from exc
 
 
-def _read_git_blob(workspace: Path, object_name: str) -> bytes:
+def _read_untracked_python_git_bytes(workspace: Path, rel_path: str, raw: bytes) -> bytes:
+    attrs = subprocess.run(
+        ["git", "check-attr", "-z", "--all", "--", rel_path],
+        cwd=workspace,
+        capture_output=True,
+        timeout=5,
+    )
+    attrs.check_returncode()
+    fields = iter(attrs.stdout.split(b"\0")[:-1])
+    encoding = next(
+        (
+            value
+            for _, name, value in zip(fields, fields, fields, strict=True)
+            if name == b"working-tree-encoding"
+        ),
+        b"",
+    )
+    if not encoding:
+        return raw
+    if encoding in (b"set", b"unset"):
+        raise RuntimeError("true/false are not valid working-tree-encodings")
+
+    roundtrip = subprocess.run(
+        ["git", "config", "--null", "--get", "core.checkRoundtripEncoding"],
+        cwd=workspace,
+        capture_output=True,
+        timeout=5,
+    )
+    options = ["-c", f"core.attributesFile={os.devnull}"]
+    if roundtrip.returncode == 0:
+        value = os.fsdecode(roundtrip.stdout.removesuffix(b"\0"))
+        options += ["-c", f"core.checkRoundtripEncoding={value}"]
+    elif roundtrip.returncode != 1 or roundtrip.stderr:
+        roundtrip.check_returncode()
+
+    # Use Git's actual transcoder (including BOM and round-trip checks).
+    # The scratch repo supplies only this attribute: no clean filters, EOL
+    # or ident transformations, and no writes to the inspected repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1"
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        repo = Path(scratch)
+        subprocess.run(
+            ["git", "init", "--quiet", "--template="],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        (repo / ".gitattributes").write_bytes(
+            b"source.py working-tree-encoding=" + encoding + b"\n"
+        )
+        encoded = subprocess.run(
+            ["git", *options, "hash-object", "-w", "--path=source.py", "--stdin"],
+            cwd=repo,
+            env=env,
+            input=raw,
+            capture_output=True,
+            timeout=5,
+        )
+        if encoded.returncode:
+            raise RuntimeError(encoded.stderr.decode("utf-8", "surrogateescape").strip())
+        return _read_git_blob(repo, encoded.stdout.strip().decode("ascii"), env=env)
+
+
+def _read_git_blob(
+    workspace: Path, object_name: str, env: dict[str, str] | None = None
+) -> bytes:
     result = subprocess.run(
         ["git", "cat-file", "blob", object_name],
         cwd=str(workspace),
+        env=env,
         capture_output=True,
         timeout=5,
     )
@@ -365,16 +437,23 @@ def _read_git_blob(workspace: Path, object_name: str) -> bytes:
     return result.stdout
 
 
-def _is_unstored_worktree_blob(workspace: Path, oid: bytes, rel_path: str) -> bool:
+def _is_unstored_worktree_blob(
+    workspace: Path, oid: bytes, rel_path: str, local_env: dict[str, str]
+) -> bool | None:
+    """Distinguish a synthetic hash from an index hash, or an inconclusive probe."""
     missing = subprocess.run(
         ["git", "cat-file", "--batch-check"],
         cwd=str(workspace),
+        env=local_env,
         input=oid + b"\n",
         capture_output=True,
         timeout=5,
     )
-    if missing.returncode or missing.stderr or missing.stdout != oid + b" missing\n":
-        return False
+    stderr = missing.stderr.removesuffix(
+        b"warning: lazy fetching disabled; some objects may not be available\n"
+    )
+    if missing.returncode or stderr or missing.stdout != oid + b" missing\n":
+        return None
     # Rename detection can hash dirty files without storing the result. An
     # index entry that references this hash, however, must have a real blob.
     index = subprocess.run(
@@ -402,13 +481,22 @@ class _DiffPostImage:
 
     def read(self, workspace: Path, rel_path: str) -> bytes:
         if self.new_oid is not None:
+            oid = self.new_oid.decode("ascii")
+            if not self.may_have_unstored_oid:
+                return _read_git_blob(workspace, oid)
+            # A worktree-only hash was never sent to a promisor remote.
+            # Only allow fetching after proving the index references it.
+            local_env = dict(os.environ, GIT_NO_LAZY_FETCH="1", LC_ALL="C")
             try:
-                return _read_git_blob(workspace, self.new_oid.decode("ascii"))
+                return _read_git_blob(workspace, oid, env=local_env)
             except RuntimeError:
-                if not self.may_have_unstored_oid or not _is_unstored_worktree_blob(
-                    workspace, self.new_oid, rel_path
-                ):
+                unstored = _is_unstored_worktree_blob(
+                    workspace, self.new_oid, rel_path, local_env
+                )
+                if unstored is None:
                     raise
+                if not unstored:
+                    return _read_git_blob(workspace, oid)
 
         # The patch already contains Git's clean-converted worktree bytes.
         # Fill its unchanged spans from the old blob rather than re-reading
@@ -1649,32 +1737,35 @@ def analyze_workspace_diff(
                     fp = workspace_path / rel
                     if not fp.is_file() or fp.is_symlink():
                         continue
+                    is_tf = is_test_file(rel)
+                    is_python = Path(rel).suffix.lower() == ".py"
                     try:
                         if fp.stat().st_size > 512 * 1024:
                             continue
                         raw_bytes = fp.read_bytes()
+                        if is_python:
+                            raw_bytes = _read_untracked_python_git_bytes(
+                                workspace_path, rel, raw_bytes
+                            )
                         if b"\x00" in raw_bytes[:1024]:
                             continue
-                        is_python_test = (
-                            is_test_file(rel) and Path(rel).suffix.lower() == ".py"
-                        )
                         text = (
                             _decode_source(raw_bytes, rel)
-                            if is_python_test
+                            if is_tf and is_python
                             else raw_bytes.decode("utf-8", errors="replace")
                         )
                     except Exception as exc:
-                        if is_test_file(rel) and Path(rel).suffix.lower() == ".py":
+                        if is_python:
                             _inspection_error(report, rel, exc)
                             files_seen.add(rel)
-                            test_files_seen.add(rel)
+                            if is_tf:
+                                test_files_seen.add(rel)
                         continue
                     files_seen.add(rel)
-                    is_tf = is_test_file(rel)
                     is_prod = _is_code_file(rel) and not is_tf
                     if is_tf:
                         test_files_seen.add(rel)
-                        if Path(rel).suffix.lower() == ".py":
+                        if is_python:
                             decoded_untracked_tests[rel] = text
                     elif is_prod:
                         prod_code_files_seen.add(rel)
