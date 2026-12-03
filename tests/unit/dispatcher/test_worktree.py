@@ -6,12 +6,14 @@ import sqlite3
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from dispatcher.process_manager import StopMarkerError
 from dispatcher.worktree import (
     _delete_remote_branch,
+    _handle_pr_conflict_from_github,
     _handle_local_merge_conflict,
     _remove_worktree,
     resolve_board_repo_path,
@@ -729,3 +731,203 @@ def test_setup_worktree_rejects_resolved_destinations_outside_task_root(
                 is None
             )
             run.assert_not_called()
+
+
+def test_github_pr_conflict_preserves_worktree_when_worker_stop_is_unconfirmed(
+    tmp_path,
+):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _init_tasks_db(conn)
+    task_id = "pr-conflict-stop-unconfirmed"
+    worktree = tmp_path / "task-worktree"
+    worktree.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    conn.execute(
+        """
+        INSERT INTO tasks
+            (id, title, status, assignee, metadata, workspace_path, updated_at)
+        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
+        """,
+        (task_id, str(worktree)),
+    )
+    conn.commit()
+
+    dispatcher = MagicMock()
+    dispatcher.stop_task_worker.return_value = False
+    with patch("dispatcher.worktree._d", return_value=dispatcher):
+        _handle_pr_conflict_from_github(
+            conn.cursor(),
+            task_id,
+            "Feature",
+            str(worktree),
+            repo,
+            None,
+            tmp_path / "board.db",
+            None,
+            1001,
+        )
+
+    dispatcher.stop_task_worker.assert_called_once()
+    dispatcher._remove_worktree.assert_not_called()
+    dispatcher.setup_worktree.assert_not_called()
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-reviewer"
+    assert json.loads(row["metadata"]) == {}
+    assert worktree.is_dir()
+    conn.close()
+
+
+def test_github_pr_conflict_defers_when_worker_stop_marker_fails(tmp_path):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _init_tasks_db(conn)
+    task_id = "pr-conflict-stop-marker-error"
+    worktree = tmp_path / "task-worktree"
+    worktree.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    conn.execute(
+        """
+        INSERT INTO tasks
+            (id, title, status, assignee, metadata, workspace_path, updated_at)
+        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
+        """,
+        (task_id, str(worktree)),
+    )
+    conn.commit()
+
+    dispatcher = MagicMock()
+    dispatcher.stop_task_worker.side_effect = StopMarkerError(
+        "marker store unavailable"
+    )
+    with patch("dispatcher.worktree._d", return_value=dispatcher):
+        _handle_pr_conflict_from_github(
+            conn.cursor(),
+            task_id,
+            "Feature",
+            str(worktree),
+            repo,
+            None,
+            tmp_path / "board.db",
+            None,
+            1001,
+        )
+
+    dispatcher.stop_task_worker.assert_called_once()
+    dispatcher._remove_worktree.assert_not_called()
+    dispatcher.setup_worktree.assert_not_called()
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-reviewer"
+    assert json.loads(row["metadata"]) == {}
+    assert worktree.is_dir()
+    conn.close()
+
+
+def test_github_pr_conflict_defers_for_tagged_stop_marker_from_other_import(
+    tmp_path,
+):
+    class ForeignStopMarkerError(RuntimeError):
+        is_stop_marker_error = True
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _init_tasks_db(conn)
+    task_id = "pr-conflict-foreign-stop-marker-error"
+    worktree = tmp_path / "task-worktree"
+    worktree.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    conn.execute(
+        """
+        INSERT INTO tasks
+            (id, title, status, assignee, metadata, workspace_path, updated_at)
+        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
+        """,
+        (task_id, str(worktree)),
+    )
+    conn.commit()
+
+    dispatcher = MagicMock()
+    dispatcher.stop_task_worker.side_effect = ForeignStopMarkerError(
+        "marker store unavailable"
+    )
+    with patch("dispatcher.worktree._d", return_value=dispatcher):
+        _handle_pr_conflict_from_github(
+            conn.cursor(),
+            task_id,
+            "Feature",
+            str(worktree),
+            repo,
+            None,
+            tmp_path / "board.db",
+            None,
+            1001,
+        )
+
+    dispatcher.stop_task_worker.assert_called_once()
+    dispatcher._remove_worktree.assert_not_called()
+    dispatcher.setup_worktree.assert_not_called()
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-reviewer"
+    assert json.loads(row["metadata"]) == {}
+    assert worktree.is_dir()
+    conn.close()
+
+
+def test_github_pr_conflict_propagates_unrelated_worker_stop_error(tmp_path):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _init_tasks_db(conn)
+    task_id = "pr-conflict-unrelated-stop-error"
+    worktree = tmp_path / "task-worktree"
+    worktree.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    conn.execute(
+        """
+        INSERT INTO tasks
+            (id, title, status, assignee, metadata, workspace_path, updated_at)
+        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
+        """,
+        (task_id, str(worktree)),
+    )
+    conn.commit()
+
+    dispatcher = MagicMock()
+    dispatcher.stop_task_worker.side_effect = RuntimeError("unexpected")
+    with patch("dispatcher.worktree._d", return_value=dispatcher):
+        with pytest.raises(RuntimeError, match="unexpected"):
+            _handle_pr_conflict_from_github(
+                conn.cursor(),
+                task_id,
+                "Feature",
+                str(worktree),
+                repo,
+                None,
+                tmp_path / "board.db",
+                None,
+                1001,
+            )
+
+    dispatcher.stop_task_worker.assert_called_once()
+    dispatcher._remove_worktree.assert_not_called()
+    dispatcher.setup_worktree.assert_not_called()
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-reviewer"
+    assert json.loads(row["metadata"]) == {}
+    assert worktree.is_dir()
+    conn.close()

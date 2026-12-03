@@ -3,6 +3,8 @@
 import builtins
 import importlib
 import sqlite3
+from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -101,6 +103,73 @@ def test_get_cron_jobs_scanner_config_error_falls_back(
     )
     assert scanner["idle_scan_max_todo"] == cron_routes.DEFAULT_IDLE_SCAN_MAX_TODO
 
+
+
+def test_cron_listing_uses_connection_database_for_scanner_state(
+    tmp_path, monkeypatch
+):
+    from dispatcher import scanner
+
+    database_one = tmp_path / "database-one.sqlite"
+    database_two = tmp_path / "database-two.sqlite"
+    monkeypatch.delenv("ZEROFACTORY_SCAN_ON_IDLE", raising=False)
+    for database, cooldown, max_todo in (
+        (database_one, "3", "2"),
+        (database_two, "11", "7"),
+    ):
+        with sqlite3.connect(database) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                "CREATE TABLE settings (key TEXT, value TEXT);"
+                "CREATE TABLE boards (slug TEXT, description TEXT);"
+                "INSERT INTO boards VALUES ('same-board', '');"
+            )
+            conn.executemany(
+                "INSERT INTO settings VALUES (?, ?)",
+                [
+                    ("scan_on_idle_same-board", "true"),
+                    ("idle_scan_cooldown_minutes_same-board", cooldown),
+                    ("idle_scan_max_todo_same-board", max_todo),
+                ],
+            )
+
+    db_one = database_one.resolve()
+    db_two = database_two.resolve()
+    cooldown_one = scanner._scanner_cooldown_key("same-board", db_one)
+    cooldown_two = scanner._scanner_cooldown_key("same-board", db_two)
+    active_calls = []
+
+    def active_scanners(*, db_path=None):
+        active_calls.append(db_path)
+        return {"same-board": 43210} if Path(db_path) == db_one else {}
+
+    with (
+        patch.object(
+            cron_routes, "get_active_scanner_pids", side_effect=active_scanners
+        ),
+        patch.dict(
+            scanner._last_idle_scan_times,
+            {cooldown_one: 111, cooldown_two: 222},
+        ),
+        sqlite3.connect(db_one) as conn_one,
+        sqlite3.connect(db_two) as conn_two,
+    ):
+        conn_one.row_factory = sqlite3.Row
+        conn_two.row_factory = sqlite3.Row
+        jobs_one = cron_routes._list_builtin_jobs_with_conn(conn_one)
+        jobs_two = cron_routes._list_builtin_jobs_with_conn(conn_two)
+
+    scanner_one = next(job for job in jobs_one if job["category"] == "scanner")
+    scanner_two = next(job for job in jobs_two if job["category"] == "scanner")
+    assert scanner_one["idle_scan_cooldown_minutes"] == 3
+    assert scanner_two["idle_scan_cooldown_minutes"] == 11
+    assert scanner_one["idle_scan_max_todo"] == 2
+    assert scanner_two["idle_scan_max_todo"] == 7
+    assert scanner_one["last_run_at"] == 111
+    assert scanner_two["last_run_at"] == 222
+    assert scanner_one["status"] == "running"
+    assert scanner_two["status"] == "idle"
+    assert active_calls == [db_one, db_two]
 
 def test_cron_import_fallback_uses_canonical_scanner_defaults(monkeypatch):
     """The disabled scanner import fallback reports settings.py defaults."""

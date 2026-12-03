@@ -174,6 +174,99 @@ class TestTaskRecovery(unittest.TestCase):
         self.assertNotIn("failure_summary", saved_meta)
         self.assertNotIn("triage_phase", saved_meta)
 
+    def test_recovery_metadata_survives_nonzero_worker_exit(self):
+        """A reaper must not overwrite recovery metadata from its old snapshot."""
+        from dispatcher.reaper import reap_active_workers
+
+        task_id = create_task(
+            TaskCreate(
+                title="Recover while worker exits",
+                board_slug="test-board",
+                status="todo",
+                priority="P1",
+            )
+        )["id"]
+        pid = 77881
+        execution_id = "execution-before-recovery"
+        running_metadata = {
+            "worker_pid": pid,
+            "worker_execution_id": execution_id,
+        }
+        with sqlite3.connect(self.db_path) as seed_conn:
+            seed_conn.execute(
+                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+                "metadata = ? WHERE id = ?",
+                (json.dumps(running_metadata), task_id),
+            )
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        operator_state = {}
+
+        from dispatcher.state_machine import transition_task as apply_transition
+
+        def recover_before_transition(*args, **kwargs):
+            recover_task(
+                task_id,
+                TaskRecoverRequest(
+                    guidance="Keep the recovery guidance",
+                    actor="user",
+                ),
+            )
+            with sqlite3.connect(self.db_path) as recovered_conn:
+                operator_state["row"] = recovered_conn.execute(
+                    "SELECT status, assignee, metadata FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+            return apply_transition(*args, **kwargs)
+
+        try:
+            with (
+                patch(
+                    "dispatcher.reaper._current_worker_handle",
+                    return_value=(proc, pid),
+                ),
+                patch(
+                    "dispatcher.reaper._worker_process_identity",
+                    return_value={"worker": "test"},
+                ),
+                patch(
+                    "dispatcher.reaper._terminate_exited_worker_group",
+                    return_value=True,
+                ),
+                patch(
+                    "dispatcher.reaper.transition_task",
+                    side_effect=recover_before_transition,
+                ),
+                patch("dispatcher.reaper._cleanup_reaped_worker"),
+            ):
+                self.assertEqual(
+                    reap_active_workers(
+                        conn.cursor(), now=77890, db_path=self.db_path
+                    ),
+                    0,
+                )
+
+            row = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            self.assertEqual(tuple(row), tuple(operator_state["row"]))
+            self.assertEqual(row["status"], "todo")
+            saved_metadata = json.loads(row["metadata"])
+            self.assertEqual(
+                saved_metadata["orchestrator_guidance"],
+                "Keep the recovery guidance",
+            )
+            self.assertEqual(saved_metadata["recovered_by"], "user")
+            self.assertEqual(
+                saved_metadata["worker_execution_id"], execution_id
+            )
+        finally:
+            conn.close()
+
     def test_recover_task_guardrail_exceeded(self):
         """Second autonomous recovery attempt by zf-orchestrator is rejected."""
         req = TaskCreate(
@@ -544,6 +637,48 @@ class TestTaskRecovery(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("Zero Factory defect recorded locally", out)
         self.assertIn("GitHub issue creation skipped", out)
+
+    def test_cli_check_stuck_reports_deferred_marker_failures(self):
+        import argparse
+        import contextlib
+        import io
+
+        import __init__ as zf_cli
+        import dispatcher
+
+        fake_ctx = MagicMock()
+        with patch.object(zf_cli, "_should_auto_start_dispatcher", return_value=False):
+            zf_cli.register(fake_ctx)
+        cmd_runner = fake_ctx.register_cli_command.call_args[1]["handler_fn"]
+        args = argparse.Namespace(
+            action="check-stuck",
+            timeout=None,
+            inactivity=None,
+            task=None,
+            reap=True,
+        )
+        result = {
+            "ok": True,
+            "reaped_count": 0,
+            "reaped_tasks": [],
+            "deferred_count": 1,
+            "deferred_tasks": [
+                {"id": "t-marker-failure", "reason": "marker store unavailable"}
+            ],
+        }
+        output = io.StringIO()
+        with (
+            patch.object(zf_cli, "init_db"),
+            patch.object(dispatcher, "check_stuck_tasks", return_value=[]),
+            patch.object(dispatcher, "reap_stuck_tasks", return_value=result),
+            contextlib.redirect_stdout(output),
+        ):
+            cmd_runner(args)
+
+        text = output.getvalue()
+        self.assertIn("Deferred 1 stuck task", text)
+        self.assertIn("t-marker-failure: marker store unavailable", text)
+        self.assertNotIn("No stuck tasks needed reaping", text)
 
     def test_sanitize_defect_body(self):
         """Sanitizer redacts home dir, API keys, and session tokens."""

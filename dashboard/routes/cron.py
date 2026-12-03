@@ -40,7 +40,6 @@ try:
     from dispatcher.scanner import (
         DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
         DEFAULT_IDLE_SCAN_MAX_TODO,
-        _active_scanners,
         get_active_scanner_pids,
         get_scanner_cron_config,
         kill_board_scanner,
@@ -54,7 +53,6 @@ except Exception:
         from ...dispatcher.scanner import (
             DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
             DEFAULT_IDLE_SCAN_MAX_TODO,
-            _active_scanners,
             get_active_scanner_pids,
             get_scanner_cron_config,
             kill_board_scanner,
@@ -64,8 +62,7 @@ except Exception:
         from ...dispatcher.worktree import resolve_task_repo_path
         from ...settings import load_settings
     except Exception:
-        _active_scanners = {}  # type: ignore
-        get_active_scanner_pids = lambda: {}  # type: ignore
+        get_active_scanner_pids = lambda **kwargs: {}  # type: ignore
         kill_board_scanner = lambda slug: True  # type: ignore
         get_scanner_cron_config = None  # type: ignore
         spawn_board_scanner = None  # type: ignore
@@ -93,6 +90,15 @@ def list_builtin_jobs(
 def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     jobs: List[Dict[str, Any]] = []
     cursor = conn.cursor()
+
+    main_database = next(
+        (
+            Path(row[2]).expanduser().resolve()
+            for row in conn.execute("PRAGMA database_list").fetchall()
+            if row[1] == "main" and row[2]
+        ),
+        None,
+    )
 
     raw_settings: Dict[str, str] = {}
     try:
@@ -148,7 +154,11 @@ def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any
     except Exception:
         boards = []
 
-    active_pids = get_active_scanner_pids() if get_active_scanner_pids else {}
+    active_pids = (
+        get_active_scanner_pids(db_path=main_database)
+        if get_active_scanner_pids
+        else {}
+    )
 
     for b in boards:
         b_dict = (
@@ -169,11 +179,13 @@ def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any
         }
         if get_scanner_cron_config:
             try:
-                scanner_cfg = get_scanner_cron_config(slug, cursor=cursor)
+                scanner_cfg = get_scanner_cron_config(
+                    slug, cursor=cursor, db_path=main_database
+                )
             except Exception:
                 pass
 
-        is_running = slug in active_pids or slug in _active_scanners
+        is_running = slug in active_pids
         is_enabled = scanner_cfg.get("enabled", False) and scanner_cfg.get(
             "scan_on_idle", False
         )

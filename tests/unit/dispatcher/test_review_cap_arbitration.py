@@ -38,6 +38,11 @@ from dispatcher.github_pr import (
     fetch_pr_review_comments,
 )
 from dispatcher.scheduler import run_dispatch_cycle
+from tests.unit.dispatcher.test_egm_triage import reap_mock_worker
+from tests.unit.dispatcher.test_reviewer_prompt import (
+    mock_native_worker,
+    prompt_from_native_worker,
+)
 
 PR = "https://github.com/acme/repo/pull/9"
 HEAD = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
@@ -140,6 +145,9 @@ def _init_db(db_path: Path):
                 board_slug TEXT,
                 tenant TEXT,
                 pr_url TEXT,
+                worker_pid INTEGER,
+                started_at INTEGER,
+                blocked_reason TEXT,
                 updated_at INTEGER,
                 created_at INTEGER
             )
@@ -496,13 +504,9 @@ class TestWireFormat:
 def _builder_exits(db_path: Path, task_id: str) -> None:
     """The builder has committed its fix and its worker exited cleanly: the
     reaper stamps awaiting_pr, so the next cycle packages the fix commit."""
-    from dispatcher.config import _active_workers
-    from dispatcher.reaper import reap_active_workers
-
     now = int(time.time())
     meta = _meta(db_path, task_id)
     meta.update(
-        worker_pid=4321,
         session_id="sess-fix",
         started_at=now - 60,
         sessions=[
@@ -517,17 +521,7 @@ def _builder_exits(db_path: Path, task_id: str) -> None:
         meta=meta,
         workspace=str(_managed_workspace(db_path.parent, task_id)),
     )
-    worker = MagicMock()
-    worker.pid = 4321
-    worker.poll.return_value = 0
-    _active_workers[task_id] = worker
-    try:
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            assert reap_active_workers(conn.cursor(), now=now) == 1
-            conn.commit()
-    finally:
-        _active_workers.pop(task_id, None)
+    reap_mock_worker(db_path, task_id, now)
     assert _meta(db_path, task_id)["awaiting_pr"] is True
 
 
@@ -1338,7 +1332,9 @@ class TestArbitrationCycle:
                     return_value=ALLOWED if real_post else None,
                 )
             )
-            stack.enter_context(patch.object(dispatcher, "stop_task_worker"))
+            stack.enter_context(
+                patch.object(dispatcher, "stop_task_worker", return_value=True)
+            )
             stack.enter_context(patch.object(dispatcher, "_remove_worktree"))
             mock_spawn = stack.enter_context(
                 patch.object(
@@ -2422,17 +2418,12 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
     """The real builder prompt for the task as it stands in ``db_path``."""
     import dispatcher
 
-    mock_popen = MagicMock()
-    mock_popen.return_value = MagicMock(pid=1, poll=lambda: None)
     with (
         patch.object(
             dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], "")
         ),
-        patch("subprocess.Popen", mock_popen),
-        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}),
+        mock_native_worker(db_path) as mock_popen,
     ):
-        os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
         dispatcher.spawn_agent_worker(
             task_id=task_id,
             title="Fix Task",
@@ -2443,8 +2434,7 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
             branch_name=f"task/{task_id}",
             metadata=json.dumps({}),
         )
-    cmd = mock_popen.call_args[0][0]
-    return Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+    return prompt_from_native_worker(mock_popen)
 
 
 @pytest.mark.parametrize(

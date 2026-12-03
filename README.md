@@ -130,7 +130,7 @@ GitHub issue sync is POST-only (`/boards/{slug}/sync-gh-issues`); the legacy GET
 form is no longer available.
 
 Workers default to Hermes. Prompts are written to a private UTF-8 file under
-`$HERMES_HOME/logs/worker_<task_id>.prompt` and supplied on stdin; Hermes reads
+`$HERMES_HOME/logs/worker_<task_id>.<group_token>.prompt` and supplied on stdin; Hermes reads
 the file with `--query-file`, so prompt size is not constrained by command-line
 argument limits. To use an external foreground worker, set
 `ZEROFACTORY_WORKER_COMMAND` to its executable and `ZEROFACTORY_WORKER_ARGS` to a

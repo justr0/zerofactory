@@ -9,11 +9,12 @@ import re
 import sqlite3
 import subprocess
 import time
-from contextlib import ExitStack, closing
+import uuid
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 
 from .config import (
-    _active_workers,
+    _active_workers as _active_workers,
     _d,
     _log,
     StepTracker,
@@ -23,23 +24,51 @@ from .config import (
     resolve_profile_state_db,
 )
 from .process_manager import (
+    IS_WINDOWS,
+    _WORKER_GROUP_TOKEN_ENV,
+    WorkerTeardownUnconfirmed,
+    _close_windows_job_for_process,
+    _register_active_worker,
+    _spawn_windows_job_process,
+    _worker_identity_for_process,
     build_shell_wrapper,
-    cleanup_process_artifacts,
     terminate_process_group,
+    terminate_unidentified_spawned_process,
+    terminate_worker_process,
+    worker_identity_capture_supported,
 )
-from .worker_handoff import with_execution_token
 from . import review_cap_arbitration as _cap_arb
 
 try:
     from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
 except ImportError:  # package-mode import without plugin root on sys.path
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
+from .worker_handoff import with_execution_token
 
 
-def _task_comments_context(task_id: str, role: str, heading: str) -> str:
+class WorkerSpawnRejected(RuntimeError):
+    """A worker spawn was safely rejected, before or after process creation."""
+
+
+class _WorkerExecFailed(OSError):
+    """The wrapper explicitly reported that the worker executable did not start."""
+
+
+def _stop_owned_spawned_process(
+    proc: subprocess.Popen, token: str, db_path: str | Path
+) -> bool:
+    """Stop and confirm absence of the just-spawned owned process tree."""
+    return terminate_unidentified_spawned_process(
+        proc, token=token, db_path=db_path
+    )
+
+
+def _task_comments_context(
+    task_id: str, role: str, heading: str, db_path: str | Path | None = None
+) -> str:
     """Format prior task discussion for triage prompt context."""
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        db_path = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
@@ -122,14 +151,35 @@ def build_worker_command(
     return command
 
 
-def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
+def _write_prompt_file(prompt_path: Path, payload: bytes) -> None:
     try:
         prompt_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
-            prompt_file.write(prompt)
+        with os.fdopen(prompt_fd, "wb") as prompt_file:
+            prompt_file.write(payload)
     except OSError as exc:
         raise OSError(errno.EIO, str(exc)) from exc
+
+
+def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int, int, int, int, int]:
+    """Return size-only exec diagnostics without exposing arguments or env values."""
+    argv_sizes = [len(os.fsencode(arg)) for arg in argv]
+    env_sizes = [len(os.fsencode(f"{key}={value}")) for key, value in env.items()]
+    return (
+        len(argv_sizes),
+        sum(argv_sizes),
+        max(argv_sizes, default=0),
+        len(env_sizes),
+        sum(env_sizes),
+        max(env_sizes, default=0),
+    )
+
+
+def _cleanup_failed_spawn_artifacts(exit_prefix: Path) -> None:
+    """Remove only this launch's artifacts once no worker can still use them."""
+    for suffix in (".prompt", ".spawn", ".spawn.tmp", ".exit", ".exit.tmp"):
+        with suppress(OSError):
+            Path(f"{exit_prefix}{suffix}").unlink(missing_ok=True)
 
 
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
@@ -166,16 +216,28 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     else:
         raise OSError(errno.EIO, "Timed out waiting for worker launch status")
 
-    if isinstance(status, dict) and "errno" in status:
-        error_number = status.get("errno")
-        message = str(status.get("error") or "worker executable could not be launched")
-        if not isinstance(error_number, int):
-            error_number = errno.EIO
-        proc.wait(timeout=5)
-        raise OSError(error_number, message)
+    if isinstance(status, dict) and (
+        status.keys() == {"started", "errno", "error"}
+        and status["started"] is False
+        and type(status["errno"]) is int
+        and status["errno"] > 0
+        and isinstance(status["error"], str)
+        and status["error"]
+    ):
+        raise _WorkerExecFailed(status["errno"], status["error"])
+    if (
+        not isinstance(status, dict)
+        or status.keys() != {"started"}
+        or status["started"] is not True
+    ):
+        raise OSError(errno.EIO, "Worker wrapper reported an invalid launch status")
 
 
-def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def build_minimal_child_env(
+    extra: dict[str, str] | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, str]:
     """Build a minimal whitelisted environment for spawned Hermes child processes."""
     from paths import get_hermes_home
 
@@ -207,9 +269,11 @@ def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, st
     env["HERMES_HOME"] = str(get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
-        if db_path.exists():
-            env["ZEROFACTORY_DB"] = str(db_path)
+        selected_db = Path(
+            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
+        ).expanduser().resolve()
+        if db_path is not None or selected_db.exists():
+            env["ZEROFACTORY_DB"] = str(selected_db)
     except Exception:
         pass
     if extra:
@@ -217,12 +281,16 @@ def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
-def is_unattended_approvals_enabled() -> bool:
+def is_unattended_approvals_enabled(
+    db_path: str | Path | None = None,
+) -> bool:
     """Return True only when allow_unattended_approvals is explicitly enabled in settings."""
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
-        if db_path.exists():
-            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn, conn:
+        selected_db = Path(
+            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
+        )
+        if selected_db.exists():
+            with closing(sqlite3.connect(str(selected_db), timeout=5.0)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 return bool(
                     load_settings(conn).get("allow_unattended_approvals", False)
@@ -230,7 +298,6 @@ def is_unattended_approvals_enabled() -> bool:
     except Exception:
         pass
     return False
-
 
 def spawn_agent_worker(
     task_id: str,
@@ -243,6 +310,7 @@ def spawn_agent_worker(
     board_slug: str | None = None,
     metadata: str | None = None,
     repo_alias: str | None = None,
+    db_path: str | Path | None = None,
 ) -> tuple[int | None, str | None]:
     """Spawn an isolated hermes worker subprocess for the assigned specialist agent."""
     steps = StepTracker(task_id)
@@ -250,6 +318,18 @@ def spawn_agent_worker(
     if os.environ.get("ZEROFACTORY_SKIP_WORKER_SPAWN"):
         steps.end("skip", "ZEROFACTORY_SKIP_WORKER_SPAWN enabled")
         return None, None
+    if not worker_identity_capture_supported():
+        message = (
+            "managed worker identity capture is unavailable "
+            "(unsupported platform or unverifiable procfs namespace)"
+        )
+        steps.end("fail", message)
+        _log.error("Refusing to spawn worker for task %s: %s", task_id, message)
+        raise WorkerSpawnRejected(message)
+
+    effective_db_path = Path(
+        db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
+    ).expanduser().resolve()
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
@@ -279,7 +359,7 @@ def spawn_agent_worker(
 
     if repo_alias is None:
         try:
-            _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+            _db = effective_db_path
             if _db.exists():
                 with closing(sqlite3.connect(str(_db), timeout=2.0)) as _c, _c:
                     _c.row_factory = sqlite3.Row
@@ -308,7 +388,7 @@ def spawn_agent_worker(
 
     automerge_enabled = False
     try:
-        _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        _db = effective_db_path
         if _db.exists():
             with closing(sqlite3.connect(str(_db), timeout=2.0)) as _c, _c:
                 _c.row_factory = sqlite3.Row
@@ -442,6 +522,7 @@ def spawn_agent_worker(
             task_id,
             "orchestrator",
             "### 💬 Previous Discussion & Human Responses:",
+            db_path=effective_db_path,
         )
 
         openwiki_info = ""
@@ -595,6 +676,7 @@ def spawn_agent_worker(
             task_id,
             "goldfish",
             "### 💬 Previous Discussion & Revision History:",
+            db_path=effective_db_path,
         )
 
         goal_instructions = (
@@ -714,7 +796,7 @@ def spawn_agent_worker(
             is_precommit_fail = False
             _rev_rows: list = []
             try:
-                _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+                _db = effective_db_path
                 if _db.exists():
                     with closing(sqlite3.connect(str(_db))) as _c, _c:
                         _c.row_factory = sqlite3.Row
@@ -884,39 +966,44 @@ def spawn_agent_worker(
     # prompt, so an earlier token.
     prompt = with_execution_token(prompt, execution_id)
 
+    group_token = uuid.uuid4().hex
     log_dir = get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
-    prompt_file_path = log_dir / f"worker_{task_id}.prompt"
-    prompt_bytes = len(prompt.encode("utf-8"))
+    exit_prefix = log_dir / f"worker_{task_id}.{group_token}"
+    prompt_file_path = Path(f"{exit_prefix}.prompt")
+    spawn_status_path = Path(f"{exit_prefix}.spawn")
+    prompt_payload = prompt.encode("utf-8")
+    prompt_bytes = len(prompt_payload)
 
     env = build_minimal_child_env(
         {
             "HERMES_KANBAN_STOP_NUDGE": "0",
             "HERMES_KANBAN_WORKSPACE": str(workdir),
             "TERMINAL_CWD": str(workdir),
+            _WORKER_GROUP_TOKEN_ENV: group_token,
             **({} if worker_command else {"HERMES_PROFILE": assignee}),
-        }
+        },
+        db_path=effective_db_path,
     )
     env.pop("ZEROFACTORY_WORKER_EXECUTION_ID", None)
     if execution_id:
         env["ZEROFACTORY_WORKER_EXECUTION_ID"] = str(execution_id)
 
     proc = None
+    spawn_argv: list[str] | None = None
+    identity = None
+    session_id = None
     try:
-        cleanup_process_artifacts(task_id)
-        _write_prompt_file(prompt_file_path, prompt)
-
+        _write_prompt_file(prompt_file_path, prompt_payload)
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         if cmd is None:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
-            if is_unattended_approvals_enabled():
+            if is_unattended_approvals_enabled(effective_db_path):
                 cmd.extend(["--yolo", "--accept-hooks"])
-            cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
+            cmd.extend(["--cli", "chat", "--query-file", "-"])
 
-        exit_prefix = log_dir / f"worker_{task_id}"
-        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
-        spawn_status_path = Path(f"{exit_prefix}.spawn")
+        spawn_argv = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
 
         with ExitStack() as streams:
             try:
@@ -929,23 +1016,101 @@ def spawn_agent_worker(
             except Exception:
                 pass
             spawn_time = time.time()
-            proc = subprocess.Popen(
-                wrapped_cmd,
-                cwd=str(workdir),
-                stdin=prompt_f,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                env=env,
+            popen_kwargs = {
+                "cwd": str(workdir),
+                # File-backed stdin lets the worker read at its own pace after
+                # exec, without delaying acknowledgment or PID registration.
+                "stdin": prompt_f,
+                "stdout": log_f,
+                "stderr": subprocess.STDOUT,
+                "env": env,
                 **detached_popen_kwargs(),
-            )
+            }
+            if IS_WINDOWS:
+                proc = _spawn_windows_job_process(
+                    spawn_argv,
+                    token=group_token,
+                    db_path=effective_db_path,
+                    **popen_kwargs,
+                )
+            else:
+                proc = subprocess.Popen(spawn_argv, **popen_kwargs)
+        proc._zerofactory_worker_execution_id = execution_id
+        proc._zerofactory_worker_db_path = str(effective_db_path)
+        identity = _worker_identity_for_process(proc, effective_db_path, group_token)
         try:
             _wait_for_worker_launch(spawn_status_path, proc)
-        except Exception:
-            terminate_process_group(None, proc.pid, grace=1)
-            proc.wait(timeout=5)
-            proc = None
+            if identity is None:
+                raise WorkerSpawnRejected(
+                    f"Could not capture managed identity for worker task {task_id}; "
+                    "refusing to register it"
+                )
+        except Exception as launch_error:
+            if isinstance(launch_error, _WorkerExecFailed):
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    # A definitive negative acknowledgment plus reaping our
+                    # exact wrapper proves absence without a racy group census.
+                    _close_windows_job_for_process(proc, wait_for_guardian=True)
+                    proc = None
+                    raise
+            if identity is None:
+                # Reap a possible zombie before the guarded group census.
+                proc.poll()
+                if not _stop_owned_spawned_process(proc, group_token, effective_db_path):
+                    raise WorkerTeardownUnconfirmed(
+                        f"Could not confirm teardown of identity-unknown worker for task {task_id}",
+                        task_id=task_id,
+                        pid=proc.pid,
+                        identity=None,
+                        db_path=effective_db_path,
+                        session_id=None,
+                    ) from launch_error
+                proc = None
+            # This child is not registered yet; don't mark it as deliberately stopped.
+            elif terminate_process_group(proc, proc.pid, grace=1, identity=identity):
+                proc.wait(timeout=5)
+                proc = None
             raise
-        _active_workers[task_id] = proc
+        if not _register_active_worker(
+            task_id, proc, effective_db_path, identity=identity
+        ):
+            try:
+                stopped = terminate_worker_process(
+                    proc,
+                    proc.pid,
+                    task_id=task_id,
+                    db_path=effective_db_path,
+                    identity=identity,
+                    execution_id=execution_id,
+                )
+            except WorkerTeardownUnconfirmed:
+                raise
+            except Exception as exc:
+                raise WorkerTeardownUnconfirmed(
+                    f"Could not safely tear down unregistered worker for task {task_id}",
+                    task_id=task_id,
+                    pid=proc.pid,
+                    identity=identity,
+                    db_path=effective_db_path,
+                    session_id=None,
+                ) from exc
+            if not stopped:
+                raise WorkerTeardownUnconfirmed(
+                    f"Could not confirm teardown of unregistered worker for task {task_id}",
+                    task_id=task_id,
+                    pid=proc.pid,
+                    identity=identity,
+                    db_path=effective_db_path,
+                    session_id=None,
+                )
+            proc = None
+            raise WorkerSpawnRejected(
+                f"Refusing to replace the existing worker handle for {task_id}"
+            )
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",
             assignee,
@@ -954,26 +1119,33 @@ def spawn_agent_worker(
             workdir,
         )
 
-        # Detect session_id from profile's state.db (only if started around this spawn).
-        # Resolution goes through the shared helper so the dispatcher and the
-        # dashboard agree on which state.db a profile owns.
-        session_id = None
-        state_db_path = (
-            None
-            if worker_command
-            else getattr(_d(), "resolve_profile_state_db", resolve_profile_state_db)(
-                assignee
+        # Session discovery is best-effort metadata; failure must not hide or
+        # discard the already registered child PID and identity.
+        resolved_state = None
+        state_db_uri = None
+        try:
+            if not worker_command:
+                state_db_path = getattr(
+                    _d(), "resolve_profile_state_db", resolve_profile_state_db
+                )(assignee)
+                if state_db_path is not None and state_db_path.exists():
+                    resolved_state = state_db_path.resolve()
+                    state_db_uri = resolved_state.as_uri() + "?mode=ro"
+        except Exception as discovery_error:
+            _log.warning(
+                "Could not discover profile session for spawned worker %s "
+                "(PID %s): %s",
+                task_id,
+                proc.pid,
+                discovery_error,
             )
-        )
-        if state_db_path is not None and state_db_path.exists():
-            resolved_state = state_db_path.resolve()
-            uri = resolved_state.as_uri() + "?mode=ro"
+        if state_db_uri is not None:
             # Poll up to 3 seconds for Hermes to initialize and record its session
             poll_attempts = 1 if os.environ.get("ZEROFACTORY_SKIP_WORKER_SPAWN") else 6
             for _ in range(poll_attempts):
                 try:
                     try:
-                        s_conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                        s_conn = sqlite3.connect(state_db_uri, uri=True, timeout=2.0)
                     except Exception:
                         s_conn = sqlite3.connect(str(resolved_state), timeout=2.0)
                     with closing(s_conn) as s_conn:
@@ -1005,13 +1177,71 @@ def spawn_agent_worker(
 
         steps.end("ok", f"pid={proc.pid} session={session_id or 'auto'}")
         return proc.pid, session_id
+    except WorkerTeardownUnconfirmed as e:
+        child = getattr(e, "process", None)
+        if proc is None and child is not None:
+            proc = child
+            proc._zerofactory_worker_execution_id = execution_id
+            proc._zerofactory_worker_db_path = str(effective_db_path)
+            child_identity = e.identity
+            if not _register_active_worker(
+                task_id,
+                child,
+                effective_db_path,
+                identity=child_identity,
+            ):
+                _log.error(
+                    "Could not register unconfirmed Windows child for task %s; "
+                    "preserving its durable quarantine evidence",
+                    task_id,
+                )
+            e.pid = getattr(child, "pid", e.pid)
+            e.worker_pid = e.pid
+            e.task_id = task_id
+            e.db_path = str(effective_db_path)
+            e.session_id = session_id
+        steps.end("error", f"{type(e).__name__}: {e}")
+        _log.error(
+            "Worker teardown is unconfirmed for task %s (PID %s): %s",
+            task_id,
+            e.pid,
+            e,
+        )
+        raise
+    except WorkerSpawnRejected as e:
+        if proc is None:
+            _cleanup_failed_spawn_artifacts(exit_prefix)
+        steps.end("error", f"{type(e).__name__}: {e}")
+        _log.warning("Worker spawn rejected for task %s: %s", task_id, e)
+        raise
     except Exception as e:
         steps.end("error", f"{type(e).__name__}: {e}")
         if proc is None:
+            _cleanup_failed_spawn_artifacts(exit_prefix)
+        if isinstance(e, OSError) and e.errno == errno.E2BIG and spawn_argv is not None:
             try:
-                prompt_file_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                (
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                ) = _spawn_size_metrics(spawn_argv, env)
+            except Exception:
+                _log.error("Worker E2BIG size diagnostics unavailable")
+            else:
+                _log.error(
+                    "Worker E2BIG size diagnostics: argv_count=%d "
+                    "argv_bytes=%d argv_max_bytes=%d env_count=%d "
+                    "env_bytes=%d env_max_entry_bytes=%d",
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                )
         if isinstance(e, OSError) and e.errno in (
             errno.E2BIG,
             errno.EINVAL,
@@ -1034,4 +1264,11 @@ def spawn_agent_worker(
             )
         if proc is None:
             raise
-        return None, None
+        raise WorkerTeardownUnconfirmed(
+            f"Worker {task_id} was spawned but its state could not be resolved: {e}",
+            task_id=task_id,
+            pid=proc.pid,
+            identity=identity if isinstance(identity, dict) else None,
+            db_path=effective_db_path,
+            session_id=session_id,
+        ) from e
