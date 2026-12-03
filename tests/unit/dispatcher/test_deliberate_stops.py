@@ -777,9 +777,9 @@ def test_final_poll_signal_preserves_deliberate_stop_marker():
             ],
         ),
         patch(
-            "dispatcher.process_manager._signal_owned_group",
-            side_effect=[(False, True), (False, True), (True, True)],
-        ) as signal_group,
+            "dispatcher.process_manager._pidfd_signal_verified_member",
+            side_effect=[None, None, True],
+        ) as signal_member,
     ):
         assert terminate_worker_process(
             None,
@@ -789,10 +789,11 @@ def test_final_poll_signal_preserves_deliberate_stop_marker():
             execution_id=EXECUTION_ID,
         )
 
-    assert signal_group.call_count == 3
-    assert signal_group.call_args_list[0].args[2] == process_manager.signal.SIGTERM
-    assert signal_group.call_args_list[1].args[2] == process_manager.signal.SIGKILL
-    assert signal_group.call_args_list[2].args[2] == process_manager.signal.SIGKILL
+    assert [entry.args[3] for entry in signal_member.call_args_list] == [
+        process_manager.signal.SIGTERM,
+        process_manager.signal.SIGKILL,
+        process_manager.signal.SIGKILL,
+    ]
     assert _stop_marker_path(TASK_ID).exists()
     assert process_manager._read_stop_marker(TASK_ID) == 9876
 

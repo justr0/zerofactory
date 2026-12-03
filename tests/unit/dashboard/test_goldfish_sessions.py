@@ -239,14 +239,20 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
         "ambiguous_across_profiles",
         "unconfirmed",
         "rollback",
+        "human-confirmed",
+        "human-unconfirmed",
+        "human-rollback",
     ],
 )
-def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
+def test_stop_and_human_hold_finalize_only_a_late_session_of_the_confirmed_execution(
     api_client, default_board, initialized_db, tmp_path, monkeypatch, result
 ):
     import dispatcher
     from dispatcher import process_manager
     from dispatcher.worker_handoff import with_execution_token
+
+    human_hold = result.startswith("human-")
+    result = result.removeprefix("human-")
 
     task_id = "zf-late-goldfish"
     execution_id = "1" * 32
@@ -311,19 +317,36 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
         "started_at": started_at,
         "agent": "zf-goldfish",
     }
-    metadata = json.dumps(
-        {
-            "worker_execution_id": execution_id,
-            "worker_process_identity": {"pid": pid},
-            "started_at": started_at,
-            "sessions": [attached_session],
-        }
-    )
+    metadata = {
+        "worker_execution_id": execution_id,
+        "worker_process_identity": {"pid": pid},
+        "started_at": started_at,
+        "sessions": [attached_session],
+    }
+    pr_url = None
+    if human_hold:
+        pr_url = "https://github.com/o/r/pull/17"
+        metadata.update(
+            awaiting_pr=True,
+            reviewer_handoff_pending=True,
+            reviewer_handoff_worker_stop_unconfirmed=True,
+            worker_process_identity={
+                "version": 2,
+                "pid": pid,
+                "pgid": pid,
+                "pid_namespace": [4, 9],
+                "start_time": 10,
+                "boot_id": "test-boot",
+                "token": "a" * 32,
+                "db_path": str(initialized_db),
+            },
+        )
+    metadata = json.dumps(metadata)
     with sqlite3.connect(initialized_db) as conn:
         conn.execute(
             "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
-            "created_at, updated_at, worker_pid, started_at) "
-            "VALUES (?, ?, ?, 'running', 'zf-goldfish', ?, ?, ?, ?, ?)",
+            "created_at, updated_at, worker_pid, started_at, pr_url) "
+            "VALUES (?, ?, ?, 'running', 'zf-goldfish', ?, ?, ?, ?, ?, ?)",
             (
                 task_id,
                 default_board,
@@ -333,6 +356,7 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
                 started_at,
                 pid,
                 started_at,
+                pr_url,
             ),
         )
 
@@ -370,6 +394,13 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
         transition.side_effect = RuntimeError("task transition failed")
     monkeypatch.setattr(tasks_routes, "transition_task", transition)
 
+    def request_stop():
+        if human_hold:
+            return api_client.post(
+                task_url + "/move", json={"status": "human", "actor": "user"}
+            )
+        return api_client.post(task_url + "/stop")
+
     task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
     for suffix in ("/session", "/sessions"):
         response = api_client.get(task_url + suffix)
@@ -390,17 +421,21 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
             ).fetchone() == ("zf-reviewer", pid, metadata)
 
     if result in ("unconfirmed", "rollback"):
-        with pytest.raises(
-            RuntimeError, match="Cannot complete task stop|task transition failed"
-        ):
-            tasks_routes.stop_task_session(task_id)
+        if human_hold and result == "unconfirmed":
+            response = request_stop()
+            assert response.status_code == 409, response.text
+        else:
+            with pytest.raises(
+                RuntimeError, match="Cannot complete task stop|task transition failed"
+            ):
+                request_stop()
         assert task_state() == ("running", pid, metadata)
         assert profile_reads == []
         cleanup_worker.assert_not_called()
     else:
-        response = api_client.post(task_url + "/stop")
+        response = request_stop()
         assert response.status_code == 200, response.text
-        assert response.json()["stopped"] is True
+        assert response.json()["ok"] is True
         assert task_state()[:2] == ("blocked", None)
         assert profile_reads == (
             ["zf-goldfish"] if has_attachment else list(tasks_routes.AGENT_ROLES)

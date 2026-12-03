@@ -72,6 +72,8 @@ def transition_task(
     state, including its assignee. ``expected_assignee`` adds an assignee
     condition to validation and the final compare-and-set. ``operator_action`` is
     a trusted caller classification for non-reserved actor names.
+    For an operator transition, ``finalize_worker_session`` aborts only an
+    attached session matching the execution whose teardown was confirmed.
     Set ``caller_managed_transaction`` only when the caller has an active
     transaction and has already confirmed worker teardown; the caller then
     owns commit/rollback and post-commit cleanup.
@@ -753,6 +755,14 @@ def transition_task(
             )
     now = int(time.time())
     if finalize_worker_session:
+        stopped_pid = _identity_pid(current_meta.get("worker_process_identity"))
+        if is_operator and (not externally_confirmed_teardown or stopped_pid is None):
+            raise WorkerTeardownUnconfirmed(
+                f"Worker session for task {task_id} requires exact teardown proof",
+                task_id=task_id,
+                pid=current_worker_pid,
+                db_path=database_path_for_connection(conn),
+            )
         sessions = meta.get("sessions")
         spawning_at = current_meta.get("spawning_at")
         if (
@@ -803,7 +813,15 @@ def transition_task(
         if isinstance(sessions, list):
             for session in sessions:
                 if isinstance(session, dict) and session.get("status") == "ongoing":
-                    session["status"] = "finished"
+                    if is_operator and (
+                        session.get("pid") != stopped_pid
+                        or session.get("worker_execution_id")
+                        not in (None, worker_execution_id)
+                        or session.get("started_at") != current_started_at
+                        or session.get("session_id") != current_meta.get("session_id")
+                    ):
+                        continue
+                    session["status"] = "aborted" if is_operator else "finished"
                     if not session.get("ended_at"):
                         session["ended_at"] = now
 

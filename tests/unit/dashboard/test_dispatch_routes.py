@@ -1227,3 +1227,220 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
                 "SELECT state FROM superseded_worker_stops WHERE task_id = ?",
                 (task_id,),
             ).fetchone()[0] == "quarantined"
+
+
+@pytest.mark.parametrize(
+    ("next_step", "linked_matches"),
+    [
+        ("move", True),
+        ("recover", True),
+        ("move", False),
+        ("stop-fails", True),
+        ("missing-identity", True),
+    ],
+)
+def test_human_hold_of_unconfirmed_accepted_pr_handoff(
+    api_client, default_board, initialized_db, monkeypatch, next_step, linked_matches
+):
+    import json
+    import sqlite3
+    from unittest.mock import Mock
+
+    import dispatcher
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+    from dispatcher import process_manager
+    from dispatcher.worker_handoff import with_execution_token
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    task_id = "zf-hold-accepted-pr"
+    pr_url = "https://github.com/justr0/zerofactory/pull/164"
+    pid, started_at = 4242, 20
+    execution_id = "1" * 32
+    identity = {
+        "version": 2,
+        "pid": pid,
+        "pgid": pid,
+        "pid_namespace": [4, 9],
+        "start_time": 10,
+        "boot_id": "test-boot",
+        "token": "a" * 32,
+        "db_path": str(initialized_db),
+    }
+    active = {
+        "status": "ongoing",
+        "agent": "zf-builder",
+        "pid": pid,
+        "started_at": started_at,
+        "ended_at": None,
+        "session_id": "active-session",
+    }
+    earlier = {
+        **active,
+        "status": "finished",
+        "started_at": 2,
+        "ended_at": 8,
+        "session_id": "earlier-session",
+    }
+    metadata = {
+        "awaiting_pr": True,
+        "reviewer_handoff_pending": True,
+        "reviewer_handoff_worker_stop_unconfirmed": True,
+        "last_reviewer_handoff_error": "Could not stop the builder.",
+        "blocked_reason_type": "changes-requested",
+        "pr_number": 164,
+        "worker_pid": pid,
+        "worker_execution_id": execution_id,
+        "started_at": started_at,
+        "session_id": active["session_id"],
+        "sessions": [earlier, active],
+    }
+    if next_step != "missing-identity":
+        metadata["worker_process_identity"] = identity
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
+            "created_at, updated_at, pr_url, worker_pid, started_at) "
+            "VALUES (?, ?, 'Accepted PR', 'running', 'zf-builder', ?, 1, 1, ?, ?, ?)",
+            (task_id, default_board, json.dumps(metadata), pr_url, pid, started_at),
+        )
+        conn.commit()
+
+    def snapshot():
+        with get_db_conn() as conn:
+            return dict(
+                conn.execute(
+                    "SELECT status, assignee, metadata, worker_pid, started_at, pr_url "
+                    "FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+            )
+
+    profile_paths = {
+        profile: initialized_db.parent / f"{profile}-state.db"
+        for profile in ("zf-builder", "zf-reviewer")
+    }
+    linked_id = active["session_id"]
+    exact_id = linked_id if linked_matches else "actual-builder-session"
+    for path in profile_paths.values():
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, ended_at INTEGER)")
+            conn.execute(
+                "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT)"
+            )
+            prompts = {linked_id: execution_id if linked_matches else "2" * 32}
+            prompts[exact_id] = execution_id
+            for session_id, token in prompts.items():
+                conn.execute("INSERT INTO sessions (id) VALUES (?)", (session_id,))
+                conn.execute(
+                    "INSERT INTO messages VALUES (?, 'user', ?)",
+                    (session_id, with_execution_token("Accepted PR", token)),
+                )
+
+    def resolve_profile(profile):
+        assert snapshot()["status"] == "blocked"
+        return profile_paths.get(profile)
+
+    def ended_ids(profile):
+        with sqlite3.connect(profile_paths[profile]) as conn:
+            return {
+                session_id
+                for (session_id,) in conn.execute(
+                    "SELECT id FROM sessions WHERE ended_at IS NOT NULL"
+                )
+            }
+
+    monkeypatch.setattr(tasks_routes, "resolve_profile_state_db", resolve_profile)
+
+    before = snapshot()
+    terminate = Mock(return_value=next_step != "stop-fails")
+    saved_at_cleanup = []
+    cleanup = Mock(side_effect=lambda *_a, **_kw: saved_at_cleanup.append(snapshot()))
+    stop = Mock(wraps=dispatcher.stop_task_worker)
+    monkeypatch.setattr(process_manager, "terminate_worker_process", terminate)
+    monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", cleanup)
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop)
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    hold = api_client.post(f"{task_url}/move", json={"status": "human", "actor": "user"})
+    if next_step == "missing-identity":
+        stop.assert_not_called()
+        terminate.assert_not_called()
+    else:
+        stop.assert_called_once()
+        stop_args = stop.call_args.kwargs
+        assert stop_args["pid"] == pid
+        assert stop_args["identity"] == identity
+        assert stop_args["execution_id"] == execution_id
+        assert stop_args["defer_cleanup"] is True
+        assert stop_args["worker_teardown_snapshot"] == {
+            key: value for key, value in before.items() if key != "pr_url"
+        }
+        terminate.assert_called_once()
+
+    if next_step in {"stop-fails", "missing-identity"}:
+        assert hold.status_code == 409, hold.text
+        assert hold.json()["outcome"] == "unconfirmed"
+        assert snapshot() == before
+        cleanup.assert_not_called()
+        assert ended_ids("zf-builder") == set()
+        assert ended_ids("zf-reviewer") == set()
+        return
+
+    assert hold.status_code == 200, hold.text
+    assert hold.json()["status"] == "blocked"
+    held = snapshot()
+    assert (held["status"], held["assignee"]) == ("blocked", "human")
+    assert (held["worker_pid"], held["started_at"], held["pr_url"]) == (None, None, pr_url)
+    held_meta = json.loads(held["metadata"])
+    just_stopped = held_meta["sessions"][1]
+    assert just_stopped["ended_at"] >= started_at
+    assert ended_ids("zf-builder") == {exact_id}
+    assert ended_ids("zf-reviewer") == set()
+    assert held_meta == {
+        "pr_number": 164,
+        "operator_pr_hold": True,
+        "blocked_reason_type": "human-gate",
+        "sessions": [
+            earlier,
+            {**active, "status": "aborted", "ended_at": just_stopped["ended_at"]},
+        ],
+    }
+    cleanup.assert_called_once()
+    assert saved_at_cleanup == [held]
+
+    patch_hold = api_client.patch(
+        task_url, json={"metadata": {"operator_pr_hold": False}}
+    )
+    assert patch_hold.status_code == 400, patch_hold.text
+    assert snapshot() == held
+
+    payload = {"actor": "user"}
+    if next_step == "move":
+        payload["status"] = "todo"
+    automated = api_client.post(
+        f"{task_url}/{next_step}", json={**payload, "actor": "zf-orchestrator"}
+    )
+    assert automated.status_code == 409, automated.text
+    assert snapshot() == held
+    requeue = api_client.post(f"{task_url}/{next_step}", json=payload)
+    assert requeue.status_code == 200, requeue.text
+    queued = snapshot()
+    assert (queued["status"], queued["assignee"]) == ("todo", "zf-builder")
+    assert (queued["worker_pid"], queued["started_at"], queued["pr_url"]) == (
+        None,
+        None,
+        pr_url,
+    )
+    queued_meta = json.loads(queued["metadata"])
+    assert queued_meta["sessions"] == held_meta["sessions"]
+    assert queued_meta["pr_number"] == 164
+    for key in (
+        "awaiting_pr",
+        "reviewer_handoff_pending",
+        "reviewer_handoff_worker_stop_unconfirmed",
+        "last_reviewer_handoff_error",
+        "operator_pr_hold",
+    ):
+        assert key not in queued_meta
+    terminate.assert_called_once()
+    cleanup.assert_called_once()

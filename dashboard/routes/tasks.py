@@ -673,6 +673,10 @@ def create_task(req: TaskCreate):
 
         meta: dict[str, Any] = {}
         if req.metadata:
+            if "operator_pr_hold" in req.metadata:
+                raise HTTPException(
+                    status_code=400, detail="PR holds are managed by task transitions."
+                )
             meta.update(req.metadata)
         if dedup_key:
             meta["dedup_key"] = dedup_key
@@ -921,7 +925,7 @@ def _attached_worker_profile(
 def _finalize_stopped_execution_session(
     execution_id: str, profile: str | None, now: int
 ) -> None:
-    """End a late session only if its newest dispatch token matches unambiguously."""
+    """End a session only if its newest dispatch token matches unambiguously."""
     if token_from_prompt is None:
         return
     try:
@@ -982,7 +986,7 @@ def _finalize_stopped_execution_session(
                 conn.commit()
     except Exception as profile_cleanup_error:
         _log.debug(
-            "Could not finalize a late session for profile %s: %s",
+            "Could not finalize an execution session for profile %s: %s",
             profile,
             profile_cleanup_error,
         )
@@ -1282,6 +1286,12 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         if target_status == "todo":
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
+            if meta.get("operator_pr_hold") is True:
+                meta.pop("operator_pr_hold")
+                transition_metadata_patch = {
+                    **transition_metadata_patch,
+                    "operator_pr_hold": None,
+                }
 
         assignee = resolve_status_assignee(
             target_status,
@@ -1512,6 +1522,10 @@ def update_task(task_id: str, req: TaskUpdate):
                 cursor, effective_board, req.target_repos
             )
         cleaned_metadata = dict(req.metadata) if req.metadata is not None else None
+        if cleaned_metadata and "operator_pr_hold" in cleaned_metadata:
+            raise HTTPException(
+                status_code=400, detail="PR holds are managed by task transitions."
+            )
         if cleaned_metadata and "target_repos" in cleaned_metadata:
             cleaned_metadata["target_repos"] = _validate_linked_repo_aliases(
                 cursor, effective_board, cleaned_metadata["target_repos"]
@@ -1593,6 +1607,12 @@ def move_task(
     if req.status not in VALID_STATUSES and req.status != "human":
         raise HTTPException(status_code=400, detail=f"Invalid status: {req.status}")
 
+    operator_move = not (req.actor or "").startswith("zf-") and req.actor not in (
+        "system",
+        "dispatcher",
+    )
+    operator_human_move = operator_move and req.status == "human"
+
     now = int(time.time())
     try:
         from ...dispatcher import log_step_end, log_step_start, log_step_state
@@ -1617,8 +1637,13 @@ def move_task(
     with get_db_conn() as conn:
         cursor = conn.cursor()
         if (
-            req.status in ("todo", "done")
-            and not (req.actor and req.actor.startswith("zf-"))
+            (
+                operator_human_move
+                or (
+                    req.status in ("todo", "done")
+                    and not (req.actor and req.actor.startswith("zf-"))
+                )
+            )
             and not conn.in_transaction
         ):
             # Serialize the worker teardown and its task/ledger commit.
@@ -1954,6 +1979,22 @@ def move_task(
         new_status = (
             "running" if (req.status == "done" and wants_packaging) else req.status
         )
+        release_operator_pr_hold = (
+            operator_move
+            and new_status in ("todo", "done")
+            and meta.get("operator_pr_hold") is True
+        )
+        if meta.get("operator_pr_hold") is True and (
+            new_status == "running"
+            or (new_status in ("todo", "done") and not release_operator_pr_hold)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="An operator must release the PR hold with Move to Todo or Recover.",
+            )
+        if release_operator_pr_hold:
+            meta.pop("operator_pr_hold")
+            meta_updated = True
         # Test the original locked evidence, before requeue removes awaiting_pr
         # or changes session state.
         clear_legacy_handoff = (
@@ -2007,7 +2048,14 @@ def move_task(
             meta["blocked_reason_type"] = normalize_blocked_reason_type(req.reason)
             meta_updated = True
 
-        should_stop_worker = False
+        stop_handoff_for_human = (
+            operator_human_move
+            and prev_status == "running"
+            and meta.get("reviewer_handoff_worker_stop_unconfirmed") is True
+        )
+        if stop_handoff_for_human and new_status == "blocked":
+            meta["blocked_reason_type"] = "human-gate"
+        should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
         if req.status in ("todo", "running", "done"):
             if "last_worker_failure" in meta:
@@ -2129,6 +2177,19 @@ def move_task(
                 ),
             }
 
+        if stop_handoff_for_human and (
+            not has_exact_current_stop_target
+            or (
+                metadata_worker_pid is not None
+                and metadata_worker_pid != worker_identity_pid
+            )
+            or not isinstance(current_worker_execution_id, str)
+            or not current_worker_execution_id
+        ):
+            return unconfirmed_worker_stop_result()
+        if stop_handoff_for_human and transition_task is None:
+            raise RuntimeError("Cannot safely hold task without dispatcher support")
+
         if (
             should_stop_worker
             and unconfirmed_worker_occupancy
@@ -2145,6 +2206,7 @@ def move_task(
         ):
             return unconfirmed_worker_stop_result()
         worker_cleanup_targets = []
+        stopped_profile = None
         if should_stop_worker:
             if (
                 current_worker_is_tracked
@@ -2154,6 +2216,7 @@ def move_task(
                 try:
                     from ...dispatcher import stop_task_worker
                     from ...dispatcher.process_manager import (
+                        WorkerTeardownUnconfirmed,
                         cleanup_stopped_task_worker,
                         resolve_quarantined_worker_stop,
                     )
@@ -2161,6 +2224,7 @@ def move_task(
                     try:
                         from dispatcher import stop_task_worker  # type: ignore
                         from dispatcher.process_manager import (  # type: ignore
+                            WorkerTeardownUnconfirmed,
                             cleanup_stopped_task_worker,
                             resolve_quarantined_worker_stop,
                         )
@@ -2184,6 +2248,23 @@ def move_task(
                     raise RuntimeError(
                         "Cannot safely move task without dispatcher marker support"
                     )
+
+                def stop_move_worker(pid, identity, execution_id):
+                    try:
+                        return stop_task_worker(
+                            task_id,
+                            cursor=cursor,
+                            pid=pid,
+                            identity=identity,
+                            execution_id=execution_id,
+                            worker_teardown_snapshot=worker_teardown_snapshot,
+                            defer_cleanup=True,
+                        )
+                    except WorkerTeardownUnconfirmed:
+                        if not stop_handoff_for_human:
+                            raise
+                        return False
+
                 if pending_worker_stop is not None or quarantine_execution_ids:
                     if pending_worker_stop is not None and (
                         not isinstance(pending_worker_execution_id, str)
@@ -2248,15 +2329,9 @@ def move_task(
                     pid, identity, execution_id = quarantine_target
                     if execution_id in stopped_execution_ids:
                         continue
-                    if stop_task_worker(
-                        task_id,
-                        cursor=cursor,
-                        pid=pid,
-                        identity=identity,
-                        execution_id=execution_id,
-                        worker_teardown_snapshot=worker_teardown_snapshot,
-                        defer_cleanup=True,
-                    ) is False:
+                    if stop_move_worker(pid, identity, execution_id) is False:
+                        if stop_handoff_for_human:
+                            return unconfirmed_worker_stop_result()
                         raise RuntimeError(
                             "Cannot move task while the quarantined worker PID is alive"
                         )
@@ -2266,19 +2341,21 @@ def move_task(
                     isinstance(current_worker_execution_id, str)
                     and current_worker_execution_id in stopped_execution_ids
                 ):
-                    if stop_task_worker(
-                        task_id,
-                        cursor=cursor,
-                        pid=current_worker_pid,
-                        identity=current_worker_identity,
-                        execution_id=current_worker_execution_id,
-                        worker_teardown_snapshot=worker_teardown_snapshot,
-                        defer_cleanup=True,
-                    ) is False:
+                    if stop_move_worker(*current_worker_stop) is False:
+                        if stop_handoff_for_human:
+                            return unconfirmed_worker_stop_result()
                         raise RuntimeError(
                             "Cannot move task while the current worker PID is alive"
                         )
                     worker_cleanup_targets.append(current_worker_stop)
+            if stop_handoff_for_human and not _worker_cleanup_confirms_execution(
+                worker_cleanup_targets, current_worker_execution_id
+            ):
+                return unconfirmed_worker_stop_result()
+            if stop_handoff_for_human:
+                stopped_profile = _attached_worker_profile(
+                    dict(curr), meta, worker_identity_pid
+                )
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             meta.pop("worker_process_identity", None)
@@ -2296,6 +2373,22 @@ def move_task(
                     "reviewer_handoff_worker_stop_unconfirmed"
                 ] = None
                 transition_metadata_patch["worker_teardown_unconfirmed"] = None
+            if stop_handoff_for_human:
+                # A deliberate Human hold supersedes this stopped builder's
+                # handoff, not the PR itself.
+                transition_metadata_patch.update(
+                    dict.fromkeys(
+                        (
+                            *_DETACHED_LEGACY_HANDOFF_KEYS,
+                            "awaiting_pr",
+                            "close_pr",
+                            "spawning_at",
+                        )
+                    )
+                )
+                transition_metadata_patch["operator_pr_hold"] = True
+            if release_operator_pr_hold:
+                transition_metadata_patch["operator_pr_hold"] = None
             if resolved_worker_quarantine:
                 meta.pop("superseded_worker_stop_pending", None)
                 transition_metadata_patch["superseded_worker_stop_pending"] = None
@@ -2331,13 +2424,11 @@ def move_task(
                         )
                     ),
                     worker_teardown_done=worker_teardown_done,
-                    operator_action=(
-                        not is_agent_actor
-                        and req.actor not in ("system", "dispatcher")
-                    ),
+                    operator_action=operator_move,
                     worker_teardown_snapshot=(
                         worker_teardown_snapshot if worker_teardown_done else None
                     ),
+                    finalize_worker_session=stop_handoff_for_human,
                     expected_assignee=curr["assignee"],
                     caller_managed_transaction=worker_teardown_done,
                 )
@@ -2458,6 +2549,12 @@ def move_task(
                     "Quarantined worker stop record changed before it could be removed"
                 )
         conn.commit()
+        if stop_handoff_for_human:
+            # A linked session ID is only a discovery hint, not proof that
+            # Hermes opened it for this builder execution.
+            _finalize_stopped_execution_session(
+                current_worker_execution_id, stopped_profile, now
+            )
         if worker_teardown_done:
             for cleanup_pid, cleanup_identity, cleanup_execution_id in worker_cleanup_targets:
                 try:
@@ -3037,6 +3134,14 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         except Exception:
             meta = {}
 
+        if meta.get("operator_pr_hold") is True and (
+            is_agent or actor in ("system", "dispatcher")
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="An operator must release the PR hold with Move to Todo or Recover.",
+            )
+
         execution_id = meta.get("worker_execution_id")
         if isinstance(execution_id, str) and execution_id and (
             any(
@@ -3118,6 +3223,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             for key in _DETACHED_LEGACY_HANDOFF_KEYS:
                 meta.pop(key, None)
         meta.pop("awaiting_pr", None)
+        meta.pop("operator_pr_hold", None)
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor

@@ -95,8 +95,8 @@ def test_terminate_process_group_signals_only_verified_members():
             return_value=("owned", members, 7171),
         ),
         patch(
-            "dispatcher.process_manager._signal_owned_group", return_value=(True, True)
-        ) as signal_members,
+            "dispatcher.process_manager._pidfd_signal_verified_member", return_value=True
+        ) as signal_member,
         patch(
             "dispatcher.process_manager._wait_for_worker_group_gone",
             return_value=True,
@@ -108,8 +108,9 @@ def test_terminate_process_group_signals_only_verified_members():
             mock_proc, 7171, grace=0.05, identity=identity
         ) is True
 
-    signal_members.assert_called_once()
-    assert signal_members.call_args.args == (identity, members, signal.SIGTERM)
+    assert [entry.args for entry in signal_member.call_args_list] == [
+        (identity, *member, signal.SIGTERM) for member in members
+    ]
     mock_killpg.assert_not_called()
     mock_kill.assert_not_called()
 
@@ -124,7 +125,8 @@ def test_partial_group_signaling_is_reported_as_unconfirmed():
         "token": "a" * 32,
         "pid_namespace": [1, 2],
     }
-    members = [(7171, 77)]
+    members = [(7171, 77), (7172, 78)]
+    signal_started = [False]
     with (
         patch("dispatcher.process_manager.IS_WINDOWS", False),
         patch("dispatcher.process_manager.os.getsid", return_value=998, create=True),
@@ -134,8 +136,8 @@ def test_partial_group_signaling_is_reported_as_unconfirmed():
             return_value=("owned", members, 7171),
         ),
         patch(
-            "dispatcher.process_manager._signal_owned_group",
-            side_effect=[(True, False), (True, False)],
+            "dispatcher.process_manager._pidfd_signal_verified_member",
+            side_effect=[True, False],
         ),
         patch(
             "dispatcher.process_manager._wait_for_worker_group_gone",
@@ -143,7 +145,10 @@ def test_partial_group_signaling_is_reported_as_unconfirmed():
         ),
     ):
         with pytest.raises(ProcessGroupSignalSentUnconfirmed):
-            terminate_process_group(None, 7171, identity=identity, grace=0)
+            terminate_process_group(
+                None, 7171, identity=identity, grace=0, _signal_started=signal_started
+            )
+    assert signal_started == [True]
 
 
 

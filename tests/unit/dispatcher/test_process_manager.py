@@ -17,6 +17,7 @@ import pytest
 
 from dispatcher.config import _active_workers
 from dispatcher.process_manager import (
+    ProcessGroupSignalSentUnconfirmed,
     ProcessState,
     WorkerTeardownUnconfirmed,
     StopMarkerError,
@@ -368,7 +369,7 @@ def test_zombie_session_member_requires_proof_no_live_threads(
         "dispatcher.process_manager.get_zerofactory_stop_marker_root",
         lambda: tmp_path / "markers",
     )
-    signal_members = MagicMock(return_value=(False, False))
+    signal_members = MagicMock()
     monkeypatch.setattr("dispatcher.process_manager._signal_owned_group", signal_members)
 
     assert _snapshot_owned_process_group(identity) == (state, [], 123)
@@ -1466,9 +1467,9 @@ def test_process_group_termination_uses_only_verified_pidfd_members():
             return_value=("owned", [member], 4321),
         ),
         patch(
-            "dispatcher.process_manager._signal_owned_group",
-            return_value=(True, True),
-        ) as signal_members,
+            "dispatcher.process_manager._pidfd_signal_verified_member",
+            return_value=True,
+        ) as signal_member,
         patch(
             "dispatcher.process_manager._wait_for_worker_group_gone",
             return_value=True,
@@ -1477,9 +1478,7 @@ def test_process_group_termination_uses_only_verified_pidfd_members():
     ):
         assert terminate_process_group(None, 4321, identity=identity)
 
-    signal_members.assert_called_once_with(
-        identity, [member], signal.SIGTERM, signaled_members=set()
-    )
+    signal_member.assert_called_once_with(identity, *member, signal.SIGTERM)
     killpg.assert_not_called()
 
 
@@ -1536,6 +1535,96 @@ def test_group_termination_waits_for_stable_absence_after_sigkill():
         (identity, *member, signal.SIGTERM),
         (identity, *member, signal.SIGKILL),
     ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfd and procfs identity")
+@pytest.mark.parametrize("outcome", ["gone", "uncertain", "permission", "no_signal"])
+def test_group_member_verification_race_after_partial_signal(outcome):
+    identity = _identity_for_test(4321)
+    root = (4321, identity["start_time"])
+    child = (4322, 88)
+    pgid = root[0]
+    owned_root = ("owned", [root], pgid)
+    owned_both = ("owned", [root, child], pgid)
+    gone = ("gone", [], pgid)
+    unknown = ("unknown", [], pgid)
+    snapshots = {
+        "gone": [owned_root, owned_root, owned_both, owned_both, gone, unknown, gone, gone],
+        "uncertain": [owned_root, owned_root] + [owned_both] * 6,
+        "permission": [owned_root, owned_root, owned_both],
+        "no_signal": [("owned", [child, root], pgid)],
+    }[outcome]
+    denied = PermissionError("pidfd signal denied")
+    signal_started = [False]
+    elapsed = 0.0
+
+    def advance_clock(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def check_token(member_pid, _token):
+        # The census saw the child as owned. Its token can be lost before
+        # the verifier reads environ, even while stat still reports it alive.
+        return member_pid == root[0] or outcome == "permission"
+
+    def mock_pidfd_send(pidfd, _sig, _info, _flags):
+        if pidfd == child[0]:
+            raise denied
+
+    starts = dict((root, child))
+    with (
+        patch("dispatcher.process_manager.os.getsid", return_value=9999),
+        patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
+        patch("dispatcher.process_manager._kernel_boot_id", return_value="test-boot"),
+        patch("dispatcher.process_manager._procfs_matches_pid_namespace", return_value=True),
+        patch(
+            "dispatcher.process_manager._snapshot_owned_process_group",
+            side_effect=snapshots,
+        ) as snapshot,
+        patch(
+            "dispatcher.process_manager._proc_stat_identity",
+            side_effect=lambda pid: (starts[pid], pgid, pgid),
+        ),
+        patch(
+            "dispatcher.process_manager._process_has_group_token",
+            side_effect=check_token,
+        ) as has_token,
+        patch(
+            "dispatcher.process_manager.os.pidfd_open",
+            create=True,
+            side_effect=lambda pid, _flags: pid,
+        ),
+        patch("dispatcher.process_manager.os.close"),
+        patch(
+            "dispatcher.process_manager.signal.pidfd_send_signal",
+            create=True,
+            side_effect=mock_pidfd_send,
+        ) as send_signal,
+        patch("dispatcher.process_manager.time.monotonic", side_effect=lambda: elapsed),
+        patch("dispatcher.process_manager.time.sleep", side_effect=advance_clock),
+        patch("dispatcher.process_manager._GROUP_ABSENCE_POLL_SECONDS", 1.0),
+    ):
+        args = dict(grace=0, identity=identity, _signal_started=signal_started)
+        if outcome in {"uncertain", "permission"}:
+            with pytest.raises(ProcessGroupSignalSentUnconfirmed) as error:
+                terminate_process_group(None, pgid, **args)
+            assert error.value.__cause__ is (denied if outcome == "permission" else None)
+        else:
+            assert terminate_process_group(None, pgid, **args) is (outcome == "gone")
+
+    assert snapshot.call_count == len(snapshots)
+    assert elapsed == (5.0 if outcome in {"gone", "uncertain"} else 0.0)
+    assert signal_started == [outcome != "no_signal"]
+    expected_signals = []
+    if outcome != "no_signal":
+        expected_signals.extend([(root[0], signal.SIGTERM), (root[0], signal.SIGKILL)])
+    if outcome == "permission":
+        expected_signals.append((child[0], signal.SIGKILL))
+    assert [call.args[:2] for call in send_signal.call_args_list] == expected_signals
+    expected_child_checks = {"gone": 2, "uncertain": 6, "permission": 1, "no_signal": 1}
+    assert sum(call.args[0] == child[0] for call in has_token.call_args_list) == (
+        expected_child_checks[outcome]
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process identity")
@@ -3099,7 +3188,8 @@ def test_deferred_windows_worker_cleanup_keeps_job_handle_until_commit(
         "token": "c" * 32,
         "boot_id": "0123456789abcdef",
     }
-    proc = _live_handle(pid)
+    proc = MagicMock(spec=subprocess.Popen, pid=pid)
+    proc.poll.return_value = None
     proc._zerofactory_worker_job_handle = 0x1234
     monkeypatch.setitem(_active_workers, task_id, proc)
     _set_active_worker_db_identity(proc, database, identity)
@@ -3968,7 +4058,7 @@ def test_windows_job_handle_transfer_requires_live_guardian():
     from dispatcher.process_manager import transfer_windows_job_handle_to_guardian
 
     token = "6" * 32
-    proc = MagicMock(pid=4321)
+    proc = MagicMock(spec=subprocess.Popen, pid=4321)
     guardian = MagicMock()
     guardian.poll.return_value = None
     setattr(proc, "_zerofactory_worker_job_token", token)
@@ -3980,6 +4070,7 @@ def test_windows_job_handle_transfer_requires_live_guardian():
         patch("dispatcher.process_manager._WINDOWS_JOB_GUARDIANS", {token: guardian}),
         patch("dispatcher.process_manager._windows_close_handle") as close,
     ):
+        assert transfer_windows_job_handle_to_guardian(proc) is True
         assert transfer_windows_job_handle_to_guardian(proc) is True
     close.assert_called_once_with(1234)
     assert not hasattr(proc, "_zerofactory_worker_job_handle")
@@ -4007,7 +4098,7 @@ def test_confirmed_windows_job_teardown_releases_local_and_guardian_owners():
     from dispatcher.process_manager import _close_windows_job_for_process
 
     token = "5" * 32
-    proc = MagicMock(pid=4321)
+    proc = MagicMock(spec=subprocess.Popen, pid=4321)
     guardian = MagicMock()
     guardian.poll.return_value = 0
     setattr(proc, "_zerofactory_worker_job_token", token)
@@ -4019,6 +4110,7 @@ def test_confirmed_windows_job_teardown_releases_local_and_guardian_owners():
         patch("dispatcher.process_manager._WINDOWS_JOB_GUARDIANS", guardians),
         patch("dispatcher.process_manager._windows_close_handle") as close,
     ):
+        _close_windows_job_for_process(proc, wait_for_guardian=True)
         _close_windows_job_for_process(proc, wait_for_guardian=True)
 
     close.assert_called_once_with(9012)

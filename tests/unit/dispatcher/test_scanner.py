@@ -8,7 +8,9 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -562,6 +564,8 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
                 patch.object(scanner, "cleanup_process_artifacts"),
                 patch.object(scanner, "get_process_exit_code", return_value=(None, 0)),
             ):
+                assert scanner.kill_board_scanner(board, db_path=database) is False
+                assert _active_scanners[registry_key] is proc
                 assert scanner.reap_active_scanners(db_path=database) == 1
             assert not pid_file.exists()
             assert scanner.get_active_scanner_pids(db_path=database) == {}
@@ -953,6 +957,7 @@ def test_failed_local_windows_stop_retains_duplicate_guard(tmp_path):
     logs_dir.mkdir()
     pid_file = logs_dir / "scanner_board-a.pid"
     identity = _write_pid_record(pid_file, 424242)
+    setattr(proc, scanner._WORKER_IDENTITY_ATTR, identity)
     database = tmp_path / "shared.sqlite"
 
     try:
@@ -1603,13 +1608,11 @@ def test_scanner_pid_and_registry_occupancy_are_database_scoped(tmp_path):
     database_one = tmp_path / "database-one.sqlite"
     database_two = tmp_path / "database-two.sqlite"
     pid_file = scanner._scanner_pid_file_path(logs_dir, "board-a", database_one)
-    _write_pid_record(
+    identity = _write_pid_record(
         pid_file, 424242, slug="board-a", database=database_one
     )
     proc = MagicMock(pid=424242)
-    proc._zerofactory_worker_process_identity = _pid_identity(
-        proc.pid, "board-a", database_one
-    )
+    proc._zerofactory_worker_process_identity = identity
     registry_key = scanner._scanner_registry_key("board-a", database_one)
     _active_scanners[registry_key] = proc
 
@@ -1885,7 +1888,7 @@ def test_passive_windows_reaper_closes_local_job_after_guardian_completion(
     database = tmp_path / "shared.sqlite"
     pid_file = logs_dir / "scanner_board-a.pid"
     identity = _write_pid_record(pid_file, 515151, database=database)
-    proc = MagicMock(pid=515151)
+    proc = MagicMock(spec=subprocess.Popen, pid=515151)
     proc._zerofactory_worker_process_identity = identity
     proc._zerofactory_worker_job_handle = 0x1234
     guardian = MagicMock()
@@ -1923,6 +1926,7 @@ def test_passive_windows_reaper_closes_local_job_after_guardian_completion(
             close_handle.assert_not_called()
 
             assert scanner.reap_active_scanners(db_path=database) == 1
+            assert scanner.reap_active_scanners(db_path=database) == 0
 
         assert "board-a" not in _active_scanners
         assert not hasattr(proc, "_zerofactory_worker_job_handle")
@@ -1932,6 +1936,170 @@ def test_passive_windows_reaper_closes_local_job_after_guardian_completion(
         guardian.wait.assert_called_once_with(timeout=5)
     finally:
         _active_scanners.clear()
+
+
+def test_concurrent_windows_occupancy_retires_a_replaced_handle_once(
+    tmp_path, monkeypatch
+):
+    board = "board-a"
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board, database)
+    old, replacement = MagicMock(pid=414141), MagicMock(pid=515151)
+    old_identity = _pid_identity(old.pid, board, database)
+    new_identity = _pid_identity(replacement.pid, board, database)
+    setattr(old, scanner._WORKER_IDENTITY_ATTR, old_identity)
+    setattr(replacement, scanner._WORKER_IDENTITY_ATTR, new_identity)
+    setattr(old, process_manager._WORKER_JOB_HANDLE_ATTR, 0x1234)
+    setattr(replacement, process_manager._WORKER_JOB_HANDLE_ATTR, 0x5678)
+    guardian = MagicMock()
+    guardian.poll.return_value = 0
+    setattr(old, process_manager._WORKER_JOB_GUARDIAN_ATTR, guardian)
+    guardian_entered, finish_guardian = Event(), Event()
+
+    def wait_for_guardian(**_kwargs):
+        if not guardian_entered.is_set():
+            guardian_entered.set()
+            finish_guardian.wait()
+
+    guardian.wait.side_effect = wait_for_guardian
+    registry = {}
+    monkeypatch.setattr(scanner, "_active_scanners", registry)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_manager, "IS_WINDOWS", True)
+    scanner._register_local_scanner(old, board, database)
+    scanner._write_scanner_pid_file(pid_file, replacement.pid, new_identity)
+    replacement_record = scanner._read_scanner_pid_file(pid_file)
+
+    def tree_state(proc, pid, **_kwargs):
+        if pid == old.pid:
+            assert proc is old
+            return "gone"
+        assert pid == replacement.pid
+        assert proc is None
+        return "owned"
+
+    with (
+        patch.object(scanner, "_scanner_tree_state", side_effect=tree_state),
+        patch.object(process_manager, "windows_job_tree_gone", return_value=True)
+        as job_gone,
+        patch.object(process_manager, "_windows_job_done_marker_confirmed", return_value=True),
+        patch.object(process_manager, "_windows_close_handle") as close,
+        patch.object(scanner, "cleanup_process_artifacts") as cleanup,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        first = callers.submit(scanner.get_active_scanner_pids, db_path=database)
+        try:
+            assert guardian_entered.wait(5)
+            second = callers.submit(scanner.get_active_scanner_pids, db_path=database)
+            assert second.result(timeout=5) == {board: replacement.pid}
+            close.assert_not_called()
+            scanner._register_local_scanner(replacement, board, database)
+        finally:
+            finish_guardian.set()
+        assert first.result(timeout=5) == {board: replacement.pid}
+
+    guardian.wait.assert_called_once_with(timeout=5)
+    job_gone.assert_called_once_with(old_identity["token"], database, None)
+    close.assert_called_once_with(0x1234)
+    cleanup.assert_not_called()
+    assert scanner._scanner_local_process(board, database) is replacement
+    assert getattr(replacement, process_manager._WORKER_JOB_HANDLE_ATTR) == 0x5678
+    assert scanner._read_scanner_pid_file(pid_file) == replacement_record
+
+
+def test_windows_stop_and_status_close_the_same_local_job_only_once(
+    tmp_path, monkeypatch
+):
+    board = "board-a"
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board, database)
+    old, replacement = MagicMock(pid=414141), MagicMock(pid=515151)
+    boot_id = "0000000000001234"
+    for proc, handle in ((old, 0x1234), (replacement, 0x5678)):
+        identity = {
+            "version": 5,
+            "platform": "windows",
+            "db_path": str(database),
+            "pid": proc.pid,
+            "creation_time": 123456,
+            "boot_id": boot_id,
+            "token": uuid.uuid4().hex,
+        }
+        setattr(proc, scanner._WORKER_IDENTITY_ATTR, identity)
+        setattr(proc, process_manager._WORKER_JOB_HANDLE_ATTR, handle)
+    old_identity = getattr(old, scanner._WORKER_IDENTITY_ATTR)
+    new_identity = getattr(replacement, scanner._WORKER_IDENTITY_ATTR)
+    old.poll.return_value = 0
+    guardian = MagicMock()
+    guardian.poll.return_value = 0
+    setattr(old, process_manager._WORKER_JOB_GUARDIAN_ATTR, guardian)
+    stop_waiting, let_stop_finish = Event(), Event()
+    status_waiting, let_status_finish = Event(), Event()
+
+    def wait_for_root(**_kwargs):
+        stop_waiting.set()
+        let_stop_finish.wait()
+
+    def wait_for_guardian(**_kwargs):
+        if not status_waiting.is_set():
+            status_waiting.set()
+            let_status_finish.wait()
+
+    old.wait.side_effect = wait_for_root
+    guardian.wait.side_effect = wait_for_guardian
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "IS_WINDOWS", True)
+    monkeypatch.setattr(process_manager, "IS_WINDOWS", True)
+    scanner._register_local_scanner(old, board, database)
+    scanner._write_scanner_pid_file(pid_file, old.pid, old_identity)
+
+    def tree_state(proc, pid, **_kwargs):
+        if pid == old.pid:
+            assert proc is old
+            return "gone" if stop_waiting.is_set() else "owned"
+        assert pid == replacement.pid
+        assert proc is None
+        return "owned"
+
+    named_job = 0x90AB  # Stop opens a distinct handle to the old named Job.
+    with (
+        patch.object(scanner, "_scanner_tree_state", side_effect=tree_state),
+        patch.object(
+            process_manager, "_windows_open_job_object", return_value=named_job
+        ) as open_job,
+        patch.object(process_manager, "_windows_job_active_processes", return_value=0),
+        patch.object(process_manager, "windows_job_tree_gone", return_value=True),
+        patch.object(process_manager, "_windows_job_done_marker_confirmed", return_value=True),
+        patch.object(process_manager, "_windows_close_handle") as close,
+        patch.object(scanner, "cleanup_process_artifacts") as cleanup,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        stop = callers.submit(scanner.kill_board_scanner, board, db_path=database)
+        try:
+            assert stop_waiting.wait(5)
+            scanner._write_scanner_pid_file(pid_file, replacement.pid, new_identity)
+            replacement_record = scanner._read_scanner_pid_file(pid_file)
+            status = callers.submit(scanner.get_active_scanner_pids, db_path=database)
+            assert status_waiting.wait(5)
+            close.assert_not_called()
+            scanner._register_local_scanner(replacement, board, database)
+            let_stop_finish.set()
+            # Status owns local retirement, so stop cannot claim record cleanup.
+            assert stop.result(timeout=5) is False
+            assert [call.args[0] for call in close.call_args_list] == [0x1234, named_job]
+        finally:
+            let_stop_finish.set()
+            let_status_finish.set()
+        assert status.result(timeout=5) == {board: replacement.pid}
+
+    open_job.assert_called_once_with(old_identity["token"], 0x0004 | 0x0008)
+    assert [call.args[0] for call in close.call_args_list] == [0x1234, named_job]
+    cleanup.assert_not_called()
+    assert scanner._scanner_local_process(board, database) is replacement
+    assert getattr(replacement, process_manager._WORKER_JOB_HANDLE_ATTR) == 0x5678
+    assert scanner._read_scanner_pid_file(pid_file) == replacement_record
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
@@ -2694,6 +2862,7 @@ def test_linux_scope_cleanup_requires_runner_and_manager_evidence(
             }.get(runner),
         ) as open_pidfd,
         patch.object(scanner.select, "poll", return_value=poller),
+        patch.object(scanner, "_procfs_mount_allows_complete_census", return_value=False),
         patch.object(scanner.os, "close") as close_pidfd,
         patch.object(
             scanner, "_query_linux_scanner_scope", return_value=scope_status
@@ -2722,6 +2891,236 @@ def test_linux_scope_cleanup_requires_runner_and_manager_evidence(
     if query_count:
         query.assert_called_with(token)
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
+@pytest.mark.parametrize(
+    ("stat_view", "scope_status", "cleared"),
+    [
+        ("reused", ("not-found", "inactive"), True),
+        ("reused", ("loaded", "active"), False),
+        ("same-start", ("not-found", "inactive"), False),
+        ("missing", ("not-found", "inactive"), False),
+        ("restricted", ("not-found", "inactive"), False),
+        ("prior-boot", ("not-found", "inactive"), True),
+    ],
+)
+@pytest.mark.parametrize("reap_first", [False, True])
+def test_linux_scope_resolves_reused_runner_pid(
+    tmp_path, monkeypatch, stat_view, scope_status, cleared, reap_first
+):
+    board = "board-a"
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board, database)
+    pid = 424242
+    identity = _pid_identity(pid, board, database)
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    identity["boot_id"] = (
+        "01234567-89ab-cdef-0123-456789abcdee" if stat_view == "prior-boot" else boot
+    )
+    scanner._write_scanner_pid_file(pid_file, pid, identity, scope_managed=True)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_scanner_current_boot_id", lambda: boot)
+    monkeypatch.setattr(scanner, "_procfs_matches_pid_namespace", lambda _: True)
+    # A still-live replacement is not readable through pidfd polling.
+    poller = MagicMock()
+    poller.poll.return_value = []
+    with (
+        patch.object(scanner.os, "pidfd_open", create=True, return_value=123) as pidfd,
+        patch.object(scanner.select, "poll", return_value=poller),
+        patch.object(scanner.os, "close") as close,
+        patch.object(
+            scanner, "_procfs_mount_allows_complete_census",
+            return_value=stat_view != "restricted",
+        ),
+        patch.object(
+            scanner, "_proc_stat_identity",
+            return_value={
+                "same-start": (identity["start_time"], pid, pid),
+                "missing": None,
+            }.get(stat_view, (identity["start_time"] + 1, pid - 1, pid - 1)),
+        ) as stat,
+        patch.object(scanner, "_query_linux_scanner_scope") as query,
+        patch.object(scanner, "cleanup_process_artifacts"),
+    ):
+        def scope_status_after_exit(token):
+            assert token == identity["token"]
+            if stat_view == "reused":
+                pidfd.assert_called_once_with(pid)
+                poller.poll.assert_called_once_with(0)
+                stat.assert_called_once_with(pid)
+                close.assert_called_once_with(123)
+            return scope_status
+
+        query.side_effect = scope_status_after_exit
+        if reap_first:
+            assert scanner.reap_active_scanners(db_path=database) == int(cleared)
+        else:
+            assert scanner._global_llm_occupancy(2, db_path=database) == (
+                2 if cleared else 3
+            )
+
+    if stat_view in {"reused", "prior-boot"}:
+        query.assert_called_once_with(identity["token"])
+    else:
+        query.assert_not_called()
+    if stat_view in {"restricted", "prior-boot"}:
+        stat.assert_not_called()
+    if stat_view == "prior-boot":
+        pidfd.assert_not_called()
+    assert pid_file.exists() == (not cleared)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
+@pytest.mark.parametrize(
+    ("old_state", "new_state", "first_action"),
+    [
+        ("gone", "gone", "occupancy"),
+        ("gone", "gone", "reap"),
+        ("gone", "scope-active", "occupancy"),
+        ("gone", "scope-active", "reap"),
+        ("runner-live", "gone", "reap"),
+        ("scope-active", "gone", "reap"),
+        ("gone", "scope-active", "stop"),
+        ("scope-active", "scope-active", "stop"),
+    ],
+)
+def test_linux_scope_resolves_dashboard_replacement_independently(
+    tmp_path, monkeypatch, old_state, new_state, first_action
+):
+    board = "board-a"
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board, database)
+    key = scanner._scanner_registry_key(board, database)
+    # Exercise PID equality without launch equality for the occupancy path.
+    old_pid = 424242
+    new_pid = old_pid if first_action == "occupancy" else old_pid + 1
+    old = _pid_identity(old_pid, board, database)
+    new = _pid_identity(new_pid, board, database)
+    new["start_time"] = old["start_time"] + 1
+    new["boot_id"] = "01234567-89ab-cdef-0123-456789abcdef"
+    proc = MagicMock(pid=old_pid)
+    proc.poll.return_value = None if old_state == "runner-live" else 0
+    setattr(proc, scanner._WORKER_IDENTITY_ATTR, old)
+    assert scanner._tag_linux_scanner_scope_process(proc, old["token"])
+    registry = {key: proc}
+    monkeypatch.setattr(scanner, "_active_scanners", registry)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_scanner_current_boot_id", lambda: new["boot_id"])
+    monkeypatch.setattr(scanner, "_procfs_matches_pid_namespace", lambda _: True)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_tools_available", lambda: True)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", raising=False)
+    scanner._write_scanner_pid_file(pid_file, new_pid, new, scope_managed=True)
+    original = scanner._read_scanner_pid_file(pid_file)
+
+    def query_scope(token):
+        if token == old["token"]:
+            assert old_state != "runner-live"
+            proc.poll.assert_called()
+            state = old_state
+        else:
+            assert token == new["token"]
+            pidfd.assert_called_with(new_pid)
+            state = new_state
+        return ("not-found", "inactive") if state == "gone" else ("loaded", "active")
+
+    with (
+        patch.object(scanner.os, "pidfd_open", create=True, side_effect=ProcessLookupError)
+        as pidfd,
+        patch.object(scanner, "_query_linux_scanner_scope", side_effect=query_scope),
+        patch.object(scanner, "_stop_linux_scanner_scope", return_value=True) as stop,
+        patch.object(scanner, "terminate_scanner_process") as signal,
+        patch.object(scanner, "cleanup_process_artifacts") as cleanup,
+        patch.object(scanner, "get_process_exit_code") as exit_code,
+        patch.object(scanner, "get_scanner_cron_config") as config,
+    ):
+        if first_action == "stop":
+            assert scanner.kill_board_scanner(board, db_path=database) is (
+                old_state == "gone"
+            )
+            if old_state == "gone":
+                stop.assert_called_once_with(None, new_pid, new["token"], database, new)
+                cleanup.assert_called_once_with(f"scanner_{board}")
+            else:
+                stop.assert_not_called()
+        elif first_action == "reap":
+            assert scanner.reap_active_scanners(db_path=database) == (
+                int(old_state == "gone") + int(new_state == "gone")
+            )
+        else:
+            assert scanner.get_active_scanner_pids(db_path=database) == (
+                {} if new_state == "gone" else {board: new_pid}
+            )
+        assert (key not in registry) == (old_state == "gone")
+        if old_state != "gone":
+            assert registry[key] is proc
+        replacement_gone = new_state == "gone" or (
+            first_action == "stop" and old_state == "gone"
+        )
+        if replacement_gone:
+            assert not pid_file.exists()
+        else:
+            assert scanner._read_scanner_pid_file(pid_file) == original
+        expected_pid = (
+            new_pid if not replacement_gone else old_pid if old_state != "gone" else None
+        )
+        assert scanner.get_active_scanner_pids(db_path=database) == (
+            {} if expected_pid is None else {board: expected_pid}
+        )
+        assert scanner._global_llm_occupancy(2, db_path=database) == (
+            2 + int(expected_pid is not None)
+        )
+        config.return_value = {"scan_on_idle": False}
+        assert scanner.spawn_board_scanner(board, tmp_path, db_path=database) is None
+        if expected_pid is None:
+            config.assert_called_once_with(board, db_path=database)
+        else:
+            config.assert_not_called()
+        if first_action != "stop":
+            stop.assert_not_called()
+        if not replacement_gone or old_state != "gone":
+            cleanup.assert_not_called()
+        signal.assert_not_called()
+        exit_code.assert_not_called()
+
+    pidfd.assert_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")
+def test_linux_scope_does_not_use_local_handle_with_different_record_identity(
+    tmp_path, monkeypatch
+):
+    board = "board-a"
+    database = tmp_path / "shared.sqlite"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board, database)
+    old = _pid_identity(424242, board, database)
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    new = {**old, "start_time": old["start_time"] + 1, "boot_id": boot}
+    proc = MagicMock(pid=old["pid"])
+    proc.poll.return_value = None
+    setattr(proc, scanner._WORKER_IDENTITY_ATTR, old)
+    assert scanner._tag_linux_scanner_scope_process(proc, old["token"])
+    registry = {scanner._scanner_registry_key(board, database): proc}
+    monkeypatch.setattr(scanner, "_active_scanners", registry)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_scanner_current_boot_id", lambda: boot)
+    monkeypatch.setattr(scanner, "_procfs_matches_pid_namespace", lambda _: True)
+    scanner._write_scanner_pid_file(pid_file, new["pid"], new, scope_managed=True)
+    with (
+        patch.object(
+            scanner.os, "pidfd_open", create=True, side_effect=PermissionError
+        ) as pidfd,
+        patch.object(scanner, "_query_linux_scanner_scope") as scope_query,
+    ):
+        assert scanner.get_active_scanner_pids(db_path=database) == {board: new["pid"]}
+        assert scanner.reap_active_scanners(db_path=database) == 0
+
+    assert pidfd.call_count == 2
+    pidfd.assert_called_with(new["pid"])
+    scope_query.assert_not_called()
+    assert pid_file.exists()
+    assert list(registry.values()) == [proc]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd scanner scopes")

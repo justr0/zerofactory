@@ -8492,18 +8492,25 @@ def test_unknown_spawn_teardown_is_quarantined_without_attaching_or_releasing(
 
 
 @pytest.mark.parametrize(
-    ("pr_state", "review_decision", "expected_status", "expected_assignee"),
+    ("hold", "held_status", "pr_state", "review_decision", "mergeable"),
     [
-        ("MERGED", "APPROVED", "done", "human"),
-        ("OPEN", "APPROVED", "blocked", "human"),
+        ("legacy", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("legacy", "blocked", "OPEN", "APPROVED", "MERGEABLE"),
+        ("operator", "blocked", "OPEN", "APPROVED", "MERGEABLE"),
+        ("operator", "blocked", "OPEN", "CHANGES_REQUESTED", "CONFLICTING"),
+        ("operator", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("operator", "triage", "CLOSED", "", "UNKNOWN"),
+        ("operator-recovered", "blocked", "CLOSED", "", "UNKNOWN"),
+        ("operator-replaced-pr", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
     ],
 )
 def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
     tmp_path: Path,
+    hold: str,
+    held_status: str,
     pr_state: str,
     review_decision: str,
-    expected_status: str,
-    expected_assignee: str,
+    mergeable: str,
 ):
     import dispatcher
     import dispatcher.scheduler as scheduler
@@ -8512,17 +8519,29 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
     _init_test_db(db_path)
     task_id = "t-manual-hold-pr"
     pr_url = "https://github.com/o/r/pull/17"
-    metadata = {
-        "awaiting_pr": True,
-        "reviewer_handoff_pending": True,
-        "operator_note": "keep this hold",
-    }
+    metadata = {"operator_note": "keep this hold"}
+    durable_terminal = hold == "operator" and pr_state in {"MERGED", "CLOSED"}
+    if hold == "legacy":
+        metadata.update(awaiting_pr=True, reviewer_handoff_pending=True)
+    else:
+        metadata["operator_pr_hold"] = True
+    if durable_terminal:
+        # Simulate a close intent written after the hold was created.
+        metadata["close_pr"] = True
     with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("ALTER TABLE boards ADD COLUMN automerge INTEGER")
+        conn.execute("INSERT INTO boards (slug, automerge) VALUES ('b1', 1)")
+        conn.execute("INSERT INTO tasks (id, status) VALUES ('completed-parent', 'done')")
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, link_type) "
+            "VALUES ('completed-parent', ?, 'blocks')",
+            (task_id,),
+        )
         conn.execute(
             "INSERT INTO tasks "
             "(id, title, status, assignee, metadata, pr_url, board_slug) "
-            "VALUES (?, 'Manual hold PR', 'blocked', 'human', ?, ?, 'b1')",
-            (task_id, json.dumps(metadata), pr_url),
+            "VALUES (?, 'Manual hold PR', ?, 'human', ?, ?, 'b1')",
+            (task_id, held_status, json.dumps(metadata), pr_url),
         )
         conn.commit()
 
@@ -8530,7 +8549,7 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         "state": pr_state,
         "reviewDecision": review_decision,
         "url": pr_url,
-        "mergeable": "MERGEABLE",
+        "mergeable": mergeable,
         "headRefOid": "deadbeef",
         "reviews": [],
     }
@@ -8540,6 +8559,37 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         stdout=json.dumps(pr_data),
         stderr="",
     )
+
+    recovered_meta = {"orchestrator_guidance": "Retain recovery after this poll"}
+    replacement_pr = "https://github.com/o/r/pull/18"
+
+    def poll(cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            # Commit a concurrent operator action before the old result returns.
+            with sqlite3.connect(str(db_path), timeout=0.1) as conn:
+                if hold == "operator-recovered":
+                    conn.execute(
+                        "UPDATE tasks SET status = 'todo', assignee = 'zf-builder', "
+                        "metadata = ?, workspace_path = ? WHERE id = ?",
+                        (
+                            json.dumps(recovered_meta),
+                            str(tmp_path / "new-worktree"),
+                            task_id,
+                        ),
+                    )
+                elif hold == "operator-replaced-pr":
+                    conn.execute(
+                        "UPDATE tasks SET pr_url = ? WHERE id = ?",
+                        (replacement_pr, task_id),
+                    )
+        return gh_result
+
+    def remove_while_fenced(*_args):
+        if hold != "legacy":
+            with sqlite3.connect(str(db_path), timeout=0) as other:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+
     with (
         patch.object(
             dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "lock"
@@ -8555,40 +8605,93 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         patch.object(dispatcher, "clean_stale_git_locks"),
         patch.object(dispatcher, "reap_active_workers", return_value=0),
         patch.object(dispatcher, "reap_active_scanners"),
+        patch.object(dispatcher, "get_scanner_cron_config", return_value={}),
         patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
-        patch.object(dispatcher, "stop_task_worker", return_value=True),
-        patch.object(dispatcher, "_remove_worktree") as remove_worktree,
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop_worker,
+        patch.object(
+            dispatcher, "_remove_worktree", side_effect=remove_while_fenced
+        ) as remove_worktree,
         patch.object(dispatcher, "_delete_remote_branch") as delete_branch,
         patch.object(dispatcher, "setup_worktree") as setup_worktree,
-        patch.object(scheduler.subprocess, "run", return_value=gh_result) as gh_view,
+        patch.object(scheduler.subprocess, "run", side_effect=poll) as gh_view,
         patch.object(scheduler, "_package_candidate_safely") as package,
+        patch.object(dispatcher, "attempt_pr_automerge") as automerge,
+        patch.object(dispatcher, "_handle_pr_conflict_from_github") as route_conflict,
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]) as feedback,
     ):
         result = run_dispatch_cycle(db_path)
+        if durable_terminal:
+            assert run_dispatch_cycle(db_path)["ok"] is True
 
     assert result["ok"] is True
-    assert sum(call.args[0][0] == "gh" for call in gh_view.call_args_list) == 1
+    selectors = [
+        call.args[0][3]
+        for call in gh_view.call_args_list
+        if call.args[0][:3] == ["gh", "pr", "view"]
+    ]
+    assert selectors == [f"task/{task_id}" if hold == "legacy" else pr_url]
     package.assert_not_called()
     setup_worktree.assert_not_called()
-    if pr_state == "MERGED":
+    automerge.assert_not_called()
+    route_conflict.assert_not_called()
+    feedback.assert_not_called()
+    stale_poll = hold in {"operator-recovered", "operator-replaced-pr"}
+    if pr_state in {"MERGED", "CLOSED"} and not stale_poll:
+        stop_worker.assert_called_once()
         remove_worktree.assert_called_once()
-        delete_branch.assert_called_once()
+        if hold == "legacy":
+            delete_branch.assert_called_once()
+        else:
+            delete_branch.assert_not_called()
+            assert not any(
+                call.args[0][:2] == ["git", "push"]
+                or call.args[0][:3] == ["gh", "pr", "close"]
+                for call in gh_view.call_args_list
+            )
     else:
         remove_worktree.assert_not_called()
+        stop_worker.assert_not_called()
         delete_branch.assert_not_called()
 
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+            "SELECT status, assignee, metadata, pr_url, worker_pid, workspace_path "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
     persisted = json.loads(row["metadata"])
+    if hold == "operator-recovered":
+        assert (row["status"], row["assignee"], row["pr_url"]) == (
+            "todo",
+            "zf-builder",
+            pr_url,
+        )
+        assert row["workspace_path"] == str(tmp_path / "new-worktree")
+        assert persisted == recovered_meta
+        return
+    if hold == "operator-replaced-pr":
+        assert (row["status"], row["assignee"], row["pr_url"]) == (
+            held_status,
+            "human",
+            replacement_pr,
+        )
+        assert persisted == metadata
+        return
     assert (row["status"], row["assignee"]) == (
-        expected_status,
-        expected_assignee,
+        held_status if pr_state == "OPEN" else "done",
+        "human",
     )
+    assert row["pr_url"] == pr_url
+    assert row["worker_pid"] is None
     if pr_state == "OPEN":
-        assert persisted["reviewer_handoff_pending"] is True
-        assert persisted["operator_note"] == "keep this hold"
+        assert persisted == metadata
+    else:
+        assert "operator_pr_hold" not in persisted
+        if durable_terminal:
+            assert "close_pr" not in persisted
+        assert persisted["operator_note"] == metadata["operator_note"]
+
 
 def test_unconfirmed_registered_child_is_attached_with_durable_identity(
     tmp_path: Path,

@@ -13,7 +13,8 @@ import subprocess
 import tempfile
 import tokenize
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain, pairwise
 from pathlib import Path
@@ -331,7 +332,12 @@ def _resolve_merge_base(workspace_path: Path, target_branch: str | None = None) 
     return base_ref
 
 
-def _decode_source(raw: bytes, rel_path: str) -> str:
+_PYTHON_CODING_COOKIE = re.compile(br"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
+
+
+def _decode_source(
+    raw: bytes, rel_path: str, git_encoding: bytes | None = None
+) -> str:
     if Path(rel_path).suffix.lower() != ".py":
         return raw.decode("utf-8")
     # Normalize only the lines used for cookie detection, not the decoded
@@ -346,53 +352,129 @@ def _decode_source(raw: bytes, rel_path: str) -> str:
         return line[:-1] + b"\n" if line.endswith(b"\r") else line
 
     try:
-        encoding, _ = tokenize.detect_encoding(readline)
-        return raw.decode(encoding)
+        encoding, consumed = tokenize.detect_encoding(readline)
+        if git_encoding is None:
+            return raw.decode(encoding)
+        # Git stores transcoded text in UTF-8 but leaves the source cookie
+        # unchanged. Validate an explicit cookie without applying it again.
+        if any(_PYTHON_CODING_COOKIE.match(line) for line in consumed):
+            declared = codecs.lookup(encoding).name.removesuffix("-sig")
+            worktree = git_encoding.decode("ascii")
+            try:
+                matches = declared == codecs.lookup(worktree).name
+            except LookupError:
+                matches = _git_single_byte_alias_matches(git_encoding, declared)
+            if not matches:
+                raise SyntaxError(
+                    f"Python source encoding {encoding!r} conflicts with "
+                    f"Git working-tree-encoding {worktree!r}"
+                )
+        return raw.decode("utf-8-sig")
     except LookupError as exc:
         raise SyntaxError(f"Unsupported Python source encoding: {exc}") from exc
 
 
-def _read_untracked_python_git_bytes(workspace: Path, rel_path: str, raw: bytes) -> bytes:
+def _git_source_attributes(
+    workspace: Path, rel_path: str, *, tree: str | None = None, cached: bool = False
+) -> dict[bytes, bytes]:
+    query = ["-z", "--all", "--", rel_path]
+    options = ["--source", tree] if tree is not None else ["--cached"] if cached else []
     attrs = subprocess.run(
-        ["git", "check-attr", "-z", "--all", "--", rel_path],
+        ["git", "check-attr", *options, *query],
         cwd=workspace,
+        env=dict(os.environ, LC_ALL="C") if tree is not None else None,
         capture_output=True,
         timeout=5,
     )
+    if (
+        tree is not None
+        and attrs.returncode == 129
+        and attrs.stderr.partition(b"\n")[0]
+        in (b"error: unknown option `source'", b"error: unknown option 'source'")
+    ):
+        # Git before 2.40 can read tree attributes through a private index.
+        # Do not check out the tree or modify the developer's real index.
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / "index"))
+            env.pop("GIT_ATTR_SOURCE", None)
+            private_git = [
+                "git",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.sparseCheckout=false",
+            ]
+            subprocess.run(
+                [*private_git, "read-tree", tree],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            attrs = subprocess.run(
+                [*private_git, "check-attr", "--cached", *query],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                timeout=5,
+            )
     attrs.check_returncode()
     fields = iter(attrs.stdout.split(b"\0")[:-1])
-    encoding = next(
-        (
-            value
-            for _, name, value in zip(fields, fields, fields, strict=True)
-            if name == b"working-tree-encoding"
-        ),
-        b"",
-    )
-    if not encoding:
-        return raw
+    return {name: value for _, name, value in zip(fields, fields, fields, strict=True)}
+
+
+def _git_worktree_encoding(attrs: dict[bytes, bytes]) -> bytes | None:
+    encoding = attrs.get(b"working-tree-encoding")
     if encoding in (b"set", b"unset"):
         raise RuntimeError("true/false are not valid working-tree-encodings")
+    return encoding or None
 
-    roundtrip = subprocess.run(
-        ["git", "config", "--null", "--get", "core.checkRoundtripEncoding"],
+
+def _git_conversion_options(workspace: Path, *, checkout: bool) -> list[str]:
+    keys = (
+        r"^core\.(checkroundtripencoding|autocrlf|eol|safecrlf)$"
+        if checkout
+        else r"^core\.checkroundtripencoding$"
+    )
+    config = subprocess.run(
+        ["git", "config", "--null", "--get-regexp", keys],
         cwd=workspace,
         capture_output=True,
         timeout=5,
     )
-    options = ["-c", f"core.attributesFile={os.devnull}"]
-    if roundtrip.returncode == 0:
-        value = os.fsdecode(roundtrip.stdout.removesuffix(b"\0"))
-        options += ["-c", f"core.checkRoundtripEncoding={value}"]
-    elif roundtrip.returncode != 1 or roundtrip.stderr:
-        roundtrip.check_returncode()
+    if config.returncode != 1 or config.stderr:
+        config.check_returncode()
+    options = []
+    for entry in config.stdout.split(b"\0")[:-1]:
+        key, _, value = os.fsdecode(entry).partition("\n")
+        options.extend(("-c", f"{key}={value}"))
+    return options
 
-    # Use Git's actual transcoder (including BOM and round-trip checks).
-    # The scratch repo supplies only this attribute: no clean filters, EOL
-    # or ident transformations, and no writes to the inspected repository.
+
+@contextmanager
+def _git_text_converter(
+    attrs: dict[bytes, bytes], options: list[str], *, index_blob: bytes | None = None
+) -> Iterator[Callable[[bytes], tuple[bytes | None, bytes]]]:
+    # Reproduce only Git's built-in text transformations, never choose a
+    # configured clean command or write into the inspected repository.
+    tokens = [b"source.py"]
+    for key in (b"working-tree-encoding", b"text", b"crlf", b"eol", b"ident"):
+        value = attrs.get(key)
+        if value == b"set":
+            tokens.append(key)
+        elif value == b"unset":
+            tokens.append(b"-" + key)
+        elif value:
+            if not re.fullmatch(br"[!-~]+", value):
+                raise RuntimeError(f"Invalid Git attribute value for {os.fsdecode(key)}")
+            tokens.append(key + b"=" + value)
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(
-        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1"
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+        LC_ALL="C",
     )
     with tempfile.TemporaryDirectory() as scratch:
         repo = Path(scratch)
@@ -404,20 +486,145 @@ def _read_untracked_python_git_bytes(workspace: Path, rel_path: str, raw: bytes)
             check=True,
             timeout=5,
         )
-        (repo / ".gitattributes").write_bytes(
-            b"source.py working-tree-encoding=" + encoding + b"\n"
-        )
-        encoded = subprocess.run(
-            ["git", *options, "hash-object", "-w", "--path=source.py", "--stdin"],
-            cwd=repo,
-            env=env,
-            input=raw,
-            capture_output=True,
-            timeout=5,
-        )
-        if encoded.returncode:
-            raise RuntimeError(encoded.stderr.decode("utf-8", "surrogateescape").strip())
-        return _read_git_blob(repo, encoded.stdout.strip().decode("ascii"), env=env)
+        (repo / ".gitattributes").write_bytes(b" ".join(tokens) + b"\n")
+        preserve_index_eol = index_blob is not None and b"\r\n" in index_blob
+        if preserve_index_eol:
+            # text=auto consults the indexed bytes before stripping CRLF.
+            # Seed only the stage-0 blob whose OID matched the diff postimage.
+            stored = subprocess.run(
+                ["git", "hash-object", "-w", "--no-filters", "--stdin"],
+                cwd=repo,
+                env=env,
+                input=index_blob,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            oid = stored.stdout.strip().decode("ascii")
+            subprocess.run(
+                ["git", "update-index", "--add", "--cacheinfo", f"100644,{oid},source.py"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+
+        def convert(raw: bytes) -> tuple[bytes | None, bytes]:
+            if preserve_index_eol:
+                # hash-object does not load the index. A scratch add must
+                # see the indexed CRLF when deciding whether to normalize.
+                (repo / "source.py").write_bytes(raw)
+                operation = ["add", "--", "source.py"]
+            else:
+                operation = ["hash-object", "-w", "--path=source.py", "--stdin"]
+            encoded = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"core.attributesFile={os.devnull}",
+                    *options,
+                    *operation,
+                ],
+                cwd=repo,
+                env=env,
+                input=None if preserve_index_eol else raw,
+                capture_output=True,
+                timeout=5,
+            )
+            if encoded.returncode:
+                return None, encoded.stderr
+            if preserve_index_eol:
+                stored = subprocess.run(
+                    ["git", "rev-parse", "--verify", ":source.py"],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                oid = stored.stdout.strip().decode("ascii")
+            else:
+                oid = encoded.stdout.strip().decode("ascii")
+            return _read_git_blob(repo, oid, env=env), encoded.stderr
+
+        yield convert
+
+
+def _git_single_byte_alias_matches(git_encoding: bytes, declared: str) -> bool:
+    # If Python cannot resolve an iconv alias, compare the complete byte
+    # mapping using Git itself. Partial/stateful decoders require more than
+    # a byte table and are not guessed from the characters in this file.
+    b"".decode(declared)  # Reject non-text codecs.
+    decoder = codecs.getincrementaldecoder(declared)(errors="strict")
+    initial_state = decoder.getstate()
+    valid = bytearray()
+    decoded = []
+    invalid = []
+    for value in range(256):
+        byte = bytes((value,))
+        decoder.reset()
+        try:
+            char = decoder.decode(byte)
+        except UnicodeDecodeError:
+            invalid.append(byte)
+            continue
+        if len(char) != 1 or decoder.getstate() != initial_state:
+            return False
+        valid.append(value)
+        decoded.append(char)
+
+    attrs = {b"working-tree-encoding": git_encoding}
+    with _git_text_converter(attrs, []) as convert:
+        if convert(bytes(valid))[0] != "".join(decoded).encode("utf-8"):
+            return False
+        expected = b"fatal: failed to encode 'source.py' from " + git_encoding + b" to UTF-8"
+        for byte in invalid:
+            normalized, stderr = convert(byte)
+            if normalized is not None or expected not in stderr.splitlines():
+                return False
+        return True
+
+
+def _normalize_git_text(
+    workspace: Path,
+    raw: bytes,
+    attrs: dict[bytes, bytes],
+    *,
+    checkout: bool,
+    index_blob: bytes | None = None,
+) -> bytes:
+    options = _git_conversion_options(workspace, checkout=checkout)
+    with _git_text_converter(attrs, options, index_blob=index_blob) as convert:
+        normalized, stderr = convert(raw)
+        if normalized is None:
+            raise RuntimeError(stderr.decode("utf-8", "surrogateescape").strip())
+        return normalized
+
+
+def _matches_checkout_normalization(
+    workspace: Path,
+    rel_path: str,
+    attrs: dict[bytes, bytes],
+    blob: bytes,
+    *,
+    require_change: bool,
+) -> bool:
+    # An index entry records the blob, not the attributes that produced it.
+    # Use unstaged attributes only with byte-for-byte checkout evidence.
+    path = workspace / rel_path
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        raw = path.read_bytes()
+        if raw == blob:
+            if require_change:
+                return False
+            if _git_worktree_encoding(attrs) is None:
+                return True
+        return _normalize_git_text(workspace, raw, attrs, checkout=True, index_blob=blob) == blob
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
 
 
 def _read_git_blob(
@@ -435,6 +642,22 @@ def _read_git_blob(
             f"git cat-file blob {object_name} failed with status {result.returncode}"
         )
     return result.stdout
+
+
+def _index_blob_oid(workspace: Path, rel_path: str) -> bytes | None:
+    index = subprocess.run(
+        ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel_path],
+        cwd=str(workspace),
+        capture_output=True,
+        timeout=5,
+    )
+    if index.returncode:
+        raise RuntimeError(f"git ls-files --stage failed with status {index.returncode}")
+    metadata, _, path = index.stdout.removesuffix(b"\0").partition(b"\t")
+    fields = metadata.split()
+    if path == os.fsencode(rel_path) and len(fields) == 3 and fields[2] == b"0":
+        return fields[1]
+    return None
 
 
 def _is_unstored_worktree_blob(
@@ -456,19 +679,10 @@ def _is_unstored_worktree_blob(
         return None
     # Rename detection can hash dirty files without storing the result. An
     # index entry that references this hash, however, must have a real blob.
-    index = subprocess.run(
-        ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel_path],
-        cwd=str(workspace),
-        capture_output=True,
-        timeout=5,
-    )
-    if index.returncode:
-        raise RuntimeError(f"git ls-files --stage failed with status {index.returncode}")
-    metadata, _, path = index.stdout.removesuffix(b"\0").partition(b"\t")
-    fields = metadata.split()
-    if path != os.fsencode(rel_path) or len(fields) != 3 or fields[2] != b"0":
+    index_oid = _index_blob_oid(workspace, rel_path)
+    if index_oid is None:
         raise RuntimeError("Git index entry unavailable for diff postimage")
-    return fields[1] != oid
+    return index_oid != oid
 
 
 @dataclass
@@ -478,6 +692,44 @@ class _DiffPostImage:
     may_have_unstored_oid: bool
     added: list[tuple[int, bytes]] = field(default_factory=list)
     deleted: set[int] = field(default_factory=set)
+
+    def decode(
+        self, raw: bytes, workspace: Path, rel_path: str, include_working_tree: bool
+    ) -> str:
+        if not rel_path.lower().endswith(".py"):
+            return _decode_source(raw, rel_path)
+        if not include_working_tree:
+            encoding = _git_worktree_encoding(
+                _git_source_attributes(workspace, rel_path, tree="HEAD")
+            )
+        else:
+            checkout_attrs = _git_source_attributes(workspace, rel_path)
+            encoding = _git_worktree_encoding(checkout_attrs)
+            if self.new_oid is not None:
+                # A combined diff can contain staged bytes instead of the
+                # current worktree's clean-converted bytes.
+                staged = _git_worktree_encoding(
+                    _git_source_attributes(workspace, rel_path, cached=True)
+                )
+                if (
+                    staged != encoding
+                    and _index_blob_oid(workspace, rel_path) == self.new_oid
+                ):
+                    if staged is not None and encoding is not None:
+                        # Both declarations expect UTF-8; prefer a coherent
+                        # indexed declaration over a merely possible checkout.
+                        try:
+                            return _decode_source(raw, rel_path, staged)
+                        except SyntaxError:
+                            if not _matches_checkout_normalization(
+                                workspace, rel_path, checkout_attrs, raw, require_change=False
+                            ):
+                                raise
+                    elif not _matches_checkout_normalization(
+                        workspace, rel_path, checkout_attrs, raw, require_change=staged is None
+                    ):
+                        encoding = staged
+        return _decode_source(raw, rel_path, encoding)
 
     def read(self, workspace: Path, rel_path: str) -> bytes:
         if self.new_oid is not None:
@@ -1529,6 +1781,13 @@ def _scan_added_lines(
             prev_line_num = line_num
 
 
+_GIT_DIFF_ENCODING_ERRORS = (
+    b"error: failed to encode ",
+    b"error: BOM is prohibited in ",
+    b"error: BOM is required in ",
+)
+
+
 def analyze_workspace_diff(
     workspace_path: Path,
     target_branch: str | None = None,
@@ -1573,11 +1832,23 @@ def analyze_workspace_diff(
         res = subprocess.run(
             diff_cmd,
             cwd=str(workspace_path),
+            env=dict(os.environ, LC_ALL="C"),
             capture_output=True,
             timeout=15,
         )
         if res.returncode == 0:
-            raw_diff = res.stdout
+            # A non-writing conversion can fail while Git emits the original
+            # bytes and exits successfully. Those bytes are not UTF-8 blobs.
+            encoding_errors = [
+                line
+                for line in res.stderr.split(b"\n")
+                if line.startswith(_GIT_DIFF_ENCODING_ERRORS)
+            ]
+            if encoding_errors:
+                detail = b"\n".join(encoding_errors).decode("utf-8", "surrogateescape")
+                _inspection_error(report, "(diff)", RuntimeError(detail))
+            else:
+                raw_diff = res.stdout
         else:
             stderr = res.stderr.decode("utf-8", "surrogateescape").strip()
             report.errors.append(
@@ -1703,8 +1974,9 @@ def analyze_workspace_diff(
         if not _is_code_file(rel_path):
             continue
         try:
-            raw = post_images[rel_path].read(workspace_path, rel_path)
-            source = _decode_source(raw, rel_path)
+            image = post_images[rel_path]
+            raw = image.read(workspace_path, rel_path)
+            source = image.decode(raw, workspace_path, rel_path, include_working_tree)
             decoded_post_images[rel_path] = source
             if rel_path in added_by_file and raw.count(b"\n") == source.count("\n"):
                 # Use the real encoding for human-facing snippets only.
@@ -1715,7 +1987,7 @@ def analyze_workspace_diff(
             UnicodeError,
             SyntaxError,
             RuntimeError,
-            subprocess.TimeoutExpired,
+            subprocess.SubprocessError,
         ) as exc:
             _inspection_error(report, rel_path, exc)
             decoded_post_images[rel_path] = None
@@ -1743,14 +2015,22 @@ def analyze_workspace_diff(
                         if fp.stat().st_size > 512 * 1024:
                             continue
                         raw_bytes = fp.read_bytes()
-                        if is_python:
-                            raw_bytes = _read_untracked_python_git_bytes(
-                                workspace_path, rel, raw_bytes
+                        encoding = (
+                            _git_worktree_encoding(_git_source_attributes(workspace_path, rel))
+                            if is_python
+                            else None
+                        )
+                        if encoding is not None:
+                            raw_bytes = _normalize_git_text(
+                                workspace_path,
+                                raw_bytes,
+                                {b"working-tree-encoding": encoding},
+                                checkout=False,
                             )
                         if b"\x00" in raw_bytes[:1024]:
                             continue
                         text = (
-                            _decode_source(raw_bytes, rel)
+                            _decode_source(raw_bytes, rel, encoding)
                             if is_tf and is_python
                             else raw_bytes.decode("utf-8", errors="replace")
                         )
@@ -1805,8 +2085,12 @@ def analyze_workspace_diff(
                 if source is None:
                     source = decoded_post_images.get(rel_path)
                     if source is None:
-                        source = _decode_source(
-                            post_images[rel_path].read(workspace_path, rel_path), rel_path
+                        image = post_images[rel_path]
+                        source = image.decode(
+                            image.read(workspace_path, rel_path),
+                            workspace_path,
+                            rel_path,
+                            include_working_tree,
                         )
                 base_path = (
                     None
@@ -1860,7 +2144,10 @@ def analyze_workspace_diff(
                 # needed, but don't inspect historical syntax otherwise.
                 if can_pair and base_path is not None and not all(statuses.values()):
                     base_raw = _read_git_blob(workspace_path, f"{merge_base}:{base_path}")
-                    base_source = _decode_source(base_raw, base_path)
+                    base_encoding = _git_worktree_encoding(
+                        _git_source_attributes(workspace_path, base_path, tree=merge_base)
+                    )
+                    base_source = _decode_source(base_raw, base_path, base_encoding)
                     deleted_defs = (
                         _python_test_definition_hunks(base_source, deleted_changes)
                         if deleted_changes

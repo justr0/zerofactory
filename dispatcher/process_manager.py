@@ -1098,18 +1098,20 @@ def _spawn_windows_job_process(
         raise
 
 
+def _close_local_windows_job_handle(proc: subprocess.Popen) -> None:
+    # Atomically take ownership before CloseHandle: another thread may be
+    # waiting on the same Job's guardian while stop or transfer releases it.
+    job = vars(proc).pop(_WORKER_JOB_HANDLE_ATTR, None)
+    if job is not None:
+        _windows_close_handle(job)
+
+
 def _close_windows_job_for_process(
     proc: subprocess.Popen | None, *, wait_for_guardian: bool = False
 ) -> None:
     if not IS_WINDOWS or proc is None:
         return
-    job = getattr(proc, _WORKER_JOB_HANDLE_ATTR, None)
-    if job is not None:
-        _windows_close_handle(job)
-        try:
-            delattr(proc, _WORKER_JOB_HANDLE_ATTR)
-        except AttributeError:
-            pass
+    _close_local_windows_job_handle(proc)
     if wait_for_guardian:
         guardian = getattr(proc, _WORKER_JOB_GUARDIAN_ATTR, None)
         if guardian is not None:
@@ -1148,13 +1150,7 @@ def transfer_windows_job_handle_to_guardian(
             return False
     except Exception:
         return False
-    job = attributes.get(_WORKER_JOB_HANDLE_ATTR)
-    if job is not None:
-        _windows_close_handle(job)
-        try:
-            delattr(proc, _WORKER_JOB_HANDLE_ATTR)
-        except AttributeError:
-            return False
+    _close_local_windows_job_handle(proc)
     return True
 
 
@@ -2779,7 +2775,7 @@ def _pidfd_signal_verified_member(
     member_start: int,
     sig: int,
 ) -> bool | None:
-    """Signal a token-verified process; None means it vanished before signaling."""
+    """Return True if sent, None if gone, or False if verification was inconclusive."""
     fields = _identity_fields(identity)
     if fields is None or not hasattr(os, "pidfd_open"):
         return False
@@ -2794,6 +2790,8 @@ def _pidfd_signal_verified_member(
         pidfd = os.pidfd_open(member_pid, 0)
     except ProcessLookupError:
         return None
+    except PermissionError:
+        raise
     except OSError:
         return False
     try:
@@ -2816,6 +2814,8 @@ def _pidfd_signal_verified_member(
             send_signal(pidfd, sig, None, 0)
         except ProcessLookupError:
             return None
+        except PermissionError:
+            raise
         except OSError as exc:
             if exc.errno == errno.ESRCH:
                 return None
@@ -2833,25 +2833,23 @@ def _signal_owned_group(
     members: list[tuple[int, int]],
     sig: int,
     *,
-    signaled_members: set[tuple[int, int]] | None = None,
-) -> tuple[bool, bool]:
-    sent_any = False
-    all_resolved = True
+    signaled_members: set[tuple[int, int]],
+    signal_started: list[bool],
+) -> bool:
+    """Record each successful send immediately, even if a later member fails."""
     for member in members:
-        if signaled_members is not None and member in signaled_members:
+        if member in signaled_members:
             continue
         member_pid, member_start = member
-        try:
-            result = _pidfd_signal_verified_member(
-                identity, member_pid, member_start, sig
-            )
-        except Exception:
-            result = False
-        if result is True and signaled_members is not None:
+        result = _pidfd_signal_verified_member(identity, member_pid, member_start, sig)
+        if result is False:
+            # Do not use the rest of a stale sample. A fresh census can
+            # resolve the race after at least one signal has been sent.
+            return False
+        if result is True:
+            signal_started[0] = True
             signaled_members.add(member)
-        sent_any = sent_any or result is True
-        all_resolved = all_resolved and result is not False
-    return sent_any, all_resolved
+    return True
 
 
 def _wait_for_worker_group_gone(
@@ -2859,57 +2857,45 @@ def _wait_for_worker_group_gone(
     timeout: float,
     sig: int | None = None,
     *,
-    signal_sent: bool = False,
     signaled_members: set[tuple[int, int]] | None = None,
-    _signal_started: list[bool] | None = None,
+    signal_started: list[bool] | None = None,
 ) -> bool:
+    if sig is not None and signaled_members is None:
+        signaled_members = set()
+    if signal_started is None:
+        signal_started = [False]
     deadline = time.monotonic() + max(0.0, timeout)
     absent_samples = 0
-    try:
-        while True:
-            state, members, _pgid = _snapshot_owned_process_group(identity)
-            if state == "gone":
-                absent_samples += 1
-                if absent_samples >= _GROUP_ABSENCE_STABLE_SAMPLES:
-                    return True
-            elif state == "owned":
-                absent_samples = 0
-                if sig is not None:
-                    attempted, all_resolved = _signal_owned_group(
-                        identity, members, sig, signaled_members=signaled_members
+    while True:
+        state, members, _pgid = _snapshot_owned_process_group(identity)
+        if state == "gone":
+            absent_samples += 1
+            if absent_samples >= _GROUP_ABSENCE_STABLE_SAMPLES:
+                return True
+        else:
+            absent_samples = 0
+            if state == "owned":
+                if sig is not None and signaled_members is not None:
+                    resolved = _signal_owned_group(
+                        identity,
+                        members,
+                        sig,
+                        signaled_members=signaled_members,
+                        signal_started=signal_started,
                     )
-                    signal_sent = signal_sent or attempted
-                    if attempted and _signal_started is not None:
-                        _signal_started[0] = True
-                    if not all_resolved:
-                        if signal_sent:
-                            raise ProcessGroupSignalSentUnconfirmed(
-                                "A worker signal was sent but group signaling was incomplete"
-                            )
+                    if not resolved and not signal_started[0]:
                         return False
-            else:
-                if not signal_sent:
-                    return False
-                # An exiting member can lose its token before stat reports
-                # the zombie. Wait for fresh proof without signaling anything
-                # from an uncertain sample or counting it toward absence.
-                absent_samples = 0
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                if signal_sent:
-                    raise ProcessGroupSignalSentUnconfirmed(
-                        "A worker signal was sent but group teardown was not confirmed"
-                    )
+            elif not signal_started[0]:
                 return False
-            time.sleep(min(_GROUP_ABSENCE_POLL_SECONDS, remaining))
-    except ProcessGroupSignalSentUnconfirmed:
-        raise
-    except Exception as exc:
-        if signal_sent:
-            raise ProcessGroupSignalSentUnconfirmed(
-                "A worker signal was sent but group teardown was not confirmed"
-            ) from exc
-        raise
+            # An exiting member can lose its token before stat reports the
+            # zombie, either during the census or during pidfd verification.
+            # After a signal, let a fresh census settle either race.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_GROUP_ABSENCE_POLL_SECONDS, remaining))
+
+
 def _windows_terminate_verified_process(
     identity: Mapping[str, Any],
     proc: subprocess.Popen | None = None,
@@ -3028,7 +3014,7 @@ def terminate_process_group(
     if _pid_is_ancestor(pid):
         return False
 
-    signal_sent = False
+    signal_started = _signal_started if _signal_started is not None else [False]
     try:
         state, members, _pgid = _snapshot_owned_process_group(identity)
         if state == "gone":
@@ -3040,83 +3026,55 @@ def terminate_process_group(
 
         # Give each verified member one SIGTERM. Repeat the census during
         # grace for new descendants, not signals to a running cleanup handler.
-        signaled_members: set[tuple[int, int]] = set()
-        signal_sent, all_resolved = _signal_owned_group(
-            identity, members, signal.SIGTERM, signaled_members=signaled_members
+        term_members: set[tuple[int, int]] = set()
+        resolved = _signal_owned_group(
+            identity,
+            members,
+            signal.SIGTERM,
+            signaled_members=term_members,
+            signal_started=signal_started,
         )
-        if signal_sent and _signal_started is not None:
-            _signal_started[0] = True
-        if not all_resolved and not signal_sent:
+        if not resolved and not signal_started[0]:
             return False
-        if signal_sent and proc is not None and getattr(proc, "pid", None) == pid:
-            try:
-                proc.wait(timeout=max(0.0, grace))
-            except Exception:
-                pass
-        if signal_sent:
-            try:
-                if _wait_for_worker_group_gone(
-                    identity,
-                    max(0.0, grace),
-                    signal.SIGTERM,
-                    signal_sent=signal_sent,
-                    signaled_members=signaled_members,
-                    _signal_started=_signal_started,
-                ):
-                    return True
-            except ProcessGroupSignalSentUnconfirmed:
-                signal_sent = True
-
-        state, members, _pgid = _snapshot_owned_process_group(identity)
-        if state == "gone":
-            if _wait_for_worker_group_gone(
-                identity, _GROUP_ABSENCE_POLL_SECONDS, sig=None, signal_sent=signal_sent
-            ):
-                return True
-            if signal_sent:
-                raise ProcessGroupSignalSentUnconfirmed(
-                    "A worker signal was sent but group absence was not confirmed"
-                )
-            return False
-        if state != "owned":
-            if signal_sent:
-                raise ProcessGroupSignalSentUnconfirmed(
-                    "A worker signal was sent but group identity became unknown"
-                )
-            return False
-
-        killed, all_resolved = _signal_owned_group(
-            identity, members, signal.SIGKILL
-        )
-        if killed and _signal_started is not None:
-            _signal_started[0] = True
-        signal_sent = signal_sent or killed
-        if not all_resolved and not signal_sent:
-            return False
-        try:
+        if signal_started[0]:
+            if proc is not None and getattr(proc, "pid", None) == pid:
+                try:
+                    proc.wait(timeout=max(0.0, grace))
+                except Exception:
+                    pass
             if _wait_for_worker_group_gone(
                 identity,
-                5.0,
-                signal.SIGKILL,
-                signal_sent=signal_sent,
-                _signal_started=_signal_started,
+                grace,
+                signal.SIGTERM,
+                signaled_members=term_members,
+                signal_started=signal_started,
             ):
                 return True
-        except ProcessGroupSignalSentUnconfirmed:
-            signal_sent = True
-        if signal_sent:
+
+        # SIGKILL gets its own member set: a member that received TERM may
+        # still need KILL, but should not be signaled again on every census.
+        if _wait_for_worker_group_gone(
+            identity, 5.0, signal.SIGKILL, signal_started=signal_started
+        ):
+            return True
+    except PermissionError as exc:
+        if signal_started[0]:
             raise ProcessGroupSignalSentUnconfirmed(
-                "Worker signals were sent but group teardown was not confirmed"
-            )
+                "A worker signal was sent but permission was denied during group signaling"
+            ) from exc
         return False
-    except ProcessGroupSignalSentUnconfirmed:
-        raise
     except Exception as exc:
-        if signal_sent:
+        if signal_started[0]:
             raise ProcessGroupSignalSentUnconfirmed(
-                "A worker signal was sent but teardown was not confirmed"
+                "A worker signal was sent but group teardown was not confirmed"
             ) from exc
         raise
+    if signal_started[0]:
+        raise ProcessGroupSignalSentUnconfirmed(
+            "Worker signals were sent but group teardown was not confirmed"
+        )
+    return False
+
 
 def terminate_windows_job_object(
     token: str,
@@ -3423,9 +3381,8 @@ def release_scanner_process_resources(
     if not IS_WINDOWS or proc is None:
         return True
     attributes = vars(proc)
-    job = attributes.get(_WORKER_JOB_HANDLE_ATTR)
     guardian = attributes.get(_WORKER_JOB_GUARDIAN_ATTR)
-    if job is None and guardian is None:
+    if attributes.get(_WORKER_JOB_HANDLE_ATTR) is None and guardian is None:
         return True
     database = _effective_marker_db_path(
         db_path
@@ -3449,12 +3406,7 @@ def release_scanner_process_resources(
             job_token, database, boot_id
         ):
             return False
-    if job is not None:
-        _windows_close_handle(job)
-        try:
-            delattr(proc, _WORKER_JOB_HANDLE_ATTR)
-        except AttributeError:
-            pass
+    _close_local_windows_job_handle(proc)
     if guardian is not None:
         _WINDOWS_JOB_GUARDIANS.pop(job_token, None)
         try:

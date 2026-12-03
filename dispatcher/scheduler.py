@@ -1667,6 +1667,8 @@ def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
         return True
     if not isinstance(task_meta, dict):
         return False
+    if task_meta.get("operator_pr_hold") is True:
+        return True
     if _cap_arb.is_review_cap_park(task_meta, status=status, assignee=assignee):
         return True
     if _cap_arb.fix_round_brief(task_meta):
@@ -2297,6 +2299,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             cand_meta = json.loads(row["metadata"] or "{}")
                         except Exception:
                             pass
+                        if cand_meta.get("operator_pr_hold") is True:
+                            continue
                         assignee = normalize_assignee(row["assignee"] or "zf-builder")
                         if (
                             row["status"] == "todo"
@@ -3066,7 +3070,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
                     try:
                         cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, repo_alias, tags, description, worker_pid, started_at FROM tasks
+                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, repo_alias, tags, description, worker_pid, started_at, updated_at FROM tasks
                             WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
                                OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
                                OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
@@ -3074,7 +3078,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         """)
                     except sqlite3.OperationalError:
                         cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, NULL as repo_alias, NULL as tags, description, worker_pid, started_at FROM tasks
+                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, NULL as repo_alias, NULL as tags, description, worker_pid, started_at, updated_at FROM tasks
                             WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
                                OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
                                OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
@@ -3235,10 +3239,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                         )
                                         continue
                                     workspace_path = str(cand_wt)
-                                    cursor.execute(
-                                        "UPDATE tasks SET workspace_path = ? WHERE id = ?",
-                                        (workspace_path, task_id),
-                                    )
+                                    if meta.get("operator_pr_hold") is not True:
+                                        cursor.execute(
+                                            "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+                                            (workspace_path, task_id),
+                                        )
 
                         if workspace_path and Path(workspace_path).exists():
                             if repo_for_task is None:
@@ -3304,7 +3309,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
-                        if (
+                        if meta.get("operator_pr_hold") is True or (
                             status == "blocked"
                             and assignee == "human"
                             and meta.get("reviewer_handoff_pending")
@@ -4334,13 +4339,16 @@ def _poll_pr_and_route_review(
         and row["status"] == "todo"
         and assignee == "zf-reviewer"
     )
+    operator_hold = meta.get("operator_pr_hold") is True
+    hold_transaction_started = False
+    stop_snapshot_kwargs = {}
     try:
         res = subprocess.run(
             [
                 "gh",
                 "pr",
                 "view",
-                f"task/{task_id}",
+                row["pr_url"] if operator_hold else f"task/{task_id}",
                 "--json",
                 "reviewDecision,state,url,mergeable,headRefOid,reviews",
             ],
@@ -4349,7 +4357,7 @@ def _poll_pr_and_route_review(
             cwd=str(repo_path),
             timeout=10,
         )
-        if res.returncode != 0 and row["pr_url"]:
+        if res.returncode != 0 and row["pr_url"] and not operator_hold:
             res = subprocess.run(
                 [
                     "gh",
@@ -4377,14 +4385,51 @@ def _poll_pr_and_route_review(
         decision = pr_data.get("reviewDecision")
         mergeable = pr_data.get("mergeable")
         current_pr_url = pr_data.get("url") or row["pr_url"] or ""
+        if operator_hold and pr_state in ("MERGED", "CLOSED"):
+            # The GitHub result belongs to the hold we polled, not to a task
+            # the operator has since released, reassigned, or paired to another PR.
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+                hold_transaction_started = True
+            latest = cursor.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            latest_values = dict(latest) if latest is not None else {}
+            if not latest_values or any(
+                latest_values.get(key) != row[key] for key in row.keys()
+            ):
+                log_step_state(
+                    "pr_poll", task_id, "skip", "operator hold changed during PR poll"
+                )
+                return True
+            if (
+                latest["worker_pid"] is not None
+                or latest["started_at"] is not None
+                or meta.get("worker_execution_id") is not None
+                or _has_unresolved_worker_evidence(latest, meta, db_path)
+            ):
+                log_step_state(
+                    "pr_poll", task_id, "skip", "operator hold has new worker evidence"
+                )
+                return True
+            stop_snapshot_kwargs["worker_teardown_snapshot"] = {
+                key: row[key]
+                for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+            }
         if pr_state == "MERGED":
             log_step_state(
                 "pr_poll", task_id, "merged", f"{current_pr_url} merged; completing"
             )
-            if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
+            if not _stop_worker_for_cleanup(
+                task_id, cursor, "pr_poll", **stop_snapshot_kwargs
+            ):
                 return True
             _disp._remove_worktree(workspace_path, repo_path)
-            _disp._delete_remote_branch(task_id, repo_path)
+            if operator_hold:
+                # Do not defer remote branch deletion to the next done pass.
+                meta.pop("close_pr", None)
+            else:
+                _disp._delete_remote_branch(task_id, repo_path)
             _merged_arb = _cap_arb.state_of(meta)
             if _merged_arb.get("status") == _cap_arb.STATUS_REQUESTED:
                 # Merged before the arbiter answered (or by them after MERGE):
@@ -4398,6 +4443,7 @@ def _poll_pr_and_route_review(
                 )
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
+            meta.pop("operator_pr_hold", None)
             cursor.execute(
                 "UPDATE tasks SET status = 'done', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
                 (
@@ -4443,15 +4489,24 @@ def _poll_pr_and_route_review(
                         task_id,
                         e,
                     )
+            if hold_transaction_started:
+                conn.commit()
             return True
         elif pr_state == "CLOSED":
             log_step_state(
                 "pr_poll", task_id, "closed", f"{current_pr_url} closed; archiving"
             )
-            if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
+            if not _stop_worker_for_cleanup(
+                task_id, cursor, "pr_poll", **stop_snapshot_kwargs
+            ):
                 return True
             _disp._remove_worktree(workspace_path, repo_path)
-            _disp._delete_remote_branch(task_id, repo_path)
+            if operator_hold:
+                # A replacement PR may still use the branch. Drop any stale
+                # close intent so the next done pass will not delete it.
+                meta.pop("close_pr", None)
+            else:
+                _disp._delete_remote_branch(task_id, repo_path)
             _closed_arb = _cap_arb.state_of(meta)
             if _closed_arb.get("status") == _cap_arb.STATUS_REQUESTED:
                 # A closed PR has nothing left to arbitrate.
@@ -4464,6 +4519,7 @@ def _poll_pr_and_route_review(
                 )
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
+            meta.pop("operator_pr_hold", None)
             cursor.execute(
                 "UPDATE tasks SET status = 'done', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
                 (
@@ -4476,8 +4532,10 @@ def _poll_pr_and_route_review(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'closed', 'PR closed on GitHub, task archived', ?)",
                 (task_id, now),
             )
+            if hold_transaction_started:
+                conn.commit()
             return True
-        if terminal_only:
+        if terminal_only or operator_hold:
             return True
 
         # Review-cap arbitration park. While a request is open - and after any
@@ -5179,6 +5237,9 @@ def _poll_pr_and_route_review(
         log_step_state("pr_poll", task_id, "error", str(e))
         _log.info("Reviewer PR check skipped for task %s: %s", task_id, e)
         return False
+    finally:
+        if hold_transaction_started and conn.in_transaction:
+            conn.rollback()
 
 
 def _handle_packaging_failure(
@@ -5325,6 +5386,7 @@ def _stop_worker_for_cleanup(
     db_path: Path | None = None,
     execution_id: str | None = None,
     require_target: bool = False,
+    worker_teardown_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Only let cleanup proceed after worker termination is confirmed."""
     import dispatcher as _disp
@@ -5340,6 +5402,8 @@ def _stop_worker_for_cleanup(
         stop_kwargs["execution_id"] = execution_id
     if require_target:
         stop_kwargs["require_target"] = True
+    if worker_teardown_snapshot is not None:
+        stop_kwargs["worker_teardown_snapshot"] = worker_teardown_snapshot
     try:
         stopped = _disp.stop_task_worker(task_id, cursor, **stop_kwargs)
     except Exception as exc:
