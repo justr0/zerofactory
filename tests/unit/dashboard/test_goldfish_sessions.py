@@ -84,10 +84,21 @@ def test_goldfish_standalone_session_stop_updates_state_db(tmp_path, monkeypatch
         ).fetchone()[0]
 
 
-def test_goldfish_task_session_cleanup_updates_state_db(tmp_path, monkeypatch):
+def test_goldfish_task_without_worker_session_stop_updates_state_db(
+    tmp_path, monkeypatch
+):
     state_db = tmp_path / "goldfish.db"
     _make_state_db(state_db, "gold-session", title="Task", cwd="/tmp")
     monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    import dispatcher
+
+    stop_worker_calls = []
+    monkeypatch.setattr(
+        dispatcher,
+        "stop_task_worker",
+        lambda *args, **kwargs: stop_worker_calls.append((args, kwargs)) or True,
+    )
+
     monkeypatch.setattr(tasks_routes, "init_db", lambda: None)
     monkeypatch.setattr(
         tasks_routes,
@@ -113,6 +124,8 @@ def test_goldfish_task_session_cleanup_updates_state_db(tmp_path, monkeypatch):
         conn.execute(
             "CREATE TABLE task_comments (task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
         )
+        # The route starts its own transaction with BEGIN IMMEDIATE.
+        conn.commit()
         try:
             yield conn
         finally:
@@ -122,7 +135,90 @@ def test_goldfish_task_session_cleanup_updates_state_db(tmp_path, monkeypatch):
     result = tasks_routes.stop_task_session("task-1")
 
     assert result["ok"] is True
+    assert stop_worker_calls == []
     with sqlite3.connect(state_db) as conn:
         assert conn.execute(
             "SELECT ended_at FROM sessions WHERE id = 'gold-session'"
         ).fetchone()[0]
+
+def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypatch):
+    import dispatcher
+    from dispatcher import process_manager
+
+    monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
+    monkeypatch.setattr(tasks_routes, "init_db", lambda: None)
+
+    def fail_profile_resolver(_role):
+        raise RuntimeError("state DB unavailable")
+
+    monkeypatch.setattr(tasks_routes, "resolve_profile_state_db", fail_profile_resolver)
+    monkeypatch.setattr(tasks_routes, "transition_task", None)
+
+    stop_calls = []
+    events = []
+
+    def stop_worker(*args, **kwargs):
+        stop_calls.append((args, kwargs))
+        return True
+
+    def cleanup_worker(task_id, pid, *, cursor, **kwargs):
+        assert task_id == "task-cleanup"
+        assert pid == 4242
+        assert cursor.connection.in_transaction is False
+        row = cursor.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert row["status"] == "todo"
+        events.append("worker-cleanup")
+
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(
+        process_manager, "cleanup_stopped_task_worker", cleanup_worker
+    )
+    monkeypatch.setattr(
+        tasks_routes,
+        "_trigger_async_dispatch",
+        lambda _context: events.append("dispatch"),
+    )
+
+    @contextmanager
+    def kanban_db():
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE tasks ("
+            "id TEXT PRIMARY KEY, status TEXT, assignee TEXT, metadata TEXT, "
+            "updated_at INTEGER, worker_pid INTEGER, started_at INTEGER)"
+        )
+        metadata = {
+            "session_id": "gold-session",
+            "worker_pid": 4242,
+            "worker_process_identity": {"pid": 4242, "start_time": 100},
+            "worker_execution_id": "execution-task-cleanup",
+        }
+        conn.execute(
+            "INSERT INTO tasks VALUES (?, 'running', 'zf-goldfish', ?, 1, 4242, 100)",
+            ("task-cleanup", json.dumps(metadata)),
+        )
+        conn.execute(
+            "CREATE TABLE task_activity ("
+            "task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE task_comments ("
+            "task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
+        )
+        conn.commit()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(tasks_routes, "get_db_conn", kanban_db)
+    result = tasks_routes.stop_task_session("task-cleanup", to_status="todo")
+
+    assert result["ok"] is True
+    assert result["status"] == "todo"
+    assert len(stop_calls) == 1
+    assert events == ["worker-cleanup", "dispatch"]

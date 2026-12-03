@@ -18,7 +18,7 @@ _DASHBOARD_ROOT = str(Path(__file__).resolve().parent.parent)
 if _DASHBOARD_ROOT not in sys.path:
     sys.path.insert(0, _DASHBOARD_ROOT)
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 try:
     from ...paths import AGENT_ROLES, get_active_profile, resolve_profile_state_db
@@ -37,6 +37,14 @@ except (ImportError, ValueError):
         from dispatcher import transition_task  # type: ignore
     except (ImportError, ValueError):
         transition_task = None
+
+try:
+    from ...dispatcher.worker_handoff import resolve_worker_execution_id
+except (ImportError, ValueError):
+    try:
+        from dispatcher.worker_handoff import resolve_worker_execution_id  # type: ignore
+    except (ImportError, ValueError):
+        resolve_worker_execution_id = None
 
 try:
     from ..db import (
@@ -155,6 +163,114 @@ def _session_counter(value: Any) -> int:
         return int(value)
     except ValueError:
         return 0
+
+def _task_metadata_worker_pid(metadata: dict[str, Any]) -> int | None:
+    """Return a usable PID recorded in task metadata, if present."""
+    value = metadata.get("worker_pid")
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return None
+
+def _worker_cleanup_confirms_execution(
+    cleanup_targets: list[tuple[Any, Any, Any]], execution_id: Any
+) -> bool:
+    """Confirm an execution only when its successful stop had a usable PID target."""
+    if not isinstance(execution_id, str) or not execution_id:
+        return False
+    for target_pid, identity, target_execution_id in cleanup_targets:
+        if target_execution_id != execution_id:
+            continue
+        identity_pid = identity.get("pid") if isinstance(identity, dict) else None
+        if type(target_pid) is not int or target_pid <= 1:
+            target_pid = identity_pid
+        if (
+            type(target_pid) is int
+            and target_pid > 1
+            and (identity_pid is None or identity_pid == target_pid)
+        ):
+            return True
+    return False
+
+
+
+def _task_quarantined_worker_execution_ids(cursor: Any, task_id: str) -> list[Any]:
+    """List each task-scoped durable stop for exact resolution."""
+    table = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'superseded_worker_stops'"
+    ).fetchone()
+    if table is None:
+        return []
+    rows = cursor.execute(
+        "SELECT worker_execution_id FROM superseded_worker_stops "
+        "WHERE task_id = ? ORDER BY created_at DESC, rowid DESC",
+        (task_id,),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+def _require_matching_quarantine_for_current_worker(
+    current_worker_stop: tuple[Any, Any, Any],
+    resolved_quarantines: list[tuple[int, dict[str, Any], str]],
+    *,
+    route: str,
+) -> None:
+    current_pid, current_identity, current_execution_id = current_worker_stop
+    for quarantine_pid, quarantine_identity, quarantine_execution_id in (
+        resolved_quarantines
+    ):
+        if quarantine_execution_id != current_execution_id:
+            continue
+        if (
+            type(current_pid) is not int
+            or quarantine_pid != current_pid
+            or quarantine_identity != current_identity
+        ):
+            raise RuntimeError(
+                f"Cannot safely {route} task: current worker identity conflicts "
+                "with quarantined worker identity"
+            )
+
+def _pending_stop_matches_quarantine(
+    pending_stop: Any,
+    resolved_quarantines: list[tuple[int, dict[str, Any], str]],
+) -> bool:
+    """Require durable teardown evidence to match the exact pending execution."""
+    if not isinstance(pending_stop, dict):
+        return False
+    pending_execution_id = pending_stop.get("worker_execution_id")
+    pending_pid = pending_stop.get("pid")
+    pending_identity = pending_stop.get("identity")
+    if (
+        not isinstance(pending_execution_id, str)
+        or not pending_execution_id
+        or type(pending_pid) is not int
+        or pending_pid <= 1
+        or not isinstance(pending_identity, dict)
+        or type(pending_identity.get("pid")) is not int
+        or pending_identity["pid"] != pending_pid
+    ):
+        return False
+    return any(
+        quarantine_execution_id == pending_execution_id
+        and type(quarantine_pid) is int
+        and quarantine_pid == pending_pid
+        and quarantine_identity == pending_identity
+        for quarantine_pid, quarantine_identity, quarantine_execution_id in (
+            resolved_quarantines
+        )
+    )
+
+
+
+
+
+
+
 
 
 def _validate_linked_repo_aliases(
@@ -618,7 +734,7 @@ def get_task(task_id: str):
         )
         task["activity"] = [dict(r) for r in cursor.fetchall()]
 
-        task["session_progress"] = resolve_task_session_progress(task, backfill=True)
+        task["session_progress"] = resolve_task_session_progress(task, backfill=False)
 
         return {"ok": True, "task": task}
 
@@ -644,7 +760,7 @@ def _get_task_sessions(task_id: str):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
-        prog = resolve_task_session_progress(task, backfill=True)
+        prog = resolve_task_session_progress(task, backfill=False)
         return {
             "ok": True,
             "session_progress": prog,
@@ -659,11 +775,23 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
     now = int(time.time())
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        # Keep task state and any durable worker-stop ledger update in one
+        # caller-owned transaction.
+        conn.execute("BEGIN IMMEDIATE")
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
+        worker_teardown_snapshot = {
+            "status": task.get("status"),
+            "assignee": task.get("assignee"),
+            "metadata": task_row["metadata"],
+        }
+        if "worker_pid" in task:
+            worker_teardown_snapshot["worker_pid"] = task.get("worker_pid")
+        if "started_at" in task:
+            worker_teardown_snapshot["started_at"] = task.get("started_at")
 
         raw_meta = task.get("metadata") or "{}"
         try:
@@ -671,52 +799,227 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         except Exception:
             meta = {}
 
-        # Safely terminate active worker process group via dispatcher
+        # The dispatcher writes the deliberate-stop marker before signalling;
+        # refuse to signal or transition state if that support is unavailable.
         try:
             from ...dispatcher import _mark_task_session_ended, stop_task_worker
+            from ...dispatcher.process_manager import (
+                cleanup_stopped_task_worker,
+                resolve_quarantined_worker_stop,
+            )
         except Exception:
             try:
                 from dispatcher import (  # type: ignore
                     _mark_task_session_ended,
                     stop_task_worker,
                 )
+                from dispatcher.process_manager import (  # type: ignore
+                    cleanup_stopped_task_worker,
+                    resolve_quarantined_worker_stop,
+                )
             except Exception:
                 stop_task_worker = None
                 _mark_task_session_ended = None
+                cleanup_stopped_task_worker = None
+                resolve_quarantined_worker_stop = None
+        stop_pid = worker_teardown_snapshot.get("worker_pid")
+        metadata_worker_pid = meta.get("worker_pid")
+        if stop_pid is None:
+            stop_pid = _task_metadata_worker_pid(meta)
+        stop_identity = meta.get("worker_process_identity")
+        stop_execution_id = meta.get("worker_execution_id")
+        current_execution_id = None
+        current_worker_pid = stop_pid
+        current_worker_identity = stop_identity
+        current_worker_execution_id = stop_execution_id
+        current_worker_is_tracked = any(
+            value is not None
+            for value in (
+                worker_teardown_snapshot.get("worker_pid"),
+                metadata_worker_pid,
+                current_worker_identity,
+                current_worker_execution_id,
+            )
+        )
+        pending_stop = meta.get("superseded_worker_stop_pending")
+        pending_execution_id = (
+            pending_stop.get("worker_execution_id")
+            if isinstance(pending_stop, dict)
+            else None
+        )
+        quarantine_execution_ids = _task_quarantined_worker_execution_ids(
+            cursor, task_id
+        )
+        has_pending_stop = pending_stop is not None
+        needs_worker_stop = (
+            current_worker_is_tracked
+            or has_pending_stop
+            or bool(quarantine_execution_ids)
+        )
+        if needs_worker_stop and (
+            stop_task_worker is None
+            or cleanup_stopped_task_worker is None
+            or (
+                (has_pending_stop or quarantine_execution_ids)
+                and resolve_quarantined_worker_stop is None
+            )
+        ):
+            raise RuntimeError(
+                "Cannot safely stop task worker without dispatcher marker support"
+            )
+        resolved_quarantines = []
+        if has_pending_stop or quarantine_execution_ids:
+            if has_pending_stop and (
+                not isinstance(pending_execution_id, str)
+                or not pending_execution_id
+                or pending_execution_id not in quarantine_execution_ids
+            ):
+                raise RuntimeError(
+                    "Cannot safely stop task: quarantined identity is missing or ambiguous"
+                )
+            for quarantine_execution_id in quarantine_execution_ids:
+                if (
+                    not isinstance(quarantine_execution_id, str)
+                    or not quarantine_execution_id
+                ):
+                    raise RuntimeError(
+                        "Cannot safely stop task: quarantined identity is missing or ambiguous"
+                    )
+                resolved = resolve_quarantined_worker_stop(
+                    cursor,
+                    task_id,
+                    get_db_path(),
+                    execution_id=quarantine_execution_id,
+                )
+                if resolved is None:
+                    raise RuntimeError(
+                        "Cannot safely stop task: quarantined identity is missing or ambiguous"
+                    )
+                resolved_quarantines.append(resolved)
+        if has_pending_stop and not _pending_stop_matches_quarantine(
+            pending_stop, resolved_quarantines
+        ):
+            conn.rollback()
+            return {
+                "ok": False,
+                "stopped": False,
+                "outcome": "unconfirmed",
+                "task_id": task_id,
+                "status": task.get("status"),
+                "message": (
+                    "Worker stop remains unconfirmed; task state and occupancy "
+                    "evidence were preserved."
+                ),
+            }
+        resolved_quarantine = bool(resolved_quarantines)
+        unconfirmed_worker_occupancy = any(
+            meta.get(key)
+            for key in (
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "worker_teardown_unconfirmed",
+            )
+        )
+        worker_identity_pid = (
+            current_worker_identity.get("pid")
+            if isinstance(current_worker_identity, dict)
+            else None
+        )
+        has_exact_current_stop_target = (
+            type(worker_identity_pid) is int
+            and worker_identity_pid > 1
+            and (
+                current_worker_pid is None
+                or current_worker_pid == worker_identity_pid
+            )
+        )
+        has_exact_pending_quarantine_target = (
+            isinstance(pending_execution_id, str)
+            and any(
+                target[2] == pending_execution_id for target in resolved_quarantines
+            )
+        )
+        if (
+            unconfirmed_worker_occupancy
+            and not has_exact_current_stop_target
+            and not has_exact_pending_quarantine_target
+        ):
+            conn.rollback()
+            return {
+                "ok": False,
+                "stopped": False,
+                "outcome": "unconfirmed",
+                "task_id": task_id,
+                "status": task.get("status"),
+                "message": (
+                    "Worker stop remains unconfirmed; task state and occupancy "
+                    "evidence were preserved."
+                ),
+            }
 
-        if stop_task_worker is not None:
-            try:
-                stop_task_worker(task_id, cursor=cursor)
-            except Exception as e:
-                _log.warning("stop_task_worker failed for %s: %s", task_id, e)
-        else:
-            wpid = meta.get("worker_pid")
-            try:
-                wpid_num = int(wpid) if wpid is not None else None
-            except (TypeError, ValueError):
-                wpid_num = None
-            # os.killpg(1, sig) == kill(-1, sig): a broadcast to every process
-            # the caller may signal. killpg(0, sig) signals the caller's own
-            # process group. A stale or placeholder worker_pid (0/1/negative)
-            # must be rejected outright, before any probe or signal.
-            if wpid_num is None or wpid_num <= 1:
-                wpid_num = None
-            else:
-                try:
-                    os.kill(wpid_num, 0)
-                except OSError:
-                    wpid_num = None  # dead or unsignalable: never signal
-            if wpid_num is not None:
-                try:
-                    if IS_WINDOWS:
-                        kill_tree(wpid_num)
-                    else:
-                        os.killpg(wpid_num, 15)
-                except Exception:
-                    try:
-                        os.kill(wpid_num, 15)
-                    except Exception:
-                        pass
+        _require_matching_quarantine_for_current_worker(
+            (
+                current_worker_pid,
+                current_worker_identity,
+                current_worker_execution_id,
+            ),
+            resolved_quarantines,
+            route="stop",
+        )
+        stop_cleanup_targets = []
+        stopped_execution_ids = set()
+        for quarantine_target in resolved_quarantines:
+            pid, identity, execution_id = quarantine_target
+            if execution_id in stopped_execution_ids:
+                continue
+            if stop_task_worker(
+                task_id,
+                cursor=cursor,
+                pid=pid,
+                identity=identity,
+                execution_id=execution_id,
+                worker_teardown_snapshot=worker_teardown_snapshot,
+                defer_cleanup=True,
+            ) is False:
+                raise RuntimeError(
+                    "Cannot complete task stop while the quarantined worker PID is alive"
+                )
+            stopped_execution_ids.add(execution_id)
+            stop_cleanup_targets.append(quarantine_target)
+        current_worker_stop = (
+            current_worker_pid,
+            current_worker_identity,
+            current_worker_execution_id,
+        )
+        if current_worker_is_tracked and not (
+            isinstance(current_worker_execution_id, str)
+            and current_worker_execution_id in stopped_execution_ids
+        ):
+            if stop_task_worker(
+                task_id,
+                cursor=cursor,
+                pid=current_worker_pid,
+                identity=current_worker_identity,
+                execution_id=current_worker_execution_id,
+                worker_teardown_snapshot=worker_teardown_snapshot,
+                defer_cleanup=True,
+            ) is False:
+                raise RuntimeError(
+                    "Cannot complete task stop while the current worker PID is alive"
+                )
+            stop_cleanup_targets.append(current_worker_stop)
+        current_execution_id = (
+            current_worker_execution_id
+            if _worker_cleanup_confirms_execution(
+                stop_cleanup_targets, current_worker_execution_id
+            )
+            else None
+        )
+        if not conn.in_transaction:
+
+            conn.execute("BEGIN IMMEDIATE")
+        if stop_cleanup_targets:
+            meta.pop("reviewer_handoff_worker_stop_unconfirmed", None)
+            meta.pop("worker_teardown_unconfirmed", None)
 
         # Finalize ongoing sessions in metadata
         if _mark_task_session_ended is not None:
@@ -734,6 +1037,19 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         meta["blocked_reason"] = "AI session stopped by user"
         meta["blocked_reason_type"] = "human-gate"
         meta.pop("worker_pid", None)
+        meta.pop("worker_process_identity", None)
+        meta.pop("worker_execution_id", None)
+        transition_metadata_patch = meta
+        if stop_cleanup_targets or resolved_quarantine:
+            transition_metadata_patch = dict(meta)
+        if stop_cleanup_targets:
+            transition_metadata_patch[
+                "reviewer_handoff_worker_stop_unconfirmed"
+            ] = None
+            transition_metadata_patch["worker_teardown_unconfirmed"] = None
+        if resolved_quarantine:
+            meta.pop("superseded_worker_stop_pending", None)
+            transition_metadata_patch["superseded_worker_stop_pending"] = None
         meta.pop("session_id", None)
         meta.pop("started_at", None)
 
@@ -755,15 +1071,50 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 blocked_reason="AI session stopped by user"
                 if target_status == "blocked"
                 else None,
-                metadata_patch=meta,
+                metadata_patch=transition_metadata_patch,
                 actor="user",
                 comment="⏹ AI session manually stopped by user.",
+                worker_teardown_done=True,
+                worker_teardown_snapshot=worker_teardown_snapshot,
+                worker_execution_id=current_execution_id,
+                expected_assignee=task.get("assignee"),
+                operator_action=True,
+                caller_managed_transaction=True,
             )
         else:
-            cursor.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
-                (target_status, assignee, json.dumps(meta), now, task_id),
+            where = "id = ? AND status IS ? AND metadata IS ? AND assignee IS ?"
+            params = [
+                target_status,
+                assignee,
+                json.dumps(meta),
+                now,
+                task_id,
+                worker_teardown_snapshot["status"],
+                worker_teardown_snapshot["metadata"],
+                worker_teardown_snapshot["assignee"],
+            ]
+            if "worker_pid" in worker_teardown_snapshot:
+                where += " AND worker_pid IS ?"
+                params.append(worker_teardown_snapshot["worker_pid"])
+            if "started_at" in worker_teardown_snapshot:
+                where += " AND started_at IS ?"
+                params.append(worker_teardown_snapshot["started_at"])
+            worker_clear = (
+                ", worker_pid = NULL, started_at = NULL"
+                if "worker_pid" in worker_teardown_snapshot
+                else ""
             )
+            cursor.execute(
+                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ?"
+                + worker_clear
+                + " WHERE "
+                + where,
+                params,
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Task {task_id} changed after its worker was stopped"
+                )
             cursor.execute(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'user', 'session_aborted', 'AI session stopped by user', ?)",
                 (task_id, now),
@@ -772,13 +1123,25 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'user', '⏹ AI session manually stopped by user.', ?)",
                 (task_id, now),
             )
-
-        # Mark ended_at in profile state.db if session_id is active
+        for quarantine_pid, _, quarantine_execution_id in resolved_quarantines:
+            cursor.execute(
+                "DELETE FROM superseded_worker_stops "
+                "WHERE task_id = ? AND worker_execution_id = ? "
+                "AND pid = ? AND state = 'quarantined'",
+                (task_id, quarantine_execution_id, quarantine_pid),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "Quarantined worker stop record changed before it could be removed"
+                )
+        conn.commit()
+        # The profile database is independent of the task transaction. Only
+        # finalize its session after the task transition has committed.
         if active_sid:
             for prof in AGENT_ROLES:
-                sdb = resolve_profile_state_db(prof)
-                if sdb and sdb.exists():
-                    try:
+                try:
+                    sdb = resolve_profile_state_db(prof)
+                    if sdb and sdb.exists():
                         import sqlite3 as _sqlite3
 
                         with _sqlite3.connect(str(sdb), timeout=2.0) as pconn:
@@ -788,11 +1151,29 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                                 (now, active_sid),
                             )
                             pconn.commit()
-                    except Exception:
-                        pass
+                except Exception as profile_cleanup_error:
+                    _log.debug(
+                        "Could not finalize session %s for profile %s: %s",
+                        active_sid,
+                        prof,
+                        profile_cleanup_error,
+                    )
 
-        conn.commit()
-
+        for cleanup_pid, cleanup_identity, cleanup_execution_id in stop_cleanup_targets:
+            try:
+                cleanup_stopped_task_worker(
+                    task_id,
+                    cleanup_pid,
+                    cursor=cursor,
+                    identity=cleanup_identity,
+                    execution_id=cleanup_execution_id,
+                )
+            except Exception as cleanup_error:
+                _log.warning(
+                    "Committed stop for task %s but worker artifact cleanup failed: %s",
+                    task_id,
+                    cleanup_error,
+                )
         if (
             target_status == "todo"
             and not os.environ.get("ZEROFACTORY_SKIP_DISPATCHER")
@@ -993,7 +1374,9 @@ def update_task(task_id: str, req: TaskUpdate):
 
 
 @router.post("/tasks/{task_id}/move")
-def move_task(task_id: str, req: TaskMove):
+def move_task(
+    task_id: str, req: TaskMove, http_response: Response = None  # type: ignore[assignment]
+):
     """Move a task to another status / column (e.g. via Drag and Drop)."""
     init_db()
     if req.status not in VALID_STATUSES and req.status != "human":
@@ -1023,16 +1406,23 @@ def move_task(task_id: str, req: TaskMove):
     with get_db_conn() as conn:
         cursor = conn.cursor()
         if (
+            req.status in ("todo", "done")
+            and not (req.actor and req.actor.startswith("zf-"))
+            and not conn.in_transaction
+        ):
+            # Serialize the worker teardown and its task/ledger commit.
+            conn.execute("BEGIN IMMEDIATE")
+        if (
             req.actor
             and req.actor.startswith("zf-")
-            and req.status in ("running", "done")
+            and req.status in ("running", "done", "triage")
             and not conn.in_transaction
         ):
             # Serialize the ownership check with dispatcher claims/recovery so
             # a stale report cannot pass on a snapshot from before reassignment.
             conn.execute("BEGIN IMMEDIATE")
         cursor.execute(
-            "SELECT status, assignee, metadata, board_slug, title, pr_url FROM tasks WHERE id = ?",
+            "SELECT status, assignee, metadata, board_slug, title, pr_url, worker_pid, started_at FROM tasks WHERE id = ?",
             (task_id,),
         )
         curr = cursor.fetchone()
@@ -1052,6 +1442,74 @@ def move_task(task_id: str, req: TaskMove):
             meta = json.loads(meta_raw or "{}")
         except Exception:
             pass
+        original_worker_identity = meta.get("worker_process_identity")
+        original_worker_execution_id = meta.get("worker_execution_id")
+        metadata_worker_pid = meta.get("worker_pid")
+        pending_worker_stop = meta.get("superseded_worker_stop_pending")
+        pending_worker_execution_id = (
+            pending_worker_stop.get("worker_execution_id")
+            if isinstance(pending_worker_stop, dict)
+            else None
+        )
+        quarantine_execution_ids = _task_quarantined_worker_execution_ids(
+            cursor, task_id
+        )
+        resolved_worker_quarantines = []
+        resolved_worker_quarantine = False
+        worker_teardown_snapshot = {
+            "status": prev_status,
+            "assignee": curr["assignee"],
+            "metadata": meta_raw,
+        }
+        if "worker_pid" in curr.keys():
+            worker_teardown_snapshot["worker_pid"] = curr["worker_pid"]
+        if "started_at" in curr.keys():
+            worker_teardown_snapshot["started_at"] = curr["started_at"]
+        worker_stop_pid = worker_teardown_snapshot.get("worker_pid")
+        if worker_stop_pid is None:
+            worker_stop_pid = _task_metadata_worker_pid(meta)
+        worker_stop_identity = original_worker_identity
+        worker_stop_execution_id = original_worker_execution_id
+        current_worker_stop = (
+            worker_stop_pid,
+            worker_stop_identity,
+            worker_stop_execution_id,
+        )
+        current_worker_pid, current_worker_identity, current_worker_execution_id = (
+            current_worker_stop
+        )
+        current_worker_is_tracked = any(
+            value is not None
+            for value in (
+                worker_teardown_snapshot.get("worker_pid"),
+                metadata_worker_pid,
+                current_worker_identity,
+                current_worker_execution_id,
+            )
+        )
+        try:
+            resolved_worker_execution_id = None
+            if (
+                resolve_worker_execution_id is not None
+                and req.actor
+                and req.actor.startswith("zf-")
+                and prev_status == "running"
+                and (curr["assignee"] or "") == req.actor
+                and (
+                    req.status in ("blocked", "done", "running")
+                    or (
+                        req.actor == "zf-orchestrator"
+                        and req.status == "triage"
+                        and req.assignee == "human"
+                    )
+                )
+            ):
+                resolved_worker_execution_id = resolve_worker_execution_id(
+                    req.worker_execution_id, actor=req.actor
+                )
+        except Exception:
+            resolved_worker_execution_id = None
+
 
         meta_updated = False
         if req.status == "human":
@@ -1126,15 +1584,91 @@ def move_task(task_id: str, req: TaskMove):
                 "status": prev_status,
                 "prev_status": prev_status,
                 "ignored": True,
+                "outcome": "ignored",
                 "reason": f"Report ignored: {stale_reason}",
             }
 
         current_worker_report = (
-            req.worker_execution_id is not None
-            and req.worker_execution_id == meta.get("worker_execution_id")
+            resolved_worker_execution_id is not None
+            and resolved_worker_execution_id == meta.get("worker_execution_id")
             and prev_status == "running"
             and (curr["assignee"] or "") == (req.actor or "")
         )
+        orchestrator_triage_request = (
+            is_orchestrator_actor and req.status == "triage"
+        )
+        if orchestrator_triage_request and (
+            prev_status != "running"
+            or (curr["assignee"] or "") != "zf-orchestrator"
+            or req.assignee != "human"
+            or not current_worker_report
+        ):
+            reject_reason = (
+                "triage move requires the current zf-orchestrator execution, "
+                "assignee human, and its matching worker execution ID"
+            )
+            log_step_state(
+                "move",
+                task_id,
+                "stale_worker_triage_ignored",
+                reject_reason,
+                logger=_log,
+            )
+            log_step_end(
+                "move", move_t0, task_id, "skipped", reject_reason, logger=_log
+            )
+            log_activity(
+                conn,
+                task_id,
+                req.actor or "user",
+                "move_rejected",
+                f"Worker triage report ignored: {reject_reason}",
+            )
+            conn.commit()
+            return {
+                "ok": True,
+                "id": task_id,
+                "status": prev_status,
+                "prev_status": prev_status,
+                "ignored": True,
+                "outcome": "ignored",
+                "reason": f"Worker triage report ignored: {reject_reason}",
+            }
+
+        if (
+            req.status == "blocked"
+            and is_agent_actor
+            and prev_status == "running"
+            and not current_worker_report
+        ):
+            reject_reason = "no matching dispatcher-tracked worker execution"
+            log_step_state(
+                "move",
+                task_id,
+                "stale_worker_block_ignored",
+                reject_reason,
+                logger=_log,
+            )
+            log_step_end(
+                "move", move_t0, task_id, "skipped", reject_reason, logger=_log
+            )
+            log_activity(
+                conn,
+                task_id,
+                req.actor or "user",
+                "move_rejected",
+                f"Worker block report ignored: {reject_reason}",
+            )
+            conn.commit()
+            return {
+                "ok": True,
+                "id": task_id,
+                "status": prev_status,
+                "prev_status": prev_status,
+                "ignored": True,
+                "outcome": "ignored",
+                "reason": f"Worker block report ignored: {reject_reason}",
+            }
         worker_report_rejected = (
             wants_packaging
             and req.status in ("done", "running")
@@ -1202,6 +1736,7 @@ def move_task(task_id: str, req: TaskMove):
                 "status": prev_status,
                 "prev_status": prev_status,
                 "ignored": True,
+                "outcome": "ignored",
                 "reason": f"Completion ignored: {park_reason}",
             }
 
@@ -1213,9 +1748,8 @@ def move_task(task_id: str, req: TaskMove):
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
                     meta_updated = True
-                if "worker_execution_id" in meta:
-                    meta.pop("worker_execution_id", None)
-                    meta_updated = True
+# Keep the dispatch token while the worker PID remains attached. The reaper
+# clears both only after confirming that the worker has detached.
                 if "close_pr" in meta:
                     meta.pop("close_pr", None)
                     meta_updated = True
@@ -1250,7 +1784,7 @@ def move_task(task_id: str, req: TaskMove):
             meta_updated = True
 
         should_stop_worker = False
-        prev_worker_pid = None
+        worker_teardown_done = False
         if req.status in ("todo", "running", "done"):
             if "last_worker_failure" in meta:
                 meta.pop("last_worker_failure", None)
@@ -1269,7 +1803,6 @@ def move_task(task_id: str, req: TaskMove):
                 meta.pop("conflict_retries", None)
                 meta_updated = True
             if req.status == "todo" or (req.status == "done" and not is_agent_actor):
-                prev_worker_pid = meta.get("worker_pid")
                 if "worker_pid" in meta or "session_id" in meta or "started_at" in meta:
                     meta.pop("worker_pid", None)
                     meta.pop("session_id", None)
@@ -1327,31 +1860,315 @@ def move_task(task_id: str, req: TaskMove):
             _clear_spawn_failure_state(meta)
             meta_updated = True
 
+        transition_metadata_patch = meta
+
+        unconfirmed_worker_occupancy = any(
+            meta.get(key)
+            for key in (
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "worker_teardown_unconfirmed",
+            )
+        )
+        worker_identity_pid = (
+            current_worker_identity.get("pid")
+            if isinstance(current_worker_identity, dict)
+            else None
+        )
+        has_exact_current_stop_target = (
+            type(worker_identity_pid) is int
+            and worker_identity_pid > 1
+            and (
+                current_worker_pid is None
+                or current_worker_pid == worker_identity_pid
+            )
+        )
+
+        has_exact_pending_worker_quarantine = (
+            isinstance(pending_worker_execution_id, str)
+            and bool(pending_worker_execution_id)
+            and pending_worker_execution_id in quarantine_execution_ids
+        )
+
+        def unconfirmed_worker_stop_result():
+            if http_response is not None:
+                http_response.status_code = 409
+            conn.rollback()
+            return {
+                "ok": False,
+                "id": task_id,
+                "status": prev_status,
+                "prev_status": prev_status,
+                "outcome": "unconfirmed",
+                "reason": (
+                    "Worker stop remains unconfirmed; task state and occupancy "
+                    "evidence were preserved."
+                ),
+            }
+
+        if (
+            should_stop_worker
+            and unconfirmed_worker_occupancy
+            and not has_exact_current_stop_target
+            and not has_exact_pending_worker_quarantine
+        ):
+            return unconfirmed_worker_stop_result()
+
+        if (
+            req.status == "done"
+            and not should_stop_worker
+            and unconfirmed_worker_occupancy
+            and not has_exact_current_stop_target
+        ):
+            return unconfirmed_worker_stop_result()
+        worker_cleanup_targets = []
+        if should_stop_worker:
+            if (
+                current_worker_is_tracked
+                or pending_worker_stop is not None
+                or quarantine_execution_ids
+            ):
+                try:
+                    from ...dispatcher import stop_task_worker
+                    from ...dispatcher.process_manager import (
+                        cleanup_stopped_task_worker,
+                        resolve_quarantined_worker_stop,
+                    )
+                except Exception:
+                    try:
+                        from dispatcher import stop_task_worker  # type: ignore
+                        from dispatcher.process_manager import (  # type: ignore
+                            cleanup_stopped_task_worker,
+                            resolve_quarantined_worker_stop,
+                        )
+                    except Exception:
+                        stop_task_worker = None
+                        cleanup_stopped_task_worker = None
+                        resolve_quarantined_worker_stop = None
+                if (
+                    stop_task_worker is None
+                    or cleanup_stopped_task_worker is None
+                    or (
+                        (pending_worker_stop is not None or quarantine_execution_ids)
+                        and resolve_quarantined_worker_stop is None
+                    )
+                ):
+                    if (
+                        unconfirmed_worker_occupancy
+                        and not has_exact_current_stop_target
+                    ):
+                        return unconfirmed_worker_stop_result()
+                    raise RuntimeError(
+                        "Cannot safely move task without dispatcher marker support"
+                    )
+                if pending_worker_stop is not None or quarantine_execution_ids:
+                    if pending_worker_stop is not None and (
+                        not isinstance(pending_worker_execution_id, str)
+                        or not pending_worker_execution_id
+                        or pending_worker_execution_id not in quarantine_execution_ids
+                    ):
+                        if (
+                            unconfirmed_worker_occupancy
+                            and not has_exact_current_stop_target
+                        ):
+                            return unconfirmed_worker_stop_result()
+                        raise RuntimeError(
+                            "Cannot safely move task: quarantined worker identity is "
+                            "missing or ambiguous"
+                        )
+                    for quarantine_execution_id in quarantine_execution_ids:
+                        if (
+                            not isinstance(quarantine_execution_id, str)
+                            or not quarantine_execution_id
+                        ):
+                            if (
+                                unconfirmed_worker_occupancy
+                                and not has_exact_current_stop_target
+                            ):
+                                return unconfirmed_worker_stop_result()
+                            raise RuntimeError(
+                                "Cannot safely move task: quarantined worker identity is "
+                                "missing or ambiguous"
+                            )
+                        resolved = resolve_quarantined_worker_stop(
+                            cursor,
+                            task_id,
+                            get_db_path(),
+                            execution_id=quarantine_execution_id,
+                        )
+                        if resolved is None:
+                            if (
+                                unconfirmed_worker_occupancy
+                                and not has_exact_current_stop_target
+                            ):
+                                return unconfirmed_worker_stop_result()
+                            raise RuntimeError(
+                                "Cannot safely move task: quarantined worker identity is "
+                                "missing or ambiguous"
+                            )
+                        resolved_worker_quarantines.append(resolved)
+                    if (
+                        pending_worker_stop is not None
+                        and not _pending_stop_matches_quarantine(
+                            pending_worker_stop, resolved_worker_quarantines
+                        )
+                    ):
+                        return unconfirmed_worker_stop_result()
+                    resolved_worker_quarantine = bool(resolved_worker_quarantines)
+                    _require_matching_quarantine_for_current_worker(
+                        current_worker_stop,
+                        resolved_worker_quarantines,
+                        route="move",
+                    )
+                stopped_execution_ids = set()
+                for quarantine_target in resolved_worker_quarantines:
+                    pid, identity, execution_id = quarantine_target
+                    if execution_id in stopped_execution_ids:
+                        continue
+                    if stop_task_worker(
+                        task_id,
+                        cursor=cursor,
+                        pid=pid,
+                        identity=identity,
+                        execution_id=execution_id,
+                        worker_teardown_snapshot=worker_teardown_snapshot,
+                        defer_cleanup=True,
+                    ) is False:
+                        raise RuntimeError(
+                            "Cannot move task while the quarantined worker PID is alive"
+                        )
+                    stopped_execution_ids.add(execution_id)
+                    worker_cleanup_targets.append(quarantine_target)
+                if current_worker_is_tracked and not (
+                    isinstance(current_worker_execution_id, str)
+                    and current_worker_execution_id in stopped_execution_ids
+                ):
+                    if stop_task_worker(
+                        task_id,
+                        cursor=cursor,
+                        pid=current_worker_pid,
+                        identity=current_worker_identity,
+                        execution_id=current_worker_execution_id,
+                        worker_teardown_snapshot=worker_teardown_snapshot,
+                        defer_cleanup=True,
+                    ) is False:
+                        raise RuntimeError(
+                            "Cannot move task while the current worker PID is alive"
+                        )
+                    worker_cleanup_targets.append(current_worker_stop)
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            meta.pop("worker_process_identity", None)
+            meta.pop("worker_execution_id", None)
+            if unconfirmed_worker_occupancy:
+                meta.pop("reviewer_handoff_worker_stop_unconfirmed", None)
+                meta.pop("worker_teardown_unconfirmed", None)
+            transition_metadata_patch = dict(meta)
+            if unconfirmed_worker_occupancy:
+                transition_metadata_patch[
+                    "reviewer_handoff_worker_stop_unconfirmed"
+                ] = None
+                transition_metadata_patch["worker_teardown_unconfirmed"] = None
+            if resolved_worker_quarantine:
+                meta.pop("superseded_worker_stop_pending", None)
+                transition_metadata_patch["superseded_worker_stop_pending"] = None
+            meta_updated = True
+            worker_teardown_done = True
+
+        transition_result: dict[str, Any] | None = None
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
-                metadata_patch = meta
                 if clear_failure_summary:
-                    metadata_patch = {**meta, "failure_summary": None}
-                transition_task(
+                    transition_metadata_patch = {
+                        **transition_metadata_patch,
+                        "failure_summary": None,
+                    }
+                transition_result = transition_task(
                     conn,
                     task_id,
                     new_status,
                     target_assignee=resolved_assignee,
                     blocked_reason=req.reason if req.status == "blocked" else None,
-                    metadata_patch=metadata_patch,
+                    metadata_patch=transition_metadata_patch,
                     actor=req.actor or "user",
+                    worker_execution_id=(
+                        resolved_worker_execution_id
+                        if current_worker_report
+                        else (
+                            current_worker_execution_id
+                            if worker_teardown_done
+                            and _worker_cleanup_confirms_execution(
+                                worker_cleanup_targets, current_worker_execution_id
+                            )
+                            else None
+                        )
+                    ),
+                    worker_teardown_done=worker_teardown_done,
+                    operator_action=(
+                        not is_agent_actor
+                        and req.actor not in ("system", "dispatcher")
+                    ),
+                    worker_teardown_snapshot=(
+                        worker_teardown_snapshot if worker_teardown_done else None
+                    ),
+                    expected_assignee=curr["assignee"],
+                    caller_managed_transaction=worker_teardown_done,
                 )
             else:
-                cursor.execute(
-                    "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
-                    (new_status, resolved_assignee, json.dumps(meta), now, task_id),
+                where = (
+                    "id = ? AND status IS ? AND metadata IS ? AND assignee IS ?"
                 )
+                params = [
+                    new_status,
+                    resolved_assignee,
+                    json.dumps(meta),
+                    now,
+                    task_id,
+                    worker_teardown_snapshot["status"],
+                    worker_teardown_snapshot["metadata"],
+                    worker_teardown_snapshot["assignee"],
+                ]
+                if "worker_pid" in worker_teardown_snapshot:
+                    where += " AND worker_pid IS ?"
+                    params.append(worker_teardown_snapshot["worker_pid"])
+                if "started_at" in worker_teardown_snapshot:
+                    where += " AND started_at IS ?"
+                    params.append(worker_teardown_snapshot["started_at"])
+                worker_clear = (
+                    ", worker_pid = NULL, started_at = NULL"
+                    if worker_teardown_done
+                    and "worker_pid" in worker_teardown_snapshot
+                    else ""
+                )
+                cursor.execute(
+                    "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ?"
+                    + worker_clear
+                    + " WHERE "
+                    + where,
+                    params,
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f"Task {task_id} changed before its transition could be applied"
+                    )
+            actual_status = (
+                transition_result.get("status", new_status)
+                if isinstance(transition_result, dict)
+                else new_status
+            )
+            pending_transition = bool(
+                isinstance(transition_result, dict)
+                and transition_result.get("pending_transition")
+            )
             if prev_status != req.status:
                 move_actor = req.actor or "user"
                 move_detail = (
-                    "Agent reported completion; awaiting PR packaging"
-                    if new_status != req.status
-                    else f"Moved from {prev_status} to {req.status}"
+                    "Block verdict recorded pending worker teardown"
+                    if pending_transition
+                    else (
+                        "Agent reported completion; awaiting PR packaging"
+                        if new_status != req.status
+                        else f"Moved from {prev_status} to {req.status}"
+                    )
                 )
                 log_activity(
                     conn,
@@ -1360,10 +2177,17 @@ def move_task(task_id: str, req: TaskMove):
                     "move",
                     move_detail,
                 )
+        else:
+            actual_status = new_status
+            pending_transition = False
 
         if req.status == "blocked" and req.reason:
             actor = req.actor or "user"
-            comment_body = f"Blocked: {req.reason}"
+            comment_body = (
+                f"Block pending worker teardown: {req.reason}"
+                if pending_transition
+                else f"Blocked: {req.reason}"
+            )
             cursor.execute(
                 "SELECT body FROM task_comments WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
                 (task_id,),
@@ -1394,30 +2218,40 @@ def move_task(task_id: str, req: TaskMove):
                         "Auto-record memory from move_task reason failed: %s", _mem_err
                     )
 
+        for quarantine_pid, _, quarantine_execution_id in resolved_worker_quarantines:
+            cursor.execute(
+                "DELETE FROM superseded_worker_stops "
+                "WHERE task_id = ? AND worker_execution_id = ? "
+                "AND pid = ? AND state = 'quarantined'",
+                (task_id, quarantine_execution_id, quarantine_pid),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "Quarantined worker stop record changed before it could be removed"
+                )
         conn.commit()
-        if should_stop_worker:
-            try:
-                from ...dispatcher import stop_task_worker
-            except Exception:
+        if worker_teardown_done:
+            for cleanup_pid, cleanup_identity, cleanup_execution_id in worker_cleanup_targets:
                 try:
-                    from dispatcher import stop_task_worker  # type: ignore
-                except Exception:
-                    stop_task_worker = None
-            if stop_task_worker is not None:
-                try:
-                    stop_task_worker(task_id, cursor=cursor, pid=prev_worker_pid)
-                except Exception as _stw_err:
-                    _log.debug(
-                        "stop_task_worker in move_task failed for %s: %s",
+                    cleanup_stopped_task_worker(
                         task_id,
-                        _stw_err,
+                        cleanup_pid,
+                        cursor=cursor,
+                        identity=cleanup_identity,
+                        execution_id=cleanup_execution_id,
+                    )
+                except Exception as cleanup_error:
+                    _log.warning(
+                        "Committed move for task %s but worker artifact cleanup failed: %s",
+                        task_id,
+                        cleanup_error,
                     )
         log_step_end(
             "move",
             move_t0,
             task_id,
-            "ok",
-            f"{prev_status} -> {new_status} assignee={new_assignee or '-'}",
+            "pending" if pending_transition else "ok",
+            f"{prev_status} -> {actual_status} assignee={new_assignee or '-'}",
             logger=_log,
         )
 
@@ -1428,13 +2262,19 @@ def move_task(task_id: str, req: TaskMove):
         ):
             _trigger_async_dispatch("move_task")
 
-    return {
+    response = {
         "ok": True,
         "id": task_id,
-        "status": new_status,
+        "status": actual_status,
         "prev_status": prev_status,
         "reason": req.reason,
+        "outcome": "pending" if pending_transition else (
+            "blocked" if actual_status == "blocked" else "moved"
+        ),
     }
+    if pending_transition:
+        response["pending_transition"] = True
+    return response
 
 
 @router.delete("/tasks/{task_id}")
@@ -1914,6 +2754,7 @@ def reply_interview(task_id: str, req: InterviewReply):
                 target_assignee="zf-orchestrator",
                 metadata_patch=meta,
                 actor="human",
+                operator_action=True,
             )
         else:
             meta.pop("blocked_reason", None)

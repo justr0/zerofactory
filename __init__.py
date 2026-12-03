@@ -1390,12 +1390,28 @@ def register(ctx: Any):
                 ),
             )
             res = _move_task(args.task_id, req)
+            if res.get("ok") is False or res.get("outcome") == "unconfirmed":
+                reason = (
+                    res.get("reason")
+                    or res.get("message")
+                    or "worker stop remains unconfirmed"
+                )
+                print(
+                    f"Move for task {args.task_id} was not completed: {reason}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             if res.get("ignored"):
                 print(
                     f"Warning: Move for task {args.task_id} was ignored: {res.get('reason')}",
                     file=sys.stderr,
                 )
                 sys.exit(1)
+            elif res.get("pending_transition") or res.get("outcome") == "pending":
+                print(
+                    f"Move for task {args.task_id} to {args.status} is pending "
+                    f"worker teardown; task remains {res.get('status', 'running')}"
+                )
             elif res.get("status") == "blocked" and reason:
                 print(f"Moved task {args.task_id} to {args.status} (reason: {reason})")
             else:
@@ -1472,7 +1488,23 @@ def register(ctx: Any):
                 # Status is a lifecycle transition — always via move_task so the
                 # move semantics (flags, worker stop, dispatch trigger) apply.
                 actor = getattr(args, "actor", None) or get_active_profile() or "user"
-                _move_task(args.task_id, TaskMove(status=status_val, actor=actor))
+                move_res = _move_task(
+                    args.task_id, TaskMove(status=status_val, actor=actor)
+                )
+                if (
+                    move_res.get("ok") is False
+                    or move_res.get("outcome") == "unconfirmed"
+                ):
+                    reason = (
+                        move_res.get("reason")
+                        or move_res.get("message")
+                        or "worker stop remains unconfirmed"
+                    )
+                    print(
+                        f"Update for task {args.task_id} was not completed: {reason}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             print(f"Updated task {args.task_id}")
 
         elif action == "block":
@@ -1480,10 +1512,33 @@ def register(ctx: Any):
             # code path in dashboard/plugin_api.py records the "Blocked: ..."
             # comment — identical to `move <id> blocked --reason ...`.
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
-            req = TaskMove(status="blocked", actor=actor, reason=args.reason)
-            _move_task(args.task_id, req)
-            print(f"Task {args.task_id} marked as BLOCKED ({args.reason})")
-
+            req = TaskMove(
+                status="blocked",
+                actor=actor,
+                reason=args.reason,
+                worker_execution_id=resolve_worker_execution_id(actor=actor),
+            )
+            res = _move_task(args.task_id, req)
+            if res.get("ignored"):
+                print(
+                    f"Warning: Block for task {args.task_id} was ignored: {res.get('reason')}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if res.get("pending_transition") or res.get("outcome") == "pending":
+                print(
+                    f"Block for task {args.task_id} is pending worker teardown; "
+                    f"task remains {res.get('status', 'running')}"
+                )
+            elif res.get("status") == "blocked":
+                print(f"Task {args.task_id} marked as BLOCKED ({args.reason})")
+            else:
+                print(
+                    f"Warning: Block for task {args.task_id} did not complete; "
+                    f"current status is {res.get('status', 'unknown')}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
             _add_comment(args.task_id, CommentCreate(author=author, body=args.body))
@@ -1549,12 +1604,23 @@ def register(ctx: Any):
             if getattr(args, "reap", False):
                 reap_res = reap_stuck_tasks(task_id=target_task)
                 reaped = reap_res.get("reaped_tasks", [])
+                deferred = reap_res.get("deferred_tasks", [])
                 if reaped:
                     print(f"✓ Reaped {len(reaped)} stuck task(s):")
                     for rt in reaped:
                         print(f"  - {rt['id']} ({rt['title']}): {rt['reason']}")
-                else:
-                    print("✓ No stuck tasks needed reaping.")
+                if deferred:
+                    print(f"⚠️ Deferred {len(deferred)} stuck task(s):")
+                    for dt in deferred:
+                        print(f"  - {dt['id']}: {dt['reason']}")
+                elif not reaped:
+                    if reap_res.get("ok", True):
+                        print("✓ No stuck tasks needed reaping.")
+                    else:
+                        print(
+                            "✗ Could not reap stuck tasks: "
+                            f"{reap_res.get('reason', 'unknown error')}"
+                        )
                 print()
 
         elif action == "recover":

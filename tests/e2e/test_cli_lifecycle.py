@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -113,8 +113,23 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         token back from that transcript. The route's stale-report gate is unchanged.
         """
         import dispatcher as dispatcher_mod
+        import dispatcher.process_manager as process_manager
         import dispatcher.worker_spawner as spawner_mod
         from dispatcher.worker_handoff import HEADER_INSTRUCTION, token_from_prompt
+
+        def synthetic_worker_identity(proc, db_path, token):
+            """Give the stand-in process a schema-valid Linux identity."""
+            pid = proc.pid
+            return {
+                "version": process_manager._WORKER_IDENTITY_VERSION,
+                "db_path": str(Path(db_path).expanduser().resolve()),
+                "pid": pid,
+                "pgid": pid,
+                "start_time": 1,
+                "boot_id": "test-boot-id",
+                "token": token,
+                "pid_namespace": [0, 0],
+            }
 
         self._run_cli(["board", "create", "https://github.com/example/handoff.git"])
         out_create = self._run_cli(
@@ -198,9 +213,11 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         def dispatch(session):
             """Dispatch the task for real; the worker's Hermes session `session`
             starts and persists the launched prompt as its first user message."""
+            # Model confirmed cleanup of the previous synthetic worker.
+            spawner_mod._active_workers.pop(task_id, None)
             with sqlite3.connect(str(self.db_path)) as conn:
                 conn.execute(
-                    "UPDATE tasks SET status = 'todo', metadata = '{}' WHERE id = ?",
+                    "UPDATE tasks SET status = 'todo', metadata = '{}', worker_pid = NULL WHERE id = ?",
                     (task_id,),
                 )
             launched.clear()
@@ -215,6 +232,11 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 with (
                     patch.object(
                         spawner_mod, "build_shell_wrapper", worker_launch_marker
+                    ),
+                    patch.object(
+                        spawner_mod,
+                        "_worker_identity_for_process",
+                        synthetic_worker_identity,
                     ),
                     patch.object(spawner_mod, "subprocess", subprocess_stub),
                 ):
@@ -271,7 +293,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert report("sess-worker") == f"Moved task {task_id} to done"
         status, meta = tracked()
         assert status == "running" and meta["awaiting_pr"] is True
-        assert "worker_execution_id" not in meta
+        assert meta["worker_execution_id"] == current
 
         # A worker whose transcript has no token passes it by flag, or by env.
         later = dispatch("sess-flag")
@@ -296,6 +318,224 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert status == "running" and meta["worker_execution_id"] == newest
         assert not meta.get("awaiting_pr")
         assert report("sess-worker") == f"Moved task {task_id} to done"
+
+    def test_cli_block_uses_trusted_execution_context_only(self):
+        """Block forwards worker context, but never invents an execution ID."""
+        token = "trusted-execution-token"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "ZEROFACTORY_WORKER_EXECUTION_ID": token,
+                    "HERMES_SESSION_ID": "",
+                },
+            ),
+            patch.object(
+                zf_cli, "_move_task", return_value={"status": "blocked"}
+            ) as move,
+        ):
+            self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        request = move.call_args.args[1]
+        self.assertEqual(request.worker_execution_id, token)
+        self.assertEqual(request.status, "blocked")
+
+        # An actor name alone is not a worker identity.
+        with (
+            patch.dict(
+                os.environ,
+                {"ZEROFACTORY_WORKER_EXECUTION_ID": "", "HERMES_SESSION_ID": ""},
+            ),
+            patch.object(
+                zf_cli, "_move_task", return_value={"status": "blocked"}
+            ) as move,
+        ):
+            self._run_cli(["block", "zf-task", "--actor", "zf-builder"])
+        self.assertIsNone(move.call_args.args[1].worker_execution_id)
+
+        # Block intentionally has no caller-supplied execution-ID option.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parser.parse_args(
+                [
+                    "block",
+                    "zf-task",
+                    "--actor",
+                    "zf-builder",
+                    "--execution-id",
+                    token,
+                ]
+            )
+
+    def test_cli_block_reports_pending_teardown_truthfully(self):
+        with patch.object(
+            zf_cli,
+            "_move_task",
+            return_value={
+                "ok": True,
+                "status": "running",
+                "outcome": "pending",
+                "pending_transition": True,
+            },
+        ):
+            output = self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertIn("pending worker teardown", output)
+        self.assertIn("task remains running", output)
+        self.assertNotIn("marked as BLOCKED", output)
+
+    def test_cli_move_reports_pending_block_teardown_truthfully(self):
+        with patch.object(
+            zf_cli,
+            "_move_task",
+            return_value={
+                "ok": True,
+                "status": "running",
+                "outcome": "pending",
+                "pending_transition": True,
+            },
+        ):
+            output = self._run_cli(
+                [
+                    "move",
+                    "zf-task",
+                    "blocked",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertIn("pending worker teardown", output)
+        self.assertIn("task remains running", output)
+        self.assertNotIn("Moved task zf-task", output)
+
+    def test_cli_move_rejects_unconfirmed_worker_stop(self):
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": False,
+                    "status": "blocked",
+                    "outcome": "unconfirmed",
+                    "reason": "Worker stop remains unconfirmed",
+                },
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.cli_handler(
+                self.parser.parse_args(
+                    ["move", "zf-task", "done", "--actor", "zf-builder"]
+                )
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was not completed", stderr.getvalue())
+        self.assertIn("Worker stop remains unconfirmed", stderr.getvalue())
+        self.assertNotIn("Moved task zf-task", stdout.getvalue())
+
+    def test_cli_update_status_rejects_unconfirmed_worker_stop(self):
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (
+            patch.object(zf_cli, "_update_task", return_value={}),
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": False,
+                    "status": "running",
+                    "outcome": "unconfirmed",
+                    "reason": "Worker stop remains unconfirmed",
+                },
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.cli_handler(
+                self.parser.parse_args(
+                    ["update", "zf-task", "--status", "done"]
+                )
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was not completed", stderr.getvalue())
+        self.assertIn("Worker stop remains unconfirmed", stderr.getvalue())
+        self.assertNotIn("Updated task zf-task", stdout.getvalue())
+
+    def test_cli_update_status_reports_successful_transition(self):
+        with (
+            patch.object(zf_cli, "_update_task", return_value={}),
+            patch.object(
+                zf_cli, "_move_task", return_value={"ok": True, "status": "done"}
+            ) as move_task,
+        ):
+            output = self._run_cli(
+                ["update", "zf-task", "--status", "done"]
+            )
+
+        self.assertIn("Updated task zf-task", output)
+        move_task.assert_called_once()
+        self.assertEqual(move_task.call_args.args[1].status, "done")
+
+
+    def test_cli_block_rejects_ignored_stale_or_missing_execution_context(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": True,
+                    "status": "running",
+                    "ignored": True,
+                    "outcome": "ignored",
+                    "reason": "no matching dispatcher-tracked worker execution",
+                },
+            ),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was ignored", stderr.getvalue())
+        self.assertIn(
+            "no matching dispatcher-tracked worker execution", stderr.getvalue()
+        )
 
     def test_cli_migrate_status(self):
         """Migration status uses the module-level time import in cmd_run."""
@@ -466,17 +706,65 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         self.assertIn("Total Tasks:     1", out_stats)
 
     def test_04_cli_check_stuck_and_reap(self):
-        """CLI check-stuck audits hung workers and --reap terminates them."""
+        """CLI check-stuck audits and safely stops an identified stuck worker."""
+        import sys
+        import uuid
+
+        from dispatcher import process_manager
+
         self._run_cli(["board", "create", "https://github.com/example/stuck.git"])
 
-        now_ts = int(time.time())
-        # Insert a simulated stuck task (running for 3600 seconds with dead PID)
+        token = uuid.uuid4().hex
+        worker_env = os.environ.copy()
+        worker_env[process_manager._WORKER_GROUP_TOKEN_ENV] = token
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=worker_env,
+            start_new_session=True,
+        )
+
+        def cleanup_worker():
+            if worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=10)
+
+        self.addCleanup(cleanup_worker)
+        identity = process_manager._worker_identity_for_process(
+            worker, self.db_path, token
+        )
+        self.assertIsNotNone(identity)
+        execution_id = "exec-zf-stuck-1"
+        metadata = json.dumps(
+            {
+                "worker_execution_id": execution_id,
+                "worker_pid": worker.pid,
+                "worker_process_identity": identity,
+                "running_since": 1000,
+            }
+        )
+
+        # Persist the genuine database-scoped process identity so --reap can
+        # terminate this worker without weakening the unknown-identity guard.
         with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute("""
-                INSERT INTO tasks (id, board_slug, title, status, assignee, priority, metadata, created_at, updated_at)
-                VALUES ('zf-stuck-1', 'example-stuck', 'Hung Task Test', 'running', 'zf-builder', 'P1',
-                        '{"worker_pid": 9999999, "running_since": 1000}', 1000, 1000)
-            """)
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, board_slug, title, status, assignee, priority, metadata,
+                    created_at, updated_at
+                )
+                VALUES (
+                    'zf-stuck-1', 'example-stuck', 'Hung Task Test', 'running',
+                    'zf-builder', 'P1', ?, 1000, 1000
+                )
+                """,
+                (metadata,),
+            )
             conn.commit()
 
         # check-stuck inspection

@@ -310,6 +310,50 @@ def get_hermes_home() -> Path:
         return Path(env_home.strip()).expanduser().resolve()
     return (Path.home() / ".hermes").resolve()
 
+def get_zerofactory_stop_marker_root() -> Path:
+    """Return the reserved, profile-shared directory for worker-stop markers.
+
+    Marker files live in ``<shared Hermes home>/zerofactory-stop-markers``.
+    This directory is reserved for Zero Factory metadata; SQLite databases
+    must not be placed inside it.
+    """
+    configured_home = os.environ.get("HERMES_HOME")
+    if configured_home and configured_home.strip():
+        hermes_home = Path(configured_home.strip()).expanduser().absolute()
+    else:
+        hermes_home = (Path.home() / ".hermes").absolute()
+
+    # Inspect the configured path before resolving it: a profile directory may
+    # itself be relocated by symlink, and its canonical shared home is still
+    # the profile's original <base> directory.
+    if hermes_home.parent.name == "profiles":
+        shared_home = hermes_home.parent.parent.resolve()
+    else:
+        resolved_home = hermes_home.resolve()
+        # HERMES_HOME may be an alias pointing at any canonical profile path.
+        if resolved_home.parent.name == "profiles":
+            shared_home = resolved_home.parent.parent
+        else:
+            shared_home = resolved_home
+    return shared_home / "zerofactory-stop-markers"
+
+
+def validate_zerofactory_db_path(db_path: str | Path) -> None:
+    """Reject DB paths that alias into Zero Factory's reserved marker store."""
+    requested = Path(db_path).expanduser()
+    resolved_db = requested.resolve()
+    marker_root = get_zerofactory_stop_marker_root()
+    for candidate in (requested.absolute(), resolved_db):
+        for reserved_root in (marker_root.absolute(), marker_root.resolve()):
+            try:
+                candidate.relative_to(reserved_root)
+            except ValueError:
+                continue
+            raise ValueError(
+                "Database path is inside the reserved stop-marker directory: "
+                f"{reserved_root}"
+            )
+
 
 def get_zerofactory_db_path() -> Path:
     """Return the canonical Zero Factory SQLite DB path.
@@ -324,7 +368,7 @@ def get_zerofactory_db_path() -> Path:
     """
     override = os.environ.get("ZEROFACTORY_DB")
     if override:
-        return Path(override)
+        return Path(override).expanduser()
     hermes_home = get_hermes_home()
     if hermes_home.parent.name == "profiles" and hermes_home.name in PROFILE_MAP:
         return hermes_home.parent.parent / "zerofactory.db"

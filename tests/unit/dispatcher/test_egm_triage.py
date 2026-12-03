@@ -1,7 +1,6 @@
 """Unit tests for the Sequential Elephant-Goldfish Model (EGM) triage pipeline."""
 
 import json
-import os
 import sqlite3
 import time
 from pathlib import Path
@@ -18,9 +17,54 @@ from dashboard.models import (
 )
 from dashboard.routes.tasks import approve_task, reject_task, triage_task
 from dispatcher.config import _active_workers
+from dispatcher.process_manager import _register_active_worker
 from dispatcher.reaper import reap_active_workers
 from dispatcher.scheduler import run_dispatch_cycle
 from dispatcher.worker_spawner import spawn_agent_worker
+from tests.unit.dispatcher.test_reviewer_prompt import (
+    mock_native_worker,
+    mock_worker_identity,
+    prompt_from_native_worker,
+)
+
+
+def reap_mock_worker(db_path: Path, task_id: str, now: int) -> None:
+    """Reap a successful worker with matching persisted and registered evidence."""
+    with (
+        sqlite3.connect(str(db_path)) as conn,
+        patch.dict(_active_workers, clear=True),
+        patch.object(dispatcher, "terminate_worker_process", return_value=True) as stop,
+    ):
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        meta = json.loads(row["metadata"])
+        pid = meta["worker_pid"]
+        execution_id = meta.setdefault("worker_execution_id", f"test-{task_id}")
+        identity = mock_worker_identity(pid, db_path, f"{pid:032x}")
+        meta["worker_process_identity"] = identity
+        conn.execute(
+            "UPDATE tasks SET metadata = ?, worker_pid = ?, started_at = ? WHERE id = ?",
+            (json.dumps(meta), pid, meta.get("started_at", now), task_id),
+        )
+        conn.commit()
+        proc = MagicMock(pid=pid, _zerofactory_worker_execution_id=execution_id)
+        proc.poll.return_value = 0
+        assert _register_active_worker(task_id, proc, db_path, identity=identity)
+
+        assert reap_active_workers(conn.cursor(), now) == 1
+        conn.commit()
+        stop.assert_called_once_with(
+            proc,
+            pid,
+            task_id=task_id,
+            db_path=db_path.resolve(),
+            identity=identity,
+            cleanup_only=True,
+            execution_id=execution_id,
+            defer_cleanup=True,
+        )
 
 
 @pytest.fixture
@@ -125,19 +169,7 @@ def test_reaper_elephant_exit_transitions_to_goldfish(test_db: Path):
         )
         conn.commit()
 
-    mock_proc = MagicMock()
-    mock_proc.poll.return_value = 0
-    mock_proc.pid = 8888
-    _active_workers["task-egm-2"] = mock_proc
-
-    try:
-        with sqlite3.connect(str(test_db)) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            reaped = reap_active_workers(cursor, now)
-            conn.commit()
-    finally:
-        _active_workers.pop("task-egm-2", None)
+    reap_mock_worker(test_db, "task-egm-2", now)
 
     with sqlite3.connect(str(test_db)) as conn:
         conn.row_factory = sqlite3.Row
@@ -173,19 +205,7 @@ def test_grill_interview_prevents_goldfish_advance(test_db: Path):
         )
         conn.commit()
 
-    mock_proc = MagicMock()
-    mock_proc.poll.return_value = 0
-    mock_proc.pid = 7777
-    _active_workers["task-grill-1"] = mock_proc
-
-    try:
-        with sqlite3.connect(str(test_db)) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            reap_active_workers(cursor, now)
-            conn.commit()
-    finally:
-        _active_workers.pop("task-grill-1", None)
+    reap_mock_worker(test_db, "task-grill-1", now)
 
     with sqlite3.connect(str(test_db)) as conn:
         conn.row_factory = sqlite3.Row
@@ -258,19 +278,7 @@ def test_reaper_goldfish_exit_transitions_to_human_approval(test_db: Path):
         )
         conn.commit()
 
-    mock_proc = MagicMock()
-    mock_proc.poll.return_value = 0
-    mock_proc.pid = 4444
-    _active_workers["task-gold-2"] = mock_proc
-
-    try:
-        with sqlite3.connect(str(test_db)) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            reap_active_workers(cursor, now)
-            conn.commit()
-    finally:
-        _active_workers.pop("task-gold-2", None)
+    reap_mock_worker(test_db, "task-gold-2", now)
 
     with sqlite3.connect(str(test_db)) as conn:
         conn.row_factory = sqlite3.Row
@@ -471,18 +479,8 @@ def test_goldfish_prompt_generation(tmp_path: Path):
             "revision_count": 1,
         }
     )
-    with (
-        patch("subprocess.Popen") as mock_popen,
-        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch.dict(os.environ, {}, clear=False),
-    ):
-        os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
-        mock_proc = MagicMock()
-        mock_proc.pid = 9999
-        mock_proc.poll.return_value = None
-        mock_popen.return_value = mock_proc
-
-        pid, sess = spawn_agent_worker(
+    with mock_native_worker(tmp_path / "zf.db", pid=9999) as mock_popen:
+        pid, _ = spawn_agent_worker(
             task_id="task-gold-p",
             title="gRPC Gateway",
             description="Build gateway",
@@ -493,9 +491,8 @@ def test_goldfish_prompt_generation(tmp_path: Path):
             board_slug="test-board",
             metadata=meta,
         )
-        assert mock_popen.called
-        cmd = mock_popen.call_args[0][0]
-        prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(encoding="utf-8")
+        assert pid == 9999
+        prompt = prompt_from_native_worker(mock_popen)
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt

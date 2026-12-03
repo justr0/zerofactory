@@ -12,6 +12,10 @@ import pytest
 
 from dispatcher.github_pr import attempt_pr_automerge, is_task_automerge_enabled
 from dispatcher.worker_spawner import spawn_agent_worker
+from tests.unit.dispatcher.test_reviewer_prompt import (
+    mock_native_worker,
+    prompt_from_native_worker,
+)
 
 
 def test_is_task_automerge_enabled_board_default():
@@ -108,97 +112,55 @@ def test_attempt_pr_automerge_fallback_to_auto(mock_run, monkeypatch):
     assert mock_run.call_count == 2
 
 
-def test_worker_prompt_automerge_injection(tmp_path, monkeypatch):
-    """When automerge is active, prompts for builder and reviewer contain the auto-merge directive."""
+@pytest.mark.parametrize(
+    ("assignee", "automerge", "directive"),
+    [
+        ("zf-builder", True, "This task is operating in Auto-Merge mode"),
+        (
+            "zf-reviewer",
+            True,
+            "This PR will be automatically merged into the target branch",
+        ),
+        ("zf-builder", False, None),
+    ],
+)
+def test_worker_prompt_automerge_injection(
+    tmp_path, monkeypatch, assignee, automerge, directive
+):
+    """Enabled builders and reviewers receive their auto-merge directive."""
     db_file = tmp_path / "test.db"
     conn = sqlite3.connect(str(db_file))
     conn.execute("CREATE TABLE boards (slug TEXT PRIMARY KEY, automerge INTEGER)")
     conn.execute(
         "CREATE TABLE tasks (id TEXT PRIMARY KEY, tags TEXT, metadata TEXT, repo_alias TEXT)"
     )
-    conn.execute("INSERT INTO boards VALUES ('test-board', 1)")
+    conn.execute("INSERT INTO boards VALUES ('test-board', ?)", (automerge,))
     conn.execute("INSERT INTO tasks VALUES ('t1', '[]', '{}', 'main-repo')")
     conn.commit()
     conn.close()
 
-    monkeypatch.setenv("ZEROFACTORY_DB", str(db_file))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
 
     with (
-        patch("subprocess.Popen") as mock_popen,
-        patch("dispatcher.worker_spawner._wait_for_worker_launch"),
-        patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
+        mock_native_worker(db_file) as mock_popen,
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
         ),
     ):
-        mock_proc = MagicMock()
-        mock_proc.pid = 1234
-        mock_proc.poll.return_value = None
-        mock_popen.return_value = mock_proc
-
-        # 1. zf-builder prompt with automerge=True
         spawn_agent_worker(
             task_id="t1",
             title="Fix bug",
             description="Fixing something",
             priority="P1",
-            assignee="zf-builder",
+            assignee=assignee,
             workspace_path=str(tmp_path),
             branch_name="task/t1",
             board_slug="test-board",
         )
-        cmd_builder = mock_popen.call_args[0][0]
-        prompt_builder = Path(
-            cmd_builder[cmd_builder.index("--query-file") + 1]
-        ).read_text(encoding="utf-8")
-        assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_builder
-        assert "This task is operating in Auto-Merge mode" in prompt_builder
-
-        # 2. zf-reviewer prompt with automerge=True
-        spawn_agent_worker(
-            task_id="t1",
-            title="Fix bug",
-            description="Fixing something",
-            priority="P1",
-            assignee="zf-reviewer",
-            workspace_path=str(tmp_path),
-            branch_name="task/t1",
-            board_slug="test-board",
-        )
-        cmd_reviewer = mock_popen.call_args[0][0]
-        prompt_reviewer = Path(
-            cmd_reviewer[cmd_reviewer.index("--query-file") + 1]
-        ).read_text(encoding="utf-8")
-        assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt_reviewer
-        assert (
-            "This PR will be automatically merged into the target branch"
-            in prompt_reviewer
-        )
-
-        # 3. Disable automerge on board
-        conn = sqlite3.connect(str(db_file))
-        conn.execute("UPDATE boards SET automerge = 0 WHERE slug = 'test-board'")
-        conn.commit()
-        conn.close()
-
-        spawn_agent_worker(
-            task_id="t1",
-            title="Fix bug",
-            description="Fixing something",
-            priority="P1",
-            assignee="zf-builder",
-            workspace_path=str(tmp_path),
-            branch_name="task/t1",
-            board_slug="test-board",
-        )
-        cmd_no_automerge = mock_popen.call_args[0][0]
-        prompt_no_automerge = Path(
-            cmd_no_automerge[cmd_no_automerge.index("--query-file") + 1]
-        ).read_text(encoding="utf-8")
-        assert "🚨 CRITICAL: AUTO-MERGE ACTIVE" not in prompt_no_automerge
+    prompt = prompt_from_native_worker(mock_popen)
+    assert ("🚨 CRITICAL: AUTO-MERGE ACTIVE" in prompt) is automerge
+    if directive is not None:
+        assert directive in prompt
 
 
 def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
@@ -270,7 +232,7 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
     with (
         patch("subprocess.run", side_effect=fake_subprocess_run),
         patch("dispatcher._remove_worktree"),
-        patch("dispatcher.stop_task_worker"),
+        patch("dispatcher.stop_task_worker", return_value=True),
         patch("dispatcher._delete_remote_branch"),
     ):
         result = _poll_pr_and_route_review(
@@ -379,7 +341,7 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
     with (
         patch("subprocess.run", side_effect=fake_subprocess_run),
         patch("dispatcher._remove_worktree"),
-        patch("dispatcher.stop_task_worker"),
+        patch("dispatcher.stop_task_worker", return_value=True),
         patch("dispatcher._delete_remote_branch"),
     ):
         result = _poll_pr_and_route_review(
@@ -483,7 +445,7 @@ def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypat
     with (
         patch("subprocess.run", side_effect=fake_subprocess_run),
         patch("dispatcher._remove_worktree"),
-        patch("dispatcher.stop_task_worker"),
+        patch("dispatcher.stop_task_worker", return_value=True),
         patch("dispatcher._delete_remote_branch"),
     ):
         result = _poll_pr_and_route_review(

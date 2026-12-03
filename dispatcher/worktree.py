@@ -1083,7 +1083,25 @@ def _handle_pr_conflict_from_github(
     meta["conflict_retries"] = retries
     meta.pop("awaiting_pr", None)
 
-    _d().stop_task_worker(task_id, cursor)
+    try:
+        worker_stopped = _d().stop_task_worker(task_id, cursor)
+    except Exception as exc:
+        if getattr(exc, "is_stop_marker_error", False) is not True:
+            raise
+        _log.warning(
+            "PR conflict handling for task %s deferred because its worker stop "
+            "could not be confirmed: %s",
+            task_id,
+            exc,
+        )
+        return
+    if not worker_stopped:
+        _log.warning(
+            "PR conflict handling for task %s deferred because its worker stop "
+            "could not be confirmed",
+            task_id,
+        )
+        return
     if workspace_path and Path(workspace_path).exists():
         _d()._remove_worktree(workspace_path, repo_path)
 

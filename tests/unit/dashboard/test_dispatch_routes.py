@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -96,3 +98,866 @@ def test_dispatch_start_and_stop_lifecycle(tmp_path, monkeypatch):
         assert status_after["dispatcher_in_process"] is False
     finally:
         sched.stop_background_dispatcher()
+def test_single_task_reap_reports_deferred_worker_stop(tmp_path, monkeypatch):
+    import dispatcher
+    from dashboard.routes import dispatch as dispatch_routes
+
+    task_id = "t-still-running"
+    monkeypatch.setattr(dispatch_routes, "get_db_path", lambda: tmp_path / "zf.db")
+    monkeypatch.setattr(
+        dispatcher,
+        "reap_stuck_tasks",
+        lambda **kwargs: {
+            "ok": True,
+            "reaped_tasks": [],
+            "deferred_tasks": [
+                {"id": task_id, "reason": "Stop marker store unavailable; task remains running"}
+            ],
+        },
+    )
+
+    response = _make_client().post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/reap"
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "status": "deferred",
+        "task_id": task_id,
+        "reason": "Stop marker store unavailable; task remains running",
+    }
+
+
+def _seed_running_worker_task(
+    board_slug: str, task_id: str, worker_execution_id: str, assignee: str = "zf-builder"
+) -> None:
+    import json
+
+    from dashboard.db import get_db_conn
+
+    metadata = json.dumps(
+        {"worker_pid": 4242, "worker_execution_id": worker_execution_id}
+    )
+    with get_db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, board_slug, title, status, assignee, metadata,
+                created_at, updated_at
+            ) VALUES (?, ?, 'Worker report', 'running', ?, ?, 1, 1)
+            """,
+            (task_id, board_slug, assignee, metadata),
+        )
+        conn.commit()
+
+
+def test_move_route_accepts_explicit_worker_id_without_session_token(
+    api_client, default_board, monkeypatch
+):
+    import uuid
+    from unittest.mock import MagicMock
+
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-explicit-worker-id-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    resolve_execution = MagicMock(
+        wraps=tasks_routes.resolve_worker_execution_id
+    )
+    transition = MagicMock()
+    monkeypatch.setattr(
+        tasks_routes, "resolve_worker_execution_id", resolve_execution
+    )
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "blocked",
+            "actor": "zf-builder",
+            "reason": "changes-requested",
+            "worker_execution_id": execution_id,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "blocked"
+    resolve_execution.assert_called_once_with(execution_id, actor="zf-builder")
+    transition.assert_called_once()
+    assert transition.call_args.kwargs["worker_execution_id"] == execution_id
+    assert transition.call_args.kwargs["operator_action"] is False
+
+
+
+def test_move_route_classifies_profile_actor_as_operator(api_client, default_board, monkeypatch):
+    import uuid
+    from unittest.mock import MagicMock
+
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-profile-operator-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    transition = MagicMock()
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "blocked", "actor": "ro"},
+    )
+
+    assert response.status_code == 200, response.text
+    transition.assert_called_once()
+    assert transition.call_args.kwargs["actor"] == "ro"
+    assert transition.call_args.kwargs["operator_action"] is True
+
+
+
+@pytest.mark.parametrize("actor", ["system", "dispatcher"])
+def test_move_route_keeps_reserved_actor_on_automated_legality_path(
+    api_client, default_board, monkeypatch, actor
+):
+    import uuid
+    from unittest.mock import MagicMock
+
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-reserved-actor-{uuid.uuid4().hex}"
+    _seed_running_worker_task(default_board, task_id, uuid.uuid4().hex)
+    transition = MagicMock()
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "blocked", "actor": actor},
+    )
+
+    assert response.status_code == 200, response.text
+    transition.assert_called_once()
+    assert transition.call_args.kwargs["operator_action"] is False
+    assert transition.call_args.kwargs["expected_assignee"] == "zf-builder"
+
+def test_move_passes_original_row_snapshot_to_stop_helper(
+    api_client, default_board, monkeypatch
+):
+    import uuid
+    from unittest.mock import MagicMock
+
+    import dispatcher
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-stop-snapshot-{uuid.uuid4().hex}"
+    _seed_running_worker_task(default_board, task_id, uuid.uuid4().hex)
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, assignee, metadata, worker_pid, started_at "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    expected_snapshot = {
+        key: row[key]
+        for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+    }
+    stop_worker = MagicMock(return_value=True)
+    transition = MagicMock()
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "todo", "actor": "user"},
+    )
+
+    assert response.status_code == 200, response.text
+    stop_worker.assert_called_once()
+    assert (
+        stop_worker.call_args.kwargs["worker_teardown_snapshot"] == expected_snapshot
+    )
+    transition.assert_called_once()
+    assert (
+        transition.call_args.kwargs["worker_teardown_snapshot"] == expected_snapshot
+    )
+    assert (
+        transition.call_args.kwargs["expected_assignee"] == "zf-builder"
+    )
+
+def test_move_does_not_use_unrelated_quarantine_for_unconfirmed_stop(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    import dispatcher
+    import dispatcher.process_manager as process_manager
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-unconfirmed-stop-quarantine-{uuid.uuid4().hex}"
+    _seed_running_worker_task(default_board, task_id, "worker-execution")
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        metadata = json.loads(row["metadata"])
+        metadata.pop("worker_pid", None)
+        metadata.pop("worker_process_identity", None)
+        metadata.pop("worker_execution_id", None)
+        metadata.update(
+            {
+                "reviewer_handoff_pending": True,
+                "reviewer_handoff_worker_stop_unconfirmed": True,
+                "worker_teardown_unconfirmed": True,
+                "pr_number": 314,
+            }
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', metadata = ?, pr_url = ? "
+            "WHERE id = ?",
+            (
+                json.dumps(metadata),
+                "https://github.com/example/repo/pull/314",
+                task_id,
+            ),
+        )
+        conn.execute(
+            "CREATE TABLE superseded_worker_stops ("
+            "task_id TEXT NOT NULL, worker_execution_id TEXT NOT NULL, "
+            "pid INTEGER NOT NULL, identity TEXT, assignee TEXT, "
+            "created_at INTEGER NOT NULL, board_slug TEXT, "
+            "state TEXT NOT NULL DEFAULT 'quarantined', "
+            "PRIMARY KEY (task_id, worker_execution_id))"
+        )
+        conn.execute(
+            "INSERT INTO superseded_worker_stops "
+            "(task_id, worker_execution_id, pid, identity, created_at) "
+            "VALUES (?, ?, ?, ?, 1)",
+            (task_id, "unrelated-execution", 4243, json.dumps({"pid": 4243})),
+        )
+        conn.commit()
+
+    stop_worker = MagicMock(return_value=True)
+    resolve_quarantine = MagicMock(
+        return_value=(4243, {"pid": 4243}, "unrelated-execution")
+    )
+    transition = MagicMock()
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(
+        process_manager, "resolve_quarantined_worker_stop", resolve_quarantine
+    )
+    monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", MagicMock())
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "done", "actor": "user"},
+    )
+
+    assert response.status_code == 409, response.text
+    result = response.json()
+    assert result["ok"] is False
+    assert result["outcome"] == "unconfirmed"
+    stop_worker.assert_not_called()
+    resolve_quarantine.assert_not_called()
+    transition.assert_not_called()
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata, pr_url FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        quarantine_count = conn.execute(
+            "SELECT COUNT(*) FROM superseded_worker_stops WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()[0]
+    saved = json.loads(row["metadata"])
+    assert row["status"] == "blocked"
+    assert row["pr_url"] == "https://github.com/example/repo/pull/314"
+    assert saved["reviewer_handoff_pending"] is True
+    assert saved["reviewer_handoff_worker_stop_unconfirmed"] is True
+    assert saved["worker_teardown_unconfirmed"] is True
+    assert quarantine_count == 1
+
+
+@pytest.mark.parametrize("route", ["stop", "move"])
+@pytest.mark.parametrize("quarantine_conflict", ["exact", "pid", "identity"])
+def test_pending_stop_requires_exact_quarantine_identity(
+    api_client, default_board, monkeypatch, route, quarantine_conflict
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    import dispatcher
+    import dispatcher.process_manager as process_manager
+    from dashboard.db import get_db_conn
+
+    task_id = f"task-pending-stop-identity-{uuid.uuid4().hex}"
+    execution_id = f"execution-{uuid.uuid4().hex}"
+    pending_pid = 4242
+    pending_identity = {"pid": pending_pid, "start_time": 10}
+    quarantine_pid = pending_pid
+    quarantine_identity = dict(pending_identity)
+    if quarantine_conflict == "pid":
+        quarantine_pid += 1
+        quarantine_identity["pid"] = quarantine_pid
+    elif quarantine_conflict == "identity":
+        quarantine_identity["start_time"] += 1
+
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        metadata = json.loads(row["metadata"])
+        metadata.pop("worker_pid", None)
+        metadata.pop("worker_process_identity", None)
+        metadata.pop("worker_execution_id", None)
+        metadata.update(
+            {
+                "superseded_worker_stop_pending": {
+                    "pid": pending_pid,
+                    "identity": pending_identity,
+                    "worker_execution_id": execution_id,
+                    "assignee": "zf-builder",
+                },
+                "reviewer_handoff_worker_stop_unconfirmed": True,
+                "worker_teardown_unconfirmed": True,
+            }
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', worker_pid = NULL, metadata = ? "
+            "WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS superseded_worker_stops ("
+            "task_id TEXT NOT NULL, worker_execution_id TEXT NOT NULL, "
+            "pid INTEGER NOT NULL, identity TEXT, assignee TEXT, "
+            "created_at INTEGER NOT NULL, board_slug TEXT, "
+            "state TEXT NOT NULL DEFAULT 'quarantined', "
+            "PRIMARY KEY (task_id, worker_execution_id))"
+        )
+        conn.execute(
+            "INSERT INTO superseded_worker_stops "
+            "(task_id, worker_execution_id, pid, identity, assignee, "
+            "created_at, board_slug, state) "
+            "VALUES (?, ?, ?, ?, 'zf-builder', 1, ?, 'quarantined')",
+            (
+                task_id,
+                execution_id,
+                quarantine_pid,
+                json.dumps(quarantine_identity),
+                default_board,
+            ),
+        )
+        conn.commit()
+
+    stop_worker = MagicMock(return_value=True)
+    cleanup_worker = MagicMock()
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(
+        process_manager,
+        "resolve_quarantined_worker_stop",
+        MagicMock(
+            return_value=(quarantine_pid, quarantine_identity, execution_id)
+        ),
+    )
+    monkeypatch.setattr(
+        process_manager, "cleanup_stopped_task_worker", cleanup_worker
+    )
+
+    if route == "stop":
+        response = api_client.post(
+            f"/api/plugins/zerofactory/tasks/{task_id}/stop"
+        )
+    else:
+        response = api_client.post(
+            f"/api/plugins/zerofactory/tasks/{task_id}/move",
+            json={"status": "todo", "actor": "user"},
+        )
+
+    exact_match = quarantine_conflict == "exact"
+    if route == "move" and not exact_match:
+        assert response.status_code == 409, response.text
+    else:
+        assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ok"] is exact_match
+    if exact_match:
+        stop_worker.assert_called_once()
+        assert stop_worker.call_args.kwargs["pid"] == pending_pid
+        assert stop_worker.call_args.kwargs["identity"] == pending_identity
+    else:
+        assert result["outcome"] == "unconfirmed"
+        stop_worker.assert_not_called()
+        cleanup_worker.assert_not_called()
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        quarantine_count = conn.execute(
+            "SELECT COUNT(*) FROM superseded_worker_stops WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()[0]
+    saved = json.loads(row["metadata"])
+    if exact_match:
+        assert row["status"] == ("blocked" if route == "stop" else "todo")
+        assert "superseded_worker_stop_pending" not in saved
+        assert "reviewer_handoff_worker_stop_unconfirmed" not in saved
+        assert "worker_teardown_unconfirmed" not in saved
+        assert quarantine_count == 0
+    else:
+        assert row["status"] == "blocked"
+        assert saved["superseded_worker_stop_pending"] == {
+            "pid": pending_pid,
+            "identity": pending_identity,
+            "worker_execution_id": execution_id,
+            "assignee": "zf-builder",
+        }
+        assert saved["reviewer_handoff_worker_stop_unconfirmed"] is True
+        assert saved["worker_teardown_unconfirmed"] is True
+        assert quarantine_count == 1
+
+
+
+
+
+def test_manual_move_to_todo_confirms_pending_worker_outcomes(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    import dispatcher
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+    from dispatcher import state_machine
+
+    task_id = f"task-stop-pending-outcome-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        metadata = json.loads(row["metadata"])
+        metadata.update(
+            {
+                "pending_worker_transition": {
+                    "status": "blocked",
+                    "worker_execution_id": execution_id,
+                },
+                "pending_worker_timeout": {
+                    "worker_execution_id": execution_id,
+                },
+                "unrelated_worker_evidence": {"keep": True},
+            }
+        )
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        conn.commit()
+        original = conn.execute(
+            "SELECT status, assignee, metadata, worker_pid, started_at "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        expected_snapshot = {
+            key: original[key]
+            for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        }
+
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    stop_worker = MagicMock(return_value=True)
+    transition = MagicMock(wraps=state_machine.transition_task)
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "todo", "actor": "user"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "todo"
+    stop_worker.assert_called_once()
+    transition.assert_called_once()
+    transition_kwargs = transition.call_args.kwargs
+    assert transition_kwargs["worker_execution_id"] == execution_id
+    assert transition_kwargs["worker_teardown_done"] is True
+    assert transition_kwargs["worker_teardown_snapshot"] == expected_snapshot
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    saved = json.loads(row["metadata"])
+    assert row["status"] == "todo"
+    assert saved["unrelated_worker_evidence"] == {"keep": True}
+    assert "pending_worker_transition" not in saved
+    assert "pending_worker_timeout" not in saved
+
+def test_manual_move_to_todo_clears_confirmed_handoff_stop_flags(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    import dispatcher
+    import dispatcher.process_manager as process_manager
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+    from dispatcher import state_machine
+
+    task_id = f"task-confirmed-handoff-stop-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        metadata = json.loads(row["metadata"])
+        metadata.update(
+            {
+                "worker_process_identity": {"pid": 4242},
+                "reviewer_handoff_pending": True,
+                "reviewer_handoff_worker_stop_unconfirmed": True,
+                "worker_teardown_unconfirmed": True,
+                "pr_number": 314,
+            }
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', metadata = ?, pr_url = ? "
+            "WHERE id = ?",
+            (
+                json.dumps(metadata),
+                "https://github.com/example/repo/pull/314",
+                task_id,
+            ),
+        )
+        conn.commit()
+        original = conn.execute(
+            "SELECT status, assignee, metadata, worker_pid, started_at "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        expected_snapshot = {
+            key: original[key]
+            for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        }
+
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    stop_worker = MagicMock(return_value=True)
+    transition = MagicMock(wraps=state_machine.transition_task)
+    cleanup = MagicMock()
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+    monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", cleanup)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "todo", "actor": "user"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "todo"
+    stop_worker.assert_called_once()
+    transition.assert_called_once()
+    transition_kwargs = transition.call_args.kwargs
+    assert transition_kwargs["worker_teardown_done"] is True
+    assert transition_kwargs["worker_teardown_snapshot"] == expected_snapshot
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata, pr_url FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    saved = json.loads(row["metadata"])
+    assert row["status"] == "todo"
+    assert "reviewer_handoff_worker_stop_unconfirmed" not in saved
+    assert "worker_teardown_unconfirmed" not in saved
+    assert saved["reviewer_handoff_pending"] is True
+    assert saved["pr_number"] == 314
+    assert row["pr_url"] == "https://github.com/example/repo/pull/314"
+    cleanup.assert_called_once()
+
+
+def test_builder_done_route_keeps_execution_token_until_worker_detaches(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+
+    from dashboard.db import get_db_conn
+
+    task_id = f"task-builder-done-attached-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "done",
+            "actor": "zf-builder",
+            "worker_execution_id": execution_id,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "running"
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    metadata = json.loads(row["metadata"])
+    assert row["status"] == "running"
+    assert metadata["awaiting_pr"] is True
+    assert metadata["worker_pid"] == 4242
+    assert metadata["worker_execution_id"] == execution_id
+
+
+def test_move_route_rejects_stale_explicit_worker_id(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+
+    task_id = f"task-stale-worker-id-{uuid.uuid4().hex}"
+    stored_execution_id = uuid.uuid4().hex
+    stale_execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, stored_execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    resolve_execution = MagicMock(
+        wraps=tasks_routes.resolve_worker_execution_id
+    )
+    transition = MagicMock()
+    monkeypatch.setattr(
+        tasks_routes, "resolve_worker_execution_id", resolve_execution
+    )
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "blocked",
+            "actor": "zf-builder",
+            "reason": "changes-requested",
+            "worker_execution_id": stale_execution_id,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["ignored"] is True
+    assert response.json()["status"] == "running"
+    resolve_execution.assert_called_once_with(
+        stale_execution_id, actor="zf-builder"
+    )
+    transition.assert_not_called()
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    assert row["status"] == "running"
+    assert json.loads(row["metadata"])["worker_execution_id"] == stored_execution_id
+def test_block_route_reports_pending_worker_teardown(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+
+    from dashboard.db import get_db_conn
+
+    task_id = f"task-pending-block-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    endpoint = f"/api/plugins/zerofactory/tasks/{task_id}/move"
+    report = {
+        "status": "blocked",
+        "actor": "zf-builder",
+        "reason": "changes-requested",
+        "worker_execution_id": execution_id,
+    }
+    response = api_client.post(endpoint, json=report)
+    repeated_response = api_client.post(endpoint, json=report)
+
+    for pending_response in (response, repeated_response):
+        assert pending_response.status_code == 200, pending_response.text
+        body = pending_response.json()
+        assert body["status"] == "running"
+        assert body["prev_status"] == "running"
+        assert body["outcome"] == "pending"
+        assert body["pending_transition"] is True
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    metadata = json.loads(row["metadata"])
+    assert row["status"] == "running"
+    assert metadata["pending_worker_transition"]["worker_execution_id"] == execution_id
+
+
+def test_block_route_ignores_worker_report_without_execution_id(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+
+    from dashboard.db import get_db_conn
+
+    task_id = f"task-missing-block-execution-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, execution_id)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "blocked",
+            "actor": "zf-builder",
+            "reason": "changes-requested",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ignored"] is True
+    assert body["outcome"] == "ignored"
+    assert body["status"] == "running"
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    assert row["status"] == "running"
+    assert json.loads(row["metadata"])["worker_execution_id"] == execution_id
+ 
+def test_orchestrator_triage_route_persists_execution_bound_pending_transition(
+    api_client, default_board, monkeypatch
+):
+    import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    from dashboard.db import get_db_conn
+    from dispatcher import state_machine
+
+    task_id = f"task-orchestrator-triage-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(
+        default_board, task_id, execution_id, assignee="zf-orchestrator"
+    )
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    terminate = MagicMock()
+    monkeypatch.setattr(state_machine, "terminate_task_worker", terminate)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "triage",
+            "actor": "zf-orchestrator",
+            "assignee": "human",
+            "worker_execution_id": execution_id,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "running"
+    assert result["prev_status"] == "running"
+    assert result["outcome"] == "pending"
+    assert result["pending_transition"] is True
+    terminate.assert_not_called()
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    metadata = json.loads(row["metadata"])
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-orchestrator"
+    assert metadata["worker_pid"] == 4242
+    assert metadata["worker_execution_id"] == execution_id
+    assert metadata["pending_worker_transition"] == {
+        "status": "triage",
+        "blocked_reason": None,
+        "target_assignee": "human",
+        "metadata_patch": {},
+        "actor": "zf-orchestrator",
+        "comment": None,
+        "worker_execution_id": execution_id,
+    }
+
+
+@pytest.mark.parametrize(
+    ("reported_execution_id", "target_assignee"),
+    [(None, "human"), ("stale", "human"), ("current", "zf-builder")],
+)
+def test_orchestrator_triage_route_ignores_unmatched_execution_or_assignee(
+    api_client,
+    default_board,
+    monkeypatch,
+    reported_execution_id,
+    target_assignee,
+):
+    import json
+    import uuid
+
+    from dashboard.db import get_db_conn
+
+    task_id = f"task-invalid-orchestrator-triage-{uuid.uuid4().hex}"
+    execution_id = uuid.uuid4().hex
+    _seed_running_worker_task(
+        default_board, task_id, execution_id, assignee="zf-orchestrator"
+    )
+    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    report = {
+        "status": "triage",
+        "actor": "zf-orchestrator",
+        "assignee": target_assignee,
+    }
+    if reported_execution_id is not None:
+        report["worker_execution_id"] = (
+            execution_id if reported_execution_id == "current" else reported_execution_id
+        )
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move", json=report
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ignored"] is True
+    assert result["outcome"] == "ignored"
+    assert result["status"] == "running"
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    metadata = json.loads(row["metadata"])
+    assert row["status"] == "running"
+    assert row["assignee"] == "zf-orchestrator"
+    assert metadata["worker_execution_id"] == execution_id
+    assert "pending_worker_transition" not in metadata

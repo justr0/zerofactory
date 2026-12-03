@@ -448,6 +448,82 @@ class TestPathsResolution(unittest.TestCase):
             ):
                 self.assertEqual(P.get_zerofactory_db_path(), override)
 
+    def test_stop_marker_root_shares_base_for_symlinked_profile_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "hermes"
+            profile = root / "profiles" / "zf-reviewer"
+            relocated_profile = Path(td) / "relocated" / "reviewer"
+            relocated_profile.mkdir(parents=True)
+            profile.parent.mkdir(parents=True)
+            try:
+                profile.symlink_to(relocated_profile, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks are unavailable: {exc}")
 
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile)}):
+                profile_marker_root = P.get_zerofactory_stop_marker_root()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(root)}):
+                gateway_marker_root = P.get_zerofactory_stop_marker_root()
+
+            expected = root.resolve() / "zerofactory-stop-markers"
+            self.assertEqual(profile_marker_root, expected)
+            self.assertEqual(gateway_marker_root, expected)
+
+    def test_stop_marker_root_resolves_profile_home_alias(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "hermes"
+            profile = root / "profiles" / "zf-reviewer"
+            profile.mkdir(parents=True)
+            alias = Path(td) / "profile-alias"
+            try:
+                alias.symlink_to(profile, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks are unavailable: {exc}")
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(alias)}):
+                self.assertEqual(P.get_hermes_home(), profile.resolve())
+                marker_root = P.get_zerofactory_stop_marker_root()
+
+            self.assertEqual(marker_root, root.resolve() / "zerofactory-stop-markers")
+
+
+    def test_stop_marker_root_normalizes_every_profile_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "hermes"
+            (root / "profiles" / "personal").mkdir(parents=True)
+            (root / "profiles" / "zf-reviewer").mkdir(parents=True)
+
+            for name in ("personal", "zf-reviewer", "custom"):
+                profile_home = root / "profiles" / name
+                profile_home.mkdir(parents=True, exist_ok=True)
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile_home)}):
+                    self.assertEqual(
+                        P.get_zerofactory_stop_marker_root(),
+                        root.resolve() / "zerofactory-stop-markers",
+                    )
+
+    def test_validate_zerofactory_db_path_rejects_reserved_and_aliased_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            hermes_home = Path(td) / "hermes"
+            marker_root = hermes_home / "zerofactory-stop-markers"
+            marker_root.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}):
+                self.assertIsNone(
+                    P.validate_zerofactory_db_path(hermes_home / "zerofactory.db")
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "reserved stop-marker directory"
+                ):
+                    P.validate_zerofactory_db_path(marker_root / "board.db")
+
+                alias = Path(td) / "board-alias.db"
+                try:
+                    alias.symlink_to(marker_root / "board.db")
+                except OSError as exc:
+                    self.skipTest(f"symlinks are unavailable: {exc}")
+                with self.assertRaisesRegex(
+                    ValueError, "reserved stop-marker directory"
+                ):
+                    P.validate_zerofactory_db_path(alias)
 if __name__ == "__main__":
     unittest.main()

@@ -262,6 +262,24 @@ def reap_single_task(task_id: str):
 
     res = reap_stuck_tasks(task_id=task_id, db_path=get_db_path())
     if not res.get("reaped_tasks"):
+        deferred = next(
+            (
+                item
+                for item in res.get("deferred_tasks", [])
+                if item.get("id") == task_id
+            ),
+            None,
+        )
+        if deferred is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "status": "deferred",
+                    "task_id": task_id,
+                    "reason": deferred.get("reason")
+                    or "Worker termination could not be confirmed",
+                },
+            )
         raise HTTPException(
             status_code=404,
             detail=f"Task {task_id} is not currently running or could not be reaped",

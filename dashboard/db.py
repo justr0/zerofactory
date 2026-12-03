@@ -124,6 +124,29 @@ def get_db_path() -> Path:
     return get_zerofactory_db_path()
 
 
+def _validate_database_path(db_path: str | Path) -> None:
+    """Reject SQLite files that overlap the reserved worker-marker tree."""
+    try:
+        from ..paths import get_zerofactory_stop_marker_root  # type: ignore
+    except (ImportError, ValueError):
+        from paths import get_zerofactory_stop_marker_root  # type: ignore
+
+    requested = Path(db_path).expanduser().absolute()
+    resolved = requested.resolve()
+    marker_root = get_zerofactory_stop_marker_root().expanduser().absolute()
+    resolved_marker_root = marker_root.resolve()
+    for candidate in (requested, resolved):
+        for root in (marker_root, resolved_marker_root):
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            raise ValueError(
+                "Database path is inside the reserved stop-marker directory: "
+                f"{root}"
+            )
+
+
 @contextmanager
 def get_db_conn():
     # If get_db_conn is mocked on dashboard.plugin_api, defer to that mock
@@ -135,7 +158,8 @@ def get_db_conn():
                 yield c
             return
 
-    db_path = get_db_path()
+    db_path = Path(get_db_path()).expanduser()
+    _validate_database_path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -164,10 +188,10 @@ def prune_old_activity(
     """Delete ``task_activity`` rows older than the retention window."""
     _close = False
     if conn is None:
-        db_path = get_db_path()
+        db_path = Path(get_db_path()).expanduser()
+        _validate_database_path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000;")
         _close = True
     deleted = 0
@@ -208,7 +232,8 @@ def prune_old_activity(
 def init_db(force: bool = False):
     """Idempotently initialize all database tables for the current DB path."""
     global _DB_INITIALIZED_PATHS
-    db_path = get_db_path()
+    db_path = Path(get_db_path()).expanduser()
+    _validate_database_path(db_path)
     if not force and db_path in _DB_INITIALIZED_PATHS:
         return
     with get_db_conn() as conn:

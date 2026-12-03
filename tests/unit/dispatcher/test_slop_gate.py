@@ -3,6 +3,8 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from dispatcher.context_builder import digest_reviewer_git_context
 from dispatcher.slop_gate import (
     DEFAULT_MAX_DIFF_LINES,
@@ -15,7 +17,7 @@ from dispatcher.slop_gate import (
 )
 
 
-def _init_repo(tmp_path: Path) -> Path:
+def _init_repo(tmp_path: Path, test_source: str | None = None) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(
@@ -30,7 +32,10 @@ def _init_repo(tmp_path: Path) -> Path:
     (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_app.py").write_text(
-        "def test_greet():\n" + "".join(f"    assert {i} == {i}\n" for i in range(12))
+        test_source
+        if test_source is not None
+        else "def test_greet():\n"
+        + "".join(f"    assert {i} == {i}\n" for i in range(12))
     )
     subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
     subprocess.run(
@@ -248,6 +253,176 @@ def test_slop_gate_assertion_free_and_mock_heavy_tests(tmp_path: Path):
     assert "4 mocks vs 1 assertions" in scorecard
 
 
+def _findings_both_modes(repo: Path) -> list[list[tuple[str, int]]]:
+    results = []
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
+        )
+        findings = [
+            (finding.file, finding.line)
+            for finding in report.errors
+            if finding.rule == "assertion_free_test"
+        ]
+        results.append(findings)
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise slop gate"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    return results
+
+
+def test_modified_test_keeps_unchanged_assertions(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text().replace(
+            "def test_greet():\n", "def test_greet(value=1):\n    result = value\n", 1
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_changed_guard_does_not_make_replaced_test_new(tmp_path: Path):
+    base = (
+        "import sys\n"
+        "def verify():\n"
+        "    assert True\n\n"
+        "if sys.version_info >= (3, 10):\n"
+        "    def test_guarded():\n"
+        "        verify()\n"
+        "else:\n"
+        "    def test_guarded():\n"
+        "        assert True\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace("(3, 10)", "(3, 11)").replace(
+            "    def test_guarded():\n        verify()",
+            "    def test_guarded(value=1):\n        result = value\n        verify()",
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def test_new():\n    result = 1 + 1\n", [("tests/test_new.py", 1)]),
+        ("def test_new():\n    assert 1 + 1 == 2\n", []),
+        (
+            "def test_serialization():\n    value.to_json()\n    value.assertion_count()\n\n"
+            "def test_playwright(page):\n    expect(page).to_be_visible()\n",
+            [("tests/test_new.py", 1)],
+        ),
+        (
+            "def test_lazy_assertion():\n    checks = (pytest.fail('bad') for _ in ())\n",
+            [("tests/test_new.py", 1)],
+        ),
+    ],
+    ids=[
+        "new-without-assertion",
+        "new-with-assertion",
+        "assertion-api-classification",
+        "unconsumed-generator",
+    ],
+)
+def test_new_python_test_assertion_status_both_modes(
+    tmp_path: Path, source: str, expected: list[tuple[str, int]]
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(source)
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "def test_new():\n    def verify():\n        assert True\n    verify()\n",
+            [],
+        ),
+        (
+            "def test_new():\n    def verify():\n        assert True\n    result = 1\n",
+            [("tests/test_new.py", 1)],
+        ),
+    ],
+    ids=["called-local-helper", "unused-local-helper"],
+)
+def test_new_test_counts_only_called_nested_assertion_helper(
+    tmp_path: Path, body: str, expected: list[tuple[str, int]]
+):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_new.py").write_text(body)
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_inherited_helper_signature_edit_is_not_a_new_test(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestCases(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        base.replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_removing_assertion_from_replaced_test_is_reported(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text("def test_greet(value=1):\n    result = value\n")
+    expected = [("tests/test_app.py", 1)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_assertion_free_finding_uses_post_image_line_with_context(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text() + "\ndef test_no_assert():\n    result = 1\n"
+    )
+    expected = test_file.read_text().splitlines().index("def test_no_assert():") + 1
+    real_run = subprocess.run
+
+    def run_with_context(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if "-U0" in command:
+            command = ["-U2" if part == "-U0" else part for part in command]
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_with_context)
+    findings = [("tests/test_app.py", expected)]
+    assert _findings_both_modes(repo) == [findings, findings]
+
+
+def test_untracked_unicode_separator_preserves_physical_line_numbers(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / "tests" / "test_unicode.py").write_text(
+        "# comment\u2028 still one physical line\n\n"
+        "def test_no_assert():\n"
+        "    result = 1\n"
+    )
+    expected = [("tests/test_unicode.py", 3)]
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
 def test_slop_gate_untested_production_diff(tmp_path: Path, monkeypatch):
     repo = _init_repo(tmp_path)
     # Docs-only change (>20 lines) does NOT trigger untested_production_diff
@@ -387,3 +562,165 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db: Path):
             author="alice",
         )
         assert trivial == []
+
+
+def test_renamed_test_signature_uses_original_preimage_path(tmp_path: Path):
+    base = (
+        "class BaseCases:\n"
+        "    def check_result(self):\n"
+        "        assert True\n\n"
+        "class TestCases(BaseCases):\n"
+        "    def test_inherited(self):\n"
+        "        self.check_result()\n"
+    )
+    repo = _init_repo(tmp_path, test_source=base)
+    old_path = repo / "tests" / "test_app.py"
+    new_path = repo / "tests" / "test_after.py"
+    old_path.rename(new_path)
+    new_path.write_text(
+        base.replace(
+            "    def test_inherited(self):\n",
+            "    def test_inherited(self, value=1):\n        result = value\n",
+        )
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+
+    assert _findings_both_modes(repo) == [[], []]
+
+
+def test_new_test_helper_heuristic_and_exact_finding_lines_both_modes(
+    tmp_path: Path,
+):
+    base_lines = [
+        "def test_existing():",
+        "    assert True",
+    ]
+    base_lines.extend("# baseline" for _ in range(52 - len(base_lines)))
+    repo = _init_repo(tmp_path, test_source="\n".join(base_lines) + "\n")
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text()
+        + "def test_asserting_helper():\n"  # 53
+        + "    def verify():\n"
+        + "        assert True\n"
+        + "    verify()\n"
+        + "\n"
+        + "def test_nested_helper_assertion():\n"  # 58
+        + "    def verify():\n"
+        + "        def nested():\n"
+        + "            assert True\n"
+        + "        nested()\n"
+        + "    verify()\n"
+        + "\n"
+        + "\n"
+        + "def test_rebound_noop():\n"  # 66
+        + "    def verify():\n"
+        + "        assert True\n"
+        + "    verify = lambda: None\n"
+        + "    verify()\n"
+        + "\n"
+        + "\n"
+        + "def test_no_assertion():\n"  # 73
+        + "    result = 1\n"
+    )
+    expected = [("tests/test_app.py", 66), ("tests/test_app.py", 73)]
+
+    assert _findings_both_modes(repo) == [expected, expected]
+
+
+def test_new_same_named_test_does_not_borrow_baseline_exemption(tmp_path: Path):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_duplicate():\n    assert True\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text(
+        test_file.read_text() + "\ndef test_duplicate():\n    result = 1\n"
+    )
+
+    assert _findings_both_modes(repo) == [
+        [("tests/test_app.py", 4)],
+        [("tests/test_app.py", 4)],
+    ]
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_preimage_read_failure_reports_only_inspection_error_both_modes(
+    tmp_path: Path, monkeypatch, failure: str
+):
+    repo = _init_repo(
+        tmp_path,
+        test_source="def test_greet():\n    result = 1\n",
+    )
+    test_file = repo / "tests" / "test_app.py"
+    test_file.write_text("def test_greet(value=1):\n    result = 1\n")
+    real_run = subprocess.run
+    failed_reads = []
+
+    def fail_preimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and ":" in command[2]
+            and not command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            failed_reads.append(command[2])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 128, b"", b"missing blob")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_preimage)
+    for working_tree in (True, False):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=working_tree
+        )
+        assert [
+            (finding.rule, finding.file, finding.line) for finding in report.errors
+        ] == [("diff_inspection_failed", "tests/test_app.py", 0)]
+        if working_tree:
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "exercise baseline read failure"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+    assert len(failed_reads) == 2
+
+
+def test_committed_postimage_read_is_bounded_and_failure_suppresses_assertion(
+    tmp_path: Path, monkeypatch
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / "tests" / "test_new.py"
+    test_file.write_text("def test_no_assert():\n    result = 1\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add test for postimage inspection"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    real_run = subprocess.run
+
+    def fail_postimage(*args, **kwargs):
+        command = args[0] if args else kwargs["args"]
+        if (
+            len(command) >= 3
+            and command[:2] == ["git", "show"]
+            and command[2].startswith("HEAD:")
+        ):
+            assert kwargs.get("timeout") == 5
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_postimage)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=False
+    )
+    assert [
+        (finding.rule, finding.file, finding.line) for finding in report.errors
+    ] == [("diff_inspection_failed", "tests/test_new.py", 0)]

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import sys
+import tempfile
+import shutil
 import subprocess
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,67 +34,791 @@ from .config import (
     _active_scanners,
     _last_idle_scan_times,
     _log,
+    get_db_path,
 )
-from .git_ops import sync_repo_main
 from .process_manager import (
+    _SCANNER_JOB_TOKEN_ATTR,
+    _SCANNER_UNIDENTIFIED_TOKEN_ATTR,
+    _WORKER_GROUP_TOKEN_ENV,
+    _WORKER_IDENTITY_ATTR,
+    _WORKER_JOB_TOKEN_ATTR,
+    _identity_group_state,
+    _spawn_windows_job_process,
+    _windows_close_handle,
+    _windows_job_active_processes,
+    _windows_job_done_path,
+    _windows_open_job_object,
+    WorkerTeardownUnconfirmed,
     build_shell_wrapper,
+    capture_scanner_process_identity,
     cleanup_process_artifacts,
     get_exit_file_path,
     get_process_exit_code,
-    is_pid_alive,
     is_signal_safe_target,
-    process_matches_identity,
-    terminate_process_group,
+    release_scanner_process_resources,
+    scanner_process_tree_state,
+    terminate_scanner_process,
+    windows_job_tree_active,
 )
+from .git_ops import sync_repo_main
 from .worker_spawner import build_minimal_child_env, is_unattended_approvals_enabled
 
 try:
     from zf_wincompat import (
         IS_WINDOWS,
         detached_popen_kwargs,
-        kill_tree,
         resolve_hermes_bin,
     )
 except ImportError:  # package-mode import without plugin root on sys.path
     from ..zf_wincompat import (  # type: ignore
         IS_WINDOWS,
         detached_popen_kwargs,
-        kill_tree,
         resolve_hermes_bin,
+    )
+_PROC_ROOT = Path("/proc")
+_SCANNER_SCOPE_MANAGED_ATTR = "_zerofactory_scanner_scope_managed"
+_SCANNER_SCOPE_TOKEN_ATTR = "_zerofactory_scanner_scope_token"
+_SCANNER_SCOPE_PREFIX = "zf-scanner-"
+
+
+def _linux_scanner_scope_platform() -> bool:
+    return os.name == "posix" and not IS_WINDOWS and sys.platform == "linux"
+
+
+def _scanner_containment_platform_supported() -> bool:
+    """Only launch scanners where their complete process tree can be tracked."""
+    return IS_WINDOWS or _linux_scanner_scope_platform()
+
+
+def _linux_scanner_scope_tools_available() -> bool:
+    return (
+        _linux_scanner_scope_platform()
+        and shutil.which("systemd-run") is not None
+        and shutil.which("systemctl") is not None
     )
 
 
-def get_active_scanner_pids() -> dict[str, int]:
-    """Return mapping of board_slug -> active scanner PID across all processes."""
+def _linux_scanner_scope_manager_available(env: Mapping[str, str]) -> bool:
+    """Return whether the user manager accepts a harmless read-only request."""
+    if not _linux_scanner_scope_platform():
+        return False
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return False
+    try:
+        result = subprocess.run(
+            [systemctl, "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+            env=dict(env),
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return False
+    return result.returncode == 0
+
+
+def _linux_scanner_scope_unit(token: str) -> str:
+    if not _valid_scanner_job_token(token):
+        raise ValueError("Invalid scanner scope token")
+    return f"{_SCANNER_SCOPE_PREFIX}{token}.scope"
+
+
+def _linux_scanner_scope_command(
+    token: str, command: list[str]
+) -> list[str] | None:
+    runner = shutil.which("systemd-run")
+    if not _linux_scanner_scope_platform() or runner is None:
+        return None
+    return [
+        runner,
+        "--user",
+        "--scope",
+        f"--unit={_linux_scanner_scope_unit(token)}",
+        "--property=KillMode=control-group",
+        "--collect",
+        "--quiet",
+        "--",
+        *command,
+    ]
+
+def _linux_scanner_scope_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """Preserve the caller's user-manager address for the scope runner."""
+    scoped_env = dict(env)
+    for key in (
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SYSTEMD_BUS_ADDRESS",
+    ):
+        value = os.environ.get(key)
+        if value is not None:
+            scoped_env[key] = value
+    return scoped_env
+
+
+
+def _query_linux_scanner_scope(token: str) -> tuple[str, str] | None:
+    """Read only the exact launch scope; ambiguous manager output is unknown."""
+    if not _linux_scanner_scope_platform() or not _valid_scanner_job_token(token):
+        return None
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return None
+    try:
+        result = subprocess.run(
+            [
+                systemctl,
+                "--user",
+                "show",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--no-pager",
+                "--plain",
+                "--",
+                _linux_scanner_scope_unit(token),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None
+    if result.returncode != 0:
+        return None
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if (
+            not separator
+            or key not in {"LoadState", "ActiveState"}
+            or key in values
+            or not value
+        ):
+            return None
+        values[key] = value
+    if set(values) != {"LoadState", "ActiveState"}:
+        return None
+    return values["LoadState"], values["ActiveState"]
+
+
+def _linux_scanner_scope_is_inactive(status: tuple[str, str] | None) -> bool:
+    return (
+        status is not None
+        and status[0] in {"loaded", "not-found"}
+        and status[1] == "inactive"
+    )
+
+
+def _tag_linux_scanner_scope_process(proc: subprocess.Popen, token: str) -> bool:
+    try:
+        setattr(proc, _SCANNER_SCOPE_MANAGED_ATTR, True)
+        setattr(proc, _SCANNER_SCOPE_TOKEN_ATTR, token)
+    except Exception:
+        return False
+    return True
+
+
+def _linux_scanner_scope_tree_state(
+    proc: subprocess.Popen | None,
+    pid: int,
+    *,
+    job_token: str | None,
+    db_path: str | Path | None,
+    identity: Mapping[str, Any] | None,
+    scope_managed: bool,
+) -> str:
+    if (
+        not scope_managed
+        or not _linux_scanner_scope_platform()
+        or not is_signal_safe_target(pid)
+        or not _valid_scanner_job_token(job_token)
+    ):
+        return "unknown"
+    database = _scanner_database(db_path)
+    local_owner = (
+        proc is not None
+        and getattr(proc, "pid", None) == pid
+        and vars(proc).get(_SCANNER_SCOPE_MANAGED_ATTR) is True
+        and vars(proc).get(_SCANNER_SCOPE_TOKEN_ATTR) == job_token
+    )
+    if identity is not None and (
+        identity.get("pid") != pid
+        or identity.get("token") != job_token
+        or not _scanner_identity_matches_database(identity, database)
+    ):
+        return "unknown"
+    if not local_owner and (
+        not isinstance(identity, Mapping)
+        or identity.get("pid") != pid
+        or identity.get("token") != job_token
+        or not _scanner_identity_matches_database(identity, database)
+    ):
+        return "unknown"
+    if not _linux_scanner_scope_is_inactive(
+        _query_linux_scanner_scope(job_token)
+    ):
+        return "unknown"
+    if local_owner:
+        try:
+            return "gone" if proc.poll() is not None else "unknown"
+        except Exception:
+            return "unknown"
+    return (
+        "gone"
+        if scanner_process_tree_state(
+            None,
+            pid,
+            job_token=job_token,
+            db_path=database,
+            identity=identity,
+        )
+        == "gone"
+        else "unknown"
+    )
+
+
+def _wait_for_linux_scanner_scope(
+    proc: subprocess.Popen, token: str, *, timeout: float = 5.0
+) -> str:
+    """Wait for confirmed activation or a completed runner; never launch bare."""
+    deadline = time.monotonic() + timeout
+    while True:
+        status = _query_linux_scanner_scope(token)
+        if status is not None and status[0] == "loaded" and status[1] == "active":
+            return "active"
+        if _linux_scanner_scope_is_inactive(status):
+            try:
+                if proc.poll() is not None:
+                    return "complete"
+            except Exception:
+                return "unknown"
+        if time.monotonic() >= deadline:
+            return "unknown"
+        time.sleep(0.025)
+
+
+def _stop_linux_scanner_scope(
+    proc: subprocess.Popen | None,
+    pid: int,
+    token: str,
+    database: Path,
+    identity: Mapping[str, Any] | None,
+) -> bool:
+    """Stop only this launch's systemd scope, then confirm it and its runner gone."""
+    systemctl = shutil.which("systemctl")
+    if (
+        systemctl is None
+        or not _linux_scanner_scope_platform()
+        or not _valid_scanner_job_token(token)
+    ):
+        return False
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            subprocess.run(
+                [systemctl, "--user", "stop", _linux_scanner_scope_unit(token)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+            return False
+        if (
+            _linux_scanner_scope_tree_state(
+                proc,
+                pid,
+                job_token=token,
+                db_path=database,
+                identity=identity,
+                scope_managed=True,
+            )
+            == "gone"
+        ):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        # The scope can still be registering after Popen returns. Retry the
+        # token-scoped stop until the manager confirms the runner is gone.
+        time.sleep(0.025)
+
+
+
+
+def _scanner_pid_file_path(logs_dir: Path, slug: str, database: Path) -> Path:
+    database = _scanner_database(database)
+    database_id = hashlib.sha256(str(database).encode("utf-8")).hexdigest()[:32]
+    return logs_dir / "scanner_pids" / database_id / f"scanner_{slug}.pid"
+
+
+def _scanner_legacy_pid_file_path(logs_dir: Path, slug: str) -> Path:
+    return logs_dir / f"scanner_{slug}.pid"
+
+
+def _scanner_pid_files(logs_dir: Path, database: Path) -> list[Path]:
+    scoped_dir = _scanner_pid_file_path(logs_dir, "", database).parent
+    files = list(scoped_dir.glob("scanner_*.pid"))
+    if logs_dir.exists():
+        files.extend(logs_dir.glob("scanner_*.pid"))
+    return files
+
+
+def _scanner_registry_key(slug: str, database: Path) -> tuple[str, str]:
+    return str(_scanner_database(database)), slug
+
+
+def _scanner_cooldown_key(slug: str, database: str | Path) -> tuple[str, str]:
+    return str(_scanner_database(database)), slug
+
+
+def _scanner_identity_matches_database(
+    identity: Mapping[str, Any] | None, database: Path
+) -> bool:
+    if not isinstance(identity, Mapping) or not isinstance(identity.get("db_path"), str):
+        return True
+    try:
+        return _scanner_database(identity["db_path"]) == database
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _scanner_registry_items(database: Path):
+    for key, proc in list(_active_scanners.items()):
+        if isinstance(key, tuple) and len(key) == 2:
+            key_database, slug = key
+            if key_database != str(database):
+                continue
+        elif isinstance(key, str):
+            slug = key
+            identity = vars(proc).get(_WORKER_IDENTITY_ATTR) if proc is not None else None
+            if not _scanner_identity_matches_database(identity, database):
+                continue
+        else:
+            continue
+        yield key, slug, proc
+
+
+def _scanner_local_process(slug: str, database: Path):
+    proc = _active_scanners.get(_scanner_registry_key(slug, database))
+    if proc is not None:
+        return proc
+    proc = _active_scanners.get(slug)
+    if proc is None:
+        return None
+    identity = vars(proc).get(_WORKER_IDENTITY_ATTR)
+    return proc if _scanner_identity_matches_database(identity, database) else None
+
+
+def _scanner_local_job_token(proc: subprocess.Popen) -> tuple[str | None, bool]:
+    """Return one consistent token pinned to this local scanner process."""
+    attributes = vars(proc)
+    tokens = [
+        attributes.get(name)
+        for name in (
+            _SCANNER_JOB_TOKEN_ATTR,
+            _SCANNER_UNIDENTIFIED_TOKEN_ATTR,
+            _WORKER_JOB_TOKEN_ATTR,
+            _SCANNER_SCOPE_TOKEN_ATTR,
+        )
+        if attributes.get(name) is not None
+    ]
+    if not tokens:
+        return None, False
+    if any(not _valid_scanner_job_token(token) for token in tokens):
+        return None, True
+    if len(set(tokens)) != 1:
+        return None, True
+    return tokens[0], False
+
+
+def _scanner_no_child_after_spawn_error(error: Exception) -> bool:
+    """Classify only launch failures whose helper contract proves no live child."""
+    if isinstance(error, FileNotFoundError):
+        return True
+    # The Windows helper raises WorkerTeardownUnconfirmed whenever a created
+    # process, Job, or guardian could not be proven torn down.
+    return IS_WINDOWS and not isinstance(error, WorkerTeardownUnconfirmed)
+
+
+def _scanner_windows_job_tree_active(token: str, database: Path) -> bool:
+    """Treat an absent Job and absent marker as a fresh launch, not an unknown Job."""
+    try:
+        _windows_job_done_path(token, database).lstat()
+    except FileNotFoundError:
+        try:
+            job = _windows_open_job_object(token, 0x0004)  # JOB_OBJECT_QUERY
+        except Exception:
+            return True
+        if job is None:
+            return False
+        try:
+            active = _windows_job_active_processes(job)
+            return active is None or active > 0
+        except Exception:
+            return True
+        finally:
+            try:
+                _windows_close_handle(job)
+            except Exception:
+                pass
+    except OSError:
+        return True
+    return windows_job_tree_active(token, database)
+
+def _scanner_database(db_path: str | Path | None = None) -> Path:
+    return Path(db_path if db_path is not None else get_db_path()).expanduser().resolve()
+
+
+def _valid_scanner_job_token(token: Any) -> bool:
+    return (
+        isinstance(token, str)
+        and len(token) == 32
+        and all(char in "0123456789abcdef" for char in token)
+    )
+
+
+def _scanner_procfs_view_is_complete(proc: Path) -> bool:
+    """Reject procfs mounts that can hide processes or malformed mount views."""
+    try:
+        mountinfo = (proc / "self/mountinfo").read_text(encoding="utf-8")
+        own_stat = (proc / "self/stat").read_bytes()
+        status = (proc / "self/status").read_text(encoding="utf-8")
+        own_pid = int(own_stat.split(b" ", 1)[0])
+        stat_parts = own_stat.rsplit(b")", 1)
+        if len(stat_parts) != 2:
+            return False
+        stat_prefix, stat_suffix = stat_parts
+        prefix_pid, separator, command = stat_prefix.partition(b" ")
+        stat_fields = stat_suffix.split()
+        if (
+            not separator
+            or prefix_pid != str(os.getpid()).encode()
+            or not command.startswith(b"(")
+            or len(stat_fields) < 20
+            or stat_fields[0] not in {
+                b"R", b"S", b"D", b"Z", b"T", b"t", b"X", b"x",
+                b"K", b"W", b"P", b"I",
+            }
+        ):
+            return False
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if own_pid != os.getpid():
+        return False
+    nspid_lines = [
+        line.split()[1:]
+        for line in status.splitlines()
+        if line.startswith("NSpid:")
+    ]
+    if (
+        len(nspid_lines) != 1
+        or not nspid_lines[0]
+        or any(not value.isdecimal() for value in nspid_lines[0])
+        or int(nspid_lines[0][-1]) != os.getpid()
+    ):
+        return False
+
+    procfs_mounted = False
+    for line in mountinfo.splitlines():
+        parts = line.split(" - ")
+        if len(parts) != 2:
+            return False
+        mount_fields = parts[0].split()
+        filesystem_fields = parts[1].split()
+        if len(mount_fields) < 6 or len(filesystem_fields) < 3:
+            return False
+        try:
+            int(mount_fields[0])
+            int(mount_fields[1])
+            major, minor = mount_fields[2].split(":", 1)
+            int(major)
+            int(minor)
+        except ValueError:
+            return False
+        if mount_fields[4] != "/proc":
+            continue
+        if mount_fields[3] != "/" or filesystem_fields[0] != "proc":
+            return False
+        procfs_mounted = True
+        options = mount_fields[5].split(",") + filesystem_fields[2].split(",")
+        if any(
+            option == "hidepid"
+            or option.startswith("hidepid=")
+            or option == "subset"
+            or option.startswith("subset=")
+            for option in options
+        ):
+            return False
+    return procfs_mounted
+
+
+def _scanner_original_session_state(pid: int) -> str:
+    """Return unknown unless a scanner-specific boundary proves the full tree gone."""
+    if (
+        not is_signal_safe_target(pid)
+        or os.name != "posix"
+        or IS_WINDOWS
+        or sys.platform != "linux"
+    ):
+        return "unknown"
+    if not _scanner_procfs_view_is_complete(_PROC_ROOT):
+        return "unknown"
+    # Session and parent scans miss descendants that call setsid() and are
+    # reparented after the scanner leader exits. Scanners do not currently run
+    # in a dedicated cgroup, so a complete procfs view still cannot prove absence.
+    return "unknown"
+
+
+
+
+def _identityless_scanner_tree_state(
+    pid: int,
+    slug: str,
+    database: str | Path,
+    job_token: str | None = None,
+    *,
+    scope_managed: bool = False,
+    proc: subprocess.Popen | None = None,
+) -> str:
+    """Return gone only when a platform ownership boundary proves tree absence."""
+    if not is_signal_safe_target(pid):
+        return "unknown"
+    database = _scanner_database(database)
+    if scope_managed and not _linux_scanner_scope_platform():
+        return "unknown"
+    if IS_WINDOWS:
+        if not _valid_scanner_job_token(job_token):
+            return "unknown"
+        if _scanner_windows_job_tree_active(job_token, database):
+            return "unknown"
+        if proc is None or getattr(proc, "pid", None) != pid:
+            return "unknown"
+        try:
+            poll = getattr(proc, "poll", None)
+            if not callable(poll) or poll() is None:
+                return "unknown"
+        except Exception:
+            return "unknown"
+        # A local Popen wait handle pins the root process even when identity
+        # capture failed; an external PID record has no equivalent proof.
+        return "gone"
+    if _linux_scanner_scope_platform() and scope_managed:
+        return _linux_scanner_scope_tree_state(
+            proc,
+            pid,
+            job_token=job_token,
+            db_path=database,
+            identity=None,
+            scope_managed=True,
+        )
+    return _scanner_original_session_state(pid)
+
+
+def _scanner_full_tree_absence_unprovable() -> bool:
+    """Linux scanner sessions lack a containment boundary for escaped children."""
+    return os.name == "posix" and not IS_WINDOWS and sys.platform == "linux"
+
+
+def _scanner_tree_state(
+    proc: subprocess.Popen | None,
+    pid: int,
+    *,
+    job_token: str | None = None,
+    db_path: str | Path | None = None,
+    identity: Mapping[str, Any] | None = None,
+    scope_managed: bool = False,
+) -> str:
+    """Use platform-specific evidence, including unassigned Windows roots."""
+    if (
+        IS_WINDOWS
+        and isinstance(identity, Mapping)
+        and identity.get("job_membership_confirmed", True) is not True
+    ):
+        token = job_token or identity.get("token")
+        if (
+            not _valid_scanner_job_token(token)
+            or identity.get("token") != token
+            or identity.get("pid") != pid
+            or (proc is not None and getattr(proc, "pid", None) != pid)
+            or not _scanner_identity_matches_database(
+                identity, _scanner_database(db_path)
+            )
+        ):
+            return "unknown"
+        try:
+            state, _target = _identity_group_state(identity, proc)
+        except Exception:
+            return "unknown"
+        return state
+    if scope_managed:
+        if not _linux_scanner_scope_platform():
+            return "unknown"
+        return _linux_scanner_scope_tree_state(
+            proc,
+            pid,
+            job_token=job_token,
+            db_path=db_path,
+            identity=identity,
+            scope_managed=True,
+        )
+    state = scanner_process_tree_state(
+        proc,
+        pid,
+        job_token=job_token,
+        db_path=db_path,
+        identity=identity,
+    )
+    if state == "gone" and _scanner_full_tree_absence_unprovable():
+        # Pre-scope Linux records may still have setsid() descendants.
+        return "unknown"
+    return state
+
+
+
+
+@dataclass(frozen=True)
+class _ScannerPidRecord:
+    pid: int | None
+    identity: dict[str, Any] | None
+    job_token: str | None
+    raw: str
+    scope_managed: bool = False
+
+def get_active_scanner_pids(
+    *, db_path: str | Path | None = None
+) -> dict[str, int]:
+    """Return active scanner PIDs for this database, keyed by board slug."""
+    database = _scanner_database(db_path)
     active: dict[str, int] = {}
     logs_dir = get_hermes_home() / "logs"
-    if logs_dir.exists():
-        for pf in logs_dir.glob("scanner_*.pid"):
-            slug = pf.stem.removeprefix("scanner_")
-            pid = _get_active_pid_from_file(pf, slug)
-            if pid is not None:
-                active[slug] = pid
-    for slug, proc in list(_active_scanners.items()):
-        if proc is not None and proc.poll() is None:
-            active[slug] = proc.pid
+    for pf in _scanner_pid_files(logs_dir, database):
+        slug = pf.stem.removeprefix("scanner_")
+        try:
+            pid = _get_active_pid_from_file(pf, slug, db_path=database)
+        except (OSError, UnicodeError, TypeError, ValueError) as exc:
+            _log.warning(
+                "Unable to resolve scanner PID record for board '%s'; "
+                "retaining unknown occupancy: %s",
+                slug,
+                exc,
+            )
+            active[slug] = 0
+            continue
+        if pid is not None:
+            active[slug] = pid
+    for _key, slug, proc in _scanner_registry_items(database):
+        if proc is None:
+            continue
+        pid = getattr(proc, "pid", None)
+        if not is_signal_safe_target(pid):
+            continue
+        identity = vars(proc).get(_WORKER_IDENTITY_ATTR)
+        identity_token = (
+            identity.get("token") if isinstance(identity, Mapping) else None
+        )
+        local_token, token_conflict = _scanner_local_job_token(proc)
+        if (
+            identity_token is not None
+            and local_token is not None
+            and identity_token != local_token
+        ):
+            token_conflict = True
+        token = identity_token or local_token
+        try:
+            local_record = _read_scanner_pid_file(
+                _scanner_pid_file_path(
+                    get_hermes_home() / "logs", slug, database
+                )
+            )
+        except (OSError, UnicodeError, TypeError, ValueError):
+            local_record = None
+        if local_record is not None and local_record.job_token is not None:
+            if token is not None and token != local_record.job_token:
+                token_conflict = True
+            else:
+                token = local_record.job_token
+        scope_managed = bool(vars(proc).get(_SCANNER_SCOPE_MANAGED_ATTR))
+        if local_record is not None:
+            scope_managed = local_record.scope_managed
+        if token_conflict:
+            state = "unknown"
+        elif identity is None:
+            state = _identityless_scanner_tree_state(
+                pid,
+                slug,
+                database,
+                token,
+                scope_managed=scope_managed,
+                proc=proc,
+            )
+        elif not _scanner_identity_matches_database(identity, database):
+            continue
+        elif not _valid_scanner_job_token(token) or identity.get("pid") != pid:
+            active[slug] = pid
+            continue
+        else:
+            state = _scanner_tree_state(
+                proc,
+                pid,
+                job_token=token,
+                db_path=database,
+                identity=identity,
+                scope_managed=scope_managed,
+            )
+        if state == "gone":
+            active.pop(slug, None)
+        else:
+            active[slug] = pid
     return active
 
 
-def _get_active_pid_from_file(pid_file: Path, slug: str) -> int | None:
-    """Resolve a persisted PID, retrying when stale cleanup loses a race."""
+def _get_active_pid_from_file(
+    pid_file: Path, slug: str, *, db_path: str | Path | None = None
+) -> int | None:
+    """Resolve persisted scanner occupancy without trusting a bare PID."""
+    database = _scanner_database(db_path)
     for _ in range(3):
-        pid = _read_scanner_pid_file(pid_file)
-        if pid is None:
-            if _unlink_scanner_pid_file(pid_file, None):
+        record = _read_scanner_pid_file(pid_file)
+        if record is None:
+            return None
+        if record.pid is None:
+            if record.job_token is not None:
+                return 0
+            raise OSError(f"Malformed scanner PID record: {pid_file}")
+        if record.identity is None:
+            state = _identityless_scanner_tree_state(
+                record.pid,
+                slug,
+                database,
+                record.job_token,
+                scope_managed=record.scope_managed,
+            )
+            if state != "gone":
+                return record.pid
+            if pid_file.parent == get_hermes_home() / "logs":
+                if _unlink_legacy_scanner_pid_file(pid_file, record):
+                    return None
+            elif _unlink_scanner_pid_file(pid_file, record):
                 return None
             continue
-        try:
-            if is_pid_alive(pid) and process_matches_identity(pid, f"scanner_{slug}"):
-                return pid
-        except Exception:
-            # Inspection failure is not evidence that the PID is stale.
-            return pid
-        if _unlink_scanner_pid_file(pid_file, pid):
+        if not _scanner_identity_matches_database(record.identity, database):
+            return None
+        token = record.job_token or record.identity.get("token")
+        if not _valid_scanner_job_token(token):
+            return record.pid
+        state = _scanner_tree_state(
+            None,
+            record.pid,
+            job_token=token,
+            db_path=database,
+            identity=record.identity,
+            scope_managed=record.scope_managed,
+        )
+        if state != "gone":
+            return record.pid
+        if _unlink_scanner_pid_file(pid_file, record):
             return None
     raise OSError(f"Scanner PID record for board '{slug}' changed during cleanup")
 
@@ -105,44 +836,236 @@ def _scanner_pid_file_lock(pid_file: Path) -> Iterator[None]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _read_scanner_pid_file(pid_file: Path) -> int | None:
-    """Read a PID while excluding concurrent publication or removal."""
+def _read_scanner_pid_file_unlocked(pid_file: Path) -> _ScannerPidRecord | None:
     try:
-        with _scanner_pid_file_lock(pid_file):
-            return int(pid_file.read_text().strip())
+        raw = pid_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except ValueError:
-        return None
+    return _parse_scanner_pid_record(raw)
 
 
-def _write_scanner_pid_file(pid_file: Path, pid: int) -> None:
-    """Publish a PID under the same lock used by conditional cleanup."""
+def _scanner_pid_record_payload(
+    pid: int | None,
+    identity: Mapping[str, Any] | None,
+    job_token: str | None,
+    *,
+    scope_managed: bool = False,
+) -> str:
+    if job_token is None and identity is not None:
+        job_token = identity.get("token")
+    if job_token is not None and not _valid_scanner_job_token(job_token):
+        raise ValueError("Invalid scanner job token")
+    if pid is None and job_token is None:
+        raise ValueError("A scanner reservation requires a job token")
+    if identity is not None and (
+        not is_signal_safe_target(pid)
+        or identity.get("pid") != pid
+        or identity.get("token") != job_token
+    ):
+        raise ValueError("Scanner identity does not match its launch record")
+    return json.dumps(
+        {
+            "version": 3 if scope_managed else 2,
+            "pid": pid,
+            "job_token": job_token,
+            "identity": dict(identity) if identity is not None else None,
+        },
+        sort_keys=True,
+    )
+
+
+def _write_scanner_pid_file_locked(pid_file: Path, payload: str) -> None:
+    temporary_path: Path | None = None
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{pid_file.name}.",
+        suffix=".tmp",
+        dir=pid_file.parent,
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+            temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, pid_file)
+        temporary_path = None
+        if os.name != "nt":
+            directory_fd = os.open(pid_file.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_scanner_pid_file(
+    pid_file: Path,
+    pid: int | None,
+    identity: Mapping[str, Any] | None = None,
+    *,
+    job_token: str | None = None,
+    scope_managed: bool = False,
+) -> None:
+    """Atomically publish the per-launch token and ownership boundary."""
+    payload = _scanner_pid_record_payload(
+        pid, identity, job_token, scope_managed=scope_managed
+    )
     with _scanner_pid_file_lock(pid_file):
-        pid_file.write_text(str(pid))
+        _write_scanner_pid_file_locked(pid_file, payload)
 
 
-def _unlink_scanner_pid_file(pid_file: Path, expected_pid: int | None) -> bool:
-    """Remove only the checked PID record, or a still-invalid record.
+def _reserve_scanner_launch(
+    pid_file: Path, job_token: str, *, scope_managed: bool = False
+) -> _ScannerPidRecord | None:
+    """Create the durable per-launch guard only if this board has no record."""
+    payload = _scanner_pid_record_payload(
+        None, None, job_token, scope_managed=scope_managed
+    )
+    with _scanner_pid_file_lock(pid_file):
+        if _read_scanner_pid_file_unlocked(pid_file) is not None:
+            return None
+        _write_scanner_pid_file_locked(pid_file, payload)
+    return _parse_scanner_pid_record(payload)
 
-    Return False when another valid PID now owns the file.
-    """
+
+def _update_scanner_pid_file(
+    pid_file: Path,
+    expected_record: _ScannerPidRecord,
+    pid: int,
+    identity: Mapping[str, Any] | None,
+    job_token: str,
+    *,
+    scope_managed: bool = False,
+) -> bool:
+    """Replace this launch's reservation atomically, never another owner's."""
+    payload = _scanner_pid_record_payload(
+        pid, identity, job_token, scope_managed=scope_managed
+    )
+    with _scanner_pid_file_lock(pid_file):
+        current = _read_scanner_pid_file_unlocked(pid_file)
+        if current is None or current.raw.strip() != expected_record.raw.strip():
+            return False
+        _write_scanner_pid_file_locked(pid_file, payload)
+    return True
+
+
+
+def _parse_scanner_pid_record(raw: str) -> _ScannerPidRecord:
+    """Parse a record, preserving malformed and contradictory ownership as unknown."""
+    content = raw.strip()
+    try:
+        value = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            pid = int(content)
+        except ValueError:
+            return _ScannerPidRecord(None, None, None, raw)
+        return _ScannerPidRecord(
+            pid if is_signal_safe_target(pid) else None, None, None, raw
+        )
+    if is_signal_safe_target(value):
+        return _ScannerPidRecord(value, None, None, raw)
+    if not isinstance(value, dict) or value.get("version") not in (1, 2, 3):
+        return _ScannerPidRecord(None, None, None, raw)
+
+    pid = value.get("pid")
+    identity_value = value.get("identity")
+    identity_supplied = identity_value is not None
+    identity_token = (
+        identity_value.get("token") if isinstance(identity_value, dict) else None
+    )
+    job_token = value.get("job_token")
+    if (
+        job_token is not None
+        and identity_token is not None
+        and job_token != identity_token
+    ):
+        return _ScannerPidRecord(
+            pid if is_signal_safe_target(pid) else None, None, None, raw
+        )
+
+    identity = identity_value
+    if (
+        not isinstance(identity, dict)
+        or not is_signal_safe_target(pid)
+        or identity.get("pid") != pid
+        or not isinstance(identity.get("token"), str)
+    ):
+        identity = None
+        if identity_supplied:
+            job_token = None
+    elif job_token is None:
+        job_token = identity_token
+    if not _valid_scanner_job_token(job_token):
+        job_token = None
+        identity = None
+    if (
+        pid is None
+        and value.get("version") in (2, 3)
+        and identity is None
+        and job_token is not None
+    ):
+        return _ScannerPidRecord(
+            None, None, job_token, raw, scope_managed=value.get("version") == 3
+        )
+    if not is_signal_safe_target(pid):
+        return _ScannerPidRecord(None, None, job_token, raw)
+    return _ScannerPidRecord(
+        pid,
+        identity,
+        job_token,
+        raw,
+        scope_managed=value.get("version") == 3,
+    )
+
+
+def _read_scanner_pid_file(pid_file: Path) -> _ScannerPidRecord | None:
+    """Read a pinned scanner record; preserve legacy and malformed records."""
+    with _scanner_pid_file_lock(pid_file):
+        return _read_scanner_pid_file_unlocked(pid_file)
+
+def _unlink_scanner_pid_file(
+    pid_file: Path, expected_record: _ScannerPidRecord | None
+) -> bool:
+    """Remove only the exact record whose original tree was proven gone."""
+    if expected_record is None:
+        return not pid_file.exists()
     try:
         with _scanner_pid_file_lock(pid_file):
             try:
-                content = pid_file.read_text().strip()
+                content = pid_file.read_text(encoding="utf-8")
             except FileNotFoundError:
                 return True
-            except OSError:
+            except (OSError, UnicodeError):
                 return False
+            if content.strip() != expected_record.raw.strip():
+                return False
+            pid_file.unlink(missing_ok=True)
+            return True
+    except OSError:
+        return False
+def _legacy_pid_is_confirmed_absent(pid: int) -> bool:
+    """Bare legacy PIDs prove absence only when their original session is empty."""
+    return _scanner_original_session_state(pid) == "gone"
+
+def _unlink_legacy_scanner_pid_file(
+    pid_file: Path, expected_record: _ScannerPidRecord
+) -> bool:
+    """Prune only the exact confirmed-dead legacy PID record."""
+    try:
+        with _scanner_pid_file_lock(pid_file):
             try:
-                current_pid = int(content)
-            except ValueError:
-                if expected_pid is not None:
-                    return False
-                pid_file.unlink(missing_ok=True)
+                content = pid_file.read_text(encoding="utf-8")
+            except FileNotFoundError:
                 return True
-            if current_pid != expected_pid:
+            except (OSError, UnicodeError):
+                return False
+            if content != expected_record.raw:
                 return False
             pid_file.unlink(missing_ok=True)
             return True
@@ -150,133 +1073,327 @@ def _unlink_scanner_pid_file(pid_file: Path, expected_pid: int | None) -> bool:
         return False
 
 
-def kill_board_scanner(board_slug: str) -> bool:
-    """Stop a board scanner, returning False while its process remains live."""
-    proc = _active_scanners.get(board_slug)
-    if proc is not None and proc.poll() is None:
-        try:
-            terminate_process_group(proc, proc.pid)
-        except Exception:
-            pass
+
+def kill_board_scanner(
+    board_slug: str, *, db_path: str | Path | None = None
+) -> bool:
+    """Stop a scanner only when its DB-scoped process tree is identifiable."""
+    database = _scanner_database(db_path)
+    proc = _scanner_local_process(board_slug, database)
     logs_dir = get_hermes_home() / "logs"
-    pid_file = logs_dir / f"scanner_{board_slug}.pid"
+    pid_file = _scanner_pid_file_path(logs_dir, board_slug, database)
     try:
-        pid = _read_scanner_pid_file(pid_file)
-    except OSError as exc:
+        record = _read_scanner_pid_file(pid_file)
+        if record is None:
+            legacy_file = _scanner_legacy_pid_file_path(logs_dir, board_slug)
+            legacy_record = _read_scanner_pid_file(legacy_file)
+            if legacy_record is not None and _scanner_identity_matches_database(
+                legacy_record.identity, database
+            ):
+                pid_file, record = legacy_file, legacy_record
+    except (OSError, UnicodeError, ValueError) as exc:
         _log.warning(
             "Unable to confirm scanner PID record for board '%s'; retaining it: %s",
             board_slug,
             exc,
         )
         return False
-    pid_matched_identity = False
-    if pid is not None:
-        try:
-            if (
-                is_signal_safe_target(pid)
-                and is_pid_alive(pid)
-                and process_matches_identity(pid, f"scanner_{board_slug}")
-            ):
-                pid_matched_identity = True
-                try:
-                    if IS_WINDOWS:
-                        kill_tree(pid)
-                    else:
-                        import signal
-
-                        pgid = os.getpgid(pid)
-                        if is_signal_safe_target(pgid):
-                            os.killpg(pgid, signal.SIGTERM)
-                        else:
-                            os.kill(pid, signal.SIGTERM)
-                except Exception:
-                    try:
-                        import signal
-
-                        os.kill(pid, signal.SIGTERM)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-    # Keep both local and persisted liveness records until the scanner is
-    # confirmed dead. A dashboard may be running in another process, so the
-    # PID file is the dispatcher's only duplicate-spawn guard in that case.
-    still_running = False
-    try:
-        if pid_matched_identity and is_pid_alive(pid):
-            still_running = True
-    except Exception:
-        still_running = pid_matched_identity
-    if proc is not None and proc.poll() is None:
-        still_running = True
-    if still_running:
+    if record is not None and not _scanner_identity_matches_database(
+        record.identity, database
+    ):
+        return False
+    if record is not None and record.pid is None:
         _log.warning(
-            "Scanner process for board '%s' is still alive after termination attempt; "
-            "retaining its PID record",
+            "Scanner launch reservation for board '%s' has no captured PID; retaining it",
             board_slug,
         )
         return False
-
-    if _active_scanners.get(board_slug) is proc:
+    local_pid = getattr(proc, "pid", None)
+    if record is not None and local_pid is not None and record.pid != local_pid:
+        _log.warning(
+            "Scanner PID record for board '%s' does not match its local process; "
+            "retaining it",
+            board_slug,
+        )
+        return False
+    pid = local_pid if local_pid is not None else record.pid if record else None
+    if not is_signal_safe_target(pid):
+        return False
+    identity = record.identity if record is not None else None
+    local_identity = vars(proc).get(_WORKER_IDENTITY_ATTR) if proc is not None else None
+    if (
+        identity is not None
+        and local_identity is not None
+        and identity != local_identity
+    ):
+        return False
+    identity = identity or local_identity
+    if not _scanner_identity_matches_database(identity, database):
+        return False
+    token = (
+        record.job_token
+        if record is not None and record.job_token is not None
+        else identity.get("token") if isinstance(identity, Mapping) else None
+    )
+    if (
+        not _valid_scanner_job_token(token)
+        or not isinstance(identity, Mapping)
+        or identity.get("token") != token
+        or identity.get("pid") != pid
+    ):
+        return False
+    scope_managed = bool(
+        record.scope_managed
+        if record is not None
+        else proc is not None
+        and vars(proc).get(_SCANNER_SCOPE_MANAGED_ATTR)
+        and vars(proc).get(_SCANNER_SCOPE_TOKEN_ATTR) == token
+    )
+    if scope_managed and not _linux_scanner_scope_platform():
+        return False
+    state = _scanner_tree_state(
+        proc,
+        pid,
+        job_token=token,
+        db_path=database,
+        identity=identity,
+        scope_managed=scope_managed,
+    )
+    if (
+        state != "gone"
+        and IS_WINDOWS
+        and identity.get("job_membership_confirmed", True) is not True
+    ):
+        # The root is outside the Job, so terminating an empty Job cannot
+        # establish that the pinned root process has exited.
+        return False
+    if state != "gone":
+        try:
+            if _linux_scanner_scope_platform() and scope_managed:
+                stopped = _stop_linux_scanner_scope(
+                    proc, pid, token, database, identity
+                )
+            else:
+                stopped = terminate_scanner_process(
+                    proc,
+                    pid,
+                    db_path=database,
+                    job_token=token,
+                    identity=identity,
+                )
+        except Exception:
+            stopped = False
+        if not stopped:
+            _log.warning(
+                "Scanner process tree for board '%s' could not be confirmed stopped; "
+                "retaining its PID record",
+                board_slug,
+            )
+            return False
+        if _scanner_full_tree_absence_unprovable() and not (
+            _linux_scanner_scope_platform() and scope_managed
+        ):
+            _log.warning(
+                "Scanner process group for board '%s' stopped, but its complete "
+                "tree cannot be confirmed; retaining its PID record",
+                board_slug,
+            )
+            return False
+    if not release_scanner_process_resources(
+        proc, job_token=token, db_path=database
+    ):
+        return False
+    registry_key = _scanner_registry_key(board_slug, database)
+    if _active_scanners.get(registry_key) is proc:
+        _active_scanners.pop(registry_key, None)
+    elif _active_scanners.get(board_slug) is proc:
         _active_scanners.pop(board_slug, None)
-    if _unlink_scanner_pid_file(pid_file, pid):
+    if _unlink_scanner_pid_file(pid_file, record):
         cleanup_process_artifacts(f"scanner_{board_slug}")
     return True
 
 
-def reap_active_scanners() -> int:
-    """Clean up finished or exited scanner worker processes."""
+def reap_active_scanners(
+    *, db_path: str | Path | None = None
+) -> int:
+    """Reap scanner records only after confirming the complete tree is gone."""
+    database = _scanner_database(db_path)
     reaped = 0
     logs_dir = get_hermes_home() / "logs"
-    for slug, proc in list(_active_scanners.items()):
-        task_ref = f"scanner_{slug}"
-        pid = proc.pid if proc is not None else None
-        _, exit_code = get_process_exit_code(task_ref, pid)
-        proc_done = proc is not None and proc.poll() is not None
-        if proc_done or exit_code is not None:
-            _active_scanners.pop(slug, None)
-            pid_file = logs_dir / f"scanner_{slug}.pid"
-            if _unlink_scanner_pid_file(pid_file, pid):
-                cleanup_process_artifacts(task_ref)
-            reaped += 1
-            code = exit_code if exit_code is not None else (proc.poll() if proc else 0)
-            _log.debug("Scanner process for board '%s' exited with code %s", slug, code)
+    for key, slug, proc in _scanner_registry_items(database):
+        if proc is None:
+            continue
+        pid = getattr(proc, "pid", None)
+        if not is_signal_safe_target(pid):
+            continue
+        try:
+            poll = getattr(proc, "poll", None)
+            if callable(poll):
+                poll()
+        except Exception:
+            # A failed local reap leaves process state untrusted.
+            continue
 
-    # Also reap dead PID files from other processes
-    if logs_dir.exists():
-        for pf in logs_dir.glob("scanner_*.pid"):
-            slug = pf.stem.removeprefix("scanner_")
-            if slug in _active_scanners:
-                continue
+        pid_file = _scanner_pid_file_path(logs_dir, slug, database)
+        try:
+            record = _read_scanner_pid_file(pid_file)
+        except (OSError, UnicodeError, TypeError, ValueError):
+            continue
+        identity = vars(proc).get(_WORKER_IDENTITY_ATTR)
+        identity_token = identity.get("token") if isinstance(identity, Mapping) else None
+        local_token, token_conflict = _scanner_local_job_token(proc)
+        record_token = record.job_token if record is not None else None
+        token = None
+        for candidate in (identity_token, local_token, record_token):
+            if candidate is not None and token is not None and candidate != token:
+                token_conflict = True
+            elif candidate is not None:
+                token = candidate
+        if token_conflict:
+            continue
+        scope_managed = bool(
+            record.scope_managed
+            if record is not None
+            else vars(proc).get(_SCANNER_SCOPE_MANAGED_ATTR)
+            and vars(proc).get(_SCANNER_SCOPE_TOKEN_ATTR) == token
+        )
+        if identity is None:
+            tree_state = _identityless_scanner_tree_state(
+                pid,
+                slug,
+                database,
+                token,
+                scope_managed=scope_managed,
+                proc=proc,
+            )
+        elif (
+            not _scanner_identity_matches_database(identity, database)
+            or not _valid_scanner_job_token(token)
+            or identity_token != token
+            or identity.get("pid") != pid
+        ):
+            continue
+        else:
+            tree_state = _scanner_tree_state(
+                proc,
+                pid,
+                job_token=token,
+                db_path=database,
+                identity=identity,
+                scope_managed=scope_managed,
+            )
+        if tree_state != "gone":
+            continue
+        if token is not None and not release_scanner_process_resources(
+            proc, job_token=token, db_path=database
+        ):
+            continue
+        task_ref = f"scanner_{slug}"
+        _active_scanners.pop(key, None)
+        if record is None:
+            legacy_file = _scanner_legacy_pid_file_path(logs_dir, slug)
             try:
-                pid = _read_scanner_pid_file(pf)
-            except OSError:
-                continue
-            if pid is None:
-                if _unlink_scanner_pid_file(pf, None):
+                legacy_record = _read_scanner_pid_file(legacy_file)
+            except (OSError, UnicodeError, TypeError, ValueError):
+                legacy_record = None
+            if (
+                legacy_record is not None
+                and legacy_record.pid == pid
+                and legacy_record.identity == identity
+                and _scanner_identity_matches_database(
+                    legacy_record.identity, database
+                )
+            ):
+                pid_file, record = legacy_file, legacy_record
+        if (
+            record is not None
+            and record.job_token == token
+            and record.pid in (None, pid)
+            and record.identity in (None, identity)
+            and _unlink_scanner_pid_file(pid_file, record)
+        ):
+            cleanup_process_artifacts(task_ref)
+        reaped += 1
+        try:
+            _, exit_code = get_process_exit_code(task_ref, pid)
+        except Exception:
+            exit_code = None
+        _log.debug(
+            "Scanner process for board '%s' exited with code %s",
+            slug,
+            exit_code,
+        )
+
+    for pid_file in _scanner_pid_files(logs_dir, database):
+        slug = pid_file.stem.removeprefix("scanner_")
+        if any(
+            item_slug == slug
+            for _key, item_slug, _proc in _scanner_registry_items(database)
+        ):
+            continue
+        try:
+            record = _read_scanner_pid_file(pid_file)
+        except (OSError, UnicodeError, TypeError, ValueError):
+            continue
+        if record is None or record.pid is None:
+            # Keep a durable pre-launch or post-spawn reservation as unknown
+            # occupancy; a restart must never duplicate a potentially live job.
+            continue
+        if record.identity is None:
+            if pid_file.parent == logs_dir:
+                if not _legacy_pid_is_confirmed_absent(record.pid):
+                    continue
+                if _unlink_legacy_scanner_pid_file(pid_file, record):
+                    cleanup_process_artifacts(f"scanner_{slug}")
                     reaped += 1
                 continue
-            try:
-                if not is_pid_alive(pid) or not process_matches_identity(
-                    pid, f"scanner_{slug}"
-                ):
-                    if _unlink_scanner_pid_file(pf, pid):
-                        cleanup_process_artifacts(f"scanner_{slug}")
-                        reaped += 1
-            except Exception:
+            tree_state = _identityless_scanner_tree_state(
+                record.pid,
+                slug,
+                database,
+                record.job_token,
+                scope_managed=record.scope_managed,
+            )
+        else:
+            if (
+                not _scanner_identity_matches_database(record.identity, database)
+                or not is_signal_safe_target(record.pid)
+                or not _valid_scanner_job_token(record.job_token)
+                or record.identity.get("token") != record.job_token
+            ):
                 continue
+            tree_state = _scanner_tree_state(
+                None,
+                record.pid,
+                job_token=record.job_token,
+                db_path=database,
+                identity=record.identity,
+                scope_managed=record.scope_managed,
+            )
+        if tree_state != "gone":
+            continue
+        if _unlink_scanner_pid_file(pid_file, record):
+            cleanup_process_artifacts(f"scanner_{slug}")
+            reaped += 1
     return reaped
 
 
-def _global_llm_occupancy(running_agent_tasks: int) -> int:
+
+
+def _global_llm_occupancy(
+    running_agent_tasks: int, *, db_path: str | Path | None = None
+) -> int:
     """Agent-running tasks and active scanners currently using LLM capacity."""
-    return running_agent_tasks + len(get_active_scanner_pids())
+    return running_agent_tasks + len(get_active_scanner_pids(db_path=db_path))
 
-
-def get_scanner_cron_config(board_slug: str, cursor: Any = None) -> dict[str, Any]:
+def get_scanner_cron_config(
+    board_slug: str,
+    cursor: Any = None,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
     """Retrieve scanner configuration for a board slug from settings or environment defaults."""
-    raw_settings: dict[str, Any] = {}
+    raw_settings: dict[str, str] = {}
     if cursor is not None:
         try:
             for row in cursor.execute("SELECT key, value FROM settings").fetchall():
@@ -285,9 +1402,7 @@ def get_scanner_cron_config(board_slug: str, cursor: Any = None) -> dict[str, An
             pass
     else:
         try:
-            from .config import get_db_path
-
-            db_p = get_db_path()
+            db_p = _scanner_database(db_path)
             if db_p.exists():
                 import sqlite3
 
@@ -334,11 +1449,18 @@ def get_scanner_cron_config(board_slug: str, cursor: Any = None) -> dict[str, An
             is not None
             else DEFAULT_IDLE_SCAN_MAX_TODO
         ),
-        "last_run_timestamp": _last_idle_scan_times.get(board_slug, 0),
+        "last_run_timestamp": _last_idle_scan_times.get(
+            _scanner_cooldown_key(board_slug, db_path), 0
+        ),
     }
 
 
-def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int | None:
+def spawn_board_scanner(
+    board_slug: str,
+    repo_path: Path | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> int | None:
     """Spawn an improvement scanner agent worker process for a specific board."""
     if not repo_path or not repo_path.is_dir():
         _log.warning(
@@ -351,11 +1473,28 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         "ZEROFACTORY_SKIP_SCANNER_SPAWN"
     ):
         return None
+    if not _scanner_containment_platform_supported():
+        _log.warning(
+            "Skipping idle scanner for board '%s': process-tree containment is "
+            "unsupported on this platform",
+            board_slug,
+        )
+        return None
+    scope_managed = _linux_scanner_scope_platform()
+    if scope_managed and not _linux_scanner_scope_tools_available():
+        _log.warning(
+            "Skipping idle scanner for board '%s': systemd user scopes are unavailable",
+            board_slug,
+        )
+        return None
+
+    database = _scanner_database(db_path)
+    job_token = uuid.uuid4().hex
 
     # Cross-process duplicate prevention check
     try:
-        active_pids = get_active_scanner_pids()
-    except OSError as exc:
+        active_pids = get_active_scanner_pids(db_path=database)
+    except (OSError, UnicodeError, TypeError, ValueError) as exc:
         _log.warning(
             "Unable to resolve scanner PID records; skipping spawn for '%s': %s",
             board_slug,
@@ -370,7 +1509,7 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         )
         return None
 
-    cron_cfg = get_scanner_cron_config(board_slug)
+    cron_cfg = get_scanner_cron_config(board_slug, db_path=database)
     if not cron_cfg.get("scan_on_idle"):
         _log.debug(
             "Idle scanning disabled; skipping scanner spawn for '%s'", board_slug
@@ -390,15 +1529,26 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         "(respecting the board's `idle_scan_max_todo` cap)."
     )
     cmd = [hermes_bin, "-p", "zf-orchestrator"]
-    if is_unattended_approvals_enabled():
+    if is_unattended_approvals_enabled(database):
         cmd.extend(["--yolo", "--accept-hooks"])
     cmd.extend(["--cli", "chat", "-q", prompt])
 
     task_ref = f"scanner_{board_slug}"
-    exit_file = get_exit_file_path(task_ref)
+    exit_file = get_exit_file_path(task_ref, db_path=database)
     if exit_file.exists():
         exit_file.unlink(missing_ok=True)
     wrapped_cmd = build_shell_wrapper(cmd, exit_file)
+    scope_command = (
+        _linux_scanner_scope_command(job_token, wrapped_cmd)
+        if scope_managed
+        else None
+    )
+    if scope_managed and scope_command is None:
+        _log.warning(
+            "Skipping idle scanner for board '%s': unable to prepare its systemd scope",
+            board_slug,
+        )
+        return None
 
     log_dir = get_hermes_home() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -410,7 +1560,12 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
             "ZEROFACTORY_IDLE_SCAN": "1",
             "ZEROFACTORY_IDLE_SCAN_BOARD": board_slug,
             "ZEROFACTORY_DISABLE_DISPATCHER": "1",
-        }
+            _WORKER_GROUP_TOKEN_ENV: job_token,
+        },
+        db_path=database,
+    )
+    launch_env = (
+        _linux_scanner_scope_environment(env) if scope_managed else env
     )
 
     workdir = str(repo_path)
@@ -424,24 +1579,227 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
             e,
         )
 
+    pid_file = _scanner_pid_file_path(log_dir, board_slug, database)
+    reservation: _ScannerPidRecord | None = None
+    proc = None
     try:
         with open(log_file_path, "ab") as log_f:
-            proc = subprocess.Popen(
-                wrapped_cmd,
-                cwd=workdir,
-                stdin=subprocess.DEVNULL,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                env=env,
-                **detached_popen_kwargs(),
+            if scope_managed and not _linux_scanner_scope_manager_available(
+                launch_env
+            ):
+                _log.warning(
+                    "Skipping idle scanner for board '%s': systemd user manager "
+                    "is unavailable",
+                    board_slug,
+                )
+                return None
+            reservation = _reserve_scanner_launch(
+                pid_file, job_token, scope_managed=scope_managed
             )
-        pid_file = log_dir / f"scanner_{board_slug}.pid"
+            if reservation is None:
+                return None
+            try:
+                if IS_WINDOWS:
+                    env["ZEROFACTORY_WORKER_WRAPPER_WAIT_JOB_IDLE"] = "1"
+                    proc = _spawn_windows_job_process(
+                        wrapped_cmd,
+                        token=job_token,
+                        db_path=database,
+                        cwd=workdir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_f,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        scope_command if scope_managed else wrapped_cmd,
+                        cwd=workdir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_f,
+                        stderr=subprocess.STDOUT,
+                        env=launch_env,
+                        **detached_popen_kwargs(),
+                    )
+                    if scope_managed:
+                        _tag_linux_scanner_scope_process(proc, job_token)
+            except WorkerTeardownUnconfirmed as exc:
+                proc = exc.process
+                proc_pid = getattr(proc, "pid", None) if proc is not None else None
+                error_pid = exc.pid
+                if (
+                    is_signal_safe_target(error_pid)
+                    and is_signal_safe_target(proc_pid)
+                    and error_pid != proc_pid
+                ):
+                    pid = None
+                else:
+                    pid = (
+                        error_pid
+                        if is_signal_safe_target(error_pid)
+                        else proc_pid
+                    )
+                identity = exc.identity
+                if not (
+                    isinstance(identity, Mapping)
+                    and is_signal_safe_target(pid)
+                    and identity.get("pid") == pid
+                    and identity.get("token") == job_token
+                    and _scanner_identity_matches_database(identity, database)
+                ):
+                    identity = None
+                elif proc is not None:
+                    try:
+                        setattr(proc, _WORKER_IDENTITY_ATTR, dict(identity))
+                    except Exception:
+                        pass
+                if is_signal_safe_target(pid):
+                    try:
+                        _update_scanner_pid_file(
+                            pid_file,
+                            reservation,
+                            pid,
+                            identity,
+                            job_token,
+                            scope_managed=scope_managed,
+                        )
+                    except Exception as publish_error:
+                        _log.warning(
+                            "Could not persist scanner teardown evidence for "
+                            "board '%s': %s",
+                            board_slug,
+                            publish_error,
+                        )
+                raise
+            except Exception as spawn_error:
+                # A scope runner may have reached the user manager before an
+                # error surfaced, so only a known no-child failure can release
+                # the durable launch reservation.
+                if _scanner_no_child_after_spawn_error(spawn_error):
+                    _unlink_scanner_pid_file(pid_file, reservation)
+                raise
+
         try:
-            _write_scanner_pid_file(pid_file, proc.pid)
+            captured = capture_scanner_process_identity(
+                proc, job_token=job_token, db_path=database
+            )
+        except Exception:
+            captured = False
+        identity = vars(proc).get(_WORKER_IDENTITY_ATTR)
+        if (
+            not captured
+            or not isinstance(identity, Mapping)
+            or identity.get("token") != job_token
+            or identity.get("pid") != getattr(proc, "pid", None)
+            or not _scanner_identity_matches_database(identity, database)
+        ):
+            if scope_managed:
+                try:
+                    stopped = (
+                        _linux_scanner_scope_tree_state(
+                            proc,
+                            getattr(proc, "pid", None),
+                            job_token=job_token,
+                            db_path=database,
+                            identity=None,
+                            scope_managed=True,
+                        )
+                        == "gone"
+                        or _stop_linux_scanner_scope(
+                            proc, proc.pid, job_token, database, None
+                        )
+                    )
+                except Exception:
+                    stopped = False
+            else:
+                try:
+                    stopped = terminate_scanner_process(
+                        proc,
+                        getattr(proc, "pid", None),
+                        db_path=database,
+                        job_token=job_token,
+                    )
+                except Exception:
+                    stopped = False
+            if stopped:
+                try:
+                    stopped = release_scanner_process_resources(
+                        proc, job_token=job_token, db_path=database
+                    )
+                except Exception:
+                    stopped = False
+            if stopped:
+                _unlink_scanner_pid_file(pid_file, reservation)
+            else:
+                _active_scanners[
+                    _scanner_registry_key(board_slug, database)
+                ] = proc
+                _log.warning(
+                    "Retaining scanner launch reservation for board '%s' after "
+                    "identity capture or teardown could not be confirmed",
+                    board_slug,
+                )
+            return None
+
+        try:
+            updated = _update_scanner_pid_file(
+                pid_file,
+                reservation,
+                proc.pid,
+                identity,
+                job_token,
+                scope_managed=scope_managed,
+            )
         except Exception as pe:
-            _log.debug("Failed to write scanner pid file for %s: %s", board_slug, pe)
-        _active_scanners[board_slug] = proc
-        _last_idle_scan_times[board_slug] = int(time.time())
+            _log.warning(
+                "Could not publish scanner ownership for board '%s'; retaining "
+                "its launch reservation: %s",
+                board_slug,
+                pe,
+            )
+            updated = False
+        if not updated:
+            _active_scanners[_scanner_registry_key(board_slug, database)] = proc
+            _log.warning(
+                "Could not atomically publish scanner PID for board '%s'; "
+                "retaining its launch reservation",
+                board_slug,
+            )
+            return None
+        published_record = _parse_scanner_pid_record(
+            _scanner_pid_record_payload(
+                proc.pid,
+                identity,
+                job_token,
+                scope_managed=scope_managed,
+            )
+        )
+
+        if scope_managed:
+            scope_state = _wait_for_linux_scanner_scope(proc, job_token)
+            if scope_state != "active":
+                if scope_state == "complete":
+                    _unlink_scanner_pid_file(pid_file, published_record)
+                    try:
+                        release_scanner_process_resources(
+                            proc, job_token=job_token, db_path=database
+                        )
+                    except Exception:
+                        pass
+                else:
+                    _active_scanners[
+                        _scanner_registry_key(board_slug, database)
+                    ] = proc
+                    _log.warning(
+                        "Scanner scope for board '%s' could not be confirmed; "
+                        "retaining its launch guard",
+                        board_slug,
+                    )
+                return None
+        _active_scanners[_scanner_registry_key(board_slug, database)] = proc
+        _last_idle_scan_times[_scanner_cooldown_key(board_slug, database)] = int(
+            time.time()
+        )
         _log.info(
             "Spawned idle improvement scanner for board '%s' (PID: %d, cwd: %s)",
             board_slug,
@@ -450,9 +1808,18 @@ def spawn_board_scanner(board_slug: str, repo_path: Path | None = None) -> int |
         )
         return proc.pid
     except Exception as e:
-        _log.error(
-            "Failed to spawn idle improvement scanner for board '%s': %s",
-            board_slug,
-            e,
-        )
+        if proc is not None and reservation is not None:
+            _active_scanners[_scanner_registry_key(board_slug, database)] = proc
+            _log.warning(
+                "Retaining scanner launch reservation for board '%s' after "
+                "post-spawn failure: %s",
+                board_slug,
+                e,
+            )
+        else:
+            _log.error(
+                "Failed to spawn idle improvement scanner for board '%s': %s",
+                board_slug,
+                e,
+            )
         return None

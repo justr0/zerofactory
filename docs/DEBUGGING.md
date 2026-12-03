@@ -35,6 +35,13 @@ flowchart TD
 Every dispatcher decision is written down. The kanban DB is `~/.hermes/zerofactory.db`
 (`ZEROFACTORY_DB` overrides):
 
+Intentional worker-stop markers are stored in the shared
+`~/.hermes/zerofactory-stop-markers/<sha256-of-resolved-db-path>/` directory
+(or the corresponding directory under `HERMES_HOME`). It is independent of
+the active Hermes profile and dispatcher lock path. This directory is reserved
+for Zero Factory metadata; do not place a database there. Database paths under
+the reserved directory are rejected.
+
 In this deployment, the default-profile Hermes gateway is the expected board
 dispatcher owner; an explicitly started `hermes zerofactory start` process may
 also own it. Auxiliary `zf-*` profiles must not auto-start their own dispatcher.
