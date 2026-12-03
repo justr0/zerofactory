@@ -358,14 +358,17 @@ def test_modified_test_pairing_is_stable_with_suppressed_blank_context(
     assert _findings_both_modes(repo) == [[], []]
 
 
-def test_diff_commands_pin_blank_context_settings(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("working_tree", [True, False])
+def test_blank_context_settings_preserve_legacy_test_mapping(
+    tmp_path: Path, working_tree
+):
     repo = _init_repo(
         tmp_path,
         test_source=(
             "class TestGroup:\n"
             "    def test_case(value=0):\n"
             "\n"
-            "        assert value >= 0\n"
+            "        result = value\n"
         ),
     )
     subprocess.run(
@@ -382,30 +385,20 @@ def test_diff_commands_pin_blank_context_settings(tmp_path: Path, monkeypatch):
         "class TestGroup:\n"
         "    def test_case(value=1):\n"
         "\n"
+        "        other = value\n"
         "        result = value\n"
-        "        assert value >= 0\n"
     )
-    real_run = subprocess.run
-    diff_commands = []
+    if not working_tree:
+        subprocess.run(
+            ["git", "commit", "-am", "edit a legacy test"], cwd=repo, check=True
+        )
 
-    def record_diff_commands(*args, **kwargs):
-        command = args[0] if args else kwargs["args"]
-        if command[0] == "git" and "diff" in command:
-            diff_commands.append(command)
-        return real_run(*args, **kwargs)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=working_tree
+    )
 
-    monkeypatch.setattr(subprocess, "run", record_diff_commands)
-    assert _findings_both_modes(repo) == [[], []]
-
-    primary = [command for command in diff_commands if "-U0" in command]
-    anchors = [
-        command for command in diff_commands if "--unified=2147483647" in command
-    ]
-    assert primary and anchors
-    for command in primary + anchors:
-        pairs = [command[index : index + 2] for index in range(len(command) - 1)]
-        assert ["-c", "diff.suppressBlankEmpty=false"] in pairs
-        assert ["-c", "diff.interHunkContext=0"] in pairs
+    assert (report.test_lines_added, report.test_lines_deleted) == (2, 1)
+    assert report.errors == []
 
 
 def test_replacement_mapping_uses_literal_filename_pathspec(tmp_path: Path):

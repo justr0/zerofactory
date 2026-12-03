@@ -1092,3 +1092,101 @@ def test_recover_serializes_with_current_worker_ownership(
             assert "precommit_retries" not in saved
             assert dispatches == ["task_recovered"]
             assert snapshot(conn)[1] == before[1]
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "exact",
+        "missing_proof",
+        "worker_pid",
+        "new_claim",
+        "ongoing",
+        "unconfirmed",
+        "ledger",
+    ],
+)
+def test_recover_clears_only_the_reaper_proven_legacy_handoff(
+    api_client, default_board, initialized_db, monkeypatch, evidence
+):
+    import json
+
+    from dashboard.db import get_db_conn
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+
+    task_id = "zf-recover-legacy-handoff"
+    pr_url = "https://github.com/justr0/zerofactory/pull/164"
+    metadata = {
+        "awaiting_pr": True,
+        "legacy_packaging_worker_detached": True,
+        "reviewer_handoff_pending": True,
+        "last_reviewer_handoff_error": "Previously unable to complete the handoff.",
+    }
+    worker_pid = None
+    if evidence == "missing_proof":
+        metadata.pop("legacy_packaging_worker_detached")
+    elif evidence == "worker_pid":
+        worker_pid = 4242
+    elif evidence == "new_claim":
+        metadata.update(worker_execution_id="new-execution", spawning_at=2)
+    elif evidence == "ongoing":
+        metadata["sessions"] = [{"status": "ongoing", "pid": 4242}]
+    elif evidence == "unconfirmed":
+        metadata["reviewer_handoff_worker_stop_unconfirmed"] = True
+
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
+            "created_at, updated_at, pr_url, worker_pid) "
+            "VALUES (?, ?, 'Legacy packaging', 'running', 'zf-builder', ?, 1, 1, ?, ?)",
+            (task_id, default_board, json.dumps(metadata), pr_url, worker_pid),
+        )
+        if evidence == "ledger":
+            _ensure_superseded_worker_stop_table(conn.cursor())
+            conn.execute(
+                "INSERT INTO superseded_worker_stops "
+                "(task_id, worker_execution_id, pid, created_at, state) "
+                "VALUES (?, 'unresolved-execution', 4242, 1, 'quarantined')",
+                (task_id,),
+            )
+        conn.commit()
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "user"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "todo"
+
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, assignee, metadata, pr_url, worker_pid, started_at "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert (row["pr_url"], row["worker_pid"], row["started_at"]) == (
+            pr_url,
+            worker_pid,
+            None,
+        )
+        saved = json.loads(row["metadata"])
+        assert "awaiting_pr" not in saved
+        if evidence == "exact":
+            for key in (
+                "legacy_packaging_worker_detached",
+                "reviewer_handoff_pending",
+                "last_reviewer_handoff_error",
+                "sessions",
+            ):
+                assert key not in saved
+        else:
+            assert {key: saved[key] for key in metadata if key != "awaiting_pr"} == {
+                key: value for key, value in metadata.items() if key != "awaiting_pr"
+            }
+        if evidence == "ledger":
+            assert conn.execute(
+                "SELECT state FROM superseded_worker_stops WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()[0] == "quarantined"

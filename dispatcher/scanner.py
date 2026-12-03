@@ -1779,7 +1779,7 @@ def spawn_board_scanner(
 
         try:
             captured = capture_scanner_process_identity(
-                proc, job_token=job_token, db_path=database
+                proc, job_token=job_token, db_path=database, scope_managed=scope_managed
             )
         except Exception:
             captured = False

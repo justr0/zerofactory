@@ -229,7 +229,18 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
     assert events == ["worker-cleanup", "dispatch"]
 
 
-@pytest.mark.parametrize("result", ["confirmed", "ambiguous", "unconfirmed", "rollback"])
+@pytest.mark.parametrize(
+    "result",
+    [
+        "confirmed",
+        "reassigned",
+        "fallback",
+        "ambiguous_profile",
+        "ambiguous_across_profiles",
+        "unconfirmed",
+        "rollback",
+    ],
+)
 def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
     api_client, default_board, initialized_db, tmp_path, monkeypatch, result
 ):
@@ -255,14 +266,14 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
             (started_at, started_at),
         )
         prompts = {
-            "current": current_prompt,
+            "current": None,  # Its dispatch header appears while Stop runs.
             "same-task-different-execution": with_execution_token(
                 title, another_execution_id
             ),
             "quoted-header": f"Example prompt:\n{current_prompt}",
             "resumed": current_prompt,
         }
-        if result == "ambiguous":
+        if result == "ambiguous_profile":
             prompts["duplicate"] = current_prompt
         for sid, prompt in prompts.items():
             if sid != "current":
@@ -272,10 +283,11 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
                     "tool_call_count, cwd, title, profile_name FROM sessions WHERE id = 'current'",
                     (sid,),
                 )
-            conn.execute(
-                "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
-                (sid, prompt),
-            )
+            if prompt is not None:
+                conn.execute(
+                    "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
+                    (sid, prompt),
+                )
         conn.execute(
             "INSERT INTO messages (session_id, role, content) VALUES ('resumed', 'user', ?)",
             (with_execution_token(title, another_execution_id),),
@@ -283,15 +295,28 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
     with sqlite3.connect(other_state_db) as conn:
         conn.execute(
             "INSERT INTO messages (session_id, role, content) VALUES ('other-profile', 'user', ?)",
-            (current_prompt,),
+            (
+                current_prompt
+                if result != "fallback"
+                else with_execution_token(title, another_execution_id),
+            ),
         )
 
+    reassign = result in ("reassigned", "fallback", "ambiguous_across_profiles")
+    has_attachment = result not in ("fallback", "ambiguous_across_profiles")
+    attached_session = {
+        "session_id": None,
+        "status": "ongoing",
+        "pid": pid if has_attachment else pid + 1,
+        "started_at": started_at,
+        "agent": "zf-goldfish",
+    }
     metadata = json.dumps(
         {
             "worker_execution_id": execution_id,
             "worker_process_identity": {"pid": pid},
             "started_at": started_at,
-            "sessions": [{"session_id": None, "status": "ongoing", "pid": pid}],
+            "sessions": [attached_session],
         }
     )
     with sqlite3.connect(initialized_db) as conn:
@@ -327,7 +352,16 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
         return profiles.get(role)
 
     monkeypatch.setattr(tasks_routes, "resolve_profile_state_db", resolve_after_commit)
-    stop_worker = Mock(return_value=result != "unconfirmed")
+
+    def stop_with_late_transcript(*args, **kwargs):
+        with sqlite3.connect(state_db) as conn:
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content) VALUES ('current', 'user', ?)",
+                (current_prompt,),
+            )
+        return result != "unconfirmed"
+
+    stop_worker = Mock(side_effect=stop_with_late_transcript)
     cleanup_worker = Mock()
     monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
     monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", cleanup_worker)
@@ -346,6 +380,14 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
         )
     assert task_state() == ("running", pid, metadata)
     assert profile_reads == []
+    if reassign:
+        response = api_client.patch(task_url, json={"assignee": "zf-reviewer"})
+        assert response.status_code == 200, response.text
+        with sqlite3.connect(initialized_db) as conn:
+            assert conn.execute(
+                "SELECT assignee, worker_pid, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone() == ("zf-reviewer", pid, metadata)
 
     if result in ("unconfirmed", "rollback"):
         with pytest.raises(
@@ -360,7 +402,9 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
         assert response.status_code == 200, response.text
         assert response.json()["stopped"] is True
         assert task_state()[:2] == ("blocked", None)
-        assert profile_reads == ["zf-goldfish"]
+        assert profile_reads == (
+            ["zf-goldfish"] if has_attachment else list(tasks_routes.AGENT_ROLES)
+        )
         cleanup_worker.assert_called_once()
         assert cleanup_worker.call_args.kwargs["execution_id"] == execution_id
 
@@ -383,6 +427,8 @@ def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
                 "SELECT id FROM sessions WHERE ended_at IS NOT NULL"
             )
         }
-    assert ended == ({"current"} if result == "confirmed" else set())
+    assert ended == (
+        {"current"} if result in ("confirmed", "reassigned", "fallback") else set()
+    )
     with sqlite3.connect(other_state_db) as conn:
         assert conn.execute("SELECT ended_at FROM sessions").fetchone()[0] is None

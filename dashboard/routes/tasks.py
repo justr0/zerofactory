@@ -9,7 +9,7 @@ import re
 import sqlite3
 import sys
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 
@@ -52,18 +52,21 @@ except (ImportError, ValueError):
 
 try:
     from ...dispatcher.worker_handoff import (
+        HEADER_INSTRUCTION,
         resolve_worker_execution_id,
-        token_from_session,
+        token_from_prompt,
     )
 except (ImportError, ValueError):
     try:
         from dispatcher.worker_handoff import (  # type: ignore
+            HEADER_INSTRUCTION,
             resolve_worker_execution_id,
-            token_from_session,
+            token_from_prompt,
         )
     except (ImportError, ValueError):
         resolve_worker_execution_id = None
-        token_from_session = None
+        HEADER_INSTRUCTION = None
+        token_from_prompt = None
 
 try:
     from ..db import (
@@ -787,21 +790,87 @@ def _get_task_sessions(task_id: str):
         }
 
 
-def _finalize_stopped_profile_session(
-    profile: str, session_id: str | None, execution_id: str | None, now: int
-) -> None:
+def _finalize_stopped_profile_session(profile: str, session_id: str, now: int) -> None:
     try:
         state_db = resolve_profile_state_db(profile)
         if state_db is None:
             return
         uri = state_db.resolve().as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
-            if not session_id:
-                if execution_id is None or token_from_session is None:
-                    return
+            conn.execute(
+                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                (now, session_id),
+            )
+            conn.commit()
+    except Exception as profile_cleanup_error:
+        _log.debug(
+            "Could not finalize session %s for profile %s: %s",
+            session_id,
+            profile,
+            profile_cleanup_error,
+        )
+
+
+def _attached_worker_profile(
+    task: dict[str, Any], meta: dict[str, Any], pid: Any
+) -> str | None:
+    """Use the session recorded at attachment, not the mutable task assignee."""
+    started_at = task.get("started_at")
+    sessions = meta.get("sessions")
+    if (
+        type(pid) is not int
+        or pid <= 1
+        or type(started_at) is not int
+        or started_at <= 0
+        or meta.get("started_at") != started_at
+        or not isinstance(sessions, list)
+    ):
+        return None
+    ongoing = [
+        session
+        for session in sessions
+        if isinstance(session, dict) and session.get("status") == "ongoing"
+    ]
+    if len(ongoing) != 1:
+        return None
+    session = ongoing[0]
+    profile = session.get("agent")
+    if (
+        session.get("pid") == pid
+        and session.get("started_at") == started_at
+        and session.get("ended_at") is None
+        and profile in AGENT_ROLES
+    ):
+        return profile
+    return None
+
+
+def _finalize_stopped_execution_session(
+    execution_id: str, profile: str | None, now: int
+) -> None:
+    """End a late session only if its newest dispatch token matches unambiguously."""
+    if token_from_prompt is None:
+        return
+    try:
+        with ExitStack() as stack:
+            seen = set()
+            match = None
+            for role in (profile,) if profile is not None else AGENT_ROLES:
+                state_db = resolve_profile_state_db(role)
+                if state_db is None:
+                    continue
+                path = state_db.resolve()
+                if path in seen:
+                    continue
+                seen.add(path)
+                conn = stack.enter_context(
+                    closing(
+                        sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2.0)
+                    )
+                )
+                # Keep the scan and write stable across the searched databases.
+                # Multiple profiles can resolve to the same fallback database.
                 conn.execute("BEGIN IMMEDIATE")
-                # GET's title/cwd matches are for display only. Verify the
-                # dispatch header and refuse ambiguous matches before writing.
                 candidates = conn.execute(
                     """
                     SELECT s.id FROM sessions s
@@ -813,23 +882,34 @@ def _finalize_stopped_profile_session(
                     """,
                     (execution_id,),
                 )
-                for (candidate,) in candidates:
-                    if token_from_session(candidate, state_db) != execution_id:
+                for (session_id,) in candidates:
+                    messages = conn.execute(
+                        "SELECT content FROM messages "
+                        "WHERE session_id = ? AND role = 'user' AND content LIKE ? "
+                        "ORDER BY rowid DESC",
+                        (session_id, f"{HEADER_INSTRUCTION}%"),
+                    )
+                    for (content,) in messages:
+                        token = token_from_prompt(content)
+                        if token is not None:
+                            break
+                    else:
                         continue
-                    if session_id is not None:
+                    if token != execution_id:
+                        continue
+                    if match is not None:
                         return
-                    session_id = candidate
-                if session_id is None:
-                    return
-            conn.execute(
-                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
-                (now, session_id),
-            )
-            conn.commit()
+                    match = conn, session_id
+            if match is not None:
+                conn, session_id = match
+                conn.execute(
+                    "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                    (now, session_id),
+                )
+                conn.commit()
     except Exception as profile_cleanup_error:
         _log.debug(
-            "Could not finalize session %s for profile %s: %s",
-            session_id,
+            "Could not finalize a late session for profile %s: %s",
             profile,
             profile_cleanup_error,
         )
@@ -1081,6 +1161,11 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             )
             else None
         )
+        stopped_profile = (
+            _attached_worker_profile(task, meta, current_worker_pid)
+            if current_execution_id
+            else None
+        )
         if not conn.in_transaction:
 
             conn.execute("BEGIN IMMEDIATE")
@@ -1206,13 +1291,11 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         # finalize its session after the task transition has committed.
         if active_sid:
             for prof in AGENT_ROLES:
-                _finalize_stopped_profile_session(prof, active_sid, None, now)
+                _finalize_stopped_profile_session(prof, active_sid, now)
         elif current_execution_id:
-            profile = normalize_assignee(task.get("assignee"))
-            if profile in AGENT_ROLES:
-                _finalize_stopped_profile_session(
-                    profile, None, current_execution_id, now
-                )
+            _finalize_stopped_execution_session(
+                current_execution_id, stopped_profile, now
+            )
 
         for cleanup_pid, cleanup_identity, cleanup_execution_id in stop_cleanup_targets:
             try:
@@ -2937,6 +3020,63 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         if not resume_reviewer_pr:
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
+        # A reaper-proven legacy detachment can have no finished session for
+        # the scheduler's stale-handoff cleanup. Supersede it in this same
+        # locked requeue, but not if there is any newer occupancy evidence.
+        sessions = meta.get("sessions")
+        if (
+            meta.get("legacy_packaging_worker_detached") is True
+            and meta.get("awaiting_pr") is True
+            and task.get("status") == "running"
+            and task.get("pr_url")
+            and normalize_assignee(task.get("assignee"))
+            not in {"human", "zf-reviewer", "zf-orchestrator"}
+            and "worker_pid" in task
+            and "started_at" in task
+            and task["worker_pid"] is None
+            and task["started_at"] is None
+            and all(
+                meta.get(key) is None
+                for key in (
+                    "worker_pid",
+                    "worker_process_identity",
+                    "worker_execution_id",
+                    "session_id",
+                    "started_at",
+                    "spawning_at",
+                )
+            )
+            and not any(
+                key in meta
+                for key in ("pending_worker_transition", "pending_worker_timeout")
+            )
+            and not any(
+                meta.get(key)
+                for key in (
+                    "worker_teardown_unconfirmed",
+                    "reviewer_handoff_worker_stop_unconfirmed",
+                    "superseded_worker_stop_pending",
+                )
+            )
+            and (
+                sessions is None
+                or (
+                    isinstance(sessions, list)
+                    and all(
+                        isinstance(session, dict) and session.get("status") != "ongoing"
+                        for session in sessions
+                    )
+                )
+            )
+            and not _task_quarantined_worker_execution_ids(cursor, task_id)
+        ):
+            for key in (
+                "legacy_packaging_worker_detached",
+                "reviewer_handoff_pending",
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "last_reviewer_handoff_error",
+            ):
+                meta.pop(key, None)
         meta.pop("awaiting_pr", None)
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now

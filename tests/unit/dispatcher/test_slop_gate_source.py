@@ -220,6 +220,137 @@ def test_gate_analyzes_clean_filtered_test_content(tmp_path, staged):
     ]
 
 
+def _assert_unstored_destination(repo: Path, source: bytes, status: bytes) -> None:
+    oid = subprocess.check_output(
+        ["git", "hash-object", "--stdin"], input=source, cwd=repo
+    ).strip()
+    raw = subprocess.check_output(
+        ["git", "diff", "--raw", "--no-abbrev", "--find-renames=50%", "main", "--"],
+        cwd=repo,
+    )
+    records = [line.split(None, 5) for line in raw.splitlines()]
+    assert any(fields[3] == oid and fields[4].startswith(status) for fields in records)
+    probe = subprocess.run(
+        ["git", "cat-file", "-e", oid.decode("ascii")], cwd=repo, capture_output=True
+    )
+    assert probe.returncode != 0
+
+
+@pytest.mark.parametrize("asserted", [True, False])
+@pytest.mark.parametrize(
+    "filtered",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="clean driver uses POSIX shell quoting"
+            ),
+        ),
+    ],
+)
+def test_dirty_git_mv_uses_the_patch_preimage(tmp_path, monkeypatch, asserted, filtered):
+    repo = _init_repo(tmp_path)
+    old = "tests/test_app.py"
+    new = "tests/test_after.py"
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "checkout", "main")
+    base = (
+        b"# coding: latin-1\r\n"
+        + b"".join(f"# unchanged context {i}\r\n".encode() for i in range(20))
+        + b"def test_legacy():\r\n    result = '\xe9'\r\n"
+    )
+    (repo / old).write_bytes(base)
+    _git(repo, "commit", "-am", "record CRLF preimage")
+    _git(repo, "checkout", "-B", "task/slop-test")
+    staged = base.replace(b"context 1\r\n", b"staged context 1\r\n")
+    (repo / old).write_bytes(staged)
+    _git(repo, "add", "--", old)
+    _git(repo, "mv", "--", old, new)
+    dirty = base.replace(b"test_legacy():", b"test_legacy(value=1):")
+    dirty += b"\r\ndef test_new():\r\n    " + (
+        b"assert '\xe9'" if asserted else b"result = '\xe9'"
+    )
+    physical = dirty
+    if filtered:
+        prefix = b"not a Python file!\r\n"
+        driver = (
+            "import sys; "
+            f"sys.stdout.buffer.write(sys.stdin.buffer.read().removeprefix({prefix!r}))"
+        )
+        (repo / ".git/info/attributes").write_text(f"{new} filter=prefix\n")
+        _git(repo, "config", "filter.prefix.clean", shlex.join([sys.executable, "-c", driver]))
+        _git(repo, "config", "filter.prefix.required", "true")
+        physical = prefix + dirty
+    (repo / new).write_bytes(physical)
+    _assert_unstored_destination(repo, dirty, b"R")
+
+    diffs = []
+    real_run = subprocess.run
+
+    def record_diffs(command, *args, **kwargs):
+        if command[0] == "git" and "diff" in command:
+            diffs.append(command)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record_diffs)
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert len(diffs) == 1  # Pairing must not rerun the diff/clean conversion.
+    assert report.test_files_changed == [new]
+    assert [(e.rule, e.file, e.line) for e in report.errors] == (
+        [] if asserted else [("assertion_free_test", new, 25)]
+    )
+
+
+def test_dirty_intent_to_add_may_have_an_unstored_nonzero_hash(tmp_path):
+    repo = _init_repo(tmp_path)
+    _git(repo, "rm", "--", "app.py")
+    path = "tests/test_new.py"
+    source = b"def test_new():\n    result = 1"
+    (repo / path).write_bytes(source)
+    _git(repo, "add", "--intent-to-add", "--", path)
+    _assert_unstored_destination(repo, source, b"A")
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert [(e.rule, e.file, e.line) for e in report.errors] == [
+        ("assertion_free_test", path, 1)
+    ]
+
+
+@pytest.mark.parametrize("working_tree", [True, False])
+def test_missing_staged_or_committed_blob_is_an_inspection_error(
+    tmp_path, monkeypatch, working_tree
+):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_missing.py"
+    (repo / path).write_bytes(b"def test_missing():\n    result = 1\n")
+    _git(repo, "add", "--", path)
+    if not working_tree:
+        _git(repo, "commit", "-m", "store the test postimage")
+    oid = subprocess.check_output(
+        ["git", "rev-parse", f":{path}"], cwd=repo, text=True
+    ).strip()
+    blob = repo / ".git" / "objects" / oid[:2] / oid[2:]
+    real_run = subprocess.run
+
+    def remove_before_read(command, *args, **kwargs):
+        if command == ["git", "cat-file", "blob", oid]:
+            # Let Git generate the complete patch, then lose the stored blob.
+            blob.unlink()
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", remove_before_read)
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=working_tree
+    )
+
+    assert [(e.rule, e.file, e.line) for e in report.errors] == [
+        ("diff_inspection_failed", path, 0)
+    ]
+
+
 def test_untracked_test_does_not_run_configured_clean_filter(tmp_path):
     repo = _init_repo(tmp_path)
     path = "tests/test_untracked.py"

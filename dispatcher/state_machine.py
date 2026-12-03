@@ -10,6 +10,7 @@ from typing import Any, Dict, Mapping, Optional
 from .config import resolve_status_assignee
 from .process_manager import (
     WorkerTeardownUnconfirmed,
+    _identity_pid,
     cleanup_process_artifacts,
     cleanup_stopped_task_worker,
     database_path_for_connection,
@@ -792,6 +793,52 @@ def transition_task(
     now = int(time.time())
     if finalize_worker_session:
         sessions = meta.get("sessions")
+        spawning_at = current_meta.get("spawning_at")
+        if (
+            externally_confirmed_teardown
+            and current_status == "running"
+            and target_status == "blocked"
+            and current_assignee == actor == "zf-builder"
+            and isinstance(pending_transition, dict)
+            and pending_transition.get("actor") == actor
+            and pending_transition.get("status") == target_status
+            and meta.get("blocked_reason_type") == "changes-requested"
+            and type(spawning_at) is int
+            and current_started_at is None
+            and current_meta.get("started_at") is None
+            and current_meta.get("session_id") is None
+            and type(current_worker_pid) is int
+            and current_worker_pid == current_meta.get("worker_pid")
+            and current_worker_pid
+            == _identity_pid(current_meta.get("worker_process_identity"))
+            and (
+                sessions is None
+                or (
+                    isinstance(sessions, list)
+                    and all(
+                        isinstance(session, dict) and session.get("status") != "ongoing"
+                        for session in sessions
+                    )
+                )
+            )
+        ):
+            # Recovery bound this pre-attachment verdict to the stopped worker,
+            # but attachment never wrote session history or a start time.
+            if sessions is None:
+                sessions = meta["sessions"] = []
+            sessions.append(
+                {
+                    "session_id": None,
+                    "agent": current_assignee,
+                    "status": "finished",
+                    "started_at": None,
+                    "ended_at": now,
+                    "pid": current_worker_pid,
+                    "worker_execution_id": worker_execution_id,
+                }
+            )
+            meta.pop("spawning_at", None)
+            meta.pop("worker_teardown_unconfirmed", None)
         if isinstance(sessions, list):
             for session in sessions:
                 if isinstance(session, dict) and session.get("status") == "ongoing":

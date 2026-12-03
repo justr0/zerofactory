@@ -6009,6 +6009,16 @@ def test_legacy_worker_tree_gone_requires_a_complete_empty_session(monkeypatch):
     )
     assert reaper_module._legacy_worker_tree_gone(worker_pid) is True
 
+    # An unreadable leader on the final check is not proof it stayed absent.
+    with patch.object(
+        reaper_module,
+        "_proc_stat_identity",
+        side_effect=[None, *process_stats.values(), reaper_module._PROC_STAT_UNKNOWN],
+    ) as stat:
+        assert reaper_module._legacy_worker_tree_gone(worker_pid) is False
+        assert stat.call_args.args == (worker_pid,)
+        assert stat.call_count == 4
+
     # A PID reuse or any surviving member of the original session makes the
     # legacy row ambiguous, even when the recorded leader itself is absent.
     process_stats[worker_pid] = (3, worker_pid, worker_pid)
@@ -6663,6 +6673,7 @@ def test_manual_reap_blocked_reviewer_handoff_keeps_evidence_on_commit_failure(
         "no-history",
         "leader",
         "descendant",
+        "vanished-after-fork",
         "unreadable",
         "conflicting-pid",
         "conflicting-session",
@@ -6700,13 +6711,23 @@ def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
             }
         ]
     process_stats: dict[int, object] = {101: (1, 101, 101)}
-    if evidence == "descendant":
+    if evidence in {"descendant", "vanished-after-fork"}:
         process_stats[101] = (1, 101, pid)
     elif evidence == "leader":
         process_stats[pid] = (1, pid, pid)
     reaper_module = _mock_legacy_proc_snapshot(monkeypatch, process_stats, [101])
     if evidence == "unreadable":
         process_stats[101] = reaper_module._PROC_STAT_UNKNOWN
+    elif evidence == "vanished-after-fork":
+        # The enumerated parent forks and exits before its stat can be read.
+        # The child is in the original worker session but not in the listing.
+        def stat_after_fork(process_pid):
+            if process_pid == 101 and 101 in process_stats:
+                del process_stats[101]
+                process_stats[102] = (2, 101, pid)
+            return process_stats.get(process_pid)
+
+        monkeypatch.setattr(reaper_module, "_proc_stat_identity", stat_after_fork)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     column_pid = pid + int(evidence == "conflicting-pid")
     db_path = tmp_path / "board.db"
@@ -6756,6 +6777,9 @@ def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
             exit_probe.assert_not_called()
             signal_pid.assert_not_called()
             signal_group.assert_not_called()
+
+        if evidence == "vanished-after-fork":
+            assert process_stats == {102: (2, 101, pid)}
 
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         assert row["status"] == "running"

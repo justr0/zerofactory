@@ -195,6 +195,37 @@ def _procfs_matches_pid_namespace(namespace: tuple[int, int]) -> bool:
     )
 
 
+def _procfs_group_exempts_current_thread(gid: bytes) -> bool:
+    if not gid.isdigit():
+        return False
+    try:
+        # mountinfo shows initial-namespace GIDs; do not compare them with
+        # remapped IDs from a different user namespace.
+        if Path("/proc/thread-self/gid_map").read_bytes().split() != [
+            b"0",
+            b"0",
+            b"4294967295",
+        ]:
+            return False
+        group = int(gid)
+        # procfs can render an invalid mount GID as the overflow GID.
+        if group == int(Path("/proc/sys/kernel/overflowgid").read_bytes()):
+            return False
+        status = Path("/proc/thread-self/status").read_bytes()
+        for line in status.splitlines():
+            name, _, value = line.partition(b":")
+            if name == b"Gid":
+                # Linux checks the filesystem GID, which normally equals EGID.
+                gids = value.split()
+                if len(gids) == 4 and int(gids[3]) == group:
+                    return True
+            elif name == b"Groups":
+                return any(int(member) == group for member in value.split())
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _procfs_mount_allows_complete_census() -> bool:
     """Reject procfs mounts that can hide PID entries or their identity data."""
     try:
@@ -202,14 +233,11 @@ def _procfs_mount_allows_complete_census() -> bool:
     except OSError:
         return False
 
-    procfs_mounted = False
+    proc_mounts: dict[bytes, tuple[bytes, bytes, bytes, bytes, bytes]] = {}
     for line in mountinfo.splitlines():
-        mount, separator, filesystem = line.partition(b" - ")
-        mount_fields = mount.split()
-        filesystem_fields = filesystem.split()
-        if not separator or len(mount_fields) < 6 or len(filesystem_fields) != 3:
+        mount_fields = line.split(None, 5)
+        if len(mount_fields) < 5:
             return False
-
         mountpoint = mount_fields[4]
         if mountpoint != b"/proc":
             # A mount over a PID directory or its files can mask a live
@@ -220,20 +248,59 @@ def _procfs_mount_allows_complete_census() -> bool:
             ):
                 return False
             continue
-        if mount_fields[3] != b"/" or filesystem_fields[0] != b"proc":
+        mount, separator, filesystem = line.partition(b" - ")
+        mount_fields = mount.split()
+        filesystem_fields = filesystem.split(None, 2)
+        if (
+            not separator
+            or len(mount_fields) < 6
+            or len(filesystem_fields) != 3
+            or not mount_fields[0].isdigit()
+            or not mount_fields[1].isdigit()
+            or mount_fields[0] in proc_mounts
+        ):
             return False
 
-        for options in (mount_fields[5], filesystem_fields[2]):
-            for option in options.split(b","):
-                name, _, value = option.partition(b"=")
-                # hidepid=1 still lists other users' PIDs but denies stat.
-                # Higher modes can omit PIDs or make their files appear gone.
-                if name == b"hidepid" and value not in (b"0", b"off"):
+        proc_mounts[mount_fields[0]] = (
+            mount_fields[1],
+            mount_fields[3],
+            mount_fields[5],
+            filesystem_fields[0],
+            filesystem_fields[2],
+        )
+
+    # In mountinfo, an overmount's parent is the mount it covers. Validate
+    # the exposed mount only when the entries form one unambiguous stack.
+    top_mounts = proc_mounts.keys() - {mount[0] for mount in proc_mounts.values()}
+    if len(top_mounts) != 1:
+        return False
+    top = mount_id = top_mounts.pop()
+    for _ in proc_mounts:
+        if mount_id not in proc_mounts:
+            return False
+        mount_id = proc_mounts[mount_id][0]
+    if mount_id in proc_mounts:
+        return False
+
+    _, root, mount_options, fstype, super_options = proc_mounts[top]
+    if root != b"/" or fstype != b"proc":
+        return False
+    proc_options: dict[bytes, bytes] = {}
+    for is_superblock, options in ((False, mount_options), (True, super_options)):
+        for option in options.split(b","):
+            name, _, value = option.partition(b"=")
+            if name == b"subset":
+                return False
+            if name in (b"hidepid", b"gid"):
+                if name in proc_options or (name == b"gid" and not is_superblock):
                     return False
-                if name == b"subset":
-                    return False
-        procfs_mounted = True
-    return procfs_mounted
+                proc_options[name] = value
+    hidepid = proc_options.get(b"hidepid", b"off")
+    return hidepid in (b"0", b"off") or (
+        # The kernel ignores the group exemption for ptraceable-only mounts.
+        hidepid in (b"1", b"noaccess", b"2", b"invisible")
+        and _procfs_group_exempts_current_thread(proc_options.get(b"gid", b""))
+    )
 
 
 def worker_identity_capture_supported() -> bool:
@@ -1221,6 +1288,12 @@ def _worker_identity_for_process(
         }
     if sys.platform != "linux" or not worker_identity_capture_supported():
         return None
+    return _linux_detached_process_identity(pid, database, token)
+
+
+def _linux_detached_process_identity(
+    pid: int, database: str, token: str
+) -> dict[str, Any] | None:
     stat_identity = _proc_stat_identity(pid)
     boot_id = _kernel_boot_id()
     worker_namespace = _pid_namespace_identity(pid)
@@ -3236,14 +3309,17 @@ def capture_scanner_process_identity(
     *,
     job_token: str | None = None,
     db_path: str | Path | None = None,
+    scope_managed: bool = False,
 ) -> bool:
-    """Pin a scanner's local Job Object or detached POSIX session."""
+    """Pin a scanner's local Job Object, scope runner, or detached session."""
     pid = getattr(proc, "pid", None)
     if (
         not is_signal_safe_target(pid)
         or not isinstance(job_token, str)
         or not re.fullmatch(r"[0-9a-f]{32}", job_token)
     ):
+        return False
+    if scope_managed and (IS_WINDOWS or sys.platform != "linux"):
         return False
     database = os.fspath(_effective_marker_db_path(db_path))
     try:
@@ -3282,7 +3358,13 @@ def capture_scanner_process_identity(
             )
         except Exception:
             return False
-    identity = _worker_identity_for_process(proc, database, job_token)
+    # A scope contains the scanner independently of procfs-wide visibility.
+    # Non-scope callers still rely on a complete detached-session census.
+    identity = (
+        _linux_detached_process_identity(pid, database, job_token)
+        if scope_managed
+        else _worker_identity_for_process(proc, database, job_token)
+    )
     if identity is None:
         return False
     try:

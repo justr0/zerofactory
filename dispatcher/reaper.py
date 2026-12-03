@@ -107,15 +107,9 @@ def _legacy_worker_tree_gone(pid: int | str | None) -> bool:
         ):
             return False
 
-        def read_stat(process_pid: int):
-            identity = _proc_stat_identity(process_pid)
-            if identity is _PROC_STAT_UNKNOWN:
-                raise OSError("process state is not readable")
-            return identity
-
         # The original worker was a session leader (setsid); a reused numeric
         # PID is ambiguous, even if it is not currently in that session.
-        if read_stat(worker_pid) is not None:
+        if _proc_stat_identity(worker_pid) is not None:
             return False
         try:
             entries = list(Path("/proc").iterdir())
@@ -124,8 +118,14 @@ def _legacy_worker_tree_gone(pid: int | str | None) -> bool:
         for entry in entries:
             if not entry.name.isdecimal():
                 continue
-            member = read_stat(int(entry.name))
-            if member is not None and member[2] == worker_pid:
+            member = _proc_stat_identity(int(entry.name))
+            # A vanished member could have forked after enumeration. Its
+            # absence cannot rule out a child missing from this census.
+            if (
+                member is None
+                or member is _PROC_STAT_UNKNOWN
+                or member[2] == worker_pid
+            ):
                 return False
 
         # Revalidate the view and leader after the scan to fail closed across
@@ -133,7 +133,7 @@ def _legacy_worker_tree_gone(pid: int | str | None) -> bool:
         return (
             _procfs_matches_pid_namespace(namespace)
             and _procfs_is_fully_visible()
-            and read_stat(worker_pid) is None
+            and _proc_stat_identity(worker_pid) is None
         )
     except (OSError, TypeError, ValueError, OverflowError):
         return False

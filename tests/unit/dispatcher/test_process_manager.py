@@ -47,6 +47,7 @@ from dispatcher.process_manager import (
     _worker_process_group_gone,
     _wait_for_worker_group_gone,
     build_shell_wrapper,
+    capture_scanner_process_identity,
     cleanup_process_artifacts,
     cleanup_stopped_task_worker,
     consume_deliberate_stop,
@@ -175,10 +176,17 @@ _UNRESTRICTED_PROC_MOUNT = b"1 0 0:1 / /proc rw - proc proc rw\n"
 def _mock_procfs_mountinfo(monkeypatch):
     read_mountinfo = MagicMock(return_value=_UNRESTRICTED_PROC_MOUNT)
     read_bytes = Path.read_bytes
+    proc_files = {
+        Path("/proc/thread-self/gid_map"): b"0 0 4294967295\n",
+        Path("/proc/thread-self/status"): b"Gid:\t44\t41\t45\t41\nGroups:\t43 65534\n",
+        Path("/proc/sys/kernel/overflowgid"): b"65534\n",
+    }
 
     def read_path(path):
         if path == Path("/proc/self/mountinfo"):
             return read_mountinfo()
+        if path in proc_files:
+            return proc_files[path]
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", read_path)
@@ -337,7 +345,28 @@ def test_worker_identity_admission_does_not_require_pid1_namespace_access(
             + b"2 1 0:2 / /proc/interrupts ro - tmpfs tmpfs ro\n",
             True,
         ),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + (
+                b"2 1 0:2 / /mnt/wsl/docker ro - drvfs none rw,"
+                b"path=C:\\Program Files\\Docker\\Docker\n"
+            ),
+            True,
+        ),
+        (b"1 0 0:1 / /proc rw - proc proc rw,example=two words\n", True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,example=two words,hidepid=2\n", False),
         (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=42\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=41\n", True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=2,gid=43\n", True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,gid=43,hidepid=noaccess\n", True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=invisible,gid=41\n", True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=44\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=65534\n", False),
+        (b"1 0 0:1 / /proc rw,gid=43 - proc proc rw,hidepid=2\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=42,gid=43\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=2,gid=43,subset=pid\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=4,gid=41\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=ptraceable,gid=43\n", False),
         (b"1 0 0:1 / /proc rw,hidepid=1 - proc proc rw\n", False),
         (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=noaccess\n", False),
         (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=2\n", False),
@@ -350,7 +379,29 @@ def test_worker_identity_admission_does_not_require_pid1_namespace_access(
         (b"1 0 0:1 / /other-proc rw - proc proc rw\n", False),
         (
             _UNRESTRICTED_PROC_MOUNT
-            + b"2 1 0:2 / /proc/123/stat ro - tmpfs tmpfs ro\n",
+            + b"2 1 0:2 / /proc/123/stat ro - drvfs none rw,path=C:\\Program Files\n",
+            False,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT + b"2 0 0:2 / /proc rw - proc proc rw\n",
+            False,
+        ),
+        (
+            b"839 833 0:24 / /proc ro,nosuid,nodev,noexec,relatime master:5 - proc proc rw\n"
+            b"872 839 0:92 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n",
+            True,
+        ),
+        (
+            b"2 1 0:2 / /proc rw - proc proc rw\n"
+            b"1 0 0:1 / /proc ro - proc proc rw,hidepid=2\n",
+            True,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT + b"2 1 0:2 / /proc rw - proc proc rw,hidepid=2\n",
+            False,
+        ),
+        (
+            _UNRESTRICTED_PROC_MOUNT + b"2 1 0:2 / /proc rw - tmpfs tmpfs rw\n",
             False,
         ),
         (b"malformed mountinfo\n", False),
@@ -389,6 +440,49 @@ def test_worker_admission_and_snapshot_require_complete_procfs_mount(
         123,
     )
     assert iterate_procfs.call_count == int(complete)
+
+
+@pytest.mark.parametrize(
+    ("scope_managed", "runner_namespace", "captured"),
+    [
+        (False, (1, 2), False),
+        (True, (1, 2), True),
+        (True, (9, 9), False),
+    ],
+)
+def test_scanner_capture_preserves_containment_checks_with_hidepid(
+    monkeypatch,
+    _mock_procfs_mountinfo,
+    tmp_path,
+    scope_managed,
+    runner_namespace,
+    captured,
+):
+    _mock_procfs_mountinfo.return_value = (
+        b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1\n"
+    )
+    monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
+    monkeypatch.setattr("dispatcher.process_manager.sys.platform", "linux")
+    monkeypatch.setattr("dispatcher.process_manager.os.getpid", lambda: 4321)
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
+    )
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_stat_identity", lambda pid: (1, pid, pid)
+    )
+    monkeypatch.setattr("dispatcher.process_manager._kernel_boot_id", lambda: "test-boot")
+    monkeypatch.setattr(
+        "dispatcher.process_manager._pid_namespace_identity",
+        lambda pid: runner_namespace if pid == 123 else (1, 2),
+    )
+
+    proc = MagicMock(pid=123)
+    assert capture_scanner_process_identity(
+        proc,
+        job_token="a" * 32,
+        db_path=tmp_path / "state.sqlite",
+        scope_managed=scope_managed,
+    ) is captured
 
 
 def test_worker_identity_admission_requires_proc_self_to_match_getpid(monkeypatch):

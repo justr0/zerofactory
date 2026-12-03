@@ -6234,16 +6234,32 @@ def test_run_dispatch_cycle_repairs_todo_human_and_dispatches_recovery(tmp_path:
         assert r2["assignee"] == "zf-orchestrator"
 
 
-@pytest.mark.parametrize("changes_requested", [False, True])
-def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
-    """A clean exit or finalized builder verdict can hand off without a second stop."""
+@pytest.mark.parametrize(
+    ("execution", "package_outcome"),
+    [
+        ("clean", "pr"),
+        ("attached-verdict", "pr"),
+        ("attached-verdict", "retry"),
+        ("attached-verdict", "done"),
+        ("pre-attachment", "pr"),
+        ("pre-attachment", "retry"),
+        ("pre-attachment", "done"),
+        ("pre-attachment", "unconfirmed"),
+    ],
+)
+def test_reaped_builder_is_packaged(
+    tmp_path: Path, execution: str, package_outcome: str
+):
+    """Packaging reuses exact teardown, including verdicts recorded before attachment."""
     import dispatcher
+    import dispatcher.reaper as reaper
+    import dispatcher.scheduler as scheduler
     from dispatcher.config import _active_workers
     from dispatcher.process_manager import (
         _pid_namespace_identity,
         _register_active_worker,
     )
-    from dispatcher.reaper import reap_active_workers
+    from dispatcher.state_machine import transition_task
 
     db_path = tmp_path / "test.db"
     _init_test_db(db_path)
@@ -6252,76 +6268,115 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
     ws = _task_workspace(workspace_root, "t-gh91")
 
     now = 1000
+    pid = 4321
+    execution_id = "exec-gh91"
+    pre_attachment = execution == "pre-attachment"
+    changes_requested = execution != "clean"
+    confirmed = package_outcome != "unconfirmed"
+    no_diff = package_outcome in ("retry", "done")
 
     worker_identity = {
         "version": 2,
         "db_path": str(db_path.resolve()),
-        "pid": 4321,
-        "pgid": 4321,
+        "pid": pid,
+        "pgid": pid,
         "start_time": 123,
         "boot_id": "test-boot",
         "token": "0123456789abcdef0123456789abcdef",
         "pid_namespace": list(_pid_namespace_identity(os.getpid()) or (1, 2)),
     }
-    stale_meta = json.dumps(
-        {
-            "worker_pid": 4321,
-            "worker_process_identity": worker_identity,
-            "worker_execution_id": "exec-gh91",
-            "session_id": "sess-retry",
-            "started_at": now - 60,
-            "sessions": [
+    metadata = {"worker_execution_id": execution_id}
+    if package_outcome == "done":
+        metadata["no_commit_retries"] = 1
+    if pre_attachment:
+        metadata["spawning_at"] = now - 60
+        # A finished session from a previous run is not proof for this claim.
+        previous_session = {
+            "session_id": "sess-old",
+            "agent": "zf-builder",
+            "status": "finished",
+            "started_at": now - 300,
+            "ended_at": now - 240,
+            "pid": 1234,
+        }
+        metadata["sessions"] = [previous_session]
+    else:
+        metadata.update(
+            worker_pid=pid,
+            worker_process_identity=worker_identity,
+            session_id="sess-retry",
+            started_at=now - 60,
+            sessions=[
                 {
                     "session_id": "sess-retry",
                     "agent": "zf-builder",
                     "status": "ongoing",
                     "started_at": now - 60,
-                    "pid": 4321,
+                    "pid": pid,
                 }
             ],
-            **(
-                {
-                    "pending_worker_transition": {
-                        "status": "blocked",
-                        "actor": "zf-builder",
-                        "worker_execution_id": "exec-gh91",
-                        "blocked_reason": "changes-requested",
-                        "metadata_patch": {"blocked_reason_type": "changes-requested"},
-                    },
-                }
-                if changes_requested
-                else {
-                    "worker_failure_retries": 1,
-                    "last_worker_failure": {"retcode": 130, "failed_at": now - 300},
-                }
-            ),
-        }
-    )
+        )
+    if not changes_requested:
+        metadata.update(
+            worker_failure_retries=1,
+            last_worker_failure={"retcode": 130, "failed_at": now - 300},
+        )
     with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute(
             "INSERT INTO tasks "
             + _TASK_COLS
             + " VALUES ('t-gh91', 'Recovered Builder', '', 'running', 'zf-builder', 'P0', "
             + "?, '[]', '', ?, '', 'b1', '', '', ?, ?)",
-            (stale_meta, str(ws), now - 60, now - 60),
+            (json.dumps(metadata), str(ws), now - 60, now - 60),
         )
-        conn.execute(
-            "UPDATE tasks SET worker_pid = 4321, started_at = ? WHERE id = 't-gh91'",
-            (now - 60,),
-        )
+        if not pre_attachment:
+            conn.execute(
+                "UPDATE tasks SET worker_pid = ?, started_at = ? WHERE id = 't-gh91'",
+                (pid, now - 60),
+            )
+        if changes_requested:
+            verdict = transition_task(
+                conn,
+                "t-gh91",
+                "blocked",
+                blocked_reason="changes-requested",
+                metadata_patch={
+                    "blocked_reason": "changes-requested",
+                    "blocked_reason_type": "changes-requested",
+                },
+                actor="zf-builder",
+                worker_execution_id=execution_id,
+            )
+            assert verdict["pending_transition"] is True
+        if pre_attachment:
+            assert verdict["worker_pid"] is None
+            assert verdict["metadata"]["sessions"] == [previous_session]
+            scheduler._persist_superseded_worker_stop_ledger(
+                conn.cursor(),
+                "t-gh91",
+                pid,
+                worker_identity,
+                execution_id,
+                "zf-builder",
+                now,
+                stopped=True,
+            )
         conn.commit()
 
-    mock_proc = MagicMock()
-    mock_proc.pid = 4321
-    mock_proc.poll.return_value = 0
-    mock_proc._zerofactory_worker_execution_id = "exec-gh91"
-    assert _register_active_worker(
-        "t-gh91", mock_proc, db_path, identity=worker_identity
-    )
+    if not pre_attachment:
+        mock_proc = MagicMock()
+        mock_proc.pid = pid
+        mock_proc.poll.return_value = 0
+        mock_proc._zerofactory_worker_execution_id = execution_id
+        assert _register_active_worker(
+            "t-gh91", mock_proc, db_path, identity=worker_identity
+        )
     try:
         with (
+            ExitStack() as stack,
             patch.object(
-                dispatcher, "terminate_worker_process", return_value=True
+                dispatcher, "terminate_worker_process", return_value=confirmed
             ) as terminate_worker,
             patch("dispatcher.reaper.consume_deliberate_stop"),
             patch(
@@ -6330,18 +6385,52 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
         ):
             with sqlite3.connect(str(db_path)) as conn:
                 conn.row_factory = sqlite3.Row
-                assert reap_active_workers(conn.cursor(), now=now) == 1
-                conn.commit()
+                cursor = conn.cursor()
+                if pre_attachment:
+                    # Restart: only the committed ledger and pending verdict
+                    # survive, not an attached worker or its local handle.
+                    stack.enter_context(
+                        patch.object(reaper, "_probe_worker", return_value=(0, None))
+                    )
+                    scheduler._load_superseded_worker_stops(cursor, db_path)
+                    ready = scheduler._retry_superseded_worker_stops(
+                        cursor, now, db_path
+                    )
+                    assert ready == {"t-gh91"}
+                    callbacks = []
+                    assert scheduler._reap_active_workers_excluding(
+                        cursor,
+                        now,
+                        db_path,
+                        set(),
+                        scheduler._quarantined_task_ids(db_path) - ready,
+                        callbacks,
+                    ) == int(confirmed)
+                    conn.commit()
+                    for callback in callbacks:
+                        callback()
+                    if confirmed:
+                        # The next scheduler cycle retires the stopped ledger.
+                        assert scheduler._retry_superseded_worker_stops(
+                            cursor, now + 1, db_path
+                        ) == set()
+                        assert not scheduler._quarantined_task_ids(db_path)
+                else:
+                    assert reaper.reap_active_workers(cursor, now=now) == 1
+                    conn.commit()
             teardown = terminate_worker.call_args
             assert teardown.kwargs["task_id"] == "t-gh91"
             assert teardown.kwargs["identity"] == worker_identity
             assert Path(teardown.kwargs["db_path"]).resolve() == db_path.resolve()
             assert teardown.kwargs["cleanup_only"] is True
-            consume_cleanup.assert_called_once()
+            assert teardown.kwargs["execution_id"] == execution_id
+            if confirmed:
+                consume_cleanup.assert_called_once()
+            else:
+                consume_cleanup.assert_not_called()
     finally:
         _active_workers.pop("t-gh91", None)
-
-    import dispatcher.scheduler as scheduler
+        _clear_task_quarantine(scheduler, db_path, "t-gh91")
 
     pr_url = "https://github.com/o/r/pull/91"
 
@@ -6351,7 +6440,13 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
         if cmd[:2] == ["git", "push"]:
             return MagicMock(returncode=0, stdout="", stderr="")
         if cmd[:3] == ["gh", "pr", "view"]:
+            if no_diff:
+                return MagicMock(returncode=1)
             return MagicMock(returncode=0, stdout=json.dumps({"url": pr_url}))
+        if no_diff and cmd[:3] == ["gh", "pr", "create"]:
+            raise subprocess.CalledProcessError(
+                1, cmd, stderr="No commits between main and task/t-gh91"
+            )
         raise AssertionError(f"unexpected subprocess command: {cmd}")
 
     with sqlite3.connect(str(db_path)) as conn:
@@ -6361,7 +6456,15 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
             "SELECT * FROM tasks WHERE id = 't-gh91'"
         ).fetchone()
         reaped_meta = json.loads(reaped["metadata"])
-        if changes_requested:
+        if not confirmed:
+            assert reaped["status"] == "running"
+            assert reaped["worker_pid"] == pid
+            assert reaped_meta["pending_worker_transition"] == verdict["metadata"][
+                "pending_worker_transition"
+            ]
+            assert reaped_meta["spawning_at"] == now - 60
+            assert reaped_meta["sessions"] == [previous_session]
+        elif changes_requested:
             assert reaped["status"] == "blocked"
             assert reaped["started_at"] is None
             assert reaped_meta["blocked_reason_type"] == "changes-requested"
@@ -6371,11 +6474,19 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
             assert reaped["status"] == "running"
             assert reaped_meta["awaiting_pr"] is True
             assert reaped_meta["sessions"][-1]["ended_at"] == now
-        assert reaped["worker_pid"] is None
-        assert reaped_meta["sessions"][-1]["status"] == "finished"
-        assert reaped_meta["sessions"][-1]["agent"] == "zf-builder"
-        assert "worker_process_identity" not in reaped_meta
-        assert "worker_execution_id" not in reaped_meta
+        if confirmed:
+            assert reaped["worker_pid"] is None
+            assert reaped_meta["sessions"][-1]["status"] == "finished"
+            assert reaped_meta["sessions"][-1]["agent"] == "zf-builder"
+            assert reaped_meta["sessions"][-1]["pid"] == pid
+            assert "worker_process_identity" not in reaped_meta
+            assert "worker_execution_id" not in reaped_meta
+            assert "spawning_at" not in reaped_meta
+            if pre_attachment:
+                assert reaped_meta["sessions"][:-1] == [previous_session]
+                session = reaped_meta["sessions"][-1]
+                assert session["worker_execution_id"] == execution_id
+                assert session["session_id"] is session["started_at"] is None
 
         with (
             patch.object(dispatcher, "clean_stale_git_locks"),
@@ -6401,11 +6512,11 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
                 dispatcher, "pull_and_merge_main", return_value=(True, [], "")
             ),
             patch.object(dispatcher, "stop_task_worker") as stop_worker,
-            patch.object(dispatcher, "_remove_worktree"),
+            patch.object(dispatcher, "_remove_worktree") as remove_worktree,
             patch.object(
                 dispatcher, "setup_worktree", return_value=str(ws)
-            ),
-            patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run),
+            ) as setup_worktree,
+            patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run) as run,
         ):
             assert scheduler._package_and_open_pr(
                 conn,
@@ -6417,14 +6528,46 @@ def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
                 "b1",
                 None,
                 db_path,
-                now + 1,
-            )
+                now + 2,
+            ) is (package_outcome == "pr")
         stop_worker.assert_not_called()
 
         routed = cursor.execute(
-            "SELECT status, assignee, pr_url, metadata FROM tasks WHERE id = 't-gh91'"
+            "SELECT status, assignee, pr_url, metadata, workspace_path, blocked_reason "
+            "FROM tasks WHERE id = 't-gh91'"
         ).fetchone()
         routed_meta = json.loads(routed["metadata"])
+        if not confirmed:
+            assert tuple(routed) == (
+                "running", "zf-builder", "", reaped["metadata"], str(ws), None
+            )
+            run.assert_not_called()
+            remove_worktree.assert_not_called()
+            setup_worktree.assert_not_called()
+            return
+        remove_worktree.assert_called_once_with(str(ws), ws)
+        if no_diff:
+            assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
+                "todo" if package_outcome == "retry" else "done",
+                "zf-builder",
+                "",
+            )
+            assert routed["workspace_path"] is routed["blocked_reason"] is None
+            assert "blocked_reason_type" not in routed_meta
+            assert "blocked_reason" not in routed_meta
+            assert routed_meta["no_commit_retries"] == 1
+            action = (
+                "no_commits_retry"
+                if package_outcome == "retry"
+                else "completed_no_diff"
+            )
+            assert cursor.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = 't-gh91' AND action = ?",
+                (action,),
+            ).fetchone()[0] == 1
+            setup_worktree.assert_not_called()
+            return
+        setup_worktree.assert_called_once()
         assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
             "todo",
             "zf-reviewer",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import codecs
 import fnmatch
+import hashlib
 import io
 import os
 import re
@@ -364,22 +365,50 @@ def _read_git_blob(workspace: Path, object_name: str) -> bytes:
     return result.stdout
 
 
-def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
-    return _decode_source(_read_git_blob(workspace, f"{revision}:{rel_path}"), rel_path)
+def _is_unstored_worktree_blob(workspace: Path, oid: bytes, rel_path: str) -> bool:
+    missing = subprocess.run(
+        ["git", "cat-file", "--batch-check"],
+        cwd=str(workspace),
+        input=oid + b"\n",
+        capture_output=True,
+        timeout=5,
+    )
+    if missing.returncode or missing.stderr or missing.stdout != oid + b" missing\n":
+        return False
+    # Rename detection can hash dirty files without storing the result. An
+    # index entry that references this hash, however, must have a real blob.
+    index = subprocess.run(
+        ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel_path],
+        cwd=str(workspace),
+        capture_output=True,
+        timeout=5,
+    )
+    if index.returncode:
+        raise RuntimeError(f"git ls-files --stage failed with status {index.returncode}")
+    metadata, _, path = index.stdout.removesuffix(b"\0").partition(b"\t")
+    fields = metadata.split()
+    if path != os.fsencode(rel_path) or len(fields) != 3 or fields[2] != b"0":
+        raise RuntimeError("Git index entry unavailable for diff postimage")
+    return fields[1] != oid
 
 
 @dataclass
 class _DiffPostImage:
     old_oid: bytes | None
     new_oid: bytes | None
+    may_have_unstored_oid: bool
     added: list[tuple[int, bytes]] = field(default_factory=list)
     deleted: set[int] = field(default_factory=set)
 
-    def read(self, workspace: Path) -> bytes:
+    def read(self, workspace: Path, rel_path: str) -> bytes:
         if self.new_oid is not None:
-            # Git selected an exact object (including stat-clean or sparse
-            # index entries), so physical worktree bytes are irrelevant.
-            return _read_git_blob(workspace, self.new_oid.decode("ascii"))
+            try:
+                return _read_git_blob(workspace, self.new_oid.decode("ascii"))
+            except RuntimeError:
+                if not self.may_have_unstored_oid or not _is_unstored_worktree_blob(
+                    workspace, self.new_oid, rel_path
+                ):
+                    raise
 
         # The patch already contains Git's clean-converted worktree bytes.
         # Fill its unchanged spans from the old blob rather than re-reading
@@ -406,7 +435,33 @@ class _DiffPostImage:
             result.write(payload)
             next_line += 1
         result.writelines(unchanged)
-        return result.getvalue()
+        data = result.getvalue()
+        if self.new_oid is not None:
+            header = f"blob {len(data)}\0".encode("ascii")
+            digest = (
+                hashlib.sha1(header, usedforsecurity=False)
+                if len(self.new_oid) == 40
+                else hashlib.sha256(header)
+            )
+            digest.update(data)
+            if digest.hexdigest().encode("ascii") != self.new_oid:
+                raise RuntimeError("Reconstructed Git postimage does not match its hash")
+        return data
+
+    def unchanged_lines(self, old: bytes, added: set[int]) -> dict[int, int]:
+        # -U0 omits context, but every line not added or deleted is an
+        # unchanged anchor in this same patch. Don't run the diff again.
+        old_count = old.count(b"\n") + bool(old and not old.endswith(b"\n"))
+        new_line = 1
+        mapping = {}
+        for old_line in range(1, old_count + 1):
+            if old_line in self.deleted:
+                continue
+            while new_line in added:
+                new_line += 1
+            mapping[old_line] = new_line
+            new_line += 1
+        return mapping
 
 
 def _git_paths(raw: bytes) -> Iterator[str]:
@@ -474,45 +529,6 @@ def _patch_hunk_lines(
             old_remaining = int(old_count or b"1")
             new_remaining = int(new_count or b"1")
             hunk += 1
-
-
-def _unchanged_line_mapping_from_diff(
-    patch: bytes, old_path: str, new_path: str
-) -> dict[int, int]:
-    """Map unchanged lines from only the requested old/new patch pair."""
-    return {
-        pre: post
-        for old, new, _, pre, post, _ in _patch_hunk_lines(patch)
-        if old == old_path and new == new_path and pre is not None and post is not None
-    }
-
-
-def _git_unchanged_line_mapping(
-    workspace: Path, diff_ref: str, old_path: str, new_path: str
-) -> dict[int, int]:
-    """Get exact unchanged-line anchors for a single Python test file."""
-    command = [
-        "git",
-        "--literal-pathspecs",
-        *_PATCH_DIFF_ARGS,
-        "--unified=2147483647",
-        diff_ref,
-        "--",
-        old_path,
-    ]
-    if new_path != old_path:
-        command.append(new_path)
-    result = subprocess.run(
-        command,
-        cwd=str(workspace),
-        capture_output=True,
-        timeout=15,
-    )
-    if result.returncode:
-        raise RuntimeError(
-            f"git diff for unchanged-line mapping failed with status {result.returncode}"
-        )
-    return _unchanged_line_mapping_from_diff(result.stdout, old_path, new_path)
 
 
 def _suite_end_line(statements: list[ast.stmt], fallback: int) -> int:
@@ -1534,6 +1550,7 @@ def analyze_workspace_diff(
                 post_images[new_path] = _DiffPostImage(
                     old_oid if old_mode in _REGULAR_GIT_MODES else None,
                     new_oid if new_oid.strip(b"0") else None,
+                    include_working_tree and status in (b"A", b"C", b"R"),
                 )
             old_path_by_file[new_path] = (
                 old_path
@@ -1556,7 +1573,9 @@ def analyze_workspace_diff(
             if pre is not None or new_path is None or new_path not in regular_new_paths:
                 continue
             image = post_images.get(new_path)
-            if image is not None and image.new_oid is None:
+            if image is not None and (
+                image.new_oid is None or image.may_have_unstored_oid
+            ):
                 image.added.append((post, payload))
             line_text = payload.removesuffix(b"\n").decode("utf-8", "surrogateescape")
             if any(0xDC80 <= ord(char) <= 0xDCFF for char in line_text):
@@ -1573,7 +1592,7 @@ def analyze_workspace_diff(
             added_by_file.setdefault(new_path, []).append((post, line_text))
         elif pre is not None and old_path is not None and old_path in regular_old_paths:
             image = post_images.get(new_path) if new_path is not None else None
-            if image is not None and image.new_oid is None:
+            if image is not None:
                 image.deleted.add(pre)
             report.deleted_lines += 1
             if old_path in old_tests:
@@ -1596,7 +1615,7 @@ def analyze_workspace_diff(
         if not _is_code_file(rel_path):
             continue
         try:
-            raw = post_images[rel_path].read(workspace_path)
+            raw = post_images[rel_path].read(workspace_path, rel_path)
             source = _decode_source(raw, rel_path)
             decoded_post_images[rel_path] = source
             if rel_path in added_by_file and raw.count(b"\n") == source.count("\n"):
@@ -1696,7 +1715,7 @@ def analyze_workspace_diff(
                     source = decoded_post_images.get(rel_path)
                     if source is None:
                         source = _decode_source(
-                            post_images[rel_path].read(workspace_path), rel_path
+                            post_images[rel_path].read(workspace_path, rel_path), rel_path
                         )
                 base_path = (
                     None
@@ -1749,14 +1768,15 @@ def analyze_workspace_diff(
                 # all candidates for unambiguous pairing when an exemption is
                 # needed, but don't inspect historical syntax otherwise.
                 if can_pair and base_path is not None and not all(statuses.values()):
-                    base_source = _read_git_source(workspace_path, merge_base, base_path)
+                    base_raw = _read_git_blob(workspace_path, f"{merge_base}:{base_path}")
+                    base_source = _decode_source(base_raw, base_path)
                     deleted_defs = (
                         _python_test_definition_hunks(base_source, deleted_changes)
                         if deleted_changes
                         else []
                     )
-                    git_line_mapping = _git_unchanged_line_mapping(
-                        workspace_path, diff_ref, base_path, rel_path
+                    git_line_mapping = post_images[rel_path].unchanged_lines(
+                        base_raw, raw_added_lines
                     )
                     old_source_lines = _python_git_changed_lines(
                         base_source, [(old, old) for old in git_line_mapping]

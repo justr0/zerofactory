@@ -911,6 +911,89 @@ def test_blocked_pending_outcome_requires_operator_snapshot_and_exact_execution(
     assert row["worker_pid"] == 1234
     assert json.loads(row["metadata"]) == metadata
 
+
+@pytest.mark.parametrize("proof", ["exact", "incomplete-snapshot", "stale-execution"])
+def test_finalize_unattached_builder_verdict_binds_exact_teardown(db_conn, proof):
+    pid = 54321
+    execution_id = "current-execution"
+    patch_meta = {"blocked_reason_type": "changes-requested"}
+    metadata = {
+        "spawning_at": 1000,
+        "worker_pid": pid,
+        "worker_execution_id": execution_id,
+        "worker_process_identity": {
+            "version": 2,
+            "pid": pid,
+            "pgid": pid,
+            "start_time": 123,
+            "boot_id": "test-boot",
+            "token": "0123456789abcdef0123456789abcdef",
+            "pid_namespace": [1, 2],
+        },
+        "pending_worker_transition": {
+            "actor": "zf-builder",
+            "status": "blocked",
+            "worker_execution_id": execution_id,
+            "metadata_patch": patch_meta,
+        },
+    }
+    raw_metadata = json.dumps(metadata)
+    db_conn.execute(
+        "INSERT INTO tasks (id, title, status, assignee, worker_pid, metadata,"
+        " created_at, updated_at) "
+        "VALUES ('t-unattached', 'Title', 'running', 'zf-builder', ?, ?, 1000, 1000)",
+        (pid, raw_metadata),
+    )
+    db_conn.commit()
+    snapshot = {
+        "status": "running",
+        "assignee": "zf-builder",
+        "worker_pid": pid,
+        "started_at": None,
+        "metadata": raw_metadata,
+    }
+    if proof == "incomplete-snapshot":
+        del snapshot["worker_pid"]
+    kwargs = {
+        "actor": "zf-builder",
+        "worker_teardown_done": True,
+        "worker_teardown_snapshot": snapshot,
+        "worker_execution_id": (
+            "old-execution" if proof == "stale-execution" else execution_id
+        ),
+        "finalize_worker_session": True,
+        "metadata_patch": patch_meta,
+    }
+    if proof != "exact":
+        with pytest.raises(WorkerTeardownUnconfirmed):
+            transition_task(db_conn, "t-unattached", "blocked", **kwargs)
+    else:
+        transition_task(db_conn, "t-unattached", "blocked", **kwargs)
+    row = db_conn.execute(
+        "SELECT status, worker_pid, started_at, metadata, updated_at FROM tasks "
+        "WHERE id = 't-unattached'"
+    ).fetchone()
+    if proof != "exact":
+        assert tuple(row) == ("running", pid, None, raw_metadata, 1000)
+        return
+    assert row["status"] == "blocked"
+    assert row["worker_pid"] is row["started_at"] is None
+    assert json.loads(row["metadata"]) == {
+        **patch_meta,
+        "sessions": [
+            {
+                "agent": "zf-builder",
+                "session_id": None,
+                "started_at": None,
+                "status": "finished",
+                "ended_at": row["updated_at"],
+                "pid": pid,
+                "worker_execution_id": execution_id,
+            }
+        ],
+    }
+
+
 def test_blocked_to_triage_without_pending_outcome_preserves_worker_evidence(
     db_conn,
 ):

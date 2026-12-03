@@ -6417,8 +6417,7 @@ def _package_and_open_pr(
             except (TypeError, ValueError):
                 current_meta = {}
             confirmed_reaped = (
-                current["status"] == "running"
-                and isinstance(current_meta, dict)
+                isinstance(current_meta, dict)
                 and _has_confirmed_reaped_builder(current, current_meta)
             )
             if confirmed_reaped:
@@ -6496,6 +6495,10 @@ def _package_and_open_pr(
             meta.clear()
             meta.update(persisted_meta)
             meta.pop("legacy_packaging_worker_detached", None)
+            if confirmed_reaped and current["status"] == "blocked":
+                meta.pop("blocked_reason", None)
+                meta.pop("blocked_reason_type", None)
+                meta.pop("awaiting_pr", None)
 
             if phantom < 1:
                 steps.end(
@@ -6504,7 +6507,8 @@ def _package_and_open_pr(
                 meta["no_commit_retries"] = phantom + 1
                 _disp._remove_worktree(workspace_path, repo_path)
                 cursor.execute(
-                    "UPDATE tasks SET workspace_path = NULL, status = 'todo', assignee = 'zf-builder', metadata = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET workspace_path = NULL, status = 'todo', assignee = 'zf-builder', "
+                    "blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(meta), now, task_id),
                 )
                 cursor.execute(
@@ -6516,7 +6520,7 @@ def _package_and_open_pr(
             _disp._remove_worktree(workspace_path, repo_path)
             cursor.execute(
                 "UPDATE tasks SET workspace_path = NULL, status = 'done', "
-                "metadata = ?, updated_at = ? WHERE id = ?",
+                "blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(meta), now, task_id),
             )
             if had_conflict:
