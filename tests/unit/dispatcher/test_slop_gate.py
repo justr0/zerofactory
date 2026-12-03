@@ -112,8 +112,8 @@ def test_slop_gate_fails_when_git_diff_fails(tmp_path: Path, monkeypatch):
 
     def fail_diff(*args, **kwargs):
         command = args[0] if args else kwargs["args"]
-        if "diff" in command:
-            return subprocess.CompletedProcess(command, 1, "", "forced diff failure")
+        if "diff" in command and "-U0" in command:
+            return subprocess.CompletedProcess(command, 1, b"", b"forced diff failure")
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fail_diff)
@@ -922,6 +922,105 @@ def test_new_python_test_assertion_status_both_modes(
     repo = _init_repo(tmp_path)
     (repo / "tests" / "test_new.py").write_text(source)
     assert _findings_both_modes(repo) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected_errors"),
+    [
+        (
+            "tests/test_button.py",
+            b"from playwright import sync_api\n\n"
+            b"def test_button(button):\n"
+            b"    sync_api.expect(button).to_be_disabled()\n",
+            [],
+        ),
+        (
+            "tests/test_button.py",
+            b"from playwright import sync_api\n\n"
+            b"def test_button(button):\n"
+            b"    sync_api.expect(button)\n",
+            [("assertion_free_test", 3)],
+        ),
+        (
+            "tests/test_nested.py",
+            b"def test_outer():\n"
+            b"    def test_inner():\n"
+            b"        assert False\n"
+            b"    test_inner()\n",
+            [("assertion_free_test", 1)],
+        ),
+        (
+            "tests/test_nested.py",
+            b"def test_outer():\n"
+            b"    def test_inner():\n"
+            b"        result = 1\n"
+            b"    assert True\n",
+            [("assertion_free_test", 2)],
+        ),
+        (
+            "tests/test_mixed_endings.py",
+            b"def test_case():\r    x = 1\n    assert x == 1\n",
+            [],
+        ),
+        (
+            "tests/test_mixed_endings.py",
+            b"def test_case():\r    x = 1\n    result = x\n",
+            [("assertion_free_test", 1)],
+        ),
+        ("tests/fixtures/invalid.py", b"return = 1\n", []),
+        (
+            "tests/test_invalid.py",
+            b"def test_broken():\n    return = 1\n",
+            [("diff_inspection_failed", 0)],
+        ),
+        (
+            "tests/fixtures/test_invalid.py",
+            b"def test_broken():\n    return = 1\n",
+            [("diff_inspection_failed", 0)],
+        ),
+    ],
+    ids=[
+        "qualified-expect-matcher",
+        "qualified-bare-expect",
+        "nested-test-cannot-credit-outer",
+        "nested-test-is-checked",
+        "mixed-cr-lf-with-assertion",
+        "mixed-cr-lf-without-assertion",
+        "invalid-fixture",
+        "invalid-test",
+        "invalid-test-under-fixtures",
+    ],
+)
+def test_python_test_gate_regressions(
+    tmp_path: Path,
+    path: str,
+    source: bytes,
+    expected_errors: list[tuple[str, int]],
+):
+    repo = _init_repo(tmp_path)
+    test_file = repo / path
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_bytes(source)
+
+    def assert_gate_errors(include_working_tree: bool):
+        report = analyze_workspace_diff(
+            repo, target_branch="main", include_working_tree=include_working_tree
+        )
+        assert report.files_changed == [path]
+        assert [
+            (finding.rule, finding.file, finding.line) for finding in report.errors
+        ] == [(rule, path, line) for rule, line in expected_errors]
+
+    assert_gate_errors(include_working_tree=True)  # untracked
+    subprocess.run(["git", "add", "--", path], cwd=str(repo), check=True)
+    assert_gate_errors(include_working_tree=True)  # staged
+    subprocess.run(
+        ["git", "commit", "-m", "exercise slop gate"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    assert_gate_errors(include_working_tree=False)
 
 
 @pytest.mark.parametrize(

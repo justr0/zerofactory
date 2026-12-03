@@ -74,6 +74,12 @@ _RE_EXCEPT_HEADER = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 _RE_BARE_PASS = re.compile(r"^\s*pass\s*(?:#.*)?$")
 
 _RE_PY_TEST_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(")
+# A malformed header may lack its parentheses; explicit continuations can
+# still put `def` and the test name on different physical lines.
+_RE_PLAUSIBLE_PY_TEST_DEF = re.compile(
+    r"^[ \t\f]*(?:async(?:[ \t\f]|\\\n)+)?def(?:[ \t\f]|\\\n)+test_",
+    re.MULTILINE,
+)
 _RE_PY_BLOCK_BOUNDARY = re.compile(r"^(\s*)(?:(?:async\s+)?def\s+|class\s+)")
 _RE_JS_TEST_DEF = re.compile(r"^(\s*)(?:it|test)\s*\(\s*['\"`]")
 _RE_JS_BLOCK_BOUNDARY = re.compile(r"^(\s*)(?:it|test|describe)\s*\(")
@@ -367,15 +373,15 @@ def _git_unchanged_line_mapping(
         command,
         cwd=str(workspace),
         capture_output=True,
-        text=True,
-        errors="surrogateescape",
         timeout=15,
     )
     if result.returncode:
         raise RuntimeError(
             f"git diff for unchanged-line mapping failed with status {result.returncode}"
         )
-    return _unchanged_line_mapping_from_diff(result.stdout)
+    return _unchanged_line_mapping_from_diff(
+        result.stdout.decode("utf-8", "surrogateescape")
+    )
 
 
 def _suite_end_line(statements: list[ast.stmt], fallback: int) -> int:
@@ -390,6 +396,17 @@ def _suite_end_line(statements: list[ast.stmt], fallback: int) -> int:
 
 def _normalize_python_source(source: str) -> str:
     return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _is_non_test_python_fixture(rel_path: str, source: str) -> bool:
+    path = Path(rel_path)
+    return (
+        any(part.lower() == "fixtures" for part in path.parts[:-1])
+        and not is_test_file(path.name)
+        and not _RE_PLAUSIBLE_PY_TEST_DEF.search(
+            _normalize_python_source(source.removeprefix("\ufeff"))
+        )
+    )
 
 
 def _python_git_changed_lines(
@@ -601,13 +618,12 @@ def _python_assertion_call(node: ast.Call) -> bool:
         return True
     if isinstance(func.value, ast.Name) and func.value.id == "pytest":
         return func.attr in {"raises", "warns", "deprecated_call", "fail"}
-    if (
-        func.attr.startswith(("to_", "not_to_"))
-        and isinstance(func.value, ast.Call)
-        and isinstance(func.value.func, ast.Name)
-        and func.value.func.id == "expect"
-    ):
-        return True
+    if func.attr.startswith(("to_", "not_to_")) and isinstance(func.value, ast.Call):
+        callee = func.value.func
+        if (isinstance(callee, ast.Name) and callee.id == "expect") or (
+            isinstance(callee, ast.Attribute) and callee.attr == "expect"
+        ):
+            return True
     return func.attr == "match" and _is_pytest_helper(func.value, {"raises"})
 
 
@@ -623,6 +639,10 @@ def _python_function_has_assertion(
     pending = list(reversed(function.body))
     while pending:
         node = pending.pop()
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            continue
         if isinstance(node, ast.Assert):
             if added_lines is None or node.lineno in added_lines:
                 return True
@@ -1299,13 +1319,13 @@ def analyze_workspace_diff(
             diff_cmd,
             cwd=str(workspace_path),
             capture_output=True,
-            text=True,
-            errors="surrogateescape",
             timeout=15,
         )
         if res.returncode == 0:
-            raw_diff = res.stdout
+            # Git frames patches with LF; text mode would turn source CRs into framing.
+            raw_diff = res.stdout.decode("utf-8", "surrogateescape")
         else:
+            stderr = res.stderr.decode("utf-8", "surrogateescape").strip()
             report.errors.append(
                 SlopFinding(
                     rule="diff_inspection_failed",
@@ -1313,7 +1333,7 @@ def analyze_workspace_diff(
                     file="(diff)",
                     line=0,
                     snippet=f"git diff exited {res.returncode}",
-                    message=f"Unable to inspect workspace diff: git diff exited with status {res.returncode}. {res.stderr.strip()}",
+                    message=f"Unable to inspect workspace diff: git diff exited with status {res.returncode}. {stderr}",
                 )
             )
     except Exception as exc:
@@ -1537,7 +1557,13 @@ def analyze_workspace_diff(
                         )
                     }
                 )
-                added_defs = _python_test_definition_hunks(source, added_changes)
+                try:
+                    added_defs = _python_test_definition_hunks(source, added_changes)
+                except SyntaxError:
+                    if not _is_non_test_python_fixture(rel_path, source):
+                        raise
+                    _scan_added_lines(rel_path, lines_with_nums, report, {})
+                    continue
                 candidate_definition_lines = {line for _, line in added_defs}
                 base_source = None
                 deleted_defs: list[tuple[int, int]] = []
