@@ -123,6 +123,49 @@ def test_do_not_touch_uses_exact_excluded_and_untracked_paths(tmp_path):
     assert findings[1].file.endswith(" file.js ")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires literal POSIX backslashes")
+def test_do_not_touch_distinguishes_literal_backslash_from_slash(tmp_path):
+    repo = _init_repo(tmp_path)
+    literal = r"ops\settings.py"
+    nested = "ops/settings.py"
+    (repo / "ops").mkdir()
+    for path in (literal, nested):
+        (repo / path).write_text("value = 1\n")
+    _git(repo, "add", "--", literal, nested)
+
+    report = analyze_workspace_diff(
+        repo,
+        target_branch="main",
+        include_working_tree=True,
+        spec_text=f"## Do Not Touch\n- `{literal}`\n",
+    )
+
+    assert report.files_changed == sorted([literal, nested])
+    assert [(e.rule, e.file, e.snippet) for e in report.errors] == [
+        ("do_not_touch_violation", literal, literal)
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows path separators")
+def test_do_not_touch_normalizes_windows_path_separators(tmp_path):
+    repo = _init_repo(tmp_path)
+    path = "ops/settings.py"
+    (repo / "ops").mkdir()
+    (repo / path).write_text("value = 1\n")
+    _git(repo, "add", "--", path)
+
+    report = analyze_workspace_diff(
+        repo,
+        target_branch="main",
+        include_working_tree=True,
+        spec_text="## Do Not Touch\n- `ops\\settings.py`\n",
+    )
+
+    assert [(e.rule, e.file) for e in report.errors] == [
+        ("do_not_touch_violation", path)
+    ]
+
+
 def test_do_not_touch_counts_rename_origin(tmp_path):
     repo = _init_repo(tmp_path)
     _git(repo, "mv", "app.py", "moved.py")

@@ -6,8 +6,10 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +23,19 @@ if _DASHBOARD_ROOT not in sys.path:
 from fastapi import APIRouter, HTTPException, Query, Response
 
 try:
-    from ...paths import AGENT_ROLES, get_active_profile, resolve_profile_state_db
+    from ...paths import (
+        AGENT_ROLES,
+        get_active_profile,
+        normalize_assignee,
+        resolve_profile_state_db,
+    )
 except (ImportError, ValueError):
-    from paths import AGENT_ROLES, get_active_profile, resolve_profile_state_db  # type: ignore
+    from paths import (  # type: ignore
+        AGENT_ROLES,
+        get_active_profile,
+        normalize_assignee,
+        resolve_profile_state_db,
+    )
 
 try:
     from ...zf_wincompat import IS_WINDOWS, kill_tree
@@ -39,12 +51,19 @@ except (ImportError, ValueError):
         transition_task = None
 
 try:
-    from ...dispatcher.worker_handoff import resolve_worker_execution_id
+    from ...dispatcher.worker_handoff import (
+        resolve_worker_execution_id,
+        token_from_session,
+    )
 except (ImportError, ValueError):
     try:
-        from dispatcher.worker_handoff import resolve_worker_execution_id  # type: ignore
+        from dispatcher.worker_handoff import (  # type: ignore
+            resolve_worker_execution_id,
+            token_from_session,
+        )
     except (ImportError, ValueError):
         resolve_worker_execution_id = None
+        token_from_session = None
 
 try:
     from ..db import (
@@ -768,6 +787,54 @@ def _get_task_sessions(task_id: str):
         }
 
 
+def _finalize_stopped_profile_session(
+    profile: str, session_id: str | None, execution_id: str | None, now: int
+) -> None:
+    try:
+        state_db = resolve_profile_state_db(profile)
+        if state_db is None:
+            return
+        uri = state_db.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            if not session_id:
+                if execution_id is None or token_from_session is None:
+                    return
+                conn.execute("BEGIN IMMEDIATE")
+                # GET's title/cwd matches are for display only. Verify the
+                # dispatch header and refuse ambiguous matches before writing.
+                candidates = conn.execute(
+                    """
+                    SELECT s.id FROM sessions s
+                    WHERE s.ended_at IS NULL AND EXISTS (
+                        SELECT 1 FROM messages m
+                        WHERE m.session_id = s.id AND m.role = 'user'
+                          AND instr(m.content, ?) > 0
+                    )
+                    """,
+                    (execution_id,),
+                )
+                for (candidate,) in candidates:
+                    if token_from_session(candidate, state_db) != execution_id:
+                        continue
+                    if session_id is not None:
+                        return
+                    session_id = candidate
+                if session_id is None:
+                    return
+            conn.execute(
+                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                (now, session_id),
+            )
+            conn.commit()
+    except Exception as profile_cleanup_error:
+        _log.debug(
+            "Could not finalize session %s for profile %s: %s",
+            session_id,
+            profile,
+            profile_cleanup_error,
+        )
+
+
 @router.post("/tasks/{task_id}/stop")
 def stop_task_session(task_id: str, to_status: str | None = "blocked"):
     """Safely terminate any running AI session / worker for the task and update status."""
@@ -1139,25 +1206,13 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         # finalize its session after the task transition has committed.
         if active_sid:
             for prof in AGENT_ROLES:
-                try:
-                    sdb = resolve_profile_state_db(prof)
-                    if sdb and sdb.exists():
-                        import sqlite3 as _sqlite3
-
-                        with _sqlite3.connect(str(sdb), timeout=2.0) as pconn:
-                            pcur = pconn.cursor()
-                            pcur.execute(
-                                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
-                                (now, active_sid),
-                            )
-                            pconn.commit()
-                except Exception as profile_cleanup_error:
-                    _log.debug(
-                        "Could not finalize session %s for profile %s: %s",
-                        active_sid,
-                        prof,
-                        profile_cleanup_error,
-                    )
+                _finalize_stopped_profile_session(prof, active_sid, None, now)
+        elif current_execution_id:
+            profile = normalize_assignee(task.get("assignee"))
+            if profile in AGENT_ROLES:
+                _finalize_stopped_profile_session(
+                    profile, None, current_execution_id, now
+                )
 
         for cleanup_pid, cleanup_identity, cleanup_execution_id in stop_cleanup_targets:
             try:
@@ -2794,6 +2849,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
 
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        # Serialize the ownership check with dispatch reservation, worker
+        # verdict recording, and the recovery update below.
+        conn.execute("BEGIN IMMEDIATE")
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
@@ -2805,6 +2863,23 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+
+        execution_id = meta.get("worker_execution_id")
+        if isinstance(execution_id, str) and execution_id and (
+            any(
+                isinstance(outcome, dict)
+                and outcome.get("worker_execution_id") == execution_id
+                for outcome in (
+                    meta.get("pending_worker_transition"),
+                    meta.get("pending_worker_timeout"),
+                )
+            )
+            or execution_id in _task_quarantined_worker_execution_ids(cursor, task_id)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot recover while the current worker's outcome or teardown is pending.",
+            )
 
         # Guardrail: Limit orchestrator autonomous recovery to 1 attempt
         if is_agent:

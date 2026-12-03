@@ -1452,19 +1452,18 @@ def test_preimage_read_failure_reports_only_inspection_error_both_modes(
     )
     test_file = repo / "tests" / "test_app.py"
     test_file.write_text("def test_greet(value=1):\n    result = 1\n")
+    merge_base = subprocess.check_output(
+        ["git", "rev-parse", "main"], cwd=repo, text=True
+    ).strip()
+    preimage_command = ["git", "cat-file", "blob", f"{merge_base}:tests/test_app.py"]
     real_run = subprocess.run
     failed_reads = []
 
     def fail_preimage(*args, **kwargs):
         command = args[0] if args else kwargs["args"]
-        if (
-            len(command) >= 3
-            and command[:2] == ["git", "show"]
-            and ":" in command[2]
-            and not command[2].startswith("HEAD:")
-        ):
+        if command == preimage_command:
             assert kwargs.get("timeout") == 5
-            failed_reads.append(command[2])
+            failed_reads.append(command[3])
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             return subprocess.CompletedProcess(command, 128, b"", b"missing blob")
@@ -1502,15 +1501,15 @@ def test_committed_postimage_read_is_bounded_and_failure_suppresses_assertion(
         check=True,
         capture_output=True,
     )
+    postimage_oid = subprocess.check_output(
+        ["git", "rev-parse", "HEAD:tests/test_new.py"], cwd=repo, text=True
+    ).strip()
+    postimage_command = ["git", "cat-file", "blob", postimage_oid]
     real_run = subprocess.run
 
     def fail_postimage(*args, **kwargs):
         command = args[0] if args else kwargs["args"]
-        if (
-            len(command) >= 3
-            and command[:2] == ["git", "show"]
-            and command[2].startswith("HEAD:")
-        ):
+        if command == postimage_command:
             assert kwargs.get("timeout") == 5
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         return real_run(command, **kwargs)

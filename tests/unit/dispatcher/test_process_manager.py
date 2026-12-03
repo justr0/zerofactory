@@ -168,6 +168,23 @@ def test_proc_stat_identity_distinguishes_disappearance_from_read_error(
     monkeypatch.setattr(Path, "read_bytes", unreadable)
     assert _proc_stat_identity(123) is expected
 
+_UNRESTRICTED_PROC_MOUNT = b"1 0 0:1 / /proc rw - proc proc rw\n"
+
+
+@pytest.fixture
+def _mock_procfs_mountinfo(monkeypatch):
+    read_mountinfo = MagicMock(return_value=_UNRESTRICTED_PROC_MOUNT)
+    read_bytes = Path.read_bytes
+
+    def read_path(path):
+        if path == Path("/proc/self/mountinfo"):
+            return read_mountinfo()
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_path)
+    return read_mountinfo
+
+
 
 def test_snapshot_treats_changed_boot_as_gone_but_boot_read_failure_as_unknown(
     monkeypatch,
@@ -186,17 +203,21 @@ def test_snapshot_treats_changed_boot_as_gone_but_boot_read_failure_as_unknown(
     [(_PROC_STAT_UNKNOWN, "unknown"), (None, "gone")],
 )
 def test_snapshot_never_treats_unreadable_proc_stat_as_process_absence(
-    monkeypatch, stat_result, expected_state
+    monkeypatch, _mock_procfs_mountinfo, stat_result, expected_state
 ):
     identity = _identity_for_test(123)
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
     monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
+    )
+    monkeypatch.setattr(
         "dispatcher.process_manager._pid_namespace_identity", lambda _pid: (1, 2)
     )
     monkeypatch.setattr("dispatcher.process_manager._kernel_boot_id", lambda: "test-boot")
-    monkeypatch.setattr(Path, "iterdir", lambda _path: [Path("/proc/123")])
+    monkeypatch.setattr(Path, "iterdir", lambda _path: [Path("/proc/456")])
     monkeypatch.setattr(
-        "dispatcher.process_manager._proc_stat_identity", lambda _pid: stat_result
+        "dispatcher.process_manager._proc_stat_identity",
+        lambda pid: stat_result if pid == 456 else None,
     )
 
     state, members, pgid = _snapshot_owned_process_group(identity)
@@ -204,7 +225,9 @@ def test_snapshot_never_treats_unreadable_proc_stat_as_process_absence(
     assert (state, members, pgid) == (expected_state, [], 123)
 
 
-def test_snapshot_uses_readable_self_namespace_without_reading_pid1(monkeypatch):
+def test_snapshot_uses_readable_self_namespace_without_reading_pid1(
+    monkeypatch, _mock_procfs_mountinfo
+):
     identity = _identity_for_test(123)
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
     monkeypatch.setattr("dispatcher.process_manager.os.getpid", lambda: 4321)
@@ -234,11 +257,14 @@ def test_snapshot_uses_readable_self_namespace_without_reading_pid1(monkeypatch)
     assert _snapshot_owned_process_group(identity) == ("owned", [(123, 1)], 123)
 
 def test_snapshot_includes_live_session_descendant_after_process_group_change(
-    monkeypatch,
+    monkeypatch, _mock_procfs_mountinfo
 ):
     identity = _identity_for_test(123)
     stat_by_pid = {123: (1, 123, 123), 124: (2, 456, 123)}
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
+    )
     monkeypatch.setattr(
         "dispatcher.process_manager._kernel_boot_id", lambda: "test-boot"
     )
@@ -276,7 +302,7 @@ def test_snapshot_includes_live_session_descendant_after_process_group_change(
 
 
 def test_worker_identity_admission_does_not_require_pid1_namespace_access(
-    monkeypatch,
+    monkeypatch, _mock_procfs_mountinfo
 ):
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
     monkeypatch.setattr("dispatcher.process_manager.os.getpid", lambda: 4321)
@@ -298,6 +324,73 @@ def test_worker_identity_admission_does_not_require_pid1_namespace_access(
     )
 
     assert worker_identity_capture_supported() is True
+
+
+@pytest.mark.parametrize(
+    ("mountinfo", "complete"),
+    [
+        (_UNRESTRICTED_PROC_MOUNT, True),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=0\n", True),
+        (b"1 0 0:1 / /proc rw - proc none rw,hidepid=off\n", True),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"2 1 0:2 / /proc/interrupts ro - tmpfs tmpfs ro\n",
+            True,
+        ),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=1,gid=42\n", False),
+        (b"1 0 0:1 / /proc rw,hidepid=1 - proc proc rw\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=noaccess\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=2\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=invisible\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=4\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,hidepid=ptraceable\n", False),
+        (b"1 0 0:1 / /proc rw - proc proc rw,subset=pid\n", False),
+        (b"1 0 0:1 /123 /proc rw - proc proc rw\n", False),
+        (b"1 0 0:1 / /proc rw - tmpfs proc rw\n", False),
+        (b"1 0 0:1 / /other-proc rw - proc proc rw\n", False),
+        (
+            _UNRESTRICTED_PROC_MOUNT
+            + b"2 1 0:2 / /proc/123/stat ro - tmpfs tmpfs ro\n",
+            False,
+        ),
+        (b"malformed mountinfo\n", False),
+        (None, False),
+    ],
+)
+def test_worker_admission_and_snapshot_require_complete_procfs_mount(
+    monkeypatch, _mock_procfs_mountinfo, mountinfo, complete
+):
+    identity = _identity_for_test(123)
+    if mountinfo is None:
+        _mock_procfs_mountinfo.side_effect = PermissionError
+    else:
+        _mock_procfs_mountinfo.return_value = mountinfo
+    monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
+    monkeypatch.setattr("dispatcher.process_manager.sys.platform", "linux")
+    monkeypatch.setattr("dispatcher.process_manager.os.getpid", lambda: 4321)
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda pid: pid == 4321
+    )
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_stat_identity",
+        lambda pid: (1, 4321, 4321) if pid == 4321 else None,
+    )
+    monkeypatch.setattr("dispatcher.process_manager._kernel_boot_id", lambda: "test-boot")
+    monkeypatch.setattr(
+        "dispatcher.process_manager._pid_namespace_identity", lambda _pid: (1, 2)
+    )
+    iterate_procfs = MagicMock(return_value=[])
+    monkeypatch.setattr(Path, "iterdir", iterate_procfs)
+
+    assert worker_identity_capture_supported() is complete
+    assert _snapshot_owned_process_group(identity) == (
+        "gone" if complete else "unknown",
+        [],
+        123,
+    )
+    assert iterate_procfs.call_count == int(complete)
+
+
 def test_worker_identity_admission_requires_proc_self_to_match_getpid(monkeypatch):
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
     monkeypatch.setattr("dispatcher.process_manager.sys.platform", "linux")
@@ -340,9 +433,14 @@ def test_snapshot_defers_when_dispatcher_namespace_is_unverifiable_or_mismatched
     iter_procfs.assert_not_called()
 
 
-def test_snapshot_defers_when_group_member_namespace_mismatches(monkeypatch):
+def test_snapshot_defers_when_group_member_namespace_mismatches(
+    monkeypatch, _mock_procfs_mountinfo
+):
     identity = _identity_for_test(123)
     monkeypatch.setattr("dispatcher.process_manager.IS_WINDOWS", False)
+    monkeypatch.setattr(
+        "dispatcher.process_manager._proc_self_resolves_to_pid", lambda _pid: True
+    )
     monkeypatch.setattr(
         "dispatcher.process_manager._kernel_boot_id", lambda: "test-boot"
     )
@@ -700,7 +798,7 @@ def test_term_grace_signals_new_group_members_without_repeating():
     root = (4321, 77)
     child = (4322, 88)
     with (
-        patch("dispatcher.process_manager.os.getpgrp", return_value=9999),
+        patch("dispatcher.process_manager.os.getsid", return_value=9999),
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
         patch(
             "dispatcher.process_manager._snapshot_owned_process_group",
@@ -1145,7 +1243,7 @@ def test_process_group_termination_uses_only_verified_pidfd_members():
     identity = _identity_for_test(4321)
     member = (4321, 77)
     with (
-        patch("dispatcher.process_manager.os.getpgrp", return_value=9999),
+        patch("dispatcher.process_manager.os.getsid", return_value=9999),
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
         patch(
             "dispatcher.process_manager._snapshot_owned_process_group",
@@ -1196,7 +1294,7 @@ def test_group_gone_requires_stable_absence_after_fork_race():
 def test_process_group_termination_defers_on_uncertain_identity():
     identity = _identity_for_test(4321)
     with (
-        patch("dispatcher.process_manager.os.getpgrp", return_value=9999),
+        patch("dispatcher.process_manager.os.getsid", return_value=9999),
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
         patch(
             "dispatcher.process_manager._snapshot_owned_process_group",
@@ -1212,16 +1310,26 @@ def test_process_group_termination_defers_on_uncertain_identity():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process identity")
-def test_process_group_termination_refuses_own_group_without_signal():
-    own_pgid = os.getpgrp()
-    if own_pgid <= 1:
-        pytest.skip("test runner has no signal-safe process group")
-    identity = _identity_for_test(own_pgid)
+@pytest.mark.parametrize("caller_pgid", [4321, 4322])
+def test_process_group_termination_refuses_own_session_after_leader_exit(caller_pgid):
+    leader_pid = 4321
+    caller_pid = 4323
+    identity = _identity_for_test(leader_pid)
     with (
+        patch("dispatcher.process_manager.os.getpid", return_value=caller_pid),
+        patch("dispatcher.process_manager.os.getpgrp", return_value=caller_pgid),
+        patch("dispatcher.process_manager.os.getsid", return_value=leader_pid) as getsid,
+        patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
+        patch(
+            "dispatcher.process_manager._snapshot_owned_process_group",
+            return_value=("owned", [(caller_pid, 77)], leader_pid),
+        ) as snapshot,
         patch("dispatcher.process_manager._signal_owned_group") as signal_members,
         patch("dispatcher.process_manager.os.killpg") as killpg,
     ):
-        assert not terminate_process_group(None, own_pgid, identity=identity)
+        assert not terminate_process_group(None, leader_pid, identity=identity)
+    getsid.assert_called_once_with(0)
+    snapshot.assert_not_called()
     signal_members.assert_not_called()
     killpg.assert_not_called()
 
@@ -1238,10 +1346,12 @@ def test_wrapper_exit_with_live_descendant_terminates_proven_group(tmp_path):
     exit_prefix = tmp_path / "worker_task-tokenized"
     env = os.environ.copy()
     env[_WORKER_GROUP_TOKEN_ENV] = token
+    # Set the descendant's PGID before Popen returns, so wrapper exit is a
+    # reliable barrier for the census that checks the changed group.
     code = (
-        "import subprocess,sys; "
-        "subprocess.Popen([sys.executable,'-c','import os,time; "
-        "os.setpgid(0,0); time.sleep(30)'])"
+        "import os,subprocess,sys; "
+        "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'], "
+        "preexec_fn=os.setpgrp)"
     )
     command = build_shell_wrapper([sys.executable, "-c", code], exit_prefix)
     proc = subprocess.Popen(

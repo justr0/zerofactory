@@ -61,6 +61,7 @@ from .process_manager import (
     get_worker_process_identity,
     is_pid_alive,
 )
+from .reaper import _legacy_pid_evidence_agrees
 from .worker_spawner import WorkerSpawnRejected
 from . import review_cap_arbitration as _cap_arb
 from .state_machine import transition_task
@@ -389,6 +390,14 @@ def _spawn_claim_matches(row, assignee, execution_id):
     except (TypeError, ValueError):
         return False
     return isinstance(meta, dict) and meta.get("worker_execution_id") == execution_id
+
+
+def _spawn_claim_retry_status(assignee: str, meta: dict[str, Any]) -> str:
+    # Only autonomous recovery dispatches an orchestrator from todo. Ordinary
+    # orchestrator claims come from triage, including elephant drafting.
+    if assignee == "zf-orchestrator" and meta.get("triage_phase") != "recovery":
+        return "triage"
+    return "todo"
 
 
 def _release_stale_claim(
@@ -854,13 +863,7 @@ def _reclaim_prior_boot_reservation(
                 released_meta.pop("spawning_at", None)
                 released_meta.pop("worker_execution_id", None)
 
-                is_orchestrator = normalize_assignee(assignee) == "zf-orchestrator"
-                if is_orchestrator:
-                    status = (
-                        "todo" if meta.get("triage_phase") == "recovery" else "triage"
-                    )
-                else:
-                    status = "todo"
+                status = _spawn_claim_retry_status(normalize_assignee(assignee), meta)
                 cursor.execute(
                     "UPDATE tasks SET status = ?, metadata = ?, worker_pid = NULL, "
                     "started_at = NULL, updated_at = ? "
@@ -1305,6 +1308,7 @@ def _clear_superseded_worker_stop(
     pid: int,
     worker_identity: dict[str, Any] | None,
     execution_id: str,
+    original_assignee: str | None,
     now: int,
     *,
     release_claim: bool = False,
@@ -1403,7 +1407,12 @@ def _clear_superseded_worker_stop(
         ):
             # Release the superseded spawn claim without clearing unrelated PID
             # evidence that may already be present on its task row.
-            new_status = "todo"
+            new_status = (
+                _spawn_claim_retry_status(original_assignee, meta)
+                if original_assignee is not None
+                and normalize_assignee(raw_assignee or "zf-builder") == original_assignee
+                else "todo"
+            )
             meta.pop("spawning_at", None)
             if not current_claim_matches:
                 meta.pop("worker_execution_id", None)
@@ -1512,7 +1521,7 @@ def _retry_superseded_worker_stops(
                 stopped=True,
             )
         cleared, ready = _clear_superseded_worker_stop(
-            cursor, task_id, pid, worker_identity, execution_id, now
+            cursor, task_id, pid, worker_identity, execution_id, original_assignee, now
         )
         if ready:
             verdicts_ready[task_id] = execution_id
@@ -1550,21 +1559,34 @@ def _reap_active_workers_excluding(
 
     reaper_handoff_exclusions = pending_handoff_ids.copy()
     if reaper_handoff_exclusions:
-        # A handoff cannot consume a pending worker outcome. Keep those
-        # executions eligible for the reaper while still blocking packaging.
+        # Pending outcomes and attached, tokenless legacy packaging workers
+        # need the reaper's proof; the handoff cannot stop them itself.
         cursor.execute(
-            "SELECT id, metadata FROM tasks WHERE status IN ('running', 'triage') "
+            "SELECT id, status, assignee, worker_pid, metadata FROM tasks "
+            "WHERE status IN ('running', 'triage') "
             "AND (metadata LIKE '%pending_worker_transition%' "
-            "OR metadata LIKE '%pending_worker_timeout%')"
+            "OR metadata LIKE '%pending_worker_timeout%' "
+            "OR (worker_pid IS NOT NULL AND metadata LIKE '%awaiting_pr%'))"
         )
-        for task_id, raw_metadata in cursor.fetchall():
+        for task_id, status, assignee, pid, raw_metadata in cursor.fetchall():
             if task_id not in reaper_handoff_exclusions:
                 continue
             try:
                 meta = json.loads(raw_metadata)
             except (TypeError, ValueError):
                 continue
-            if isinstance(meta, dict) and _has_pending_worker_outcome(meta):
+            if isinstance(meta, dict) and (
+                _has_pending_worker_outcome(meta)
+                or (
+                    status == "running"
+                    and str(assignee or "").strip().lower()
+                    not in {"human", "zf-reviewer", "zf-orchestrator"}
+                    and meta.get("awaiting_pr") is True
+                    and "worker_execution_id" not in meta
+                    and "worker_process_identity" not in meta
+                    and _legacy_pid_evidence_agrees(meta.get("worker_pid"), pid)
+                )
+            ):
                 reaper_handoff_exclusions.discard(task_id)
 
     return _disp.reap_active_workers(
@@ -2495,6 +2517,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             meta["triage_phase"] = "goldfish_auditing"
                         meta.pop("pending_worker_transition", None)
                         meta.pop("pending_worker_timeout", None)
+                        meta.pop("legacy_packaging_worker_detached", None)
                         execution_id = uuid.uuid4().hex
                         meta["worker_execution_id"] = execution_id
 
@@ -2974,6 +2997,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     pid,
                                     worker_identity,
                                     execution_id,
+                                    assignee,
                                     now,
                                     release_claim=True,
                                 )
@@ -5238,6 +5262,8 @@ def _reviewer_handoff_metadata(
         for key in ("worker_execution_id", "worker_process_identity", "worker_pid")
     ):
         return None
+    if current["status"] == "blocked" and previous.get("sessions") != meta.get("sessions"):
+        return None
     if any(
         previous.get(key) and not meta.get(key)
         for key in ("awaiting_pr", "reviewer_handoff_pending")
@@ -5374,21 +5400,26 @@ def _worker_stop_evidence(
     return (pid if type(pid) is int and pid > 1 else None), identity
 
 
+def _has_detached_worker_fields(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
+    return (
+        row["worker_pid"] is None
+        and meta.get("worker_pid") is None
+        and meta.get("worker_process_identity") is None
+        and meta.get("worker_execution_id") is None
+        and meta.get("session_id") is None
+        and meta.get("started_at") is None
+        and meta.get("spawning_at") is None
+        and meta.get("worker_teardown_unconfirmed") is not True
+        and not meta.get("superseded_worker_stop_pending")
+        and not _has_pending_worker_outcome(meta)
+    )
+
+
 def _has_finished_builder_session(
     row: sqlite3.Row, meta: dict[str, Any], *, allow_timed_out: bool = False
 ) -> bool:
     """Require reaper session history and no evidence of a current worker."""
-    if (
-        row["worker_pid"] is not None
-        or meta.get("worker_pid") is not None
-        or meta.get("worker_process_identity") is not None
-        or meta.get("worker_execution_id") is not None
-        or meta.get("session_id") is not None
-        or meta.get("started_at") is not None
-        or meta.get("worker_teardown_unconfirmed") is True
-        or meta.get("superseded_worker_stop_pending")
-        or _has_pending_worker_outcome(meta)
-    ):
+    if not _has_detached_worker_fields(row, meta):
         return False
 
     sessions = meta.get("sessions")
@@ -5416,12 +5447,41 @@ def _has_finished_builder_session(
 
 
 def _has_confirmed_reaped_builder(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
-    """Recognize a builder whose successful exit was already reaped."""
+    """Recognize a packaging worker whose teardown the reaper confirmed."""
+    if meta.get("reviewer_handoff_worker_stop_unconfirmed") is True:
+        return False
+    if row["status"] == "blocked":
+        return (
+            row["assignee"] == "zf-builder"
+            and row["started_at"] is None
+            and meta.get("blocked_reason_type") == "changes-requested"
+            and _has_finished_builder_session(row, meta)
+            and meta["sessions"][-1].get("agent") == row["assignee"]
+        )
+    if row["status"] != "running" or meta.get("awaiting_pr") is not True:
+        return False
+    if meta.get("legacy_packaging_worker_detached") is not True:
+        return _has_finished_builder_session(row, meta)
+    if str(row["assignee"] or "").strip().lower() in {
+        "human", "zf-reviewer", "zf-orchestrator"
+    }:
+        return False
+    # Legacy workers can have no session history. Only their reaper's exact
+    # detachment can substitute for a finalized session.
+    sessions = meta.get("sessions")
     return (
-        row["status"] == "running"
-        and meta.get("awaiting_pr") is True
-        and meta.get("reviewer_handoff_worker_stop_unconfirmed") is not True
-        and _has_finished_builder_session(row, meta)
+        row["started_at"] is None
+        and _has_detached_worker_fields(row, meta)
+        and (
+            sessions is None
+            or (
+                isinstance(sessions, list)
+                and all(
+                    isinstance(session, dict) and session.get("status") != "ongoing"
+                    for session in sessions
+                )
+            )
+        )
     )
 
 
@@ -5725,6 +5785,7 @@ def _route_pr_to_reviewer(
         "blocked_reason_type",
         "permanently_blocked",
         "awaiting_pr",
+        "legacy_packaging_worker_detached",
         "packaging_retries",
         "last_packaging_error",
         "reviewer_handoff_pending",
@@ -6344,7 +6405,8 @@ def _package_and_open_pr(
                     task_id,
                 )
             current = cursor.execute(
-                "SELECT status, assignee, metadata, worker_pid FROM tasks WHERE id = ?",
+                "SELECT status, assignee, metadata, worker_pid, started_at "
+                "FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if current is None:
@@ -6355,7 +6417,8 @@ def _package_and_open_pr(
             except (TypeError, ValueError):
                 current_meta = {}
             confirmed_reaped = (
-                isinstance(current_meta, dict)
+                current["status"] == "running"
+                and isinstance(current_meta, dict)
                 and _has_confirmed_reaped_builder(current, current_meta)
             )
             if confirmed_reaped:
@@ -6364,7 +6427,8 @@ def _package_and_open_pr(
                 cleared_meta = current_meta
                 cursor.execute(
                     "UPDATE tasks SET updated_at = ? WHERE id = ? AND status = ? "
-                    "AND assignee IS ? AND metadata IS ? AND worker_pid IS ?",
+                    "AND assignee IS ? AND metadata IS ? AND worker_pid IS ? "
+                    "AND started_at IS ?",
                     (
                         now,
                         task_id,
@@ -6372,6 +6436,7 @@ def _package_and_open_pr(
                         current["assignee"],
                         current["metadata"],
                         current["worker_pid"],
+                        current["started_at"],
                     ),
                 )
                 stopped = cursor.rowcount == 1
@@ -6430,6 +6495,7 @@ def _package_and_open_pr(
                 return False
             meta.clear()
             meta.update(persisted_meta)
+            meta.pop("legacy_packaging_worker_detached", None)
 
             if phantom < 1:
                 steps.end(
@@ -6449,8 +6515,9 @@ def _package_and_open_pr(
                 return False
             _disp._remove_worktree(workspace_path, repo_path)
             cursor.execute(
-                "UPDATE tasks SET workspace_path = NULL, status = 'done', updated_at = ? WHERE id = ?",
-                (now, task_id),
+                "UPDATE tasks SET workspace_path = NULL, status = 'done', "
+                "metadata = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(meta), now, task_id),
             )
             if had_conflict:
                 cursor.execute(

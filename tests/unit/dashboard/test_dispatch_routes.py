@@ -961,3 +961,134 @@ def test_orchestrator_triage_route_ignores_unmatched_execution_or_assignee(
     assert row["assignee"] == "zf-orchestrator"
     assert metadata["worker_execution_id"] == execution_id
     assert "pending_worker_transition" not in metadata
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome_key", "ledger_state", "conflict"),
+    [
+        ("running", "pending_worker_transition", None, True),
+        ("triage", "pending_worker_timeout", None, True),
+        ("running", None, "reserved", True),
+        ("running", None, "quarantined", True),
+        ("running", None, "stopped", True),
+        ("blocked", None, None, False),
+        ("blocked", "pending_worker_transition", "reserved", False),
+    ],
+)
+def test_recover_serializes_with_current_worker_ownership(
+    api_client,
+    default_board,
+    initialized_db,
+    monkeypatch,
+    status,
+    outcome_key,
+    ledger_state,
+    conflict,
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    task_id = "zf-recover-pre-attach"
+    execution_id = "current-execution"
+    evidence_execution_id = execution_id if conflict else "superseded-execution"
+    metadata = {"worker_execution_id": execution_id, "precommit_retries": 1}
+    if status == "running":
+        metadata["spawning_at"] = 1
+    if outcome_key:
+        metadata[outcome_key] = {
+            "worker_execution_id": evidence_execution_id,
+            **(
+                {"status": "blocked"}
+                if outcome_key == "pending_worker_transition"
+                else {"pid": 4242}
+            ),
+        }
+
+    def snapshot(conn):
+        return (
+            tuple(
+                conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            ),
+            [tuple(row) for row in conn.execute("SELECT * FROM superseded_worker_stops")],
+            conn.execute(
+                "SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (task_id,)
+            ).fetchone()[0],
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0],
+        )
+
+    with get_db_conn() as conn:
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
+            "created_at, updated_at) VALUES (?, ?, 'Recover task', ?, ?, ?, 1, 1)",
+            (
+                task_id,
+                default_board,
+                status,
+                "zf-orchestrator" if status == "triage" else "zf-builder",
+                json.dumps(metadata),
+            ),
+        )
+        if ledger_state:
+            conn.execute(
+                "INSERT INTO superseded_worker_stops "
+                "(task_id, worker_execution_id, pid, created_at, state) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (
+                    task_id,
+                    evidence_execution_id,
+                    0 if ledger_state == "reserved" else 4242,
+                    ledger_state,
+                ),
+            )
+        conn.commit()
+        before = snapshot(conn)
+
+    original_row_to_dict = tasks_routes.row_to_dict
+    locks_checked = []
+
+    def assert_ownership_read_locked(row):
+        with closing(sqlite3.connect(initialized_db, timeout=0)) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.execute("BEGIN IMMEDIATE")
+        locks_checked.append(row["id"])
+        return original_row_to_dict(row)
+
+    dispatches = []
+    monkeypatch.setattr(tasks_routes, "row_to_dict", assert_ownership_read_locked)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
+    monkeypatch.setattr(tasks_routes, "_trigger_async_dispatch", dispatches.append)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover",
+        json={"actor": "zf-orchestrator", "guidance": "Operator retry"},
+    )
+
+    assert locks_checked == [task_id]
+    with get_db_conn() as conn:
+        if conflict:
+            assert response.status_code == 409, response.text
+            assert "worker's outcome or teardown is pending" in response.json()["detail"]
+            assert snapshot(conn) == before
+            assert dispatches == []
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "todo"
+            row = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            saved = json.loads(row["metadata"])
+            assert row["status"] == "todo"
+            assert saved["orchestrator_guidance"] == "Operator retry"
+            assert saved["orchestrator_recovery_count"] == 1
+            assert "precommit_retries" not in saved
+            assert dispatches == ["task_recovered"]
+            assert snapshot(conn)[1] == before[1]

@@ -161,46 +161,6 @@ def _write_prompt_file(prompt_path: Path, payload: bytes) -> None:
         raise OSError(errno.EIO, str(exc)) from exc
 
 
-def _write_prompt_to_stdin(proc: subprocess.Popen, prompt: bytes) -> None:
-    """Write the native worker's prompt and close stdin to deliver EOF."""
-    stream = proc.stdin
-    if stream is None:
-        raise OSError(errno.EIO, "Worker stdin pipe was not created")
-
-    view = memoryview(prompt)
-    offset = 0
-    try:
-        while offset < len(view):
-            try:
-                written = stream.write(view[offset:])
-            except BrokenPipeError as exc:
-                try:
-                    stream.close()
-                except BrokenPipeError:
-                    pass
-                if proc.poll() is not None:
-                    raise OSError(
-                        errno.EPIPE, "Worker exited before receiving the full prompt"
-                    ) from exc
-                raise
-            if written is None or written <= 0 or written > len(view) - offset:
-                raise OSError(errno.EIO, "Worker stdin accepted an invalid prompt write")
-            offset += written
-        stream.close()
-    except BrokenPipeError as exc:
-        if proc.poll() is not None:
-            raise OSError(
-                errno.EPIPE, "Worker exited while closing prompt stdin"
-            ) from exc
-        raise
-    except BaseException:
-        try:
-            stream.close()
-        except OSError:
-            pass
-        raise
-
-
 def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int, int, int, int, int]:
     """Return size-only exec diagnostics without exposing arguments or env values."""
     argv_sizes = [len(os.fsencode(arg)) for arg in argv]
@@ -1036,8 +996,7 @@ def spawn_agent_worker(
     try:
         _write_prompt_file(prompt_file_path, prompt_payload)
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
-        native_hermes = cmd is None
-        if native_hermes:
+        if cmd is None:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
             if is_unattended_approvals_enabled(effective_db_path):
@@ -1049,11 +1008,7 @@ def spawn_agent_worker(
         with ExitStack() as streams:
             try:
                 log_f = streams.enter_context(open(log_file_path, "ab"))
-                prompt_f = (
-                    None
-                    if native_hermes
-                    else streams.enter_context(prompt_file_path.open("rb"))
-                )
+                prompt_f = streams.enter_context(prompt_file_path.open("rb"))
             except OSError as exc:
                 raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc
             try:
@@ -1063,7 +1018,9 @@ def spawn_agent_worker(
             spawn_time = time.time()
             popen_kwargs = {
                 "cwd": str(workdir),
-                "stdin": subprocess.PIPE if native_hermes else prompt_f,
+                # File-backed stdin lets the worker read at its own pace after
+                # exec, without delaying acknowledgment or PID registration.
+                "stdin": prompt_f,
                 "stdout": log_f,
                 "stderr": subprocess.STDOUT,
                 "env": env,
@@ -1082,20 +1039,13 @@ def spawn_agent_worker(
         proc._zerofactory_worker_db_path = str(effective_db_path)
         identity = _worker_identity_for_process(proc, effective_db_path, group_token)
         try:
-            # Report the actual exec error before a broken prompt pipe or an
-            # already-exited wrapper can hide it.
             _wait_for_worker_launch(spawn_status_path, proc)
             if identity is None:
                 raise WorkerSpawnRejected(
                     f"Could not capture managed identity for worker task {task_id}; "
                     "refusing to register it"
                 )
-            if native_hermes:
-                _write_prompt_to_stdin(proc, prompt_payload)
         except Exception as launch_error:
-            if native_hermes and proc.stdin is not None and not proc.stdin.closed:
-                with suppress(OSError):
-                    proc.stdin.close()
             if isinstance(launch_error, _WorkerExecFailed):
                 try:
                     proc.wait(timeout=5)

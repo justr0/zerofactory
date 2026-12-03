@@ -750,93 +750,67 @@ def test_linux_group_stop_retains_guard_without_full_tree_proof(tmp_path):
 
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs scanner identity")
 def test_local_scanner_update_failure_keeps_recoverable_launch_reservation(
     tmp_path, monkeypatch
 ):
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     monkeypatch.delenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", raising=False)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "IS_WINDOWS", False)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_platform", lambda: True)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_tools_available", lambda: True)
+    monkeypatch.setattr(
+        scanner, "_kernel_boot_id", lambda: "01234567-89ab-cdef-0123-456789abcdef"
+    )
     board_slug = "local-publication-failure"
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    database = scanner._scanner_database()
+    database = tmp_path / "state.sqlite"
     registry_key = scanner._scanner_registry_key(board_slug, database)
-    _active_scanners.pop(registry_key, None)
-    logs_dir = tmp_path / "logs"
-    pid_file = scanner._scanner_pid_file_path(logs_dir, board_slug, database)
-    proc = None
-    real_popen = scanner.subprocess.Popen
-    try:
-        with (
-            patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-            patch.object(
-                scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", board_slug, database)
+    proc = MagicMock(pid=424242)
+    proc.poll.return_value = None
+    with (
+        patch.object(scanner, "get_hermes_home", return_value=tmp_path),
+        patch.object(
+            scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
+        ),
+        patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
+        patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+        patch.object(scanner, "sync_repo_main"),
+        patch.object(scanner, "_linux_scanner_scope_manager_available", return_value=True),
+        patch.object(
+            scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
+        ),
+        patch.object(scanner, "build_minimal_child_env", return_value={}),
+        patch.object(scanner, "build_shell_wrapper", return_value=["scanner"]),
+        patch.object(
+            scanner,
+            "capture_scanner_process_identity",
+            side_effect=lambda proc, **kwargs: _capture_test_identity(
+                proc, slug=board_slug, **kwargs
             ),
-            patch.object(scanner, "resolve_hermes_bin", return_value=sys.executable),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
-            patch.object(scanner, "sync_repo_main"),
-            patch.object(
-                scanner, "_linux_scanner_scope_manager_available", return_value=True
-            ),
-            patch.object(
-                scanner,
-                "build_shell_wrapper",
-                return_value=[
-                    sys.executable,
-                    "-c",
-                    "import time; time.sleep(60)",
-                ],
-            ),
-            patch.object(
-                scanner, "detached_popen_kwargs", return_value={"start_new_session": True}
-            ),
-            patch.object(
-                scanner,
-                "_update_scanner_pid_file",
-                side_effect=PermissionError("simulated record update failure"),
-            ),
-            patch.object(
-                scanner,
-                "build_minimal_child_env",
-                side_effect=lambda extra=None, db_path=None: {
-                    **os.environ,
-                    **(extra or {}),
-                    "ZEROFACTORY_DB": str(db_path),
-                },
-            ),
-            patch.object(scanner, "cleanup_process_artifacts"),
-            patch.object(
-                scanner.subprocess, "Popen", side_effect=real_popen
-            ) as popen,
-        ):
-            assert scanner.spawn_board_scanner(
-                board_slug, tmp_path, db_path=database
-            ) is None
-            proc = _active_scanners[registry_key]
-            assert proc.poll() is None
-            reservation = scanner._read_scanner_pid_file(pid_file)
-            assert reservation is not None
-            assert reservation.pid is None
-            assert scanner._valid_scanner_job_token(reservation.job_token)
-            assert reservation.identity is None
+        ),
+        patch.object(
+            scanner,
+            "_update_scanner_pid_file",
+            side_effect=PermissionError("simulated record update failure"),
+        ) as update,
+        patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
+    ):
+        assert scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        update.assert_called_once()
+        assert scanner._active_scanners[registry_key] is proc
+        reservation = scanner._read_scanner_pid_file(pid_file)
+        assert reservation is not None
+        assert reservation.pid is None
+        assert scanner._valid_scanner_job_token(reservation.job_token)
+        assert reservation.identity is None
+        assert reservation.scope_managed
 
-            # The durable launch marker survives a dispatcher restart and blocks
-            # a second scanner while the first may still be running.
-            _active_scanners.pop(registry_key)
-            assert scanner.spawn_board_scanner(
-                board_slug, tmp_path, db_path=database
-            ) is None
-            popen.assert_called_once()
-            assert scanner._read_scanner_pid_file(pid_file) == reservation
-    finally:
-        _active_scanners.pop(registry_key, None)
-        if proc is not None:
-            if proc.poll() is None:
-                identity = vars(proc).get(scanner._WORKER_IDENTITY_ATTR)
-                token = vars(proc).get(scanner._SCANNER_SCOPE_TOKEN_ATTR)
-                assert scanner._stop_linux_scanner_scope(
-                    proc, proc.pid, token, database, identity
-                )
-            proc.wait(timeout=5)
+        # A new dispatcher has only the durable guard, not the local handle.
+        scanner._active_scanners.pop(registry_key)
+        assert scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        popen.assert_called_once()
+        assert scanner._read_scanner_pid_file(pid_file) == reservation
 
 
 def test_kill_board_scanner_retains_guard_and_suppresses_spawn_when_stop_is_uncertain(
@@ -1420,6 +1394,181 @@ def test_scanner_job_tokens_are_scoped_to_canonical_database(tmp_path):
     assert second is not None and second.job_token == second_token
     assert scanner._reserve_scanner_launch(first_path, uuid.uuid4().hex) is None
 
+
+@pytest.mark.parametrize(
+    ("windows", "prior_boot", "current_boot"),
+    [
+        (
+            False,
+            "a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ),
+        (True, "0123456789abcdef", "fedcba9876543210"),
+    ],
+)
+@pytest.mark.parametrize("read_occupancy_first", [False, True])
+def test_prior_boot_scanner_reservation_releases_capacity_once(
+    tmp_path, monkeypatch, windows, prior_boot, current_boot, read_occupancy_first
+):
+    database = tmp_path / "state.sqlite"
+    slug = "board-a"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", slug, database)
+    boot_identity = MagicMock(return_value=prior_boot)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "IS_WINDOWS", windows)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_platform", lambda: not windows)
+    monkeypatch.setattr(
+        scanner,
+        "_windows_boot_identity" if windows else "_kernel_boot_id",
+        boot_identity,
+    )
+    token = uuid.uuid4().hex
+    reservation = scanner._reserve_scanner_launch(
+        pid_file, token, scope_managed=not windows
+    )
+    assert reservation is not None and reservation.pid is None
+    assert json.loads(pid_file.read_text())["boot_id"] == prior_boot
+    assert scanner._global_llm_occupancy(1, db_path=database) == 2
+
+    boot_identity.return_value = current_boot
+    with (
+        patch.object(scanner, "terminate_scanner_process") as terminate,
+        patch.object(scanner, "_stop_linux_scanner_scope") as stop_scope,
+        patch.object(scanner, "cleanup_process_artifacts") as cleanup,
+    ):
+        if read_occupancy_first:
+            assert scanner._global_llm_occupancy(1, db_path=database) == 1
+        assert scanner.reap_active_scanners(db_path=database) == (
+            0 if read_occupancy_first else 1
+        )
+        assert scanner._global_llm_occupancy(1, db_path=database) == 1
+        assert scanner.reap_active_scanners(db_path=database) == 0
+        terminate.assert_not_called()
+        stop_scope.assert_not_called()
+        cleanup.assert_not_called()
+    assert not pid_file.exists()
+    assert scanner._reserve_scanner_launch(pid_file, uuid.uuid4().hex) is not None
+
+
+@pytest.mark.parametrize(
+    ("recorded_boot", "current_boot"),
+    [
+        ("01234567-89ab-cdef-0123-456789abcdef",
+         "01234567-89ab-cdef-0123-456789abcdef"),
+        ("01234567-89ab-cdef-0123-456789abcdef", None),
+        ("01234567-89ab-cdef-0123-456789abcdef", "malformed"),
+        (None, "01234567-89ab-cdef-0123-456789abcdef"),
+    ],
+)
+def test_same_or_unknown_boot_scanner_reservation_stays_publishable(
+    tmp_path, monkeypatch, recorded_boot, current_boot
+):
+    database = tmp_path / "state.sqlite"
+    slug = "board-a"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", slug, database)
+    boot_identity = MagicMock(return_value=recorded_boot)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "IS_WINDOWS", False)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_platform", lambda: True)
+    monkeypatch.setattr(scanner, "_kernel_boot_id", boot_identity)
+    token = uuid.uuid4().hex
+    reservation = scanner._reserve_scanner_launch(pid_file, token, scope_managed=True)
+    assert reservation is not None
+
+    boot_identity.return_value = current_boot
+    assert scanner.reap_active_scanners(db_path=database) == 0
+    assert scanner.get_active_scanner_pids(db_path=database) == {slug: 0}
+    assert scanner._reserve_scanner_launch(pid_file, uuid.uuid4().hex) is None
+    pid = 424242
+    identity = _pid_identity(pid, slug, database, token=token)
+    assert scanner._update_scanner_pid_file(
+        pid_file, reservation, pid, identity, token, scope_managed=True
+    )
+    assert _record_pid(pid_file) == pid
+
+
+@pytest.mark.parametrize("replacement_has_pid", [False, True])
+def test_prior_boot_scanner_reaper_does_not_unlink_changed_reservation(
+    tmp_path, monkeypatch, replacement_has_pid
+):
+    database = tmp_path / "state.sqlite"
+    slug = "board-a"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", slug, database)
+    boot_identity = MagicMock(return_value="a1a2a3a4-b1b2-c1c2-d1d2-e1e2e3e4e5e6")
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "IS_WINDOWS", False)
+    monkeypatch.setattr(scanner, "_linux_scanner_scope_platform", lambda: True)
+    monkeypatch.setattr(scanner, "_kernel_boot_id", boot_identity)
+    token = uuid.uuid4().hex
+    reservation = scanner._reserve_scanner_launch(pid_file, token, scope_managed=True)
+    assert reservation is not None
+    boot_identity.return_value = "01234567-89ab-cdef-0123-456789abcdef"
+    replacement_token = uuid.uuid4().hex
+    original_read = scanner._read_scanner_pid_file
+
+    def replace_after_read(path):
+        observed = original_read(path)
+        assert observed == reservation
+        if replacement_has_pid:
+            pid = 424242
+            identity = _pid_identity(pid, slug, database, token=token)
+            assert scanner._update_scanner_pid_file(
+                path, reservation, pid, identity, token, scope_managed=True
+            )
+        else:
+            assert scanner._unlink_scanner_pid_file(path, reservation)
+            assert scanner._reserve_scanner_launch(
+                path, replacement_token, scope_managed=True
+            ) is not None
+        return observed
+
+    with patch.object(scanner, "_read_scanner_pid_file", side_effect=replace_after_read):
+        assert scanner.reap_active_scanners(db_path=database) == 0
+    remaining = original_read(pid_file)
+    assert remaining is not None
+    assert remaining.job_token == (token if replacement_has_pid else replacement_token)
+    assert remaining.pid == (424242 if replacement_has_pid else None)
+
+
+@pytest.mark.parametrize(
+    ("marker_contents", "reaped"),
+    [
+        ("{token}\n0123456789abcdef\nreserved", 1),
+        ("{token}\n0123456789abcdef", 1),
+        ("{token}\nfedcba9876543210\nreserved", 0),
+        ("{token}\nnot-a-boot-id\nreserved", 0),
+        ("{token}", 0),
+        ("{wrong_token}\n0123456789abcdef\nreserved", 0),
+        (None, 0),
+    ],
+)
+def test_historical_windows_scanner_reservation_requires_exact_prior_boot_evidence(
+    tmp_path, monkeypatch, marker_contents, reaped
+):
+    database = tmp_path / "state.sqlite"
+    slug = "board-a"
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", slug, database)
+    monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(scanner, "_active_scanners", {})
+    monkeypatch.setattr(scanner, "IS_WINDOWS", True)
+    monkeypatch.setattr(scanner, "_windows_boot_identity", lambda: "fedcba9876543210")
+    token = uuid.uuid4().hex
+    scanner._write_scanner_pid_file(pid_file, None, job_token=token)
+    if marker_contents is not None:
+        marker = scanner._windows_job_done_path(token, database)
+        marker.parent.mkdir(parents=True)
+        marker.write_text(
+            marker_contents.format(token=token, wrong_token=uuid.uuid4().hex),
+            encoding="ascii",
+        )
+    assert scanner.reap_active_scanners(db_path=database) == reaped
+    assert scanner.get_active_scanner_pids(db_path=database) == (
+        {} if reaped else {slug: 0}
+    )
+    assert scanner.reap_active_scanners(db_path=database) == 0
 
 
 def test_scanner_pid_and_registry_occupancy_are_database_scoped(tmp_path):

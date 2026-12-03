@@ -88,9 +88,7 @@ def test_terminate_process_group_signals_only_verified_members():
     members = [(7171, 77), (7172, 78)]
     with (
         patch("dispatcher.process_manager.IS_WINDOWS", False),
-        patch(
-            "dispatcher.process_manager.os.getpgrp", return_value=998, create=True
-        ),
+        patch("dispatcher.process_manager.os.getsid", return_value=998, create=True),
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
         patch(
             "dispatcher.process_manager._snapshot_owned_process_group",
@@ -110,7 +108,8 @@ def test_terminate_process_group_signals_only_verified_members():
             mock_proc, 7171, grace=0.05, identity=identity
         ) is True
 
-    signal_members.assert_called_once_with(identity, members, signal.SIGTERM)
+    signal_members.assert_called_once()
+    assert signal_members.call_args.args == (identity, members, signal.SIGTERM)
     mock_killpg.assert_not_called()
     mock_kill.assert_not_called()
 
@@ -128,7 +127,7 @@ def test_partial_group_signaling_is_reported_as_unconfirmed():
     members = [(7171, 77)]
     with (
         patch("dispatcher.process_manager.IS_WINDOWS", False),
-        patch("dispatcher.process_manager.os.getpgrp", return_value=998, create=True),
+        patch("dispatcher.process_manager.os.getsid", return_value=998, create=True),
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=False),
         patch(
             "dispatcher.process_manager._snapshot_owned_process_group",

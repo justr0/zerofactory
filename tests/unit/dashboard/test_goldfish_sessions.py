@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from dashboard import session_service
 from dashboard.routes import agents as agents_routes
@@ -141,6 +145,7 @@ def test_goldfish_task_without_worker_session_stop_updates_state_db(
             "SELECT ended_at FROM sessions WHERE id = 'gold-session'"
         ).fetchone()[0]
 
+
 def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypatch):
     import dispatcher
     from dispatcher import process_manager
@@ -222,3 +227,162 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
     assert result["status"] == "todo"
     assert len(stop_calls) == 1
     assert events == ["worker-cleanup", "dispatch"]
+
+
+@pytest.mark.parametrize("result", ["confirmed", "ambiguous", "unconfirmed", "rollback"])
+def test_stop_finalizes_only_a_late_session_of_the_confirmed_execution(
+    api_client, default_board, initialized_db, tmp_path, monkeypatch, result
+):
+    import dispatcher
+    from dispatcher import process_manager
+    from dispatcher.worker_handoff import with_execution_token
+
+    task_id = "zf-late-goldfish"
+    execution_id = "1" * 32
+    another_execution_id = "2" * 32
+    pid = 4242
+    started_at = int(time.time()) - 10
+    title = f"Task ID: {task_id}"
+    cwd = f"/workspace/{task_id}"
+    current_prompt = with_execution_token(title, execution_id)
+    state_db = tmp_path / "goldfish.db"
+    other_state_db = tmp_path / "reviewer.db"
+    _make_state_db(state_db, "current", title=title, cwd=cwd)
+    _make_state_db(other_state_db, "other-profile", title=title, cwd=cwd)
+    with sqlite3.connect(state_db) as conn:
+        conn.execute(
+            "UPDATE sessions SET started_at = ?, last_activity_at = ?",
+            (started_at, started_at),
+        )
+        prompts = {
+            "current": current_prompt,
+            "same-task-different-execution": with_execution_token(
+                title, another_execution_id
+            ),
+            "quoted-header": f"Example prompt:\n{current_prompt}",
+            "resumed": current_prompt,
+        }
+        if result == "ambiguous":
+            prompts["duplicate"] = current_prompt
+        for sid, prompt in prompts.items():
+            if sid != "current":
+                conn.execute(
+                    "INSERT INTO sessions SELECT ?, model, started_at + 1, ended_at, "
+                    "last_activity_at, last_activity_description, message_count, "
+                    "tool_call_count, cwd, title, profile_name FROM sessions WHERE id = 'current'",
+                    (sid,),
+                )
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
+                (sid, prompt),
+            )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content) VALUES ('resumed', 'user', ?)",
+            (with_execution_token(title, another_execution_id),),
+        )
+    with sqlite3.connect(other_state_db) as conn:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content) VALUES ('other-profile', 'user', ?)",
+            (current_prompt,),
+        )
+
+    metadata = json.dumps(
+        {
+            "worker_execution_id": execution_id,
+            "worker_process_identity": {"pid": pid},
+            "started_at": started_at,
+            "sessions": [{"session_id": None, "status": "ongoing", "pid": pid}],
+        }
+    )
+    with sqlite3.connect(initialized_db) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
+            "created_at, updated_at, worker_pid, started_at) "
+            "VALUES (?, ?, ?, 'running', 'zf-goldfish', ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                default_board,
+                title,
+                metadata,
+                started_at,
+                started_at,
+                pid,
+                started_at,
+            ),
+        )
+
+    def task_state():
+        with sqlite3.connect(initialized_db) as conn:
+            return conn.execute(
+                "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+
+    profiles = {"zf-goldfish": state_db, "zf-reviewer": other_state_db}
+    monkeypatch.setattr(session_service, "_resolve_profile_state_db_dyn", profiles.get)
+    profile_reads = []
+
+    def resolve_after_commit(role):
+        assert task_state()[:2] == ("blocked", None)
+        profile_reads.append(role)
+        return profiles.get(role)
+
+    monkeypatch.setattr(tasks_routes, "resolve_profile_state_db", resolve_after_commit)
+    stop_worker = Mock(return_value=result != "unconfirmed")
+    cleanup_worker = Mock()
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop_worker)
+    monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", cleanup_worker)
+    transition = Mock(wraps=tasks_routes.transition_task)
+    if result == "rollback":
+        transition.side_effect = RuntimeError("task transition failed")
+    monkeypatch.setattr(tasks_routes, "transition_task", transition)
+
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    for suffix in ("/session", "/sessions"):
+        response = api_client.get(task_url + suffix)
+        assert response.status_code == 200, response.text
+        assert any(
+            sess["session_id"] == "current" and sess["status"] == "ongoing"
+            for sess in response.json()["sessions"]
+        )
+    assert task_state() == ("running", pid, metadata)
+    assert profile_reads == []
+
+    if result in ("unconfirmed", "rollback"):
+        with pytest.raises(
+            RuntimeError, match="Cannot complete task stop|task transition failed"
+        ):
+            tasks_routes.stop_task_session(task_id)
+        assert task_state() == ("running", pid, metadata)
+        assert profile_reads == []
+        cleanup_worker.assert_not_called()
+    else:
+        response = api_client.post(task_url + "/stop")
+        assert response.status_code == 200, response.text
+        assert response.json()["stopped"] is True
+        assert task_state()[:2] == ("blocked", None)
+        assert profile_reads == ["zf-goldfish"]
+        cleanup_worker.assert_called_once()
+        assert cleanup_worker.call_args.kwargs["execution_id"] == execution_id
+
+    stop_worker.assert_called_once()
+    assert stop_worker.call_args.args == (task_id,)
+    assert stop_worker.call_args.kwargs["pid"] == pid
+    assert stop_worker.call_args.kwargs["execution_id"] == execution_id
+    assert stop_worker.call_args.kwargs["worker_teardown_snapshot"]["metadata"] == metadata
+    if result == "unconfirmed":
+        transition.assert_not_called()
+    else:
+        transition.assert_called_once()
+        assert transition.call_args.kwargs["worker_execution_id"] == execution_id
+        assert transition.call_args.kwargs["worker_teardown_done"] is True
+
+    with sqlite3.connect(state_db) as conn:
+        ended = {
+            sid
+            for (sid,) in conn.execute(
+                "SELECT id FROM sessions WHERE ended_at IS NOT NULL"
+            )
+        }
+    assert ended == ({"current"} if result == "confirmed" else set())
+    with sqlite3.connect(other_state_db) as conn:
+        assert conn.execute("SELECT ended_at FROM sessions").fetchone()[0] is None

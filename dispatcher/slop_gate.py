@@ -8,12 +8,12 @@ import fnmatch
 import io
 import os
 import re
-import stat
 import subprocess
 import tokenize
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain, pairwise
 from pathlib import Path
 
 from .config import _d
@@ -223,13 +223,14 @@ def extract_do_not_touch_patterns(spec_text: str | None) -> list[str]:
                 continue
             if "(" in tok or ")" in tok or tok.startswith("-"):
                 continue
-            norm = tok.replace("\\", "/")
+            norm = tok.replace("\\", "/") if os.name == "nt" else tok
             while norm.startswith("./"):
                 norm = norm[2:]
             if not norm:
                 continue
             looks_like_path = (
                 "/" in norm
+                or "\\" in norm
                 or "*" in norm
                 or "?" in norm
                 or norm.lower().endswith(_DNT_FILE_EXTS)
@@ -351,14 +352,14 @@ def _decode_source(raw: bytes, rel_path: str) -> str:
 
 def _read_git_blob(workspace: Path, object_name: str) -> bytes:
     result = subprocess.run(
-        ["git", "show", object_name],
+        ["git", "cat-file", "blob", object_name],
         cwd=str(workspace),
         capture_output=True,
         timeout=5,
     )
     if result.returncode:
         raise RuntimeError(
-            f"git show {object_name} failed with status {result.returncode}"
+            f"git cat-file blob {object_name} failed with status {result.returncode}"
         )
     return result.stdout
 
@@ -367,82 +368,45 @@ def _read_git_source(workspace: Path, revision: str, rel_path: str) -> str:
     return _decode_source(_read_git_blob(workspace, f"{revision}:{rel_path}"), rel_path)
 
 
-def _read_regular_worktree_file(workspace: Path, rel_path: str) -> bytes:
-    parts = Path(rel_path).parts
-    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY
-        parent_fd = os.open(workspace, dir_flags)
-        try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags | os.O_NOFOLLOW, dir_fd=parent_fd)
-                os.close(parent_fd)
-                parent_fd = next_fd
-            # Reject symlinks and don't block opening a FIFO.
-            fd = os.open(
-                parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=parent_fd,
-            )
-            with os.fdopen(fd, "rb") as source:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise OSError(f"Not a regular worktree file: {rel_path}")
-                return source.read()
-        finally:
-            os.close(parent_fd)
+@dataclass
+class _DiffPostImage:
+    old_oid: bytes | None
+    new_oid: bytes | None
+    added: list[tuple[int, bytes]] = field(default_factory=list)
+    deleted: set[int] = field(default_factory=set)
 
-    path = workspace
-    for part in parts[:-1]:
-        path /= part
-        if not stat.S_ISDIR(path.lstat().st_mode):
-            raise OSError(f"Not a worktree directory: {path}")
-    path /= parts[-1]
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise OSError(f"Not a regular worktree file: {rel_path}")
-    return path.read_bytes()
+    def read(self, workspace: Path) -> bytes:
+        if self.new_oid is not None:
+            # Git selected an exact object (including stat-clean or sparse
+            # index entries), so physical worktree bytes are irrelevant.
+            return _read_git_blob(workspace, self.new_oid.decode("ascii"))
 
-
-def _read_post_image_bytes(workspace: Path, rel_path: str, working_tree: bool) -> bytes:
-    if not working_tree:
-        return _read_git_blob(workspace, f"HEAD:{rel_path}")
-    try:
-        return _read_regular_worktree_file(workspace, rel_path)
-    except FileNotFoundError:
-        entry = subprocess.run(
-            [
-                "git",
-                "--literal-pathspecs",
-                "ls-files",
-                "-t",
-                "--stage",
-                "-z",
-                "--",
-                rel_path,
-            ],
-            cwd=str(workspace),
-            capture_output=True,
-            timeout=5,
+        # The patch already contains Git's clean-converted worktree bytes.
+        # Fill its unchanged spans from the old blob rather than re-reading
+        # the worktree or running a configured clean filter a second time.
+        old = (
+            _read_git_blob(workspace, self.old_oid.decode("ascii"))
+            if self.old_oid is not None
+            else b""
         )
-        if entry.returncode:
-            raise RuntimeError(f"git ls-files failed with status {entry.returncode}")
-        metadata, _, filename = entry.stdout.partition(b"\t")
-        fields = metadata.split()
-        if (
-            filename != os.fsencode(rel_path) + b"\0"
-            or len(fields) != 4
-            or fields[0] != b"S"
-            or fields[1] not in (b"100644", b"100755")
-            or fields[3] != b"0"
-        ):
-            raise
-        # An absent skip-worktree file represents its stage-0 index blob,
-        # which can differ from both the merge base and HEAD.
-        return _read_git_blob(workspace, fields[2].decode("ascii"))
-
-
-def _read_post_image_source(workspace: Path, rel_path: str, working_tree: bool) -> str:
-    return _decode_source(
-        _read_post_image_bytes(workspace, rel_path, working_tree), rel_path
-    )
+        unchanged = (
+            line
+            for number, line in enumerate(io.BytesIO(old), 1)
+            if number not in self.deleted
+        )
+        result = io.BytesIO()
+        next_line = 1
+        for number, payload in self.added:
+            while next_line < number:
+                line = next(unchanged, None)
+                if line is None:
+                    raise RuntimeError("Git patch is missing postimage lines")
+                result.write(line)
+                next_line += 1
+            result.write(payload)
+            next_line += 1
+        result.writelines(unchanged)
+        return result.getvalue()
 
 
 def _git_paths(raw: bytes) -> Iterator[str]:
@@ -451,16 +415,18 @@ def _git_paths(raw: bytes) -> Iterator[str]:
             yield os.fsdecode(path)
 
 
-def _raw_diff_entries(raw: bytes) -> Iterator[tuple[bytes, bytes, bytes, str, str]]:
+def _raw_diff_entries(
+    raw: bytes,
+) -> Iterator[tuple[bytes, bytes, bytes, bytes, bytes, str, str]]:
     """Read NUL-delimited --raw records preceding the patch."""
     if not raw:
         return
     fields = iter(raw.removesuffix(b"\0").split(b"\0"))
     for header in fields:
-        old_mode, new_mode, _, _, status = header[1:].split()
+        old_mode, new_mode, old_oid, new_oid, status = header[1:].split()
         old_path = os.fsdecode(next(fields))
         new_path = os.fsdecode(next(fields)) if status[:1] in (b"R", b"C") else old_path
-        yield old_mode, new_mode, status[:1], old_path, new_path
+        yield old_mode, new_mode, old_oid, new_oid, status[:1], old_path, new_path
 
 
 def _diff_header_path(header: bytes) -> str | None:
@@ -477,10 +443,10 @@ def _diff_header_path(header: bytes) -> str | None:
 def _patch_hunk_lines(
     patch: bytes,
 ) -> Iterator[tuple[str | None, str | None, int, int | None, int | None, bytes]]:
-    """Yield payload and line numbers; hunk counts distinguish data from headers."""
+    """Yield payload with its original line ending and exact hunk coordinates."""
     old_path = new_path = None
     old_line = new_line = old_remaining = new_remaining = hunk = 0
-    for raw in io.BytesIO(patch):
+    for raw, following in pairwise(chain(io.BytesIO(patch), (b"",))):
         line = raw.removesuffix(b"\n")
         if old_remaining or new_remaining:
             marker = line[:1]
@@ -493,7 +459,8 @@ def _patch_hunk_lines(
                 if post is not None:
                     new_line += 1
                     new_remaining -= 1
-                yield old_path, new_path, hunk, pre, post, line[1:]
+                payload = line[1:] if following.startswith(b"\\ ") else raw[1:]
+                yield old_path, new_path, hunk, pre, post, payload
             continue  # "\ No newline at end of file" is not payload
         if line.startswith(b"diff --git "):
             old_path = new_path = None
@@ -1489,6 +1456,7 @@ def analyze_workspace_diff(
         "git",
         *_PATCH_DIFF_ARGS,
         "--raw",
+        "--no-abbrev",
         "-z",
         "-U0",
         diff_ref,
@@ -1540,6 +1508,7 @@ def analyze_workspace_diff(
     deleted_python_changes_by_file: dict[str, list[tuple[int, int]]] = {}
     invalid_diff_files: set[str] = set()
     decoded_untracked_tests: dict[str, str] = {}
+    post_images: dict[str, _DiffPostImage] = {}
     old_path_by_file: dict[str, str | None] = {}
 
     # Git prefixes the patch with exact paths and modes in --raw -z format.
@@ -1549,7 +1518,8 @@ def analyze_workspace_diff(
     regular_new_paths: set[str] = set()
     old_tests: set[str] = set()
     old_prod: set[str] = set()
-    for old_mode, new_mode, status, old_path, new_path in _raw_diff_entries(raw_entries):
+    entries = _raw_diff_entries(raw_entries)
+    for old_mode, new_mode, old_oid, new_oid, status, old_path, new_path in entries:
         files_seen.add(new_path)
         all_unexcluded_files.add(new_path)
         if old_mode in _REGULAR_GIT_MODES:
@@ -1560,6 +1530,11 @@ def analyze_workspace_diff(
                 old_prod.add(old_path)
         if new_mode in _REGULAR_GIT_MODES:
             regular_new_paths.add(new_path)
+            if _is_code_file(new_path):
+                post_images[new_path] = _DiffPostImage(
+                    old_oid if old_mode in _REGULAR_GIT_MODES else None,
+                    new_oid if new_oid.strip(b"0") else None,
+                )
             old_path_by_file[new_path] = (
                 old_path
                 if old_mode in _REGULAR_GIT_MODES and status in (b"M", b"R")
@@ -1580,7 +1555,10 @@ def analyze_workspace_diff(
         if post is not None:
             if pre is not None or new_path is None or new_path not in regular_new_paths:
                 continue
-            line_text = payload.decode("utf-8", "surrogateescape")
+            image = post_images.get(new_path)
+            if image is not None and image.new_oid is None:
+                image.added.append((post, payload))
+            line_text = payload.removesuffix(b"\n").decode("utf-8", "surrogateescape")
             if any(0xDC80 <= ord(char) <= 0xDCFF for char in line_text):
                 invalid_diff_files.add(new_path)
             report.added_lines += 1
@@ -1594,6 +1572,9 @@ def analyze_workspace_diff(
                 report.prod_code_lines_added += 1
             added_by_file.setdefault(new_path, []).append((post, line_text))
         elif pre is not None and old_path is not None and old_path in regular_old_paths:
+            image = post_images.get(new_path) if new_path is not None else None
+            if image is not None and image.new_oid is None:
+                image.deleted.add(pre)
             report.deleted_lines += 1
             if old_path in old_tests:
                 report.test_lines_deleted += 1
@@ -1615,7 +1596,7 @@ def analyze_workspace_diff(
         if not _is_code_file(rel_path):
             continue
         try:
-            raw = _read_post_image_bytes(workspace_path, rel_path, include_working_tree)
+            raw = post_images[rel_path].read(workspace_path)
             source = _decode_source(raw, rel_path)
             decoded_post_images[rel_path] = source
             if rel_path in added_by_file and raw.count(b"\n") == source.count("\n"):
@@ -1714,8 +1695,8 @@ def analyze_workspace_diff(
                 if source is None:
                     source = decoded_post_images.get(rel_path)
                     if source is None:
-                        source = _read_post_image_source(
-                            workspace_path, rel_path, include_working_tree
+                        source = _decode_source(
+                            post_images[rel_path].read(workspace_path), rel_path
                         )
                 base_path = (
                     None
@@ -1764,7 +1745,10 @@ def analyze_workspace_diff(
                         if line in definitions
                     }
                 )
-                if can_pair and base_path is not None:
+                # A passing postimage cannot lose an existing assertion. Keep
+                # all candidates for unambiguous pairing when an exemption is
+                # needed, but don't inspect historical syntax otherwise.
+                if can_pair and base_path is not None and not all(statuses.values()):
                     base_source = _read_git_source(workspace_path, merge_base, base_path)
                     deleted_defs = (
                         _python_test_definition_hunks(base_source, deleted_changes)

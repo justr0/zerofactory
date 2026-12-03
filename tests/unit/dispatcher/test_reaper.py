@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -6652,3 +6653,131 @@ def test_manual_reap_blocked_reviewer_handoff_keeps_evidence_on_commit_failure(
     assert saved["awaiting_pr"] is True
     assert saved["reviewer_handoff_pending"] is True
     assert saved["sessions"][0]["status"] == "ongoing"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="legacy proof needs Linux procfs")
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "absent",
+        "no-history",
+        "leader",
+        "descendant",
+        "unreadable",
+        "conflicting-pid",
+        "conflicting-session",
+        "replacement",
+    ],
+)
+def test_reaper_detaches_only_proven_absent_legacy_packaging_workers(
+    tmp_path: Path, monkeypatch, evidence
+):
+    from dispatcher.scheduler import _count_running_agent_tasks
+
+    task_id = "t-legacy-packaging-worker"
+    pid = 990000004
+    now = 5000
+    started_at = now - 400
+    metadata = {
+        "awaiting_pr": True,
+        "worker_pid": pid,
+        "started_at": started_at,
+        "spawning_at": started_at,
+        "session_id": "packaging-session",
+        "reviewer_handoff_pending": True,
+        "reviewer_handoff_worker_stop_unconfirmed": True,
+        "worker_failure_retries": 1,
+        "packaging_retries": 2,
+        "packaging_notes": "keep",
+    }
+    if evidence != "no-history":
+        metadata["sessions"] = [
+            {
+                "session_id": "packaging-session",
+                "pid": pid + int(evidence == "conflicting-session"),
+                "started_at": started_at,
+                "status": "ongoing",
+            }
+        ]
+    process_stats: dict[int, object] = {101: (1, 101, 101)}
+    if evidence == "descendant":
+        process_stats[101] = (1, 101, pid)
+    elif evidence == "leader":
+        process_stats[pid] = (1, pid, pid)
+    reaper_module = _mock_legacy_proc_snapshot(monkeypatch, process_stats, [101])
+    if evidence == "unreadable":
+        process_stats[101] = reaper_module._PROC_STAT_UNKNOWN
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    column_pid = pid + int(evidence == "conflicting-pid")
+    db_path = tmp_path / "board.db"
+
+    with closing(_running_task_conn(db_path)) as conn:
+        for column in ("worker_pid INTEGER", "started_at INTEGER", "pr_url TEXT"):
+            conn.execute("ALTER TABLE tasks ADD COLUMN " + column)
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, metadata, updated_at, "
+            "created_at, worker_pid, started_at, pr_url) "
+            "VALUES (?, ?, 'running', 'zf-builder', ?, ?, ?, ?, ?, ?)",
+            (
+                task_id, task_id, json.dumps(metadata), started_at, started_at,
+                column_pid, started_at, "https://example.test/pull/1",
+            ),
+        )
+        conn.commit()
+        if evidence == "replacement":
+            real_proof = reaper_module._legacy_worker_tree_gone
+
+            def proof_after_worker_changed(worker_pid):
+                assert real_proof(worker_pid)
+                conn.execute(
+                    "UPDATE tasks SET started_at = ? WHERE id = ?",
+                    (now, task_id),
+                )
+                return True
+
+            monkeypatch.setattr(
+                reaper_module, "_legacy_worker_tree_gone", proof_after_worker_changed
+            )
+
+        detached = evidence in {"absent", "no-history"}
+        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == 1
+        with (
+            patch("dispatcher.terminate_worker_process") as terminate_worker,
+            patch("dispatcher.reaper.get_process_exit_code") as exit_probe,
+            patch("os.kill") as signal_pid,
+            patch("os.killpg") as signal_group,
+        ):
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == int(detached)
+            conn.commit()
+            if detached:
+                # Packaging can outlive spawn grace; a later reap must not requeue it.
+                assert reap_active_workers(conn.cursor(), now=now + 10000, db_path=db_path) == 0
+            terminate_worker.assert_not_called()
+            exit_probe.assert_not_called()
+            signal_pid.assert_not_called()
+            signal_group.assert_not_called()
+
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert row["status"] == "running"
+        assert row["assignee"] == "zf-builder"
+        assert row["pr_url"] == "https://example.test/pull/1"
+        assert row["worker_pid"] == (None if detached else column_pid)
+        expected_start = now if evidence == "replacement" else started_at
+        assert row["started_at"] == (None if detached else expected_start)
+        assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == (
+            0 if detached else 1
+        )
+        if detached:
+            for key in (
+                "worker_pid",
+                "started_at",
+                "spawning_at",
+                "session_id",
+                "reviewer_handoff_worker_stop_unconfirmed",
+            ):
+                metadata.pop(key)
+            if "sessions" in metadata:
+                metadata["sessions"][0].update(status="finished", ended_at=now)
+            metadata["legacy_packaging_worker_detached"] = True
+        assert json.loads(row["metadata"]) == metadata
+        assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0

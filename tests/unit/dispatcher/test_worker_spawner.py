@@ -30,26 +30,14 @@ TRIAGE_COMMENT_HEADINGS = [
 ]
 
 
-def _stdin_payload_from_proc(mock_proc: MagicMock) -> bytes:
-    """Return all prompt bytes written to a native worker's stdin pipe."""
-    writes = mock_proc.stdin.write.call_args_list
-    return b"".join(bytes(call.args[0]) for call in writes)
-
-
-def _stdin_payload_from_spawn(mock_popen) -> bytes:
-    return _stdin_payload_from_proc(mock_popen.return_value)
-
-
 def _prompt_from_spawn(mock_popen) -> str:
-    """Read the prompt sent through a native Hermes worker's stdin pipe."""
+    """Read the private file supplied to native Hermes as stdin."""
     cmd = mock_popen.call_args.args[0]
     assert cmd[cmd.index("--query-file") + 1] == "-"
-    mock_popen.return_value.stdin.close.assert_called_once_with()
-    return _stdin_payload_from_spawn(mock_popen).decode("utf-8")
-
-
-def _accept_mock_pipe_writes(mock_proc: MagicMock) -> None:
-    mock_proc.stdin.write.side_effect = lambda payload: len(payload)
+    stdin = mock_popen.call_args.kwargs["stdin"]
+    assert stdin.mode == "rb"
+    assert stdin.closed
+    return Path(stdin.name).read_bytes().decode("utf-8")
 
 
 @pytest.fixture(autouse=True)
@@ -149,7 +137,6 @@ def _spawn_triage_prompt(
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
         spawn_agent_worker(
             task_id="task-context",
@@ -262,8 +249,8 @@ def test_spawn_agent_worker_skip_env():
         assert sess is None
 
 
-def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeypatch):
-    large_description = "x" * 300_000
+def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkeypatch):
+    large_description = "private-native-prompt π\r\n\x00" + "x" * 300_000
     hermes_home = tmp_path / "hermes"
     received = {}
     digest = SimpleNamespace(
@@ -275,12 +262,21 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
 
     def fake_popen(cmd, **kwargs):
         received["cmd"] = cmd
-        received["stdin_arg"] = kwargs["stdin"]
+        stdin = kwargs["stdin"]
+        assert stdin.mode == "rb"
+        received["stdin_arg"] = stdin
+        # Model the inherited child descriptor, but don't read it until after
+        # the worker is registered and spawn returns.
+        received["worker_stdin"] = inherited.enter_context(
+            os.fdopen(os.dup(stdin.fileno()), "rb")
+        )
         received["token"] = kwargs["env"][process_manager._WORKER_GROUP_TOKEN_ENV]
         proc = MagicMock()
         proc.pid = 777
         proc.poll.return_value = None
-        _accept_mock_pipe_writes(proc)
+        proc.stdin = None  # No parent-side pipe capable of accepting writes.
+        prefix = hermes_home / "logs" / f"worker_large-prompt.{received['token']}"
+        Path(f"{prefix}.spawn").write_text('{"started": true}', encoding="utf-8")
         received["proc"] = proc
         return proc
 
@@ -288,9 +284,9 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
     monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     with (
+        contextlib.ExitStack() as inherited,
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
-        patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(
             worker_spawner, "is_unattended_approvals_enabled", return_value=False
         ),
@@ -312,20 +308,20 @@ def test_large_prompt_is_readable_without_being_in_worker_argv(tmp_path, monkeyp
             branch_name="task/large-prompt",
         )
 
-    assert pid == 777
-    cmd = received["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("--query-file") + 1] == "-"
-    prompt_path = hermes_home / "logs" / f"worker_large-prompt.{received['token']}.prompt"
-    full_prompt = prompt_path.read_text(encoding="utf-8")
-    assert len(full_prompt.encode("utf-8")) > 131_072
-    assert all(full_prompt not in arg for arg in cmd)
-    assert large_description in full_prompt
-    proc = received["proc"]
-    assert isinstance(proc, MagicMock)
-    stdin_payload = _stdin_payload_from_proc(proc)
-    assert received["stdin_arg"] == subprocess.PIPE
-    assert stdin_payload == prompt_path.read_bytes()
+        assert pid == 777
+        assert worker_spawner._active_workers["large-prompt"] is received["proc"]
+        cmd = received["cmd"]
+        assert cmd[cmd.index("--query-file") + 1] == "-"
+        prefix = hermes_home / "logs" / f"worker_large-prompt.{received['token']}"
+        prompt_path = Path(f"{prefix}.prompt")
+        assert Path(received["stdin_arg"].name) == prompt_path
+        assert received["stdin_arg"].closed
+        payload = prompt_path.read_bytes()
+        assert len(payload) > 131_072
+        assert all("private-native-prompt" not in arg for arg in cmd)
+        assert str(prompt_path) not in cmd
+        assert large_description.encode("utf-8") in payload
+        assert received["worker_stdin"].read() == payload
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 
@@ -388,23 +384,36 @@ def test_e2big_diagnostic_logs_sizes_without_argv_or_environment_values(
     assert not list((tmp_path / "hermes" / "logs").glob("worker_e2big.*.prompt"))
 
 
-def test_prompt_pipe_handles_early_exit_and_propagates_unrelated_errors():
-    proc = MagicMock()
-    proc.poll.return_value = 1
-    proc.stdin.write.side_effect = BrokenPipeError("reader exited")
-    proc.stdin.close.side_effect = BrokenPipeError("reader exited")
-
-    with pytest.raises(OSError) as raised:
-        worker_spawner._write_prompt_to_stdin(proc, b"prompt")
-
-    assert raised.value.errno == errno.EPIPE
-    proc.stdin.close.assert_called_once_with()
-
-    proc = MagicMock()
-    proc.stdin.write.side_effect = ValueError("unrelated pipe failure")
-    with pytest.raises(ValueError, match="unrelated pipe failure"):
-        worker_spawner._write_prompt_to_stdin(proc, b"prompt")
-    proc.stdin.close.assert_called_once_with()
+def test_wrapper_reports_exec_before_child_reads_inherited_prompt(tmp_path):
+    prefix = tmp_path / "worker"
+    status_path = Path(f"{prefix}.spawn")
+    prompt_path = Path(f"{prefix}.prompt")
+    prompt_path.write_bytes("π\r\n\x00".encode("utf-8") * 80_000)
+    release = tmp_path / "release"
+    child = (
+        "import pathlib, sys, time\n"
+        "release, prompt = map(pathlib.Path, sys.argv[1:])\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not release.exists():\n"
+        "    assert time.monotonic() < deadline\n"
+        "    time.sleep(0.01)\n"
+        "assert sys.stdin.buffer.read() == prompt.read_bytes()\n"
+    )
+    cmd = [sys.executable, "-c", child, str(release), str(prompt_path)]
+    with prompt_path.open("rb") as stdin:
+        proc = subprocess.Popen(
+            process_manager.build_shell_wrapper(cmd, prefix, report_launch=True),
+            stdin=stdin,
+        )
+    try:
+        worker_spawner._wait_for_worker_launch(status_path, proc)
+        assert proc.poll() is None
+        assert not Path(f"{prefix}.exit").exists()
+    finally:
+        release.touch()
+        returncode = proc.wait(timeout=5)
+    assert returncode == 0
+    assert Path(f"{prefix}.exit").read_text(encoding="utf-8") == "0"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs real Linux worker identity")
@@ -544,20 +553,33 @@ def test_wrapper_plumbing_error_is_not_a_negative_ack(tmp_path, monkeypatch):
     assert not Path(f"{prefix}.spawn").exists()
 
 
+@pytest.mark.parametrize("platform", ["posix", "nt"])
 def test_scanner_wrapper_reports_launch_before_waiting_for_windows_job(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, platform
 ):
     prefix = tmp_path / "scanner"
     proc = MagicMock()
     proc.wait.return_value = 17
     monkeypatch.setattr(
-        sys, "argv", ["_worker_wrapper.py", str(prefix), "--report-launch", "scanner"]
+        _worker_wrapper,
+        "sys",
+        SimpleNamespace(
+            argv=["_worker_wrapper.py", str(prefix), "--report-launch", "scanner"],
+            stdin=object(),
+            stderr=sys.stderr,
+        ),
+    )
+    monkeypatch.setattr(
+        _worker_wrapper,
+        "os",
+        SimpleNamespace(name=platform, environ=os.environ, replace=os.replace),
     )
     monkeypatch.setenv(_worker_wrapper._JOB_HANDLE_ENV, "42")
     monkeypatch.setenv(_worker_wrapper._WAIT_JOB_IDLE_ENV, "1")
 
-    def launch(cmd):
+    def launch(cmd, **kwargs):
         assert cmd == ["scanner"]
+        assert kwargs == ({"stdin": 0} if platform == "nt" else {})
         assert _worker_wrapper._JOB_HANDLE_ENV not in os.environ
         assert _worker_wrapper._WAIT_JOB_IDLE_ENV not in os.environ
         return proc
@@ -702,7 +724,6 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
             mock_proc = MagicMock()
             mock_proc.pid = 99999
             mock_proc.poll.return_value = None
-            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
             mock_windows_spawn.return_value = mock_proc
 
@@ -756,7 +777,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
             ]
             cmd = args[0]
             assert all(prompt not in arg for arg in cmd)
-            assert kwargs["stdin"] == subprocess.PIPE
+            assert Path(kwargs["stdin"].name) == prompt_file_path
             if windows:
                 assert cmd == [
                     sys.executable,
@@ -892,7 +913,6 @@ def test_spawn_agent_worker_uses_explicit_db_for_child_and_registry(
         mock_proc = MagicMock()
         mock_proc.pid = 43210
         mock_proc.poll.return_value = 0
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
         pid, _session_id = spawn_agent_worker(
             "explicit-db-task",
@@ -954,7 +974,6 @@ def test_profile_state_discovery_failure_preserves_registered_child(
         proc = MagicMock()
         proc.pid = 43211
         proc.poll.return_value = None
-        _accept_mock_pipe_writes(proc)
         mock_popen.return_value = proc
         pid, session_id = spawn_agent_worker(
             "profile-discovery-task",
@@ -1022,7 +1041,6 @@ def test_spawn_registration_collision_preserves_unconfirmed_worker(
     ):
         mock_proc = MagicMock()
         mock_proc.pid = 43210
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
         spawn_agent_worker(
             "collision-task",
@@ -1190,7 +1208,6 @@ def test_spawn_registration_collision_rejects_after_confirmed_cleanup(
     ):
         mock_proc = MagicMock()
         mock_proc.pid = 43212
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         with pytest.raises(WorkerSpawnRejected, match="existing worker handle"):
@@ -1239,7 +1256,7 @@ def test_failed_exec_cleans_only_its_owned_launch_artifacts(
         monkeypatch.setattr(worker_spawner, "_worker_identity_for_process", lambda *_: None)
     proc = MagicMock()
     proc.pid = 23456
-    proc.stdin.closed = False
+    proc.stdin = None
     proc.poll.return_value = 127
     proc.wait.return_value = 127
     if outcome == "wait-timeout":
@@ -1293,8 +1310,7 @@ def test_failed_exec_cleans_only_its_owned_launch_artifacts(
             db_path=db_path,
         )
 
-    proc.stdin.write.assert_not_called()
-    proc.stdin.close.assert_called_once_with()
+    assert popen.call_args.kwargs["stdin"].closed
     token = popen.call_args.kwargs["env"][process_manager._WORKER_GROUP_TOKEN_ENV]
     identity = None
     if outcome == "reaped":
@@ -1375,7 +1391,6 @@ def _spawn_builder_with_comment(body: str, task_id: str) -> str:
             mock_proc = MagicMock()
             mock_proc.pid = 42424
             mock_proc.poll.return_value = None
-            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
 
             pid, _sess = spawn_agent_worker(
@@ -1465,7 +1480,6 @@ def _spawn_builder_with_comments(
             mock_proc = MagicMock()
             mock_proc.pid = 42424
             mock_proc.poll.return_value = None
-            _accept_mock_pipe_writes(mock_proc)
             mock_popen.return_value = mock_proc
 
             spawn_agent_worker(
@@ -1608,7 +1622,6 @@ def test_spawn_agent_worker_orchestrator_grill_with_docs():
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(
@@ -1656,7 +1669,6 @@ def test_spawn_agent_worker_with_repo_alias_and_architecture():
         mock_proc = MagicMock()
         mock_proc.pid = 54321
         mock_proc.poll.return_value = None
-        _accept_mock_pipe_writes(mock_proc)
         mock_popen.return_value = mock_proc
 
         pid, sess = spawn_agent_worker(

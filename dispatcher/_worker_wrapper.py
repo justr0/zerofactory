@@ -142,7 +142,12 @@ def main() -> int:
     wait_for_job_idle = os.environ.pop(_WAIT_JOB_IDLE_ENV, "") == "1"
     worker: subprocess.Popen | None = None
     try:
-        worker = subprocess.Popen(cmd)
+        # POSIX inherits fd 0 by default. On Windows, explicitly forward the
+        # redirected handle so subprocess sets STARTF_USESTDHANDLES.
+        if os.name == "nt" and sys.stdin is not None:
+            worker = subprocess.Popen(cmd, stdin=0)
+        else:
+            worker = subprocess.Popen(cmd)
     except OSError as exc:
         # Only acknowledge an OS rejection of the launch. An error in the
         # parent's subprocess plumbing need not mean no executable started.

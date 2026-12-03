@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import shutil
+import stat
 import subprocess
 import time
 import uuid
@@ -43,7 +45,9 @@ from .process_manager import (
     _WORKER_IDENTITY_ATTR,
     _WORKER_JOB_TOKEN_ATTR,
     _identity_group_state,
+    _kernel_boot_id,
     _spawn_windows_job_process,
+    _windows_boot_identity,
     _windows_close_handle,
     _windows_job_active_processes,
     _windows_job_done_path,
@@ -79,6 +83,10 @@ _PROC_ROOT = Path("/proc")
 _SCANNER_SCOPE_MANAGED_ATTR = "_zerofactory_scanner_scope_managed"
 _SCANNER_SCOPE_TOKEN_ATTR = "_zerofactory_scanner_scope_token"
 _SCANNER_SCOPE_PREFIX = "zf-scanner-"
+_LINUX_BOOT_ID_PATTERN = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_WINDOWS_BOOT_ID_PATTERN = re.compile(r"[0-9a-f]{16}")
 
 
 def _linux_scanner_scope_platform() -> bool:
@@ -685,6 +693,8 @@ class _ScannerPidRecord:
     job_token: str | None
     raw: str
     scope_managed: bool = False
+    is_reservation: bool = False
+    boot_id: str | None = None
 
 def get_active_scanner_pids(
     *, db_path: str | Path | None = None
@@ -785,6 +795,10 @@ def _get_active_pid_from_file(
             return None
         if record.pid is None:
             if record.job_token is not None:
+                if _reclaim_prior_boot_scanner_reservation(
+                    pid_file, record, slug, database
+                ):
+                    continue
                 return 0
             raise OSError(f"Malformed scanner PID record: {pid_file}")
         if record.identity is None:
@@ -850,6 +864,7 @@ def _scanner_pid_record_payload(
     job_token: str | None,
     *,
     scope_managed: bool = False,
+    boot_id: str | None = None,
 ) -> str:
     if job_token is None and identity is not None:
         job_token = identity.get("token")
@@ -863,15 +878,15 @@ def _scanner_pid_record_payload(
         or identity.get("token") != job_token
     ):
         raise ValueError("Scanner identity does not match its launch record")
-    return json.dumps(
-        {
-            "version": 3 if scope_managed else 2,
-            "pid": pid,
-            "job_token": job_token,
-            "identity": dict(identity) if identity is not None else None,
-        },
-        sort_keys=True,
-    )
+    payload = {
+        "version": 3 if scope_managed else 2,
+        "pid": pid,
+        "job_token": job_token,
+        "identity": dict(identity) if identity is not None else None,
+    }
+    if boot_id is not None:
+        payload["boot_id"] = boot_id
+    return json.dumps(payload, sort_keys=True)
 
 
 def _write_scanner_pid_file_locked(pid_file: Path, payload: str) -> None:
@@ -919,12 +934,28 @@ def _write_scanner_pid_file(
         _write_scanner_pid_file_locked(pid_file, payload)
 
 
+def _scanner_current_boot_id() -> str | None:
+    if IS_WINDOWS:
+        boot_id = _windows_boot_identity()
+        pattern = _WINDOWS_BOOT_ID_PATTERN
+    elif _linux_scanner_scope_platform():
+        boot_id = _kernel_boot_id()
+        pattern = _LINUX_BOOT_ID_PATTERN
+    else:
+        return None
+    return boot_id if isinstance(boot_id, str) and pattern.fullmatch(boot_id) else None
+
+
 def _reserve_scanner_launch(
     pid_file: Path, job_token: str, *, scope_managed: bool = False
 ) -> _ScannerPidRecord | None:
     """Create the durable per-launch guard only if this board has no record."""
     payload = _scanner_pid_record_payload(
-        None, None, job_token, scope_managed=scope_managed
+        None,
+        None,
+        job_token,
+        scope_managed=scope_managed,
+        boot_id=_scanner_current_boot_id(),
     )
     with _scanner_pid_file_lock(pid_file):
         if _read_scanner_pid_file_unlocked(pid_file) is not None:
@@ -1010,8 +1041,20 @@ def _parse_scanner_pid_record(raw: str) -> _ScannerPidRecord:
         and identity is None
         and job_token is not None
     ):
+        boot_id = value.get("boot_id")
         return _ScannerPidRecord(
-            None, None, job_token, raw, scope_managed=value.get("version") == 3
+            None,
+            None,
+            job_token,
+            raw,
+            scope_managed=value["version"] == 3,
+            is_reservation=(
+                type(value["version"]) is int
+                and "pid" in value
+                and "identity" in value
+                and ("boot_id" not in value or isinstance(boot_id, str))
+            ),
+            boot_id=boot_id if isinstance(boot_id, str) else None,
         )
     if not is_signal_safe_target(pid):
         return _ScannerPidRecord(None, None, job_token, raw)
@@ -1028,6 +1071,59 @@ def _read_scanner_pid_file(pid_file: Path) -> _ScannerPidRecord | None:
     """Read a pinned scanner record; preserve legacy and malformed records."""
     with _scanner_pid_file_lock(pid_file):
         return _read_scanner_pid_file_unlocked(pid_file)
+
+
+def _historical_windows_scanner_boot_id(token: str, database: Path) -> str | None:
+    """Read a boot ID from the exact Job's reservation or completion marker."""
+    marker = _windows_job_done_path(token, database)
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return None
+        lines = marker.read_text(encoding="ascii").strip().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    if (len(lines) == 2 or (len(lines) == 3 and lines[2] == "reserved")) and (
+        lines[0] == token
+    ):
+        return lines[1]
+    return None
+
+
+def _reclaim_prior_boot_scanner_reservation(
+    pid_file: Path, record: _ScannerPidRecord, slug: str, database: Path
+) -> bool:
+    """Release only the exact DB-scoped, PID-less guard from a different boot."""
+    if (
+        not record.is_reservation
+        or record.job_token is None
+        or (IS_WINDOWS and record.scope_managed)
+        or pid_file != _scanner_pid_file_path(get_hermes_home() / "logs", slug, database)
+    ):
+        return False
+    try:
+        with _scanner_pid_file_lock(pid_file):
+            current = _read_scanner_pid_file_unlocked(pid_file)
+            if current is None or current.raw != record.raw:
+                return False
+            current_boot_id = _scanner_current_boot_id()
+            if current_boot_id is None:
+                return False
+            boot_id = record.boot_id
+            if IS_WINDOWS and boot_id is None:
+                boot_id = _historical_windows_scanner_boot_id(record.job_token, database)
+            pattern = _WINDOWS_BOOT_ID_PATTERN if IS_WINDOWS else _LINUX_BOOT_ID_PATTERN
+            if (
+                boot_id is None
+                or boot_id == current_boot_id
+                or not pattern.fullmatch(boot_id)
+            ):
+                return False
+            # No board-wide cleanup: a new launch can reserve as soon as we unlock.
+            pid_file.unlink()
+            return True
+    except (OSError, UnicodeError):
+        return False
+
 
 def _unlink_scanner_pid_file(
     pid_file: Path, expected_record: _ScannerPidRecord | None
@@ -1335,9 +1431,11 @@ def reap_active_scanners(
             record = _read_scanner_pid_file(pid_file)
         except (OSError, UnicodeError, TypeError, ValueError):
             continue
-        if record is None or record.pid is None:
-            # Keep a durable pre-launch or post-spawn reservation as unknown
-            # occupancy; a restart must never duplicate a potentially live job.
+        if record is None:
+            continue
+        if record.pid is None:
+            if _reclaim_prior_boot_scanner_reservation(pid_file, record, slug, database):
+                reaped += 1
             continue
         if record.identity is None:
             if pid_file.parent == logs_dir:

@@ -5394,7 +5394,8 @@ def test_superseded_worker_quarantine_is_scoped_to_resolved_database(
         scheduler._superseded_worker_quarantine.pop(quarantine_key, None)
 
 
-def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path):
+@pytest.mark.parametrize("status", ["running", "blocked"])
+def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path, status: str):
     import dispatcher
     from dispatcher.process_manager import WorkerTeardownUnconfirmed
     from dispatcher.scheduler import _package_and_open_pr
@@ -5423,6 +5424,11 @@ def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path):
         "worker_pid": pid,
     }
     metadata["worker_execution_id"] = "builder-execution"
+    if status == "blocked":
+        metadata["blocked_reason_type"] = "changes-requested"
+        metadata["sessions"] = [
+            {"agent": "zf-builder", "status": "finished", "pid": 54328, "ended_at": 99}
+        ]
     teardown_error = WorkerTeardownUnconfirmed(
         "builder teardown unconfirmed",
         task_id=task_id,
@@ -5436,8 +5442,8 @@ def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path):
         conn.execute(
             "INSERT INTO tasks "
             "(id, title, status, assignee, metadata, workspace_path, pr_url, worker_pid) "
-            "VALUES (?, 'Unconfirmed', 'running', 'zf-builder', ?, ?, ?, ?)",
-            (task_id, json.dumps(metadata), str(workspace), pr_url, pid),
+            "VALUES (?, 'Unconfirmed', ?, 'zf-builder', ?, ?, ?, ?)",
+            (task_id, status, json.dumps(metadata), str(workspace), pr_url, pid),
         )
         cursor = conn.cursor()
         row = cursor.execute(
@@ -5475,7 +5481,7 @@ def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path):
         ).fetchone()
     persisted = json.loads(state["metadata"])
     assert (state["status"], state["assignee"], state["pr_url"]) == (
-        "running",
+        status,
         "zf-builder",
         pr_url,
     )
@@ -5485,7 +5491,6 @@ def test_unconfirmed_worker_stop_defers_reviewer_handoff(tmp_path: Path):
     assert persisted["reviewer_handoff_worker_stop_unconfirmed"] is True
     assert persisted["worker_process_identity"] == identity
     assert persisted["worker_execution_id"] == "builder-execution"
-    assert state["status"] == "running"
 
 
 def test_no_diff_preserves_worktree_when_worker_stop_is_unconfirmed(
@@ -5805,6 +5810,39 @@ def test_pending_reviewer_handoff_leaves_worker_outcome_for_reaper(
         pid,
     )
     assert json.loads(state["metadata"]) == metadata
+
+
+def test_pending_handoff_exposes_only_exact_legacy_workers_to_reaper(tmp_path: Path):
+    import dispatcher
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "pending-legacy-handoff.sqlite"
+    _init_test_db(db_path)
+    pid = 54329
+    legacy = {
+        "awaiting_pr": True,
+        "reviewer_handoff_pending": True,
+        "worker_pid": str(pid),
+    }
+    candidates = {
+        "legacy": legacy,
+        "quarantined": legacy,
+        "conflicting-pid": {**legacy, "worker_pid": pid + 1},
+        "new-execution": {**legacy, "worker_execution_id": "new"},
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO tasks (id, status, assignee, worker_pid, metadata) "
+            "VALUES (?, 'running', 'zf-builder', ?, ?)",
+            ((task_id, pid, json.dumps(meta)) for task_id, meta in candidates.items()),
+        )
+        with patch.object(dispatcher, "reap_active_workers", return_value=0) as reaper:
+            scheduler._reap_active_workers_excluding(
+                conn.cursor(), 1000, db_path, set(candidates), {"quarantined"}, []
+            )
+    assert reaper.call_args.kwargs["excluded_task_ids"] == {
+        "quarantined", "conflicting-pid", "new-execution"
+    }
 
 
 @pytest.mark.parametrize(
@@ -6196,8 +6234,9 @@ def test_run_dispatch_cycle_repairs_todo_human_and_dispatches_recovery(tmp_path:
         assert r2["assignee"] == "zf-orchestrator"
 
 
-def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
-    """A successful builder exit is reaped, packaged, and handed to review."""
+@pytest.mark.parametrize("changes_requested", [False, True])
+def test_reaped_builder_is_packaged(tmp_path: Path, changes_requested: bool):
+    """A clean exit or finalized builder verdict can hand off without a second stop."""
     import dispatcher
     from dispatcher.config import _active_workers
     from dispatcher.process_manager import (
@@ -6234,13 +6273,28 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
             "sessions": [
                 {
                     "session_id": "sess-retry",
+                    "agent": "zf-builder",
                     "status": "ongoing",
                     "started_at": now - 60,
                     "pid": 4321,
                 }
             ],
-            "worker_failure_retries": 1,
-            "last_worker_failure": {"retcode": 130, "failed_at": now - 300},
+            **(
+                {
+                    "pending_worker_transition": {
+                        "status": "blocked",
+                        "actor": "zf-builder",
+                        "worker_execution_id": "exec-gh91",
+                        "blocked_reason": "changes-requested",
+                        "metadata_patch": {"blocked_reason_type": "changes-requested"},
+                    },
+                }
+                if changes_requested
+                else {
+                    "worker_failure_retries": 1,
+                    "last_worker_failure": {"retcode": 130, "failed_at": now - 300},
+                }
+            ),
         }
     )
     with sqlite3.connect(str(db_path)) as conn:
@@ -6251,11 +6305,16 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
             + "?, '[]', '', ?, '', 'b1', '', '', ?, ?)",
             (stale_meta, str(ws), now - 60, now - 60),
         )
+        conn.execute(
+            "UPDATE tasks SET worker_pid = 4321, started_at = ? WHERE id = 't-gh91'",
+            (now - 60,),
+        )
         conn.commit()
 
     mock_proc = MagicMock()
     mock_proc.pid = 4321
     mock_proc.poll.return_value = 0
+    mock_proc._zerofactory_worker_execution_id = "exec-gh91"
     assert _register_active_worker(
         "t-gh91", mock_proc, db_path, identity=worker_identity
     )
@@ -6264,6 +6323,7 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
             patch.object(
                 dispatcher, "terminate_worker_process", return_value=True
             ) as terminate_worker,
+            patch("dispatcher.reaper.consume_deliberate_stop"),
             patch(
                 "dispatcher.reaper.consume_residual_group_cleanup"
             ) as consume_cleanup,
@@ -6301,11 +6361,19 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
             "SELECT * FROM tasks WHERE id = 't-gh91'"
         ).fetchone()
         reaped_meta = json.loads(reaped["metadata"])
-        assert reaped["status"] == "running"
-        assert reaped_meta["awaiting_pr"] is True
+        if changes_requested:
+            assert reaped["status"] == "blocked"
+            assert reaped["started_at"] is None
+            assert reaped_meta["blocked_reason_type"] == "changes-requested"
+            assert "pending_worker_transition" not in reaped_meta
+            assert reaped_meta["sessions"][-1]["ended_at"] is not None
+        else:
+            assert reaped["status"] == "running"
+            assert reaped_meta["awaiting_pr"] is True
+            assert reaped_meta["sessions"][-1]["ended_at"] == now
         assert reaped["worker_pid"] is None
         assert reaped_meta["sessions"][-1]["status"] == "finished"
-        assert reaped_meta["sessions"][-1]["ended_at"] == now
+        assert reaped_meta["sessions"][-1]["agent"] == "zf-builder"
         assert "worker_process_identity" not in reaped_meta
         assert "worker_execution_id" not in reaped_meta
 
@@ -6365,6 +6433,7 @@ def test_clean_exit_after_prior_failure_is_packaged(tmp_path: Path):
         assert "awaiting_pr" not in routed_meta
         assert "worker_process_identity" not in routed_meta
         assert "worker_execution_id" not in routed_meta
+        assert "blocked_reason_type" not in routed_meta
 
 
 @pytest.mark.parametrize(
@@ -6880,8 +6949,9 @@ def test_stale_reviewer_handoff_cas_miss_excludes_task_from_dispatch(
     assert json.loads(state[2])["reviewer_handoff_pending"] is True
 
 
+@pytest.mark.parametrize("legacy_detachment", [False, True])
 def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
-    tmp_path: Path,
+    tmp_path: Path, legacy_detachment: bool
 ):
     import dispatcher
     from dispatcher.scheduler import _package_and_open_pr
@@ -6901,6 +6971,9 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
             }
         ],
     }
+    if legacy_detachment:
+        metadata.pop("sessions")
+        metadata["legacy_packaging_worker_detached"] = True
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -6937,7 +7010,10 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
             assert (row["status"], row["assignee"], row["worker_pid"], row["pr_url"]) == (
                 "running", "zf-builder", None, pr_url
             )
-            assert persisted["sessions"] == metadata["sessions"]
+            assert persisted.get("sessions") == metadata.get("sessions")
+            assert persisted.get("legacy_packaging_worker_detached") == metadata.get(
+                "legacy_packaging_worker_detached"
+            )
             assert persisted["metadata_revision"] == 1
             assert persisted["reviewer_handoff_pending"] is True
             assert "reviewer_handoff_worker_stop_unconfirmed" not in persisted
@@ -6952,7 +7028,9 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
     assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
         "todo", "zf-reviewer", pr_url
     )
-    assert json.loads(routed["metadata"])["sessions"] == metadata["sessions"]
+    routed_meta = json.loads(routed["metadata"])
+    assert routed_meta.get("sessions") == metadata.get("sessions")
+    assert "legacy_packaging_worker_detached" not in routed_meta
     stop.assert_not_called()
     remove_worktree.assert_called_once()
     setup_worktree.assert_called_once()
@@ -8780,6 +8858,86 @@ def _seed_reserved_dispatch_claim(
             scheduler._reserve_superseded_worker_stop_ledger(
                 conn.cursor(), task_id, execution_id, assignee, "b1", now
             )
+
+
+@pytest.mark.parametrize(
+    ("assignee", "phase", "expected_status"),
+    [
+        ("zf-builder", None, "todo"),
+        ("zf-orchestrator", None, "triage"),
+        ("zf-orchestrator", "elephant_drafting", "triage"),
+        ("zf-orchestrator", "recovery", "todo"),
+    ],
+)
+def test_interrupted_published_spawn_restores_own_stage(
+    tmp_path: Path, assignee: str, phase: str | None, expected_status: str
+):
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "interrupted-published-spawn.sqlite"
+    task_id = "t-interrupted"
+    execution_id = "interrupted-execution"
+    boot_id = "11111111-1111-4111-8111-111111111111"
+    stage_metadata = {"triage_phase": phase} if phase else {}
+    _seed_reserved_dispatch_claim(
+        db_path, task_id, execution_id, assignee, boot_id, stage_metadata
+    )
+    pid = 54320
+    worker_identity = {
+        "version": 2,
+        "db_path": str(db_path.resolve()),
+        "pid": pid,
+        "pgid": pid,
+        "start_time": 123,
+        "boot_id": boot_id,
+        "token": "0123456789abcdef0123456789abcdef",
+        "pid_namespace": [1, 2],
+    }
+    with (
+        patch.object(scheduler, "_superseded_worker_quarantine", {}),
+        sqlite3.connect(db_path) as conn,
+    ):
+        conn.row_factory = sqlite3.Row
+        assert scheduler._promote_superseded_worker_stop_reservation(
+            conn.cursor(),
+            task_id,
+            execution_id,
+            pid,
+            worker_identity,
+            assignee,
+            "b1",
+            db_path,
+        ) == worker_identity
+
+    # Restart after the child was published but before its attachment.
+    with (
+        patch.object(scheduler, "_superseded_worker_quarantine", {}),
+        patch.object(scheduler, "_stop_worker_for_cleanup", return_value=True) as stop,
+        sqlite3.connect(db_path) as conn,
+    ):
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        scheduler._load_superseded_worker_stops(cursor, db_path)
+        assert scheduler._retry_superseded_worker_stops(cursor, 1001, db_path) == set()
+        stop.assert_called_once_with(
+            task_id,
+            None,
+            "dispatch.spawn_superseded_retry",
+            pid=pid,
+            identity=worker_identity,
+            db_path=db_path,
+            execution_id=execution_id,
+        )
+        assert not scheduler._task_has_quarantined_worker(db_path, task_id)
+        assert conn.execute(
+            "SELECT 1 FROM superseded_worker_stops WHERE task_id = ?", (task_id,)
+        ).fetchone() is None
+
+    task = _read_task(db_path, task_id)
+    assert (task["status"], task["assignee"], task["worker_pid"]) == (
+        expected_status, assignee, None
+    )
+    assert json.loads(task["metadata"]) == {"operator_note": "preserve", **stage_metadata}
 
 
 @pytest.mark.parametrize(

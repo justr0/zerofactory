@@ -1,14 +1,15 @@
 """Source decoding and diagnostic transport regressions for the slop gate."""
 
 import os
+import shlex
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from dispatcher.slop_gate import (
-    _read_post_image_source,
     analyze_workspace_diff,
     build_diff_hygiene_scorecard,
     run_deterministic_slop_gate,
@@ -33,7 +34,8 @@ def test_cr_only_untracked_python_accepts_second_line_cookie(tmp_path):
     assert report.errors == []
 
 
-def test_cr_only_tracked_source_keeps_physical_test_positions(tmp_path):
+@pytest.mark.parametrize("staged", [True, False])
+def test_cr_only_tracked_source_keeps_physical_test_positions(tmp_path, staged):
     repo = _init_repo(tmp_path)
     path = "tests/test_cr.py"
     (repo / path).write_bytes(
@@ -41,7 +43,10 @@ def test_cr_only_tracked_source_keeps_physical_test_positions(tmp_path):
         b"def test_asserted():\r    assert '\xe9'\r"
         b"def test_unasserted():\r    case = '\xe9'\r"
     )
-    _git(repo, "add", "--", path)
+    if staged:
+        _git(repo, "add", "--", path)
+    else:
+        _git(repo, "add", "--intent-to-add", "--", path)
 
     report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
 
@@ -126,31 +131,133 @@ def test_absent_skip_worktree_postimage_uses_staged_blob_not_head(tmp_path):
     ]
 
 
-def test_missing_non_skip_worktree_postimage_does_not_use_index(tmp_path):
+def test_stat_clean_postimage_uses_staged_blob_not_physical_file(tmp_path):
     repo = _init_repo(tmp_path)
     path = "tests/test_app.py"
-    (repo / path).unlink()
-
-    with pytest.raises(FileNotFoundError):
-        _read_post_image_source(repo, path, working_tree=True)
-
-
-@pytest.mark.skipif(os.name != "posix", reason="uses directory and file symlinks")
-@pytest.mark.parametrize("ancestor", [False, True])
-def test_skip_worktree_postimage_rejects_physical_symlinks(tmp_path, ancestor):
-    repo = _init_repo(tmp_path)
-    path = "tests/test_app.py"
-    _git(repo, "update-index", "--skip-worktree", "--", path)
-    external = tmp_path / "external"
-    external.mkdir()
-    (external / "test_app.py").write_bytes(b"def test_external():\n    assert True\n")
     file = repo / path
-    file.unlink()
-    if ancestor:
-        file.parent.rmdir()
-        file.parent.symlink_to(external, target_is_directory=True)
-    else:
-        file.symlink_to(external / file.name)
+    previous = file.read_bytes()
+    file.write_bytes(previous + b"\n\ndef test_staged():\n    value = 1\n")
+    _git(repo, "add", "--", path)
+    _git(repo, "update-index", "--assume-unchanged", "--", path)
+    file.write_bytes(b"def test_physical(:\n")
+    (repo / ".git/info/attributes").write_text(f"{path} filter=exact\n")
+    _git(repo, "config", "filter.exact.clean", "exit 1")
+    _git(repo, "config", "filter.exact.required", "true")
 
-    with pytest.raises(OSError):
-        _read_post_image_source(repo, path, working_tree=True)
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert [(e.rule, e.file, e.line) for e in report.errors] == [
+        ("assertion_free_test", path, previous.count(b"\n") + 3)
+    ]
+
+
+def test_missing_non_skip_worktree_path_is_a_deletion(tmp_path):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_app.py"
+    file = repo / path
+    previous = file.read_bytes()
+    file.write_bytes(previous + b"\n\ndef test_staged():\n    value = 1\n")
+    _git(repo, "add", "--", path)
+    file.unlink()
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert report.test_lines_added == 0
+    assert report.test_lines_deleted == previous.count(b"\n")
+    assert report.errors == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses file symlinks")
+def test_worktree_symlink_replacement_is_not_python_source(tmp_path):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_app.py"
+    file = repo / path
+    previous = file.read_bytes()
+    external = tmp_path / "test_external.py"
+    external.write_bytes(b"def test_external(:\n")
+    file.unlink()
+    file.symlink_to(external)
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert report.files_changed == [path]
+    assert report.test_lines_added == 0
+    assert report.test_lines_deleted == previous.count(b"\n")
+    assert report.errors == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="clean driver uses POSIX shell quoting")
+@pytest.mark.parametrize("staged", [False, True])
+def test_gate_analyzes_clean_filtered_test_content(tmp_path, staged):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_app.py"
+    file = repo / path
+    previous = file.read_bytes()
+    driver = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'# license\\n# copyright\\n' + sys.stdin.buffer.read())"
+    )
+    (repo / ".git/info/attributes").write_text(f"{path} filter=license\n")
+    _git(repo, "config", "filter.license.clean", shlex.join([sys.executable, "-c", driver]))
+    _git(repo, "config", "filter.license.required", "true")
+    _git(repo, "checkout", "main")
+    _git(repo, "add", "--renormalize", "--", path)
+    _git(repo, "commit", "-m", "store the clean-filtered test")
+    _git(repo, "checkout", "-B", "task/slop-test")
+
+    file.write_bytes(
+        previous.replace(b"assert 0 == 0", b"assert 0 < 1")
+        + b"\n\ndef test_filtered():\n    result = 1"
+    )
+    if staged:
+        _git(repo, "add", "--", path)
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert (report.test_lines_added, report.test_lines_deleted) == (5, 1)
+    assert [(e.rule, e.file, e.line) for e in report.errors] == [
+        ("assertion_free_test", path, previous.count(b"\n") + 5)
+    ]
+
+
+def test_untracked_test_does_not_run_configured_clean_filter(tmp_path):
+    repo = _init_repo(tmp_path)
+    path = "tests/test_untracked.py"
+    (repo / ".git/info/attributes").write_text(f"{path} filter=untracked\n")
+    _git(repo, "config", "filter.untracked.clean", "exit 1")
+    _git(repo, "config", "filter.untracked.required", "true")
+    (repo / path).write_bytes(b"def test_untracked():\n    assert True\n")
+
+    report = analyze_workspace_diff(repo, target_branch="main", include_working_tree=True)
+
+    assert report.test_files_changed == [path]
+    assert report.errors == []
+
+
+@pytest.mark.parametrize("working_tree", [True, False])
+@pytest.mark.parametrize("asserted", [True, False])
+def test_replacing_historical_syntax_fixture_only_pairs_unverified_tests(
+    tmp_path, working_tree, asserted
+):
+    repo = _init_repo(tmp_path)
+    path = "tests/fixtures/input.py"
+    file = repo / path
+    _git(repo, "checkout", "main")
+    file.parent.mkdir()
+    file.write_bytes(b"return = 1\n")
+    _git(repo, "add", "--", path)
+    _git(repo, "commit", "-m", "record malformed syntax fixture")
+    _git(repo, "checkout", "-B", "task/slop-test")
+    body = b"assert True\n" if asserted else b"value = 0\n"
+    file.write_bytes(b"def test_replacement():\n    " + body)
+    if not working_tree:
+        _git(repo, "commit", "-am", "replace syntax fixture")
+
+    report = analyze_workspace_diff(
+        repo, target_branch="main", include_working_tree=working_tree
+    )
+
+    assert report.test_files_changed == [path]
+    assert [(e.rule, e.file, e.line) for e in report.errors] == (
+        [] if asserted else [("diff_inspection_failed", path, 0)]
+    )

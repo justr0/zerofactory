@@ -143,7 +143,9 @@ def _legacy_pid_evidence_agrees(
     metadata_pid: int | str | None, column_pid: int | str | None
 ) -> bool:
     """Require matching, valid persisted PIDs before legacy absence recovery."""
-    if metadata_pid is None or column_pid is None:
+    if not (
+        isinstance(metadata_pid, (int, str)) and isinstance(column_pid, (int, str))
+    ):
         return False
     try:
         metadata_value = int(metadata_pid)
@@ -1392,6 +1394,82 @@ def reap_active_workers(
                 task_id,
             )
             continue
+        awaiting_builder_packaging = (
+            row_status == "running"
+            and meta.get("awaiting_pr") is True
+            and curr_asgn.strip().lower()
+            not in {"human", "zf-reviewer", "zf-orchestrator"}
+        )
+        if (
+            awaiting_builder_packaging
+            and "worker_execution_id" not in meta
+            and "worker_process_identity" not in meta
+            and (metadata_pid is not None or column_pid is not None)
+        ):
+            # The legacy builder already requested packaging. Its absent process
+            # is not a lost-worker outcome, and no persisted identity can authorize
+            # a stop. Detach only the exact row for which the whole session is gone.
+            sessions = meta.get("sessions")
+            if (
+                not _legacy_pid_evidence_agrees(metadata_pid, column_pid)
+                or meta.get("superseded_worker_stop_pending")
+                or "pending_worker_transition" in meta
+                or "pending_worker_timeout" in meta
+                or (
+                    isinstance(sessions, list)
+                    and any(
+                        isinstance(session, dict)
+                        and session.get("status") == "ongoing"
+                        and session.get("pid") is not None
+                        and not _legacy_pid_evidence_agrees(session["pid"], column_pid)
+                        for session in sessions
+                    )
+                )
+            ):
+                continue
+            try:
+                registered_identity = get_worker_process_identity(
+                    task_id, db_path=marker_db_path
+                )
+            except (OSError, ValueError):
+                continue
+            if registered_identity is not None or not _legacy_worker_tree_gone(column_pid):
+                continue
+            _mark_task_session_ended(meta, now)
+            for key in (
+                "worker_pid",
+                "started_at",
+                "session_id",
+                "spawning_at",
+                "worker_teardown_unconfirmed",
+                "reviewer_handoff_worker_stop_unconfirmed",
+            ):
+                meta.pop(key, None)
+            meta["legacy_packaging_worker_detached"] = True
+            clear_started_at = (
+                ", started_at = NULL"
+                if "started_at" in timeout_snapshot_columns
+                else ""
+            )
+            cursor.execute(
+                "UPDATE tasks SET metadata = ?, updated_at = ?, worker_pid = NULL"
+                + clear_started_at
+                + " WHERE "
+                + timeout_snapshot_where,
+                (
+                    json.dumps(meta),
+                    now,
+                    task_id,
+                    *(row[column] for column in timeout_snapshot_columns),
+                ),
+            )
+            if cursor.rowcount == 1:
+                reaped += 1
+                _log.info(
+                    "Reaper: detached absent legacy packaging worker for %s", task_id
+                )
+            continue
+
         worker_execution_id = _worker_execution_id(meta)
 
         proc, pid = _current_worker_handle(
@@ -2080,6 +2158,13 @@ def reap_active_workers(
             and not pid
             and not has_ongoing_session
         ):
+            if (
+                awaiting_builder_packaging
+                and meta.get("legacy_packaging_worker_detached") is True
+                and "worker_execution_id" not in meta
+                and "worker_process_identity" not in meta
+            ):
+                continue
             claim_age = max(0, now - int(row["updated_at"] or now))
             spawning_at = meta.get("spawning_at")
             spawn_age = max(0, now - int(spawning_at)) if spawning_at else claim_age

@@ -195,9 +195,49 @@ def _procfs_matches_pid_namespace(namespace: tuple[int, int]) -> bool:
     )
 
 
+def _procfs_mount_allows_complete_census() -> bool:
+    """Reject procfs mounts that can hide PID entries or their identity data."""
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_bytes()
+    except OSError:
+        return False
+
+    procfs_mounted = False
+    for line in mountinfo.splitlines():
+        mount, separator, filesystem = line.partition(b" - ")
+        mount_fields = mount.split()
+        filesystem_fields = filesystem.split()
+        if not separator or len(mount_fields) < 6 or len(filesystem_fields) != 3:
+            return False
+
+        mountpoint = mount_fields[4]
+        if mountpoint != b"/proc":
+            # A mount over a PID directory or its files can mask a live
+            # process's evidence while leaving procfs and /proc/self usable.
+            if (
+                mountpoint.startswith(b"/proc/")
+                and mountpoint[6:].split(b"/", 1)[0].isdigit()
+            ):
+                return False
+            continue
+        if mount_fields[3] != b"/" or filesystem_fields[0] != b"proc":
+            return False
+
+        for options in (mount_fields[5], filesystem_fields[2]):
+            for option in options.split(b","):
+                name, _, value = option.partition(b"=")
+                # hidepid=1 still lists other users' PIDs but denies stat.
+                # Higher modes can omit PIDs or make their files appear gone.
+                if name == b"hidepid" and value not in (b"0", b"off"):
+                    return False
+                if name == b"subset":
+                    return False
+        procfs_mounted = True
+    return procfs_mounted
+
 
 def worker_identity_capture_supported() -> bool:
-    """Whether this host can capture a stable managed worker identity."""
+    """Whether this host can capture and resolve a managed worker identity."""
     if IS_WINDOWS:
         return True
     if sys.platform != "linux":
@@ -208,6 +248,7 @@ def worker_identity_capture_supported() -> bool:
         and isinstance(_proc_stat_identity(pid), tuple)
         and _kernel_boot_id() is not None
         and _pid_namespace_identity(pid) is not None
+        and _procfs_mount_allows_complete_census()
     )
 
 
@@ -1935,7 +1976,7 @@ def _pid_is_ancestor(pid: int) -> bool:
 
     ``hermes zerofactory block <own task>`` runs as a tool command of the very
     worker whose task it transitions.  Tool commands get their own session, so
-    the ``getpgrp`` guard does not see the relationship; the command then
+    the session guard does not see the relationship; the command then
     SIGTERMed its own worker mid-command and the reaper booked the stop as a
     crash.  Walking the parent chain catches that case.
 
@@ -2499,7 +2540,10 @@ def _snapshot_owned_process_group(
         return "unknown", [], pgid
     if current_boot_id != boot_id:
         return "gone", [], pgid
-    if not _procfs_matches_pid_namespace(namespace):
+    if not (
+        _procfs_matches_pid_namespace(namespace)
+        and _procfs_mount_allows_complete_census()
+    ):
         return "unknown", [], pgid
     try:
         entries = list(Path("/proc").iterdir())
@@ -2868,9 +2912,9 @@ def terminate_process_group(
     fields = _identity_fields(identity)
     if fields is None or not is_signal_safe_target(pid) or fields[0] != pid:
         return False
-    _worker_pid, pgid, _start, _boot_id, _token, _db_path = fields
+    _worker_pid, session_id, _start, _boot_id, _token, _db_path = fields
     try:
-        if pgid == os.getpgrp():
+        if session_id == os.getsid(0):
             return False
     except (AttributeError, OSError):
         return False
