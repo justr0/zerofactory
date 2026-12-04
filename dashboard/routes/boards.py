@@ -59,6 +59,55 @@ def _normalize_repository_response(repository: dict[str, Any]) -> dict[str, Any]
     return repository
 
 
+def _guard_checkout_repository_change(
+    cursor,
+    slug: str,
+    repo_alias: str,
+    *,
+    git_url: str | None = None,
+    target_branch: str | None = None,
+    deleting: bool = False,
+) -> None:
+    """Protect explicit links and the first link used by aliasless tasks."""
+    current = cursor.execute(
+        "SELECT git_url, target_branch FROM board_repositories "
+        "WHERE board_slug = ? AND repo_alias = ?",
+        (slug, repo_alias),
+    ).fetchone()
+    if deleting:
+        if current is None:
+            return
+    elif current is not None and (
+        (git_url is None or git_url == current["git_url"])
+        and (target_branch is None or target_branch == current["target_branch"])
+    ):
+        return
+
+    # An insertion only changes the default binding if there was no link yet.
+    referenced_alias = repo_alias if current is not None else None
+    if cursor.execute(
+        """SELECT 1 FROM tasks
+           WHERE board_slug = ?
+             AND (repo_alias = ? OR (
+                 NULLIF(TRIM(repo_alias), '') IS NULL AND ? IS (
+                     SELECT repo_alias FROM board_repositories
+                     WHERE board_slug = ? ORDER BY id ASC LIMIT 1
+                 )
+             ))
+             AND CASE WHEN json_valid(metadata)
+                 THEN json_type(metadata, '$.pending_checkout_add') IS NOT NULL END
+           LIMIT 1""",
+        (slug, referenced_alias, referenced_alias, slug),
+    ).fetchone():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Resolve pending checkout provisioning before changing "
+                f"repository '{repo_alias}' on board '{slug}'."
+            ),
+        )
+
+
 def _shape_board_response(cursor, board: dict[str, Any]) -> None:
     board["architecture"] = (board.get("architecture") or "").strip()
     board["auto_record_memory"] = bool(board.get("auto_record_memory", 1))
@@ -493,6 +542,7 @@ def update_board(slug: str, req: BoardUpdate):
     init_db()
     now = int(time.time())
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT slug FROM boards WHERE slug = ?", (slug,))
         if not cursor.fetchone():
@@ -533,6 +583,9 @@ def update_board(slug: str, req: BoardUpdate):
                     continue
                 r_url = r.git_url.strip()
                 r_branch = (r.target_branch or "main").strip()
+                _guard_checkout_repository_change(
+                    cursor, slug, r_alias, git_url=r_url, target_branch=r_branch
+                )
                 reviewers = sorted(
                     {
                         u.strip().lstrip("@").lower()
@@ -562,6 +615,17 @@ def update_board(slug: str, req: BoardUpdate):
             ).fetchone()
             if first_repo:
                 r_id = first_repo[0]
+                _guard_checkout_repository_change(
+                    cursor,
+                    slug,
+                    first_repo["repo_alias"],
+                    git_url=req.git_url.strip() if req.git_url is not None else None,
+                    target_branch=(
+                        req.target_branch.strip()
+                        if req.target_branch is not None
+                        else None
+                    ),
+                )
                 r_updates = []
                 r_params = []
                 if req.git_url is not None:
@@ -655,6 +719,7 @@ def add_board_repository(slug: str, req: BoardRepoCreate):
     init_db()
     now = int(time.time())
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT slug FROM boards WHERE slug = ?", (slug,))
         if not cursor.fetchone():
@@ -680,6 +745,9 @@ def add_board_repository(slug: str, req: BoardRepoCreate):
                 status_code=409,
                 detail=f"Repository '{r_alias}' already exists on board '{slug}'",
             )
+        _guard_checkout_repository_change(
+            cursor, slug, r_alias, git_url=r_url, target_branch=r_branch
+        )
 
         cursor.execute(
             """INSERT INTO board_repositories
@@ -704,6 +772,7 @@ def update_board_repository(slug: str, repo_alias: str, req: BoardRepoUpdate):
     init_db()
     now = int(time.time())
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute(
             "SELECT id FROM board_repositories WHERE board_slug = ? AND repo_alias = ?",
@@ -714,6 +783,15 @@ def update_board_repository(slug: str, repo_alias: str, req: BoardRepoUpdate):
                 status_code=404,
                 detail=f"Repository '{repo_alias}' not found on board '{slug}'",
             )
+        _guard_checkout_repository_change(
+            cursor,
+            slug,
+            repo_alias,
+            git_url=req.git_url.strip() if req.git_url is not None else None,
+            target_branch=(
+                req.target_branch.strip() if req.target_branch is not None else None
+            ),
+        )
 
         updates = []
         params = []
@@ -758,7 +836,9 @@ def delete_board_repository(slug: str, repo_alias: str):
     """Remove a repository from a board."""
     init_db()
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
+        _guard_checkout_repository_change(cursor, slug, repo_alias, deleting=True)
         cursor.execute(
             "DELETE FROM board_repositories WHERE board_slug = ? AND repo_alias = ?",
             (slug, repo_alias),

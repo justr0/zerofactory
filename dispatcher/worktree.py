@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import partial
 from hashlib import sha256
@@ -32,10 +32,12 @@ from .process_manager import database_path_for_connection
 from .state_machine import transition_task
 from .worktree_provision import (
     CheckoutAddIntent,
+    CheckoutAddPlan,
     add_locked_checkout,
     finish_checkout_add,
     load_checkout_add,
-    prepare_checkout_add,
+    materialize_checkout_add,
+    plan_checkout_add,
     supports_durable_checkout_add,
 )
 from paths import resolve_local_git_checkout
@@ -279,6 +281,8 @@ _CHECKOUT_OWNER_COLUMNS = (
     "board_slug",
     "repo_alias",
     "pr_url",
+    "worker_pid",
+    "started_at",
     "workspace_kind",
     "workspace_path",
     "branch_name",
@@ -369,6 +373,10 @@ def _run_fenced_checkout_git(fd, *args, **kwargs):
         os.set_handle_inheritable(handle, False)
 
 
+def _checkout_owner_snapshot(row: sqlite3.Row) -> list:
+    return [row[column] for column in _CHECKOUT_OWNER_COLUMNS]
+
+
 def _checkout_owner(cursor: sqlite3.Cursor, task_id: str):
     row = cursor.execute(
         f"SELECT {', '.join(_CHECKOUT_OWNER_COLUMNS)}, metadata FROM tasks WHERE id = ?",
@@ -384,6 +392,31 @@ def _checkout_owner(cursor: sqlite3.Cursor, task_id: str):
     return owner, raw, meta
 
 
+def _checkout_repository_link(cursor, board_slug, repo_alias):
+    if not board_slug:
+        return None
+    try:
+        if repo_alias:
+            row = cursor.execute(
+                "SELECT id, repo_alias, git_url, target_branch FROM board_repositories "
+                "WHERE board_slug = ? AND repo_alias = ?", (board_slug, repo_alias),
+            ).fetchone()
+        else:
+            row = cursor.execute(
+                "SELECT id, repo_alias, git_url, target_branch FROM board_repositories "
+                "WHERE board_slug = ? ORDER BY id ASC LIMIT 1", (board_slug,),
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if repo_alias or "no such table" not in str(exc):
+            raise
+        row = None
+    if repo_alias and row is None:
+        raise ValueError(
+            f"repository alias '{repo_alias}' is not linked to board '{board_slug}'"
+        )
+    return tuple(row) if row is not None else None
+
+
 def _commit_checkout_owner(
     cursor: sqlite3.Cursor,
     task_id: str,
@@ -392,6 +425,8 @@ def _commit_checkout_owner(
     meta: dict,
     *,
     publication: tuple[str, str] | None = None,
+    claim_repository: tuple[str | None, str | None, tuple | None] | None = None,
+    normalization: tuple[str, bool] | None = None,
 ) -> None:
     """Commit only our row CAS; never commit or roll back a caller transaction."""
     conn = cursor.connection
@@ -399,11 +434,21 @@ def _commit_checkout_owner(
         raise ValueError("checkout publication requires an idle connection")
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if claim_repository is not None:
+            board_slug, repo_alias, expected_link = claim_repository
+            if _checkout_repository_link(cursor, board_slug, repo_alias) != expected_link:
+                raise ValueError("linked repository changed before checkout claim")
         assignment = "metadata = ?"
         values = [json.dumps(meta)]
         if publication is not None:
             assignment += ", workspace_kind = 'dir', workspace_path = ?, branch_name = ?"
             values.extend(publication)
+        if normalization is not None:
+            assignee, fallback = normalization
+            assignment += ", assignee = ?"
+            values.append(assignee)
+            if fallback:
+                assignment += ", skills = '[]'"
         cursor.execute(
             f"UPDATE tasks SET {assignment} WHERE id = ? AND {_CHECKOUT_OWNER_MATCH} "
             "AND metadata IS ?",
@@ -495,47 +540,60 @@ def _provision_primary_checkout(
     repo,
     checkout,
     branch,
-    default_branch,
+    target_branch,
+    claim_repository,
     run_git,
 ):
     if cursor.connection.in_transaction:
         raise ValueError("new primary checkout deferred until caller commits")
     ref = f"refs/heads/{branch}"
+    default_branch = None
     if _PENDING_CHECKOUT_ADD not in meta:
-        ref_args = _checkout_add_ref_args(repo, branch, default_branch, run_git)
-        intent = prepare_checkout_add(
-            repo, checkout, ref, f"zerofactory:{uuid4().hex}", require_absent=True,
-        )
         pending = {
-            "intent": asdict(intent),
-            "owner": owner,
-            "phase": "adding",
-            "ref_args": ref_args,
+            "phase": "claimed", "owner": owner,
+            "destination": [str(repo), str(checkout), ref],
         }
+        meta = {**meta, _PENDING_CHECKOUT_ADD: pending}
         _commit_checkout_owner(
-            cursor, task_id, owner, raw, {**meta, _PENDING_CHECKOUT_ADD: pending}
+            cursor, task_id, owner, raw, meta, claim_repository=claim_repository
         )
     else:
         pending = meta[_PENDING_CHECKOUT_ADD]
         if not isinstance(pending, dict) or pending.get("owner") != owner:
             raise ValueError("checkout owner no longer matches its pending add")
-        intent = CheckoutAddIntent(**pending["intent"])
-        if (intent.repo, intent.checkout, intent.branch_ref) != (
-            str(repo), str(checkout), ref,
-        ):
-            raise ValueError("pending checkout no longer matches the primary destination")
-
     phase = pending.get("phase")
+    if phase == "claimed":
+        if pending.get("destination") != [str(repo), str(checkout), ref]:
+            raise ValueError("claimed checkout no longer matches the primary destination")
+        _require_checkout_attempt(cursor, task_id, owner, pending)
+        default_branch = _d().sync_repo_main(repo, default_branch=target_branch)
+        ref_args = _checkout_add_ref_args(repo, branch, default_branch, run_git)
+        plan = plan_checkout_add(
+            repo, checkout, ref, f"zerofactory:{uuid4().hex}",
+            new_branch_from=ref_args[2] if len(ref_args) == 3 else None,
+        )
+        raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
+        pending = {"plan": asdict(plan), "owner": owner, "phase": "preparing"}
+        meta[_PENDING_CHECKOUT_ADD] = pending
+        _commit_checkout_owner(cursor, task_id, owner, raw, meta)
+        phase = "preparing"
+    if phase == "preparing":
+        plan = CheckoutAddPlan(**pending["plan"])
+        if (plan.repo, plan.checkout, plan.branch_ref) != (str(repo), str(checkout), ref):
+            raise ValueError("pending checkout plan no longer matches the primary destination")
+        _require_checkout_attempt(cursor, task_id, owner, pending)
+        intent = materialize_checkout_add(plan)
+        raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
+        pending = {"intent": asdict(intent), "owner": owner, "phase": "adding"}
+        meta[_PENDING_CHECKOUT_ADD] = pending
+        _commit_checkout_owner(cursor, task_id, owner, raw, meta)
+        phase = "adding"
+
+    intent = CheckoutAddIntent(**pending["intent"])
+    if (intent.repo, intent.checkout, intent.branch_ref) != (str(repo), str(checkout), ref):
+        raise ValueError("pending checkout no longer matches the primary destination")
     if phase == "adding":
-        ref_args = pending.get("ref_args")
-        if ref_args != [branch] and not (
-            isinstance(ref_args, list)
-            and len(ref_args) == 3
-            and ref_args[:2] == ["-b", branch]
-            and isinstance(ref_args[2], str)
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref_args[2])
-        ):
-            raise ValueError("invalid pending checkout add ref")
+        ref_args = ["-b", branch, intent.start_oid] if intent.start_oid else [branch]
         _require_checkout_attempt(cursor, task_id, owner, pending)
         proof = add_locked_checkout(intent, ref_args, run_git=run_git)
         if not proof.locked:
@@ -563,20 +621,26 @@ def _provision_primary_checkout(
     _require_checkout_attempt(cursor, task_id, owner, pending)
     if not finish_checkout_add(intent, proof, run_git=run_git):
         raise ValueError("cannot confirm unlock of the exact published checkout")
-    raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
-    del meta[_PENDING_CHECKOUT_ADD]
-    _commit_checkout_owner(cursor, task_id, owner, raw, meta)
-    return owner
+    return owner, pending, default_branch
 
 
-def _normalize_checkout_assignee(cursor, task_id, requested, assignee, *, fallback):
-    if fallback:
+def _checkout_setup_assignee(assignee: str | None) -> tuple[str, bool]:
+    valid_profiles = getattr(_d(), "VALID_PROFILES", VALID_PROFILES)
+    if not assignee or assignee == "unassigned" or assignee not in valid_profiles:
+        return "zf-builder", True
+    return normalize_assignee(assignee), False
+
+
+def _normalize_checkout_assignee(cursor, task_id, owner, raw, assignee, *, fallback):
+    if fallback or owner[1] != assignee:
+        skills = ", skills = '[]'" if fallback else ""
         cursor.execute(
-            "UPDATE tasks SET assignee = ?, skills = '[]' WHERE id = ?",
-            (assignee, task_id),
+            f"UPDATE tasks SET assignee = ?{skills} WHERE id = ? "
+            f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ?",
+            (assignee, task_id, *owner, raw),
         )
-    elif requested != assignee:
-        cursor.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (assignee, task_id))
+        if cursor.rowcount != 1:
+            raise ValueError("checkout owner changed before assignee normalization")
 
 
 def _reusable_primary_checkout(repo: Path, checkout: Path, branch: str) -> bool:
@@ -626,6 +690,8 @@ def setup_worktree(
     board_slug: str | None = None,
     repo_path: Path | None = None,
     repo_alias: str | None = None,
+    *,
+    expected_task: sqlite3.Row | None = None,
 ) -> str | None:
     """Ensure git worktree and branch exist for task execution."""
     try:
@@ -642,41 +708,36 @@ def setup_worktree(
                 repo_alias = _validate_worktree_component(
                     str(t_row[0]).strip(), "repo_alias"
                 )
-        if repo_alias:
-            if not board_slug or cursor is None:
-                raise ValueError(
-                    "repository alias must be linked to a configured board"
-                )
-            cursor.execute(
-                "SELECT 1 FROM board_repositories WHERE board_slug = ? AND repo_alias = ?",
-                (board_slug, repo_alias),
-            )
-            if not cursor.fetchone():
-                raise ValueError(
-                    f"repository alias '{repo_alias}' is not linked to board '{board_slug}'"
-                )
-    except (sqlite3.Error, TypeError, ValueError) as exc:
+        repository_link = _checkout_repository_link(cursor, board_slug, repo_alias)
+        if repo_alias and not board_slug:
+            raise ValueError("repository alias must be linked to a configured board")
+        if cursor.connection.in_transaction and not os.environ.get("ZEROFACTORY_SKIP_GIT"):
+            return None
+        if expected_task is None:
+            expected_owner, expected_metadata, _ = _checkout_owner(cursor, task_id)
+        else:
+            if expected_task["id"] != task_id:
+                raise ValueError("checkout eligibility snapshot belongs to a different task")
+            expected_owner = _checkout_owner_snapshot(expected_task)
+            expected_metadata = expected_task["metadata"]
+    except (IndexError, sqlite3.Error, TypeError, ValueError) as exc:
         _log.warning("Worktree setup rejected for task %s: %s", task_id, exc)
         return None
 
-    requested_assignee = assignee
-    valid_profiles = getattr(_d(), "VALID_PROFILES", VALID_PROFILES)
-    fallback_assignee = (
-        not assignee or assignee == "unassigned" or assignee not in valid_profiles
-    )
-    assignee = "zf-builder" if fallback_assignee else normalize_assignee(assignee)
+    assignee, fallback_assignee = _checkout_setup_assignee(assignee)
 
     if os.environ.get("ZEROFACTORY_SKIP_GIT"):
-        _normalize_checkout_assignee(
-            cursor, task_id, requested_assignee, assignee, fallback=fallback_assignee
-        )
+        try:
+            _normalize_checkout_assignee(
+                cursor, task_id, expected_owner, expected_metadata, assignee,
+                fallback=fallback_assignee,
+            )
+        except (sqlite3.Error, ValueError) as exc:
+            _log.warning("Worktree setup rejected for task %s: %s", task_id, exc)
         return None
 
     steps = StepTracker(task_id)
     steps.start("worktree.setup", f"assignee={assignee}")
-    if cursor.connection.in_transaction:
-        steps.end("deferred", "checkout setup requires an idle database connection")
-        return None
 
     # Resolve primary repo path
     try:
@@ -723,76 +784,74 @@ def setup_worktree(
 
     branch_name = f"task/{task_id}"
 
+    fences = ExitStack()
     try:
         repo_path = repo_path.resolve(strict=True)
         fence = _task_checkout_lock_path(cursor.connection, db_path, task_id)
-        with _checkout_file_lock(fence) as fence_fd:
-            if fence_fd is None:
-                raise ValueError("task checkout is already being provisioned")
-            run_git = partial(_run_fenced_checkout_git, fence_fd)
-            owner, raw, meta = _checkout_owner(cursor, task_id)
-            if (owner[2], owner[3], (owner[4] or "").strip() or None) != (
-                tenant, board_slug, repo_alias,
-            ):
-                raise ValueError("task repository binding changed before checkout setup")
-            pending = _PENDING_CHECKOUT_ADD in meta
-            if not pending and not os.path.lexists(worktree_dir):
-                checked_out = _find_checked_out_worktree(repo_path, branch_name)
-                if checked_out is not None:
-                    worktree_dir = _validate_worktree_destination(
-                        checked_out, task_root, worktree_base
-                    )
-            new_checkout = not os.path.lexists(worktree_dir)
-            supported = supports_durable_checkout_add()
-            if pending and not supported:
-                raise ValueError("this platform cannot safely finish the pending checkout add")
-            durable = pending or (new_checkout and supported)
-            if not pending and not new_checkout and not _reusable_primary_checkout(
-                repo_path, worktree_dir, branch_name
-            ):
-                raise ValueError("existing primary destination is not a live task checkout")
-            target_branch = _checkout_target_branch(cursor, board_slug, repo_alias)
-            if pending:
-                # Recovery uses the recorded add arguments, not whatever the base is now.
-                owner = _provision_primary_checkout(
-                    cursor, task_id, owner, raw, meta, repo_path, worktree_dir,
-                    branch_name, None, run_git,
+        fence_fd = fences.enter_context(_checkout_file_lock(fence))
+        if fence_fd is None:
+            raise ValueError("task checkout is already being provisioned")
+        run_git = partial(_run_fenced_checkout_git, fence_fd)
+        owner, raw, meta = _checkout_owner(cursor, task_id)
+        if owner != expected_owner or raw != expected_metadata:
+            raise ValueError("task eligibility changed before checkout setup")
+        if (owner[2], owner[3], (owner[4] or "").strip() or None) != (
+            tenant, board_slug, repo_alias,
+        ):
+            raise ValueError("task repository binding changed before checkout setup")
+        if _checkout_repository_link(cursor, board_slug, repo_alias) != repository_link:
+            raise ValueError("linked repository changed before checkout setup")
+        pending = _PENDING_CHECKOUT_ADD in meta
+        if not pending and not os.path.lexists(worktree_dir):
+            checked_out = _find_checked_out_worktree(repo_path, branch_name)
+            if checked_out is not None:
+                worktree_dir = _validate_worktree_destination(
+                    checked_out, task_root, worktree_base
                 )
+        new_checkout = not os.path.lexists(worktree_dir)
+        supported = supports_durable_checkout_add()
+        if pending and not supported:
+            raise ValueError("this platform cannot safely finish the pending checkout add")
+        durable = pending or (new_checkout and supported)
+        if not pending and not new_checkout and not _reusable_primary_checkout(
+            repo_path, worktree_dir, branch_name
+        ):
+            raise ValueError("existing primary destination is not a live task checkout")
+        target_branch = (
+            (repository_link[3] or "").strip() if repository_link is not None else ""
+        ) or _checkout_target_branch(cursor, board_slug, repo_alias)
+        default_branch = None
+        if durable:
+            worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+            owner, journal, default_branch = _provision_primary_checkout(
+                cursor, task_id, owner, raw, meta, repo_path, worktree_dir,
+                branch_name, target_branch, (board_slug, repo_alias, repository_link),
+                run_git,
+            )
+        if default_branch is None:
             default_branch = _d().sync_repo_main(repo_path, default_branch=target_branch)
-            if new_checkout and not pending:
-                worktree_dir.parent.mkdir(parents=True, exist_ok=True)
-                if durable:
-                    owner = _provision_primary_checkout(
-                        cursor, task_id, owner, raw, meta, repo_path, worktree_dir,
-                        branch_name, default_branch, run_git,
-                    )
-                else:
-                    # No journal is present and this platform cannot release
-                    # a locked add by proven identity. Keep ordinary setup
-                    # available, but never apply this path to a pending add.
-                    *options, ref = _checkout_add_ref_args(
-                        repo_path, branch_name, default_branch, run_git
-                    )
-                    if os.path.lexists(worktree_dir):
-                        raise ValueError("primary destination appeared during setup")
-                    run_git(
-                        ["git", "worktree", "add", *options, "--", str(worktree_dir), ref],
-                        check=True,
-                        cwd=repo_path,
-                        env=git_subprocess_env(),
-                        timeout=_WORKTREE_ADD_TIMEOUT,
-                    )
-                    if not _reusable_primary_checkout(repo_path, worktree_dir, branch_name):
-                        raise ValueError("Git did not create a live primary task checkout")
-            if assignee == "zf-builder":
-                _d().pull_and_merge_main(worktree_dir, repo_path, default_branch)
+        if new_checkout and not durable:
+            # This platform cannot release a locked add by proven identity.
+            worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+            *options, ref = _checkout_add_ref_args(repo_path, branch_name, default_branch, run_git)
+            if os.path.lexists(worktree_dir):
+                raise ValueError("primary destination appeared during setup")
+            run_git(
+                ["git", "worktree", "add", *options, "--", str(worktree_dir), ref],
+                check=True, cwd=repo_path, env=git_subprocess_env(), timeout=_WORKTREE_ADD_TIMEOUT,
+            )
+            if not _reusable_primary_checkout(repo_path, worktree_dir, branch_name):
+                raise ValueError("Git did not create a live primary task checkout")
+        if assignee == "zf-builder":
+            _d().pull_and_merge_main(worktree_dir, repo_path, default_branch)
 
         # Provision side-by-side sibling repositories
         if cursor and board_slug:
+            primary_alias = repository_link[1] if repository_link is not None else target_name
             try:
                 cursor.execute(
                     "SELECT repo_alias, git_url, target_branch FROM board_repositories WHERE board_slug = ? AND repo_alias != ?",
-                    (board_slug, target_name),
+                    (board_slug, primary_alias),
                 )
                 sibling_rows = [dict(r) for r in cursor.fetchall()]
                 for s in sibling_rows:
@@ -814,7 +873,7 @@ def setup_worktree(
                             except Exception:
                                 pass
                             s_ref = f"origin/{s_branch}"
-                            v = subprocess.run(
+                            v = run_git(
                                 [
                                     "git",
                                     "show-ref",
@@ -826,7 +885,7 @@ def setup_worktree(
                                 timeout=5,
                             )
                             if v.returncode != 0:
-                                v2 = subprocess.run(
+                                v2 = run_git(
                                     [
                                         "git",
                                         "show-ref",
@@ -839,7 +898,7 @@ def setup_worktree(
                                 )
                                 s_ref = s_branch if v2.returncode == 0 else "HEAD"
                             try:
-                                subprocess.run(
+                                run_git(
                                     [
                                         "git",
                                         "worktree",
@@ -875,13 +934,19 @@ def setup_worktree(
             )
             if cursor.rowcount != 1:
                 raise ValueError("checkout owner changed during setup")
+            owner = [*owner[:-3], "dir", str(worktree_dir), branch_name]
+            _normalize_checkout_assignee(
+                cursor, task_id, owner, raw, assignee, fallback=fallback_assignee
+            )
         else:
-            current_owner, _, current_meta = _checkout_owner(cursor, task_id)
-            if current_owner != owner or _PENDING_CHECKOUT_ADD in current_meta:
-                raise ValueError("checkout owner changed after unlock")
-        _normalize_checkout_assignee(
-            cursor, task_id, requested_assignee, assignee, fallback=fallback_assignee
-        )
+            raw, meta = _require_checkout_attempt(cursor, task_id, owner, journal)
+            del meta[_PENDING_CHECKOUT_ADD]
+            normalization = (assignee, fallback_assignee) if (
+                fallback_assignee or owner[1] != assignee
+            ) else None
+            _commit_checkout_owner(
+                cursor, task_id, owner, raw, meta, normalization=normalization
+            )
         steps.end("ok", f"{worktree_dir} branch={branch_name}")
         return str(worktree_dir)
     except Exception as e:
@@ -903,6 +968,8 @@ def setup_worktree(
             except Exception:
                 pass
         return None
+    finally:
+        fences.close()
 
 
 def _handle_local_merge_conflict(

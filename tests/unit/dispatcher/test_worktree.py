@@ -35,6 +35,8 @@ def _init_tasks_db(conn: sqlite3.Connection):
             board_slug TEXT,
             repo_alias TEXT,
             pr_url TEXT,
+            worker_pid INTEGER,
+            started_at INTEGER,
             skills TEXT,
             metadata TEXT,
             workspace_kind TEXT,
@@ -104,9 +106,12 @@ def _setup_worktree_for_test(
 
 def _add_repo_rows(conn: sqlite3.Connection, rows: list[tuple[str, str, str]]) -> None:
     conn.execute(
-        "CREATE TABLE board_repositories (board_slug TEXT, repo_alias TEXT, git_url TEXT, target_branch TEXT)"
+        "CREATE TABLE board_repositories (id INTEGER PRIMARY KEY, board_slug TEXT, repo_alias TEXT, git_url TEXT, target_branch TEXT)"
     )
-    conn.executemany("INSERT INTO board_repositories VALUES (?, ?, ?, 'main')", rows)
+    conn.executemany(
+        "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
+        "VALUES (?, ?, ?, 'main')", rows,
+    )
 
 
 # --- 1. resolve_task_repo_path ---
@@ -473,20 +478,41 @@ def test_setup_worktree_multi_repo_side_by_side(tmp_path: Path):
     # Intercept home directory to isolate worktrees under tmp_path / "home"
     fake_home = tmp_path / "home"
     fake_home.mkdir()
+    real_run = subprocess.run
+
+    def interrupt_sibling(command, **kwargs):
+        if command[:4] == ["git", "worktree", "add", "--detach"]:
+            raise _CheckoutSetupInterrupted
+        return real_run(command, **kwargs)
+
     with (
         patch("dispatcher.worktree.Path.home", return_value=fake_home),
         patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
     ):
-        ws_path = setup_worktree(
-            cur,
-            task_id="t-101",
-            title="Multi Repo Task",
-            assignee="zf-builder",
-            tenant=None,
-            db_path=db_path,
-            board_slug="test-board",
-            repo_alias="prim",
-        )
+        def setup():
+            return setup_worktree(
+                cur, "t-101", "Multi Repo Task", "zf-builder", None, db_path,
+                board_slug="test-board", repo_alias="prim",
+            )
+
+        with (
+            patch("dispatcher.worktree.subprocess.run", side_effect=interrupt_sibling),
+            pytest.raises(_CheckoutSetupInterrupted),
+        ):
+            setup()
+        workspace, raw = conn.execute(
+            "SELECT workspace_path, metadata FROM tasks WHERE id = 't-101'"
+        ).fetchone()
+        assert json.loads(raw)["pending_checkout_add"]["phase"] == "published"
+        assert not _checkout_git_lock(Path(workspace)).exists()
+        assert not (Path(workspace).parent / "sib").exists()
+
+        with patch("dispatcher.worktree.subprocess.run", wraps=real_run) as run:
+            ws_path = setup()
+        assert ws_path == workspace
+        assert _checkout_mutations(run) == ["add"]  # Only the sibling is added.
+        raw = conn.execute("SELECT metadata FROM tasks WHERE id = 't-101'").fetchone()[0]
+        assert "pending_checkout_add" not in json.loads(raw)
         conn.commit()
 
         assert ws_path is not None
@@ -563,12 +589,7 @@ def test_setup_worktree_reuses_existing_checked_out_worktree(tmp_path: Path):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     _init_tasks_db(conn)
-    conn.execute(
-        "CREATE TABLE board_repositories (board_slug TEXT, repo_alias TEXT, target_branch TEXT)"
-    )
-    conn.execute(
-        "INSERT INTO board_repositories VALUES ('test-board', 'different_alias', 'main')"
-    )
+    _add_repo_rows(conn, [("test-board", "different_alias", "unused")])
     conn.execute(
         "INSERT INTO tasks (id, title, assignee, board_slug, repo_alias) "
         "VALUES ('t-exist', 'Existing WT Task', 'zf-builder', 'test-board', 'different_alias')"
@@ -667,6 +688,89 @@ def _primary_checkout_row(tmp_path: Path) -> tuple:
             "SELECT workspace_kind, workspace_path, branch_name, metadata "
             "FROM tasks WHERE id = 't-provision'"
         ).fetchone()
+
+
+@pytest.mark.parametrize("repo_alias", [None, "primary"])
+@pytest.mark.parametrize("change", ["unlink", "retarget"])
+@pytest.mark.usefixtures("primary_checkout")
+def test_primary_checkout_rejects_repository_link_changed_at_claim(
+    tmp_path: Path,
+    change: str,
+    git_repo: Path,
+    repo_alias: str | None,
+):
+    from dispatcher import worktree
+
+    db_path = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        _add_repo_rows(conn, [("test-board", "primary", str(git_repo))])
+        conn.execute(
+            "UPDATE tasks SET board_slug = 'test-board', repo_alias = ?",
+            (repo_alias,),
+        )
+
+    commit = worktree._commit_checkout_owner
+
+    def change_before_claim(*args, **kwargs):
+        assert kwargs.get("claim_repository") is not None
+        with closing(sqlite3.connect(db_path, timeout=0)) as other, other:
+            if change == "unlink":
+                other.execute("DELETE FROM board_repositories WHERE repo_alias = 'primary'")
+            else:
+                other.execute(
+                    "UPDATE board_repositories SET target_branch = 'changed' "
+                    "WHERE repo_alias = 'primary'"
+                )
+        return commit(*args, **kwargs)
+
+    with (
+        closing(sqlite3.connect(db_path)) as conn,
+        patch("dispatcher.worktree.Path.home", return_value=tmp_path),
+        patch.object(worktree, "_commit_checkout_owner", side_effect=change_before_claim) as claim,
+        patch("dispatcher.sync_repo_main") as sync,
+        patch.object(worktree, "_run_fenced_checkout_git") as git,
+    ):
+        conn.row_factory = sqlite3.Row
+        selected = conn.execute("SELECT * FROM tasks").fetchone()
+        assert setup_worktree(
+            conn.cursor(), "t-provision", "Test", "zf-builder", None, db_path,
+            board_slug="test-board", repo_path=git_repo, repo_alias=repo_alias,
+            expected_task=selected,
+        ) is None
+    claim.assert_called_once()
+    sync.assert_not_called()
+    git.assert_not_called()
+    assert _primary_checkout_row(tmp_path) == (None, None, None, "{}")
+
+
+def test_primary_checkout_restarts_after_materializing_destination(
+    tmp_path: Path, primary_checkout: tuple[Path, Callable[[], str | None]],
+):
+    from dispatcher import worktree
+
+    checkout, setup = primary_checkout
+    materialize = worktree.materialize_checkout_add
+
+    def interrupt_materialize(plan):
+        materialize(plan)
+        raise _CheckoutSetupInterrupted
+
+    with (
+        patch.object(worktree, "materialize_checkout_add", side_effect=interrupt_materialize),
+        pytest.raises(_CheckoutSetupInterrupted),
+    ):
+        setup()
+    before = _primary_checkout_row(tmp_path)
+    assert before[:3] == (None, None, None)
+    assert json.loads(before[3])["pending_checkout_add"]["phase"] == "preparing"
+    assert not list(checkout.iterdir())
+    original_stat = checkout.stat()
+
+    assert setup() == str(checkout)
+    assert os.path.samestat(original_stat, checkout.stat())
+    after = _primary_checkout_row(tmp_path)
+    assert after[:3] == ("dir", str(checkout), "task/t-provision")
+    assert "pending_checkout_add" not in json.loads(after[3])
 
 
 def _checkout_git_lock(checkout: Path) -> Path:

@@ -156,6 +156,14 @@ _log = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None:
+    if "pending_checkout_add" in metadata:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Resolve pending checkout provisioning before {action}.",
+        )
+
+
 def _clear_spawn_failure_state(meta: dict) -> None:
     for key in ("spawn_failure_retries", "last_spawn_failure", "spawn_failure_origin"):
         meta.pop(key, None)
@@ -1027,6 +1035,8 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         except Exception:
             meta = {}
 
+        _require_checkout_provisioned(meta, "stopping this task")
+
         # The dispatcher writes the deliberate-stop marker before signalling;
         # refuse to signal or transition state if that support is unavailable.
         try:
@@ -1479,7 +1489,8 @@ def update_task(task_id: str, req: TaskUpdate):
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT status, assignee, metadata, board_slug, repo_alias FROM tasks WHERE id = ?",
+            "SELECT status, assignee, metadata, board_slug, repo_alias, tenant, pr_url, "
+            "workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?",
             (task_id,),
         )
         m_row = cursor.fetchone()
@@ -1507,23 +1518,6 @@ def update_task(task_id: str, req: TaskUpdate):
                 )
             except Exception:
                 existing_meta = {}
-        if "pending_checkout_add" in existing_meta and any(
-            value is not None
-            for value in (
-                req.assignee,
-                req.board_slug,
-                req.repo_alias,
-                req.tenant,
-                req.pr_url,
-                req.workspace_kind,
-                req.workspace_path,
-                req.branch_name,
-            )
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Resolve pending checkout provisioning before changing task ownership.",
-            )
 
         effective_alias = (
             req.repo_alias if req.repo_alias is not None else m_row["repo_alias"]
@@ -1581,6 +1575,25 @@ def update_task(task_id: str, req: TaskUpdate):
             params.append(asgn)
             changes.append(f"assignee changed to {asgn}")
             assignee_changed = asgn != m_row["assignee"]
+        if (
+            assignee_changed
+            or any(
+                value is not None and value != m_row[column]
+                for column, value in (
+                    ("board_slug", req.board_slug),
+                    ("tenant", req.tenant),
+                    ("pr_url", req.pr_url),
+                    ("workspace_kind", req.workspace_kind),
+                    ("workspace_path", req.workspace_path),
+                    ("branch_name", req.branch_name),
+                )
+            )
+            or (
+                req.repo_alias is not None
+                and (cleaned_repo_alias or None) != m_row["repo_alias"]
+            )
+        ):
+            _require_checkout_provisioned(existing_meta, "changing task ownership")
 
         meta_changes = False
         if assignee_changed:
@@ -1661,27 +1674,8 @@ def move_task(
 
     with get_db_conn() as conn:
         cursor = conn.cursor()
-        if (
-            (
-                operator_human_move
-                or (
-                    req.status in ("todo", "done")
-                    and not (req.actor and req.actor.startswith("zf-"))
-                )
-            )
-            and not conn.in_transaction
-        ):
-            # Serialize the worker teardown and its task/ledger commit.
-            conn.execute("BEGIN IMMEDIATE")
-        if (
-            req.actor
-            and req.actor.startswith("zf-")
-            and req.status in ("running", "done", "triage")
-            and not conn.in_transaction
-        ):
-            # Serialize the ownership check with dispatcher claims/recovery so
-            # a stale report cannot pass on a snapshot from before reassignment.
-            conn.execute("BEGIN IMMEDIATE")
+        # Serialize the ownership check with checkout provisioning and the move.
+        conn.execute("BEGIN IMMEDIATE")
         cursor.execute(
             "SELECT status, assignee, metadata, board_slug, title, pr_url, worker_pid, started_at FROM tasks WHERE id = ?",
             (task_id,),
@@ -1691,18 +1685,20 @@ def move_task(
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
         prev_status = curr["status"]
-        move_t0 = log_step_start(
-            "move",
-            task_id,
-            f"{prev_status} -> {req.status} by {req.actor or 'user'}",
-            logger=_log,
-        )
         meta_raw = curr["metadata"] if "metadata" in curr.keys() else "{}"
         meta = {}
         try:
             meta = json.loads(meta_raw or "{}")
         except Exception:
             pass
+        _require_checkout_provisioned(meta, "moving this task")
+        move_t0 = log_step_start(
+            "move",
+            task_id,
+            f"{prev_status} -> {req.status} by {req.actor or 'user'}",
+            logger=_log,
+        )
+
         original_worker_identity = meta.get("worker_process_identity")
         original_worker_execution_id = meta.get("worker_execution_id")
         metadata_worker_pid = meta.get("worker_pid")
@@ -2791,6 +2787,7 @@ def triage_task(
     actor = (req.actor if req and req.actor else None) or get_active_profile() or "user"
 
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -2803,6 +2800,8 @@ def triage_task(
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+
+        _require_checkout_provisioned(meta, "sending this task to triage")
 
         meta.pop("blocked_reason", None)
         target_status = "triage"
@@ -2858,11 +2857,13 @@ def triage_task(
 def split_task(task_id: str, req: TaskSplitRequest | None = None):
     """Split/separate a Triage task into distinct Todo tasks (one per target repo)."""
     init_db()
-    now = int(time.time())
-    if req is None:
-        req = TaskSplitRequest()
-
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _split_task(conn, task_id, req or TaskSplitRequest(), int(time.time()))
+
+
+def _split_task(conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, now: int):
+    with conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         row = cursor.fetchone()
@@ -2876,6 +2877,8 @@ def split_task(task_id: str, req: TaskSplitRequest | None = None):
                 meta = json.loads(meta)
             except Exception:
                 meta = {}
+
+        _require_checkout_provisioned(meta, "splitting this task")
 
         # 1. Determine repos to split into
         target_repos: list[str] = []
@@ -3065,6 +3068,7 @@ def reply_interview(task_id: str, req: InterviewReply):
     init_db()
     now = int(time.time())
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -3082,6 +3086,7 @@ def reply_interview(task_id: str, req: InterviewReply):
                 status_code=400,
                 detail=f"Task '{task_id}' does not have a pending interview",
             )
+        _require_checkout_provisioned(meta, "resuming triage for this task")
 
         reply_lines = [
             f"🎯 **[Grill-with-Docs Human Response]**\n**Selection:** {req.selection.strip()}"
@@ -3168,6 +3173,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+
+        _require_checkout_provisioned(meta, "recovering this task")
 
         if meta.get("operator_pr_hold") is True and (
             is_agent or actor in ("system", "dispatcher")
@@ -3377,6 +3384,7 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
     actor = req.actor or get_active_profile() or "user"
 
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -3389,6 +3397,8 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+        _require_checkout_provisioned(meta, "blocking this task for a platform defect")
+
         meta.pop("triage_phase", None)
         meta["orchestrator_recovery_count"] = max(
             1, int(meta.get("orchestrator_recovery_count", 0))
@@ -3698,6 +3708,7 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
     actor = req.actor or get_active_profile() or "user"
 
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -3710,6 +3721,8 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+
+        _require_checkout_provisioned(meta, "approving this task")
 
         meta.pop("awaiting_approval", None)
         meta["approved_at"] = now
@@ -3726,8 +3739,7 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
                 "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(meta), now, task_id),
             )
-            conn.commit()
-            return split_task(task_id, TaskSplitRequest(actor=actor))
+            return _split_task(conn, task_id, TaskSplitRequest(actor=actor), now)
         else:
             target_status = "todo"
             assignee = "zf-builder"
@@ -3770,6 +3782,7 @@ def reject_task(task_id: str, req: TaskRejectRequest):
     actor = req.actor or get_active_profile() or "user"
 
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -3782,6 +3795,8 @@ def reject_task(task_id: str, req: TaskRejectRequest):
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
         except Exception:
             meta = {}
+
+        _require_checkout_provisioned(meta, "requesting a revision of this task")
 
         meta.pop("awaiting_approval", None)
         revision_count = int(meta.get("revision_count", 0)) + 1

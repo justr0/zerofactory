@@ -65,6 +65,14 @@ from .reaper import _legacy_pid_evidence_agrees
 from .worker_spawner import WorkerSpawnRejected
 from . import review_cap_arbitration as _cap_arb
 from .state_machine import transition_task
+from .worktree import (
+    _CHECKOUT_OWNER_MATCH,
+    _checkout_file_lock,
+    _checkout_owner,
+    _checkout_owner_snapshot,
+    _checkout_setup_assignee,
+    _task_checkout_lock_path,
+)
 
 
 def _apply_child_free_spawn_failure(
@@ -400,9 +408,10 @@ def _resume_checkout_add(
         db_path,
         board_slug=row["board_slug"],
         repo_alias=repo_alias,
+        expected_task=row,
     )
     if workspace and Path(workspace).exists():
-        resumed = _checkout_setup_snapshot(cursor, row, meta, workspace)
+        resumed = _checkout_setup_snapshot(cursor, row, meta, workspace, row["assignee"])
         if resumed is not None:
             return resumed
     log_step_state(phase, task_id, "deferred", "checkout provisioning is still pending")
@@ -410,22 +419,21 @@ def _resume_checkout_add(
 
 
 def _checkout_setup_snapshot(
-    cursor: sqlite3.Cursor, row: sqlite3.Row, meta: dict[str, Any], workspace: str
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row,
+    meta: dict[str, Any],
+    workspace: str,
+    assignee: str,
 ) -> tuple[sqlite3.Row, dict[str, Any]] | None:
     # Setup may have committed the intent, publication and unlock on its own.
     # Do not write back the pre-setup metadata or apply a stale candidate.
     latest = cursor.execute(
         "SELECT * FROM tasks WHERE id = ?", (row["id"],)
     ).fetchone()
-    if latest is None or any(
-        latest[key] != row[key]
-        for key in ("status", "tenant", "board_slug", "repo_alias", "pr_url")
-        if key in row.keys() and key in latest.keys()
-    ):
-        return None
-    if "pending_checkout_add" in meta and (
-        latest["workspace_path"] != workspace or latest["assignee"] != row["assignee"]
-    ):
+    owner = _checkout_owner_snapshot(row)
+    owner[1], _ = _checkout_setup_assignee(assignee)
+    owner[-3:] = ["dir", workspace, f"task/{row['id']}"]
+    if latest is None or _checkout_owner_snapshot(latest) != owner:
         return None
     try:
         latest_meta = json.loads(latest["metadata"] or "{}")
@@ -436,6 +444,65 @@ def _checkout_setup_snapshot(
     }:
         return None
     return latest, latest_meta
+
+
+def _require_package_checkout_owner(cursor, row):
+    owner, raw, current_meta = _checkout_owner(cursor, str(row["id"]))
+    if (
+        owner != _checkout_owner_snapshot(row)
+        or raw != row["metadata"]
+        or "pending_checkout_add" in current_meta
+    ):
+        raise ValueError("task checkout ownership changed")
+    return owner, raw
+
+
+def _recover_package_workspace(
+    dispatcher, cursor, row, meta, db_path, repo, repo_alias
+) -> tuple[str | None, sqlite3.Row]:
+    from .worktree import _validate_worktree_component, _validate_worktree_destination
+
+    task_id = str(row["id"])
+    board_slug = row["board_slug"]
+    target = _validate_worktree_component(repo_alias or repo.name, "repo_alias")
+    worktree_base, task_root = _task_worktree_boundary(board_slug, task_id, repo)
+    fence = _task_checkout_lock_path(cursor.connection, db_path, task_id)
+    with _checkout_file_lock(fence) as fd:
+        if fd is None:
+            raise ValueError("task checkout setup is in progress")
+        owner, raw = _require_package_checkout_owner(cursor, row)
+
+        checked_out = dispatcher._find_checked_out_worktree(repo, f"task/{task_id}")
+        candidates = [task_root / target, task_root / repo.name, task_root]
+        if checked_out:
+            candidates.insert(0, Path(checked_out))
+        if task_root.exists():
+            candidates.extend(sub for sub in task_root.iterdir() if sub.is_dir())
+        for candidate in candidates:
+            try:
+                checkout = _validate_worktree_destination(candidate, task_root, worktree_base)
+            except (OSError, ValueError):
+                continue
+            git_entry = checkout / ".git"
+            if not (git_entry.is_file() or git_entry.is_dir()):
+                continue
+            workspace = str(checkout)
+            if meta.get("operator_pr_hold") is True:
+                return workspace, row
+
+            conn = cursor.connection
+            if conn.in_transaction:
+                raise ValueError("workspace adoption requires an idle connection")
+            with conn:
+                adopted = cursor.execute(
+                    "UPDATE tasks SET workspace_path = ? WHERE id = ? "
+                    f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ? RETURNING *",
+                    (workspace, task_id, *owner, raw),
+                ).fetchone()
+                if adopted is None:
+                    raise ValueError("task checkout ownership changed during adoption")
+            return workspace, adopted
+    return None, row
 
 
 def _spawn_claim_matches(row, assignee, execution_id):
@@ -2304,18 +2371,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         count_quarantined_worker(board_key, is_triage_worker)
 
 
-                    try:
-                        cursor.execute("""
-                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, repo_alias FROM tasks
-                            WHERE status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator')
-                            ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at ASC
-                        """)
-                    except sqlite3.OperationalError:
-                        cursor.execute("""
-                            SELECT id, title, description, priority, workspace_path, assignee, tenant, branch_name, metadata, board_slug, status, NULL as repo_alias FROM tasks
-                            WHERE status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator')
-                            ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at ASC
-                        """)
+                    cursor.execute("""
+                        SELECT * FROM tasks
+                        WHERE status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator')
+                        ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at ASC
+                    """)
                     for row in cursor.fetchall():
                         if (
                             active_count >= max_active_tasks
@@ -2379,11 +2439,20 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                         ):
                             assignee = "zf-builder"
-                            cursor.execute(
-                                "UPDATE tasks SET assignee = ?, updated_at = ? WHERE id = ?",
-                                (assignee, now, task_id),
-                            )
+                            if "pending_checkout_add" in cand_meta:
+                                continue
+                            repaired = cursor.execute(
+                                "UPDATE tasks SET assignee = ?, updated_at = ? WHERE id = ? "
+                                f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ? RETURNING *",
+                                (
+                                    assignee, now, task_id,
+                                    *_checkout_owner_snapshot(row), row["metadata"],
+                                ),
+                            ).fetchone()
                             conn.commit()
+                            if repaired is None:
+                                continue
+                            row = repaired
                         if assignee == "human":
                             continue
 
@@ -2475,11 +2544,12 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 db_path,
                                 board_slug=board_slug,
                                 repo_alias=repo_alias,
+                                expected_task=row,
                             )
                             if wt:
                                 workspace_path = wt
                                 refreshed = _checkout_setup_snapshot(
-                                    cursor, row, cand_meta, workspace_path
+                                    cursor, row, cand_meta, workspace_path, assignee
                                 )
                                 if refreshed is None:
                                     continue
@@ -2616,12 +2686,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         meta["worker_execution_id"] = execution_id
 
                         cursor.execute(
-                            """
+                            f"""
                             UPDATE tasks
                             SET status = ?, updated_at = ?, metadata = ?
                             WHERE id = ?
-                            AND (status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator'))
-                            AND metadata IS ?
+                            AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ?
                             AND NOT EXISTS (
                                 SELECT 1 FROM task_links tl
                                 JOIN tasks parent ON parent.id = tl.parent_id
@@ -2635,6 +2704,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 now,
                                 json.dumps({**meta, "spawning_at": now}),
                                 task_id,
+                                *_checkout_owner_snapshot(row),
                                 row["metadata"],
                             ),
                         )
@@ -3160,22 +3230,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
 
                 # 3. Handle Blocked / Completed Tasks (PR generation & Reviewer handoff)
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
-                    try:
-                        cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, repo_alias, tags, description, worker_pid, started_at, updated_at FROM tasks
-                            WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
-                               OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
-                               OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
-                               OR (status = 'done' AND (workspace_path IS NOT NULL OR metadata LIKE '%"close_pr": true%'))
-                        """)
-                    except sqlite3.OperationalError:
-                        cursor.execute("""
-                            SELECT id, title, workspace_path, assignee, tenant, branch_name, pr_url, board_slug, status, metadata, NULL as repo_alias, NULL as tags, description, worker_pid, started_at, updated_at FROM tasks
-                            WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
-                               OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
-                               OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
-                               OR (status = 'done' AND (workspace_path IS NOT NULL OR metadata LIKE '%"close_pr": true%'))
-                        """)
+                    cursor.execute("""
+                        SELECT * FROM tasks
+                        WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
+                           OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
+                           OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
+                           OR (status = 'done' AND (workspace_path IS NOT NULL OR metadata LIKE '%"close_pr": true%'))
+                    """)
                     for row in cursor.fetchall():
                         task_id = str(row["id"])
                         if task_id in pending_handoff_attempted:
@@ -3271,100 +3332,25 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             if failed:
                                 continue
-                            if repo_for_task:
-                                target_name = repo_alias or repo_for_task.name
-                                try:
-                                    from .worktree import (
-                                        _validate_worktree_component,
-                                        _validate_worktree_destination,
-                                    )
-
-                                    target_name = _validate_worktree_component(
-                                        target_name, "repo_alias"
-                                    )
-                                    worktree_base, task_root = _task_worktree_boundary(
-                                        board_slug, task_id, repo_for_task
-                                    )
-                                except (OSError, TypeError, ValueError) as exc:
-                                    log_step_state(
-                                        "package",
-                                        task_id,
-                                        "failed",
-                                        f"invalid worktree boundary: {exc}",
-                                    )
-                                    continue
-
-                                cand_wt = getattr(
-                                    _disp,
-                                    "_find_checked_out_worktree",
-                                    lambda r, b: None,
-                                )(repo_for_task, f"task/{task_id}")
-                                if cand_wt:
-                                    try:
-                                        cand_wt = _validate_worktree_destination(
-                                            Path(cand_wt), task_root, worktree_base
-                                        )
-                                    except (OSError, ValueError) as exc:
-                                        _log.warning(
-                                            "Ignoring unsafe recovered checkout for task %s: %s",
-                                            task_id,
-                                            exc,
-                                        )
-                                        cand_wt = None
-                                if not cand_wt or not cand_wt.exists():
-                                    cand_dirs = [
-                                        task_root / target_name,
-                                        task_root / repo_for_task.name,
-                                        task_root,
-                                    ]
-                                    if task_root.exists():
-                                        try:
-                                            for sub in task_root.iterdir():
-                                                if (
-                                                    sub.is_dir()
-                                                    and sub not in cand_dirs
-                                                ):
-                                                    cand_dirs.append(sub)
-                                        except Exception:
-                                            pass
-                                    for cand in cand_dirs:
-                                        try:
-                                            cand = _validate_worktree_destination(
-                                                cand, task_root, worktree_base
-                                            )
-                                        except (OSError, ValueError) as exc:
-                                            _log.debug(
-                                                "Ignoring unsafe recovered checkout candidate for task %s: %s",
-                                                task_id,
-                                                exc,
-                                            )
-                                            continue
-                                        if cand.exists() and (
-                                            (cand / ".git").is_file()
-                                            or (cand / ".git").is_dir()
-                                        ):
-                                            cand_wt = cand
-                                            break
-
-                                if cand_wt and cand_wt.exists():
-                                    try:
-                                        cand_wt = _validate_worktree_destination(
-                                            cand_wt, task_root, worktree_base
-                                        )
-                                    except (OSError, ValueError) as exc:
-                                        log_step_state(
-                                            "package",
-                                            task_id,
-                                            "failed",
-                                            f"unsafe recovered worktree: {exc}",
-                                        )
-                                        continue
-                                    workspace_path = str(cand_wt)
-                                    if meta.get("operator_pr_hold") is not True:
-                                        cursor.execute(
-                                            "UPDATE tasks SET workspace_path = ? WHERE id = ?",
-                                            (workspace_path, task_id),
-                                        )
+                            try:
+                                workspace_path, row = _recover_package_workspace(
+                                    _disp, cursor, row, meta, db_path, repo_for_task, repo_alias
+                                )
+                            except (OSError, ValueError) as exc:
+                                log_step_state("package", task_id, "deferred", str(exc))
+                                continue
+                        else:
+                            # A path from an older row can become visible while
+                            # another scheduler is still provisioning it.
+                            try:
+                                fence = _task_checkout_lock_path(conn, db_path, task_id)
+                                with _checkout_file_lock(fence) as fd:
+                                    if fd is None:
+                                        raise ValueError("task checkout setup is in progress")
+                                    _require_package_checkout_owner(cursor, row)
+                            except (OSError, ValueError) as exc:
+                                log_step_state("package", task_id, "deferred", str(exc))
+                                continue
 
                         if workspace_path and Path(workspace_path).exists():
                             if repo_for_task is None:
@@ -3515,6 +3501,12 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 continue
 
                             if not workspace_path or not Path(workspace_path).exists():
+                                if _has_unresolved_worker_evidence(row, meta, db_path):
+                                    log_step_state(
+                                        "package", task_id, "deferred",
+                                        "missing workspace still belongs to an unresolved worker",
+                                    )
+                                    continue
                                 wt = _disp.setup_worktree(
                                     cursor,
                                     task_id,
@@ -3523,13 +3515,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     tenant,
                                     db_path,
                                     board_slug=board_slug,
-                                    repo_path=repo_path,
                                     repo_alias=repo_alias,
+                                    expected_task=row,
                                 )
                                 if wt and Path(wt).exists():
                                     workspace_path = wt
                                     refreshed = _checkout_setup_snapshot(
-                                        cursor, row, meta, workspace_path
+                                        cursor, row, meta, workspace_path, assignee
                                     )
                                     if refreshed is None:
                                         continue

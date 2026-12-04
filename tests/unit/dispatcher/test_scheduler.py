@@ -187,6 +187,16 @@ def _task_workspace(root: Path, task_id: str) -> Path:
     return workspace
 
 
+def _publish_test_checkout(cursor: sqlite3.Cursor, task_id: str, workspace: Path) -> str:
+    cursor.execute(
+        "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, branch_name = ? "
+        "WHERE id = ?",
+        (str(workspace), f"task/{task_id}", task_id),
+    )
+    cursor.connection.commit()
+    return str(workspace)
+
+
 def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
     import dispatcher
 
@@ -437,6 +447,11 @@ def test_run_dispatch_cycle_does_not_claim_task_if_blocker_is_added_during_setup
                 "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
                 "VALUES ('parent', 'child', 'blocks', ?)",
                 (now,),
+            )
+            conn.execute(
+                "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+                "branch_name = 'task/child' WHERE id = 'child'",
+                (str(tmp_path),),
             )
         return str(tmp_path)
 
@@ -941,7 +956,11 @@ def test_workerless_pending_handoff_releases_only_its_worker_slot(
         patch.object(dispatcher, "reap_active_scanners"),
         patch.object(dispatcher, "clean_stale_git_locks"),
         patch.object(
-            dispatcher, "setup_worktree", return_value=str(next_workspace)
+            dispatcher,
+            "setup_worktree",
+            side_effect=lambda cursor, task_id, *_args, **_kwargs: _publish_test_checkout(
+                cursor, task_id, next_workspace
+            ),
         ),
         patch.object(dispatcher, "resolve_task_repo_path", return_value=repo),
         patch.object(
@@ -6134,6 +6153,135 @@ def test_dispatch_aborts_when_worktree_setup_fails(tmp_path: Path):
         assert task["assignee"] == "zf-builder"
 
 
+def test_dispatch_does_not_provision_task_moved_to_human_after_selection(
+    tmp_path: Path, git_repo: Path,
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-held-before-setup"
+    _insert_task(db_path, id=task_id, title="Held", status="todo", assignee="zf-builder")
+    real_setup = dispatcher.setup_worktree
+
+    def move_to_human(*args, **kwargs):
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human' WHERE id = ?",
+                (task_id,),
+            )
+        return real_setup(*args, **kwargs)
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path, tmp_path, spawn,
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "setup_worktree", side_effect=move_to_human) as setup,
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "sync_repo_main", return_value="main") as sync,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    setup.assert_called_once()
+    sync.assert_not_called()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert (row["status"], row["assignee"], row["workspace_path"]) == ("blocked", "human", "")
+    assert json.loads(row["metadata"]) == {}
+    assert not (tmp_path / "b1" / "worktrees" / task_id / git_repo.name).exists()
+
+
+def test_dispatch_claim_rejects_workspace_replaced_after_setup(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-checkout-claim-race"
+    _insert_task(db_path, id=task_id, title="Claim race", status="todo", assignee="zf-builder")
+    workspace = _task_workspace(tmp_path, task_id)
+    replacement = workspace.with_name("replacement")
+    replacement.mkdir()
+
+    def publish(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ? WHERE id = ?",
+            (str(workspace), f"task/{task_id}", task_id),
+        )
+        cursor.connection.commit()
+        return str(workspace)
+
+    def replace_workspace(path):
+        assert path == workspace
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+                (str(replacement), task_id),
+            )
+        return True, [], None
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path, tmp_path, spawn,
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "setup_worktree", side_effect=publish),
+        patch.object(dispatcher, "pull_and_merge_main", return_value=(True, [], "")),
+        patch.object(
+            dispatcher, "check_unresolved_conflicts_safe", side_effect=replace_workspace,
+        ) as inspect,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    inspect.assert_called_once()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "todo"
+    assert row["workspace_path"] == str(replacement)
+
+
+def test_packaging_defers_fallback_when_provisioning_starts_after_selection(tmp_path: Path):
+    import dispatcher
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-package-checkout-race"
+    _insert_task(db_path, id=task_id, title="Pack", status="blocked", assignee="zf-builder")
+    workspace = _task_workspace(tmp_path, task_id)
+    (workspace / ".git").mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pending = {"pending_checkout_add": {"phase": "adding"}}
+
+    def concurrent_setup(*args, **kwargs):
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(pending), task_id),
+            )
+        return repo
+
+    with (
+        _dispatch_context(
+            db_path, tmp_path, MagicMock(),
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "resolve_task_repo_path", side_effect=concurrent_setup) as resolve,
+        patch.object(dispatcher, "_find_checked_out_worktree", return_value=workspace) as find,
+        patch.object(scheduler, "_package_candidate_safely") as package,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    resolve.assert_called_once()
+    find.assert_not_called()
+    package.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["workspace_path"] == ""
+    assert json.loads(row["metadata"]) == pending
+
+
 @pytest.mark.parametrize(
     ("status", "handoff", "should_retry"),
     [
@@ -6267,7 +6415,8 @@ def test_dispatch_uses_fresh_workspace_snapshot_after_setup(
 
     def finish_setup(cursor, *args, **kwargs):
         cursor.execute(
-            "UPDATE tasks SET metadata = ?, workspace_path = ?, branch_name = ? WHERE id = ?",
+            "UPDATE tasks SET metadata = ?, workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ? WHERE id = ?",
             (json.dumps({"category": "fix"}), str(workspace), branch, task_id),
         )
         cursor.connection.commit()
@@ -6321,8 +6470,14 @@ def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
 
     called_setup = []
 
-    def mock_setup_wt(*args, **kwargs):
+    def mock_setup_wt(cursor, *args, **kwargs):
         called_setup.append(True)
+        cursor.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = 'task/t-pkg-no-pr' WHERE id = 't-pkg-no-pr'",
+            (str(ws_mock_dir),),
+        )
+        cursor.connection.commit()
         return str(ws_mock_dir)
 
     lock_file = tmp_path / "dispatcher.lock"
@@ -6330,11 +6485,12 @@ def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
         patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
         patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
         patch.object(dispatcher, "setup_worktree", side_effect=mock_setup_wt),
-        patch("dispatcher.scheduler._package_candidate_safely", return_value=True),
+        patch("dispatcher.scheduler._package_candidate_safely", return_value=True) as package,
     ):
         res = run_dispatch_cycle(db_path)
         assert res["ok"] is True
         assert len(called_setup) == 1
+        package.assert_called_once()
     with sqlite3.connect(str(db_path)) as conn:
         assert (
             conn.execute(
@@ -7965,8 +8121,7 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
     task_id = "t-new-pending-handoff"
     repo = tmp_path / "repo"
     repo.mkdir()
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    workspace = _task_workspace(tmp_path, task_id)
     pid = 54332
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
@@ -8010,7 +8165,13 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
         patch.object(dispatcher, "reap_active_scanners"),
         patch.object(dispatcher, "clean_stale_git_locks"),
         patch.object(dispatcher, "resolve_task_repo_path", return_value=repo),
-        patch.object(dispatcher, "setup_worktree", return_value=str(workspace)),
+        patch.object(
+            dispatcher,
+            "setup_worktree",
+            side_effect=lambda cursor, task_id, *_args, **_kwargs: _publish_test_checkout(
+                cursor, task_id, workspace
+            ),
+        ),
         patch.object(dispatcher, "get_active_scanner_pids", return_value={}),
         patch.object(dispatcher.scanner, "get_active_scanner_pids", return_value={}),
         patch.object(
@@ -8029,14 +8190,18 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
         ),
         patch.object(
             scheduler, "_package_candidate_safely", side_effect=record_unconfirmed_handoff
-        ),
+        ) as package,
         patch.object(dispatcher, "spawn_board_scanner", return_value=54333) as spawn,
-        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch.dict(
+            os.environ,
+            {"ZEROFACTORY_SKIP_GIT": "", "ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)},
+        ),
         patch.dict(scheduler._last_idle_scan_times, {}, clear=True),
     ):
         result = run_dispatch_cycle(db_path)
 
     assert result["ok"] is True
+    package.assert_called_once()
     assert result["scans_triggered"] == 0
     spawn.assert_not_called()
 

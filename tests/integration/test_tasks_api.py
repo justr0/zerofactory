@@ -214,9 +214,14 @@ def test_task_create_and_patch_reject_reserved_checkout_metadata(
     assert _task_row(task_id) == before
 
 
+@pytest.mark.parametrize("repo_alias", ["zerofactory", ""], ids=["explicit", "default"])
 @pytest.mark.parametrize("proof", [{"phase": "published"}, None], ids=["proof", "null"])
 def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
-    api_client: TestClient, default_board: str, tmp_path, proof: dict | None
+    api_client: TestClient,
+    default_board: str,
+    tmp_path,
+    proof: dict | None,
+    repo_alias: str,
 ):
     tasks = "/api/plugins/zerofactory/tasks"
     boards = "/api/plugins/zerofactory/boards"
@@ -254,8 +259,14 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     with get_db_conn() as conn:
         conn.execute(
             "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
-            "branch_name = ?, metadata = ? WHERE id = ?",
-            (str(tmp_path / "checkout"), f"task/{task_id}", json.dumps(metadata), task_id),
+            "branch_name = ?, metadata = ?, repo_alias = ? WHERE id = ?",
+            (
+                str(tmp_path / "checkout"),
+                f"task/{task_id}",
+                json.dumps(metadata),
+                repo_alias,
+                task_id,
+            ),
         )
         conn.commit()
     before = _task_row(task_id)
@@ -278,15 +289,78 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
         assert _task_row(task_id) == before
     assert api_client.get(board_url).status_code == 200
 
+    board_before = api_client.get(board_url).json()["board"]
+    repos_url = f"{board_url}/repositories"
+    repo_url = f"{repos_url}/zerofactory"
+    for method, url, payload in (
+        ("DELETE", repo_url, None),
+        ("PATCH", repo_url, {"git_url": "https://example.com/replacement.git"}),
+        ("PUT", repo_url, {"target_branch": "replacement"}),
+        ("PATCH", board_url, {"target_branch": "replacement"}),
+        (
+            "PATCH",
+            board_url,
+            {
+                "description": "Must roll back too",
+                "repositories": [
+                    {"repo_alias": "new", "git_url": "https://example.com/new.git"},
+                    {
+                        "repo_alias": "zerofactory",
+                        "git_url": "https://example.com/new.git",
+                    },
+                ],
+            },
+        ),
+    ):
+        response = api_client.request(method, url, json=payload)
+        assert response.status_code == 409, response.text
+        assert "pending checkout provisioning" in response.json()["detail"]
+        assert api_client.get(board_url).json()["board"] == board_before
+        assert _task_row(task_id) == before
+
+    primary = board_before["repositories"][0]
+    assert (
+        api_client.patch(
+            repo_url,
+            json={
+                "git_url": primary["git_url"],
+                "target_branch": primary["target_branch"],
+                "additional_reviewer_usernames": ["reviewer"],
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        api_client.patch(
+            board_url, json={"description": "A normal board edit"}
+        ).status_code
+        == 200
+    )
+    assert api_client.delete(f"{repos_url}/alternate").status_code == 200
+    assert api_client.delete(f"{repos_url}/missing").status_code == 404
+
     # An ordinary PATCH can merge metadata without disturbing the marker.
     edited = api_client.patch(
-        task_url, json={"title": "Edited title", "metadata": {"note": "updated"}}
+        task_url,
+        json={
+            "title": "Edited title",
+            "board_slug": default_board,
+            "workspace_path": before["workspace_path"],
+            "metadata": {"note": "updated"},
+        },
     )
     assert edited.status_code == 200
     after = _task_row(task_id)
     assert after is not None
     assert after["title"] == "Edited title"
     assert json.loads(after["metadata"]) == {**metadata, "note": "updated"}
+    assert (
+        api_client.post(
+            f"{task_url}/comments", json={"body": "Checkout still in progress"}
+        ).status_code
+        == 200
+    )
+    assert _task_row(task_id) == after
 
     unrelated = api_client.post(
         tasks, json={"title": "Unrelated task", "board_slug": default_board}
@@ -298,6 +372,66 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     assert api_client.delete(f"{boards}/{other_board}").status_code == 200
     assert api_client.get(f"{boards}/{other_board}").status_code == 404
     assert _task_row(task_id) == after
+
+
+@pytest.mark.parametrize(
+    ("method", "route", "status", "payload"),
+    [
+        ("POST", "recover", "blocked", {"guidance": "Try again"}),
+        ("PUT", "recover", "blocked", {"guidance": "Try again"}),
+        ("POST", "split", "triage", {"repos": ["zerofactory", "alternate"]}),
+        ("POST", "move", "todo", {"status": "human"}),
+        ("POST", "move", "todo", {"status": "todo", "assignee": "zf-reviewer"}),
+        ("POST", "stop", "todo", {}),
+        ("POST", "triage", "todo", {}),
+        ("POST", "approve", "triage", {}),
+        ("POST", "reject", "triage", {"feedback": "Revise the specification"}),
+        ("POST", "interview-reply", "triage", {"selection": "First"}),
+        ("POST", "report-bug", "todo", {"title": "Test defect", "create_issue": False}),
+    ],
+)
+def test_pending_checkout_rejects_lifecycle_without_changing_published_task(
+    api_client: TestClient, default_board: str, tmp_path, method, route, status, payload
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    created = api_client.post(
+        tasks, json={"title": "Pending checkout", "board_slug": default_board}
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    metadata = {
+        "pending_checkout_add": {"phase": "published"},
+        "target_repos": ["zerofactory", "alternate"],
+        "awaiting_interview": True,
+    }
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET status = ?, workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ?, metadata = ? WHERE id = ?",
+            (
+                status,
+                str(tmp_path / "checkout"),
+                f"task/{task_id}",
+                json.dumps(metadata),
+                task_id,
+            ),
+        )
+        conn.commit()
+        count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    before = _task_row(task_id)
+    details_before = api_client.get(task_url).json()["task"]
+
+    response = api_client.request(method, f"{task_url}/{route}", json=payload)
+
+    assert response.status_code == 409, response.text
+    assert "pending checkout provisioning" in response.json()["detail"]
+    assert _task_row(task_id) == before
+    details_after = api_client.get(task_url).json()["task"]
+    assert details_after["comments"] == details_before["comments"]
+    assert details_after["activity"] == details_before["activity"]
+    with get_db_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == count
 
 
 @pytest.mark.parametrize(
