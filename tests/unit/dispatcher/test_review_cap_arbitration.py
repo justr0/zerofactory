@@ -38,6 +38,7 @@ from dispatcher.github_pr import (
     fetch_pr_review_comments,
 )
 from dispatcher.scheduler import run_dispatch_cycle
+from migrations.runner import run_migrations
 from tests.unit.dispatcher.test_egm_triage import reap_mock_worker
 from tests.unit.dispatcher.test_reviewer_prompt import (
     mock_native_worker,
@@ -127,95 +128,19 @@ def _request_body(key: str, head: str = HEAD) -> str:
 
 
 def _init_db(db_path: Path):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT,
-                description TEXT,
-                status TEXT DEFAULT 'todo',
-                assignee TEXT,
-                priority TEXT DEFAULT 'P1',
-                metadata TEXT,
-                skills TEXT,
-                workspace_kind TEXT,
-                workspace_path TEXT,
-                branch_name TEXT,
-                board_slug TEXT,
-                tenant TEXT,
-                pr_url TEXT,
-                worker_pid INTEGER,
-                started_at INTEGER,
-                blocked_reason TEXT,
-                updated_at INTEGER,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_links (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                parent_id TEXT,
-                child_id TEXT,
-                link_type TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                actor TEXT,
-                action TEXT,
-                details TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                author TEXT,
-                body TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE boards (
-                slug TEXT PRIMARY KEY,
-                name TEXT,
-                description TEXT,
-                git_url TEXT,
-                target_branch TEXT,
-                max_concurrent_running INTEGER DEFAULT 1
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at INTEGER
-            )
-            """
-        )
-        conn.commit()
+    run_migrations(db_path)
 
 
 def _seed(db_path: Path, task_id: str, meta: dict, *, assignee="human", workspace=None):
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
-            "INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path, branch_name) "
-            "VALUES (?, ?, 'blocked', ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO tasks (
+                id, title, status, assignee, pr_url, metadata, workspace_path,
+                branch_name, created_at, updated_at
+            )
+            VALUES (?, ?, 'blocked', ?, ?, ?, ?, ?, unixepoch(), unixepoch())
+            """,
             (
                 task_id,
                 "feat: arbitrated",
@@ -1113,7 +1038,7 @@ class TestConversationPagination:
     def test_review_fetch_sees_conversation_comments_beyond_the_first_page(
         self, tmp_path
     ):
-        page1 = [_convo(i, "noise", author="zf-reviewer") for i in range(100)]
+        page1 = [_convo(i, "noise", author="zf-reviewer") for i in range(1, 101)]
         page2 = [
             _convo(
                 500,
@@ -1202,6 +1127,7 @@ class TestArbitrationCycle:
         thread_unknown=False,
         issue_comment_api: list | None = None,
         thread_calls: list | None = None,
+        stop_result=True,
     ) -> SimpleNamespace:
         """Drive ``run_dispatch_cycle`` with gh, the GitHub comment fetch and the
         worktree helpers stubbed. ``conversation`` is what the paginated
@@ -1333,7 +1259,7 @@ class TestArbitrationCycle:
                 )
             )
             stack.enter_context(
-                patch.object(dispatcher, "stop_task_worker", return_value=True)
+                patch.object(dispatcher, "stop_task_worker", return_value=stop_result)
             )
             stack.enter_context(patch.object(dispatcher, "_remove_worktree"))
             mock_spawn = stack.enter_context(
@@ -1556,6 +1482,59 @@ class TestArbitrationCycle:
         assert "adopted existing comment" in requested[0]
 
     # -- verdict routing (findings 1, 2, 6) -------------------------------------------
+
+    def test_deferred_fix_verdict_mirrors_once_across_both_readers(self, tmp_path: Path):
+        db_path = tmp_path / "test.db"
+        _init_db(db_path)
+        task_id = "t-arb-deferred-fix"
+        self._seed_parked_with_request(db_path, task_id)
+        body = _verdict_body("FIX", task_id)
+        raw = _convo(501, body, created_at=_iso(int(time.time()) - 60))
+        standard = _std(501, body)
+
+        for stopped, comments in ((False, [standard]), (False, []), (True, [])):
+            result = self._run(
+                db_path, comments, conversation=[raw], stop_result=stopped
+            )
+            mirrored = f"**[GitHub PR Comment]**\n{body}"
+            assert _task_comments(db_path, task_id).count(mirrored) == 1
+            assert len(_activities(db_path, task_id, "review_comment")) == 1
+            if not stopped:
+                meta = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+                assert "issue_501" not in meta.get("processed_review_comment_ids", [])
+                result.setup.assert_not_called()
+            else:
+                row = _row(db_path, task_id)
+                assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+                meta = json.loads(row["metadata"])
+                assert meta["processed_review_comment_ids"] == ["issue_501"]
+                assert meta[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED
+                assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+                result.setup.assert_called_once()
+
+    def test_raw_verdict_legacy_alias_prevents_remirroring_but_not_routing(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "test.db"
+        _init_db(db_path)
+        task_id = "t-arb-legacy-verdict"
+        self._seed_parked_with_request(db_path, task_id)
+        meta = _meta(db_path, task_id)
+        meta["processed_review_comment_ids"] = ["issue_IC_verdict"]
+        _update_task(db_path, task_id, status="blocked", assignee="human", meta=meta)
+        raw = _convo(
+            501, _verdict_body("MERGE", task_id), created_at=_iso(int(time.time()) - 60)
+        )
+        raw["node_id"] = "IC_verdict"
+
+        self._run(db_path, [], conversation=[raw], cycles=2)
+
+        meta = self._assert_still_parked(db_path, task_id, arb.STATUS_MERGE_APPROVED)
+        assert meta[arb.STATE_KEY]["decision_comment_id"] == "issue_501"
+        assert meta["processed_review_comment_ids"] == ["issue_IC_verdict"]
+        assert not _task_comments(db_path, task_id)
+        assert not _activities(db_path, task_id, "review_comment")
+        assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
 
     def test_fix_verdict_reopens_one_bounded_round_then_re_review(self, tmp_path: Path):
         db_path = tmp_path / "test.db"

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +82,56 @@ def fetch_pr_conversation_comments(
     return items
 
 
+def _numeric_github_id(value: Any) -> str:
+    if not isinstance(value, (int, str)):
+        return ""
+    text = str(value)
+    return text.lstrip("0") if text.isascii() and text.isdecimal() else ""
+
+
+_REVIEW_NODE_TYPES = {"PullRequestReview": "review", "IssueComment": "issue"}
+
+
+def _resolve_review_node_ids(
+    repo_path: Path, node_ids: set[str]
+) -> dict[tuple[str, str], str]:
+    # Each field resolves a specific node ID, even if GitHub returns its ID in
+    # a newer global ID format. fullDatabaseId supports 64-bit REST IDs.
+    node_ids_in_order = sorted(node_ids)
+    fields = " ".join(
+        f"n{i}: node(id: {json.dumps(node_id)}) {{ __typename "
+        "... on PullRequestReview { fullDatabaseId } "
+        "... on IssueComment { fullDatabaseId } }"
+        for i, node_id in enumerate(node_ids_in_order)
+    )
+    try:
+        res = subprocess.run(
+            ["gh", "api", "graphql", "-f", f"query={{ {fields} }}"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        # GraphQL can return data for some nodes alongside errors for others.
+        data = json.loads(res.stdout).get("data") or {}
+        resolved = {}
+        for i, node_id in enumerate(node_ids_in_order):
+            node = data.get(f"n{i}")
+            if isinstance(node, dict):
+                namespace = _REVIEW_NODE_TYPES.get(node.get("__typename"))
+                numeric_id = _numeric_github_id(node.get("fullDatabaseId"))
+                if namespace and numeric_id:
+                    resolved[(namespace, node_id)] = numeric_id
+        return resolved
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError) as e:
+        _log.debug("Failed to resolve GitHub review node IDs: %s", e)
+        return {}
+
+
+class IncompleteReviewFeedbackError(RuntimeError):
+    """Trusted GitHub feedback was fetched but cannot be identified canonically."""
+
+
 def fetch_pr_review_comments(
     repo_path: Path,
     pr_url: str | None = None,
@@ -99,7 +150,10 @@ def fetch_pr_review_comments(
     board's explicit additional-reviewer allowlist is returned. This prevents
     unrelated PR participants from changing an automation task's disposition.
 
-    Returns a standardized list of comment dicts.
+    Returns standardized comment dicts keyed by namespaced numeric GitHub IDs.
+    An item's optional legacy_comment_ids holds exact pre-normalization aliases.
+    Raises IncompleteReviewFeedbackError if fetched feedback cannot be identified
+    canonically. The caller must defer routing rather than use an incomplete batch.
     """
     if os.environ.get("ZEROFACTORY_SKIP_GIT"):
         return []
@@ -135,9 +189,6 @@ def fetch_pr_review_comments(
             or (association or "").upper() in trusted_associations
         )
 
-    comments: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-
     # If pr_url is not provided, try to get from pr_data or gh pr view
     if not pr_url and pr_data:
         pr_url = pr_data.get("url")
@@ -153,220 +204,178 @@ def fetch_pr_review_comments(
                 timeout=10,
             )
             if res.returncode == 0:
-                url_val = json.loads(res.stdout).get("url") or ""
-                info = _d().extract_gh_repo_info(url_val)
+                pr_url = json.loads(res.stdout).get("url") or ""
+                info = _d().extract_gh_repo_info(pr_url)
         except Exception:
             pass
 
-    # 1. Check pr_data if provided (e.g. from gh pr view --json reviews,comments)
+    raw_inline: list[dict[str, Any]] = []
+    raw_reviews: list[dict[str, Any]] = []
+    raw_issues: list[dict[str, Any]] = []
+    use_api = bool(info) and not os.environ.get("ZEROFACTORY_SKIP_GH_API")
+    if info and use_api:
+        owner, repo, pr_num = info
+
+        def fetch_pull_items(endpoint: str) -> list[dict[str, Any]]:
+            try:
+                res = subprocess.run(
+                    ["gh", "api", f"repos/{owner}/{repo}/pulls/{pr_num}/{endpoint}"],
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    items = json.loads(res.stdout)
+                    if isinstance(items, list):
+                        return [item for item in items if isinstance(item, dict)]
+            except Exception as e:
+                _log.debug(
+                    "Failed to fetch PR %s for %s/%s#%s: %s",
+                    endpoint,
+                    owner,
+                    repo,
+                    pr_num,
+                    e,
+                )
+            return []
+
+        raw_inline = fetch_pull_items("comments")
+        raw_reviews = fetch_pull_items("reviews")
+        raw_issues = (
+            fetch_pr_conversation_comments(repo_path=repo_path, pr_url=pr_url) or []
+        )
+
+    comments: dict[str, dict[str, Any]] = {}
+
+    def add_comment(
+        namespace: str, numeric_id: str, comment: dict[str, Any], node_id: str
+    ) -> None:
+        if not numeric_id:
+            raise IncompleteReviewFeedbackError(
+                f"Missing canonical GitHub ID for {namespace} feedback"
+            )
+        cid = f"{namespace}_{numeric_id}"
+        previous = comments.get(cid)
+        if previous and "legacy_comment_ids" in previous:
+            comment["legacy_comment_ids"] = previous["legacy_comment_ids"]
+        comment["comment_id"] = cid
+        comments[cid] = comment
+        if node_id:
+            legacy_id = f"{namespace}_{node_id}"
+            if legacy_id != cid:
+                aliases = comment.setdefault("legacy_comment_ids", [])
+                if legacy_id not in aliases:
+                    aliases.append(legacy_id)
+
+    def summaries(
+        items: list[dict[str, Any]], namespace: str, *, metadata: bool = False
+    ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        is_review = namespace == "review"
+        for item in items:
+            author = (
+                ((item.get("author") or {}).get("login") if metadata else None)
+                or (item.get("user") or {}).get("login")
+                or ""
+            )
+            association = (
+                (item.get("authorAssociation") if metadata else None)
+                or item.get("author_association")
+                or ""
+            )
+            if not is_trusted_reviewer(author, association):
+                continue
+            body = (item.get("body") or "").strip()
+            state = (item.get("state") or "") if is_review else "COMMENTED"
+            if is_review:
+                if not body and state != "CHANGES_REQUESTED":
+                    continue
+                timestamp = item.get("submittedAt") or item.get("submitted_at")
+            else:
+                if not body or "Automated PR for task" in body:
+                    continue
+                timestamp = item.get("createdAt") or item.get("created_at")
+            yield item, {
+                "type": "review_summary" if is_review else "pr_comment",
+                "author": author,
+                "state": state,
+                "body": body or f"Review submitted with state: {state}",
+                "path": None,
+                "line": None,
+                "diff_hunk": None,
+                "suggestion": None,
+                "created_at": timestamp or "",
+            }
+
+    rest_groups = (("review", raw_reviews), ("issue", raw_issues))
+    rest_ids = {
+        (namespace, item["node_id"]): numeric_id
+        for namespace, items in rest_groups
+        for item in items
+        if item.get("node_id") and (numeric_id := _numeric_github_id(item.get("id")))
+    }
+    metadata_comments = []
+    missing_node_ids = set()
     if pr_data:
-        for rev in pr_data.get("reviews", []):
-            author = (
-                (rev.get("author") or {}).get("login")
-                or rev.get("user", {}).get("login")
-                or ""
-            )
-            association = (
-                rev.get("authorAssociation") or rev.get("author_association") or ""
-            )
-            body = (rev.get("body") or "").strip()
-            state = rev.get("state") or ""
-            rev_id = str(rev.get("id") or "")
-            cid = f"review_{rev_id}"
-            if cid not in seen_ids and is_trusted_reviewer(author, association):
-                if body or state == "CHANGES_REQUESTED":
-                    seen_ids.add(cid)
-                    comments.append(
-                        {
-                            "comment_id": cid,
-                            "type": "review_summary",
-                            "author": author,
-                            "state": state,
-                            "body": body or f"Review submitted with state: {state}",
-                            "path": None,
-                            "line": None,
-                            "diff_hunk": None,
-                            "suggestion": None,
-                            "created_at": rev.get("submittedAt")
-                            or rev.get("submitted_at")
-                            or "",
-                        }
-                    )
+        for namespace, field in (("review", "reviews"), ("issue", "comments")):
+            for item, comment in summaries(
+                pr_data.get(field, []), namespace, metadata=True
+            ):
+                raw_id = str(item.get("id") or "")
+                raw_numeric_id = _numeric_github_id(raw_id)
+                node_id = item.get("node_id") or ("" if raw_numeric_id else raw_id)
+                numeric_id = (
+                    rest_ids.get((namespace, node_id))
+                    or _numeric_github_id(item.get("fullDatabaseId"))
+                    or _numeric_github_id(item.get("databaseId"))
+                    or raw_numeric_id
+                )
+                if not numeric_id and node_id:
+                    missing_node_ids.add(node_id)
+                metadata_comments.append((namespace, node_id, numeric_id, comment))
 
-        for com in pr_data.get("comments", []):
-            author = (
-                (com.get("author") or {}).get("login")
-                or com.get("user", {}).get("login")
-                or ""
-            )
-            association = (
-                com.get("authorAssociation") or com.get("author_association") or ""
-            )
-            body = (com.get("body") or "").strip()
-            com_id = str(com.get("id") or "")
-            cid = f"issue_{com_id}"
-            if cid not in seen_ids and is_trusted_reviewer(author, association):
-                if body and "Automated PR for task" not in body:
-                    seen_ids.add(cid)
-                    comments.append(
-                        {
-                            "comment_id": cid,
-                            "type": "pr_comment",
-                            "author": author,
-                            "state": "COMMENTED",
-                            "body": body,
-                            "path": None,
-                            "line": None,
-                            "diff_hunk": None,
-                            "suggestion": None,
-                            "created_at": com.get("createdAt")
-                            or com.get("created_at")
-                            or "",
-                        }
-                    )
+    resolved = (
+        _resolve_review_node_ids(repo_path, missing_node_ids)
+        if use_api and missing_node_ids
+        else {}
+    )
+    for namespace, node_id, numeric_id, comment in metadata_comments:
+        # Never emit a competing opaque key or route with missing feedback.
+        numeric_id = numeric_id or resolved.get((namespace, node_id), "")
+        add_comment(namespace, numeric_id, comment, node_id)
 
-    if not info or os.environ.get("ZEROFACTORY_SKIP_GH_API"):
-        return comments
-
-    owner, repo, pr_num = info
-
-    # 2. Fetch inline diff review comments via GitHub REST API
-    try:
-        res = subprocess.run(
-            ["gh", "api", f"repos/{owner}/{repo}/pulls/{pr_num}/comments"],
-            cwd=str(repo_path),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode == 0:
-            raw_inline = json.loads(res.stdout)
-            if isinstance(raw_inline, list):
-                for item in raw_inline:
-                    cid = f"inline_{item.get('id')}"
-                    if cid in seen_ids:
-                        continue
-                    author = item.get("user", {}).get("login") or ""
-                    if not is_trusted_reviewer(
-                        author, item.get("author_association") or ""
-                    ):
-                        continue
-                    body = (item.get("body") or "").strip()
-                    if not body:
-                        continue
-
-                    suggestion = None
-                    sugg_match = re.search(
-                        r"```suggestion\r?\n(.*?)\r?\n```", body, re.DOTALL
-                    )
-                    if sugg_match:
-                        suggestion = sugg_match.group(1)
-
-                    seen_ids.add(cid)
-                    comments.append(
-                        {
-                            "comment_id": cid,
-                            "type": "inline_review",
-                            "author": author,
-                            "state": "COMMENTED",
-                            "body": body,
-                            "path": item.get("path"),
-                            "line": item.get("line") or item.get("original_line"),
-                            "start_line": item.get("start_line")
-                            or item.get("original_start_line"),
-                            "diff_hunk": item.get("diff_hunk"),
-                            "suggestion": suggestion,
-                            "in_reply_to": (item.get("in_reply_to_id") or None),
-                            "created_at": item.get("created_at") or "",
-                        }
-                    )
-    except Exception as e:
-        _log.debug(
-            "Failed to fetch inline review comments for %s/%s#%s: %s",
-            owner,
-            repo,
-            pr_num,
-            e,
+    for item in raw_inline:
+        author = (item.get("user") or {}).get("login") or ""
+        if not is_trusted_reviewer(author, item.get("author_association") or ""):
+            continue
+        body = (item.get("body") or "").strip()
+        if not body:
+            continue
+        sugg_match = re.search(r"```suggestion\r?\n(.*?)\r?\n```", body, re.DOTALL)
+        add_comment(
+            "inline",
+            _numeric_github_id(item.get("id")),
+            {
+                "type": "inline_review",
+                "author": author,
+                "state": "COMMENTED",
+                "body": body,
+                "path": item.get("path"),
+                "line": item.get("line") or item.get("original_line"),
+                "start_line": item.get("start_line") or item.get("original_start_line"),
+                "diff_hunk": item.get("diff_hunk"),
+                "suggestion": sugg_match.group(1) if sugg_match else None,
+                "in_reply_to": item.get("in_reply_to_id") or None,
+                "created_at": item.get("created_at") or "",
+            },
+            "",
         )
 
-    # 3. Fetch PR reviews via GitHub REST API if not already retrieved
-    try:
-        res = subprocess.run(
-            ["gh", "api", f"repos/{owner}/{repo}/pulls/{pr_num}/reviews"],
-            cwd=str(repo_path),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode == 0:
-            raw_reviews = json.loads(res.stdout)
-            if isinstance(raw_reviews, list):
-                for item in raw_reviews:
-                    cid = f"review_{item.get('id')}"
-                    if cid in seen_ids:
-                        continue
-                    author = item.get("user", {}).get("login") or ""
-                    if not is_trusted_reviewer(
-                        author, item.get("author_association") or ""
-                    ):
-                        continue
-                    body = (item.get("body") or "").strip()
-                    state = item.get("state") or ""
-                    if body or state == "CHANGES_REQUESTED":
-                        seen_ids.add(cid)
-                        comments.append(
-                            {
-                                "comment_id": cid,
-                                "type": "review_summary",
-                                "author": author,
-                                "state": state,
-                                "body": body or f"Review submitted with state: {state}",
-                                "path": None,
-                                "line": None,
-                                "diff_hunk": None,
-                                "suggestion": None,
-                                "created_at": item.get("submitted_at") or "",
-                            }
-                        )
-    except Exception as e:
-        _log.debug("Failed to fetch reviews for %s/%s#%s: %s", owner, repo, pr_num, e)
-
-    # 4. Fetch PR conversation/issue comments (all pages) if not already retrieved
-    try:
-        raw_issues = fetch_pr_conversation_comments(repo_path=repo_path, pr_url=pr_url)
-        if isinstance(raw_issues, list):
-            for item in raw_issues:
-                cid = f"issue_{item.get('id')}"
-                if cid in seen_ids:
-                    continue
-                author = item.get("user", {}).get("login") or ""
-                if not is_trusted_reviewer(
-                    author, item.get("author_association") or ""
-                ):
-                    continue
-                body = (item.get("body") or "").strip()
-                if body and "Automated PR for task" not in body:
-                    seen_ids.add(cid)
-                    comments.append(
-                        {
-                            "comment_id": cid,
-                            "type": "pr_comment",
-                            "author": author,
-                            "state": "COMMENTED",
-                            "body": body,
-                            "path": None,
-                            "line": None,
-                            "diff_hunk": None,
-                            "suggestion": None,
-                            "created_at": item.get("created_at") or "",
-                        }
-                    )
-    except Exception as e:
-        _log.debug(
-            "Failed to fetch issue comments for %s/%s#%s: %s", owner, repo, pr_num, e
-        )
-
-    return comments
+    for namespace, items in rest_groups:
+        for item, comment in summaries(items, namespace):
+            numeric_id = _numeric_github_id(item.get("id"))
+            add_comment(namespace, numeric_id, comment, item.get("node_id") or "")
+    return list(comments.values())
 
 
 AI_PREFIX_RE = re.compile(r"^\[AI:[a-zA-Z0-9_-]+\]")

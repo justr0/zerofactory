@@ -19,6 +19,7 @@ import pytest
 
 from dispatcher import fcntl
 from dispatcher.scheduler import run_dispatch_cycle
+from migrations.runner import get_migrations_dir, run_migrations
 
 
 _TASK_COLS = "(id, title, description, status, assignee, priority, metadata, skills, workspace_kind, workspace_path, branch_name, board_slug, tenant, pr_url, updated_at, created_at)"
@@ -128,7 +129,11 @@ def _init_test_db(db_path: Path):
             )
             """
         )
-        conn.commit()
+        conn.executescript(
+            (get_migrations_dir() / "0002_github_review_mirrors.sql").read_text(
+                encoding="utf-8"
+            )
+        )
 
 _TEST_WORKER_PIDS = count(700_000)
 
@@ -282,6 +287,52 @@ def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["pending", "schema-damaged"])
+def test_run_dispatch_cycle_checks_mirror_schema_before_dispatch(
+    tmp_path: Path, pending: bool
+):
+    import dispatcher
+
+    db_path = tmp_path / "explicit-dispatch.db"
+    run_migrations(db_path)
+    version = "0002_github_review_mirrors"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TABLE github_review_mirrors")
+        if pending:
+            conn.execute("DELETE FROM schema_migrations WHERE version = ?", (version,))
+
+    def observe_schema(*, db_path):
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute(
+                "SELECT version FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone() == (version,)
+            assert conn.execute(
+                "SELECT task_id, github_item_id FROM github_review_mirrors"
+            ).fetchall() == []
+
+    with (
+        patch.object(
+            dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "lock"
+        ),
+        patch.dict(
+            os.environ, {"ZEROFACTORY_SKIP_WORKER_SPAWN": "1", "ZEROFACTORY_SKIP_GIT": "1"}
+        ),
+        patch.object(
+            dispatcher, "reap_active_scanners", side_effect=observe_schema
+        ) as reap_scanners,
+    ):
+        result = run_dispatch_cycle(db_path)
+
+    assert result["ok"] is pending
+    if pending:
+        reap_scanners.assert_any_call(db_path=db_path)
+    else:
+        reap_scanners.assert_not_called()
+        assert "Database migration check failed" in result["error"]
+        assert str(db_path) in result["error"]
+        assert "github_review_mirrors" in result["error"]
 
 
 def test_run_dispatch_cycle_unblocks_prerequisite_dependencies(tmp_path: Path):
