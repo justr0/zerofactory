@@ -509,6 +509,7 @@ def _probe_registration(intent: CheckoutAddIntent, run_git) -> CheckoutAddProof:
         or _registration(intent) != (git_dir, admin_id, pointer_id)
     ):
         raise ValueError(f"Git does not recognize the exact registered checkout: {checkout}")
+    _require_unlocked_head(git_dir / "HEAD.lock")
     try:
         reason, _ = _read_regular(git_dir / "locked")
     except FileNotFoundError:
@@ -535,6 +536,14 @@ def load_checkout_add(intent: CheckoutAddIntent, *, run_git=subprocess.run) -> C
         return proof
     except _PROBE_ERRORS:
         return None
+
+
+def _require_unlocked_head(path: Path | str, *, dir_fd: int | None = None) -> None:
+    try:
+        os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError("Git registration still has a HEAD.lock; preserving it")
 
 
 def _missing_admin_file(
@@ -612,13 +621,13 @@ def _find_gitfile_admin(intent: CheckoutAddIntent) -> tuple[Path, str] | None:
     return match
 
 
-def _append_empty_gitfile(fd: int, expected: os.stat_result, data: bytes) -> None:
+def _append_empty_file(fd: int, name: str, expected: os.stat_result, data: bytes) -> None:
     writable = os.open(
-        ".git", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd,
+        name, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd,
     )
     try:
         opened = os.fstat(writable)
-        current = os.stat(".git", dir_fd=fd, follow_symlinks=False)
+        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_size != 0
@@ -626,11 +635,11 @@ def _append_empty_gitfile(fd: int, expected: os.stat_result, data: bytes) -> Non
             or _file_id(current) != _file_id(opened)
             or _file_id(opened) != _file_id(expected)
         ):
-            raise ValueError("Empty Git pointer changed before recovery")
+            raise ValueError(f"Empty Git metadata changed before recovery: {name}")
         # Append to the proved inode; never truncate or replace a directory
         # entry. An external append can make the pointer invalid, not lose data.
         if os.write(writable, data) != len(data):
-            raise OSError("Incomplete write repairing empty Git pointer")
+            raise OSError(f"Incomplete write repairing empty Git metadata: {name}")
         os.fsync(writable)
         os.fsync(fd)
     finally:
@@ -669,9 +678,10 @@ def _repair_initial_gitfile(intent: CheckoutAddIntent, run_git) -> None:
                 or not _empty(checkout, ignore=".git")
             ):
                 raise ValueError(f"Cannot prove initial Git pointer belongs to checkout: {checkout}")
+            _require_unlocked_head("HEAD.lock", dir_fd=admin_fd)
             data = b"gitdir: " + os.fsencode(git_dir) + b"\n"
             if existing is not None:
-                _append_empty_gitfile(fd, existing, data)
+                _append_empty_file(fd, ".git", existing, data)
             else:
                 # Keep any temp file from an interrupted no-replace install
                 # outside the checkout so it cannot block the next retry.
@@ -702,8 +712,18 @@ def _repair_registration(intent: CheckoutAddIntent, run_git) -> None:
             # Partial working files or Git's index lock could be user writes.
             # Preserve them rather than reset, clean or remove.
             raise ValueError(f"Cannot safely resume Git checkout with existing files or index: {checkout}")
+        _require_unlocked_head("HEAD.lock", dir_fd=fd)
         common = Path(intent.common_dir)
-        needs_common = _missing_admin_file(fd, git_dir, "commondir", b"../..\n", path=common)
+        try:
+            common_info = os.stat("commondir", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            common_info = None
+        empty_common = (
+            common_info is not None and stat.S_ISREG(common_info.st_mode) and common_info.st_size == 0
+        )
+        needs_common = not empty_common and _missing_admin_file(
+            fd, git_dir, "commondir", b"../..\n", path=common,
+        )
         if intent.detached_oid is not None:
             oid = _commit_oid(run_git, Path(intent.repo), intent.detached_oid)
             if oid != intent.detached_oid:
@@ -715,6 +735,8 @@ def _repair_registration(intent: CheckoutAddIntent, run_git) -> None:
         needs_head = _missing_admin_file(fd, git_dir, "HEAD", head)
         if needs_common:
             _install_missing_file(fd, "commondir", b"../..\n")
+        elif empty_common and common_info is not None:
+            _append_empty_file(fd, "commondir", common_info, b"../..\n")
         if needs_head:
             _install_missing_file(fd, "HEAD", head)
     finally:
@@ -877,6 +899,7 @@ def _sync_checkout_registration(intent: CheckoutAddIntent, proof: CheckoutAddPro
         reason, lock_id = _read_regular("locked", dir_fd=admin_fd)
         if not _matches_lock_nonce(reason, intent.nonce):
             raise ValueError(f"Git registration has a different lock: {git_dir}")
+        _require_unlocked_head("HEAD.lock", dir_fd=admin_fd)
         _sync_file("locked", admin_fd, expected_id=lock_id)
         for name in ("HEAD", "index", "gitdir", "commondir"):
             _sync_file(name, admin_fd)

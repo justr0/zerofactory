@@ -97,6 +97,7 @@ def test_checkout_proof_round_trips_git_path_bytes(
     [
         "before-index",
         "before-admin",
+        "empty-common",
         "missing-pointer",
         "empty-pointer",
         "conflicting-pointer",
@@ -145,6 +146,9 @@ def test_partial_locked_git_registration_recovery(
         gitfile.unlink()
     elif cut == "empty-pointer":
         gitfile.write_bytes(b"")
+    elif cut == "empty-common":
+        common.write_bytes(b"")
+        head.unlink()
     conflict = {
         "conflicting-head": (head, b"ref: refs/heads/main\n"),
         "conflicting-common": (common, b"../unrelated-repo\n"),
@@ -163,7 +167,13 @@ def test_partial_locked_git_registration_recovery(
             mutations.append(command[1:])
         return subprocess.run(command, **kwargs)
 
-    if cut in {"before-index", "before-admin", "missing-pointer", "empty-pointer"}:
+    if cut in {
+        "before-index",
+        "before-admin",
+        "empty-common",
+        "missing-pointer",
+        "empty-pointer",
+    }:
         recovered = provision.add_locked_checkout(intent, args, run_git=record_recovery)
         assert mutations == [["read-tree", "-m", "-u", "HEAD"]]
         assert recovered.locked and recovered.git_dir_id == proof.git_dir_id
@@ -197,6 +207,31 @@ def test_partial_locked_git_registration_recovery(
     assert (unrelated / ".git").read_bytes() == foreign_gitfile
     assert (foreign_admin / "locked").read_bytes() == foreign_lock
     assert (foreign_admin / "gitdir").read_bytes() == foreign_link
+
+
+def test_detached_checkout_with_head_lock_cannot_be_published(
+    git_repo: Path, tmp_path: Path
+):
+    checkout = tmp_path / "detached"
+    pinned = _branch_oid(git_repo)
+    intent = provision.prepare_checkout_add(
+        git_repo, checkout, "HEAD", _NONCE, detached_oid=pinned
+    )
+    args = ["--detach", pinned]
+    proof = provision.add_locked_checkout(intent, args)
+    assert proof.locked
+    admin = Path(proof.git_dir)
+    head_lock = admin / "HEAD.lock"
+    head_lock.write_bytes(b"concurrent Git writer\n")
+    files = [admin / "HEAD", head_lock, admin / "locked", checkout / ".git"]
+    before = {path: path.read_bytes() for path in files}
+
+    assert provision.load_checkout_add(intent) is None
+    assert not provision.finish_checkout_add(intent, proof)
+    with pytest.raises((OSError, ValueError)):
+        provision.add_locked_checkout(intent, args)
+
+    assert {path: path.read_bytes() for path in files} == before
 
 
 def test_reftable_rejection_does_not_stage_or_stamp_checkout(tmp_path: Path):
