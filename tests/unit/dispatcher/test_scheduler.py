@@ -6925,6 +6925,154 @@ def test_pr_conflict_refuses_board_alias_retarget(tmp_path: Path, lane: str):
 
 
 @pytest.mark.parametrize(
+    ("origin", "local_link", "admit"),
+    [
+        ("https://github.com/o/replacement.git", False, False),
+        ("https://github.com/o/replacement.git", True, False),
+        ("https://elsewhere.example/o/prior.git", True, False),
+        ("https://github.com/O/Prior.git", False, True),
+        ("git@github.com:o/prior.git", True, True),
+    ],
+)
+def test_checkout_less_conflict_requires_saved_pr_repository(
+    tmp_path: Path, git_repo: Path, origin: str, local_link: bool, admit: bool,
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-conflict-missing-checkout"
+    pr_url = "https://github.com/o/prior/pull/7"
+    primary = git_repo
+    if not local_link:
+        primary = tmp_path / "b1" / "repos" / "linked"
+        primary.parent.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(primary)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", origin], cwd=primary, check=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url) VALUES (?, ?, ?)",
+            ("b1", "linked", str(primary) if local_link else origin),
+        )
+    _insert_task(
+        db_path, id=task_id, title="Conflict without checkout", status="blocked",
+        assignee="human", repo_alias="linked", pr_url=pr_url,
+        workspace_path=str(tmp_path / "b1" / "worktrees" / task_id / "linked"),
+    )
+    before = _read_task(db_path, task_id)
+    run = subprocess.run
+    selectors = []
+
+    def poll(cmd, *args, **kwargs):
+        if cmd[:3] != ["gh", "pr", "view"]:
+            return run(cmd, *args, **kwargs)
+        assert Path(kwargs["cwd"]) == primary
+        selectors.append(cmd[3])
+        if cmd[3] != pr_url:
+            return subprocess.CompletedProcess(cmd, 1, "", "no matching branch PR")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "state": "OPEN", "url": pr_url, "mergeable": "CONFLICTING",
+        }), "")
+
+    with (
+        _dispatch_context(
+            db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT="",
+            ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(subprocess, "run", side_effect=poll),
+        patch.object(dispatcher, "_handle_pr_conflict_from_github") as conflict,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert selectors == [f"task/{task_id}", pr_url]
+    if admit:
+        conflict.assert_called_once()
+        assert conflict.call_args.args[4] == primary
+        assert conflict.call_args.kwargs["expected_checkout"] is None
+    else:
+        conflict.assert_not_called()
+        assert _read_task(db_path, task_id) == before
+
+
+@pytest.mark.parametrize(("pr_state", "foreign_primary"), [
+    ("MERGED", False), ("CLOSED", False), ("MERGED", True),
+])
+def test_pr_poll_ignores_sibling_without_adopting_it(
+    tmp_path: Path, git_repo: Path, pr_state: str, foreign_primary: bool,
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-terminal-with-sibling"
+    pr_url = "https://github.com/o/r/pull/18"
+    main_alias = "primary"
+    # A sibling alias can legally coincide with the primary clone's basename.
+    sibling_alias = git_repo.name
+    sibling_repo = tmp_path / "other-repo"
+    subprocess.run(["git", "clone", "-q", str(git_repo), str(sibling_repo)], check=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url) VALUES (?, ?, ?)",
+            [("b1", main_alias, str(git_repo)), ("b1", sibling_alias, str(sibling_repo))],
+        )
+    task_root = tmp_path / "b1" / "worktrees" / task_id
+    task_root.mkdir(parents=True)
+    primary_checkout = task_root / main_alias
+    leftover = primary_checkout if foreign_primary else task_root / sibling_alias
+    subprocess.run(
+        ["git", "worktree", "add", "-qb", f"task/{task_id}", str(leftover)],
+        cwd=sibling_repo, check=True,
+    )
+    _insert_task(
+        db_path, id=task_id, title="Terminal PR", status="blocked", assignee="human",
+        repo_alias=main_alias, pr_url=pr_url,
+        workspace_path=None if foreign_primary else str(primary_checkout),
+    )
+    before = _read_task(db_path, task_id)
+    run = subprocess.run
+    selectors = []
+
+    def poll(cmd, *args, **kwargs):
+        if cmd[:3] != ["gh", "pr", "view"]:
+            return run(cmd, *args, **kwargs)
+        assert Path(kwargs["cwd"]) == git_repo
+        selectors.append(cmd[3])
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "state": pr_state, "url": pr_url,
+        }), "")
+
+    with (
+        _dispatch_context(
+            db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT="",
+            ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(subprocess, "run", side_effect=poll),
+        patch.object(dispatcher, "_remove_worktree") as remove,
+        patch.object(dispatcher, "_delete_remote_branch") as delete,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    remove.assert_not_called()
+    delete.assert_not_called()
+    assert (leftover / ".git").is_file()
+    latest = _read_task(db_path, task_id)
+    if foreign_primary:
+        assert selectors == []
+        assert latest == before
+    else:
+        assert selectors == [f"task/{task_id}"]
+        assert (latest["status"], latest["workspace_path"], latest["pr_url"]) == (
+            "done", None, pr_url,
+        )
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute(
+                "SELECT 1 FROM task_activity WHERE task_id = ? AND action = ?",
+                (task_id, pr_state.lower()),
+            ).fetchone()
+
+
+@pytest.mark.parametrize(
     ("status", "valid_workspace", "operator_hold"),
     [("todo", True, False), ("done", False, False), ("blocked", True, True)],
 )

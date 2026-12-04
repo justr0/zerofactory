@@ -11,7 +11,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
@@ -34,6 +34,7 @@ from .state_machine import transition_task
 from .worktree_provision import (
     CheckoutAddIntent,
     CheckoutAddPlan,
+    _same_repository,
     add_locked_checkout,
     finish_checkout_add,
     load_checkout_add,
@@ -591,9 +592,11 @@ def _provision_primary_checkout(
     ref = f"refs/heads/{branch}"
     default_branch = None
     if _PENDING_CHECKOUT_ADD not in meta:
+        plan = plan_checkout_add(repo, checkout, ref, f"zerofactory:{uuid4().hex}")
         pending = {
             "phase": "claimed", "owner": owner,
             "destination": [str(repo), str(checkout), ref],
+            "plan": asdict(plan),
         }
         if purpose is not None:
             pending.update(metadata_digest=_checkout_metadata_digest(meta), purpose=purpose)
@@ -614,13 +617,17 @@ def _provision_primary_checkout(
     if phase == "claimed":
         if pending.get("destination") != [str(repo), str(checkout), ref]:
             raise ValueError("claimed checkout no longer matches the primary destination")
+        plan = CheckoutAddPlan(**pending["plan"])
+        if (plan.repo, plan.checkout, plan.branch_ref) != (str(repo), str(checkout), ref):
+            raise ValueError("claimed checkout plan no longer matches the primary destination")
+        if not _same_repository(plan, run_git):
+            raise ValueError("claimed checkout repository was replaced")
         _require_checkout_attempt(cursor, task_id, owner, pending)
         default_branch = _d().sync_repo_main(repo, default_branch=target_branch)
+        if not _same_repository(plan, run_git):
+            raise ValueError("claimed checkout repository changed during synchronization")
         ref_args = _checkout_add_ref_args(repo, branch, default_branch, run_git)
-        plan = plan_checkout_add(
-            repo, checkout, ref, f"zerofactory:{uuid4().hex}",
-            new_branch_from=ref_args[2] if len(ref_args) == 3 else None,
-        )
+        plan = replace(plan, start_oid=ref_args[2] if len(ref_args) == 3 else None)
         raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
         pending = {key: value for key, value in pending.items() if key != "destination"}
         pending.update(plan=asdict(plan), phase="preparing")
@@ -1501,6 +1508,7 @@ def _handle_pr_conflict_from_github(
 
     if not owns_repository():
         return
+    exact_cleanup = expected_repository is not None and expected_repository[2] is not None
     # Only a supplied path can authorize removal. Compare canonical spellings
     # for Git, while retaining the exact raw path for all row ownership checks.
     if workspace_path:
@@ -1577,44 +1585,68 @@ def _handle_pr_conflict_from_github(
                 task_id, exc,
             )
             return
-        if (
-            not worker_stopped
-            or not _owns_committed_snapshot(conn, where, expected)
-            or not owns_repository()
-        ):
+        if not worker_stopped:
             return
-    if _has_registered_worker_for_db(task_id, owner_db):
-        return
-    if (
-        not resuming and workspace_path and os.path.lexists(workspace_path)
-        and expected_repository is not None and expected_repository[2] is not None
-    ):
-        try:
-            if _git_common_dir(Path(workspace_path)) != _git_common_dir(repo_path):
+
+    def worker_present() -> bool:
+        if _has_registered_worker_for_db(task_id, owner_db):
+            return True
+        # A reservation can be committed before a process is registered.
+        return cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'superseded_worker_stops'"
+        ).fetchone() is not None and cursor.execute(
+            "SELECT 1 FROM superseded_worker_stops WHERE task_id = ? LIMIT 1", (task_id,)
+        ).fetchone() is not None
+
+    if resuming:
+        if worker_present():
+            return
+    else:
+        if conn.in_transaction:
+            return
+        fence = _task_checkout_lock_path(conn, db_path, task_id)
+        with _checkout_file_lock(fence) as fd:
+            if fd is None:
                 return
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return
-    if cap_checkout and not resuming:
-        if _checkout_revision(workspace_path) != expected_checkout:
-            return
-        if workspace_path and expected_checkout:
-            removed, remaining = _remove_observed_pr_checkout(workspace_path, repo_path, expected_checkout)
-            if removed is None and remaining is not None and not _has_registered_worker_for_db(
-                task_id, owner_db,
-            ):
-                # The remover pinned this inode through the failed attempt.
-                # Refresh its revision without recording a conflict route.
-                updated = json.loads(row["metadata"])
-                updated[_REVIEW_CAP_CHECKOUT]["revision"] = remaining
-                with conn:
-                    cursor.execute(
-                        f"UPDATE tasks SET metadata = ? WHERE {where}",
-                        (json.dumps(updated), *expected),
-                    )
-            if not removed:
-                return
-    elif not resuming and workspace_path and Path(workspace_path).exists():
-        _d()._remove_worktree(workspace_path, repo_path)
+            # Serialize the final authorization and local removal against
+            # Dashboard repository retargets and dispatcher reservations.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    cursor.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone() is None
+                    or not owns_repository()
+                    or worker_present()
+                ):
+                    return
+                if cap_checkout or exact_cleanup:
+                    if (
+                        expected_checkout == ()
+                        or _checkout_revision(workspace_path) != expected_checkout
+                    ):
+                        return
+                    if workspace_path and expected_checkout:
+                        if exact_cleanup:
+                            try:
+                                if _git_common_dir(Path(workspace_path)) != _git_common_dir(repo_path):
+                                    return
+                            except (OSError, ValueError, subprocess.SubprocessError):
+                                return
+                        removed, remaining = _remove_observed_pr_checkout(
+                            workspace_path, repo_path, expected_checkout,
+                        )
+                        if removed is None and remaining is not None and cap_checkout:
+                            # Preserve the revision of the exact inode pinned by the remover.
+                            updated = json.loads(row["metadata"])
+                            updated[_REVIEW_CAP_CHECKOUT]["revision"] = remaining
+                            cursor.execute(
+                                f"UPDATE tasks SET metadata = ? WHERE {where}",
+                                (json.dumps(updated), *expected),
+                            )
+                        if not removed:
+                            return
+                elif workspace_path and Path(workspace_path).exists():
+                    _d()._remove_worktree(workspace_path, repo_path)
 
     reason = None
     if not resuming and retries > max_conflict_retries:
@@ -1687,7 +1719,7 @@ def _handle_pr_conflict_from_github(
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         if (
-            _has_registered_worker_for_db(task_id, owner_db)
+            worker_present()
             or not owns_repository()
             or cursor.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone() is None
         ):

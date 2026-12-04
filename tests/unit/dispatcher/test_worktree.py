@@ -13,7 +13,7 @@ import pytest
 
 from dispatcher import pull_and_merge_main, worktree_provision
 from dispatcher.process_manager import StopMarkerError
-from dispatcher.scheduler import _safe_task_workspace_path
+from dispatcher.scheduler import _checkout_revision, _safe_task_workspace_path
 from dispatcher.worktree import (
     _delete_remote_branch,
     _handle_local_merge_conflict,
@@ -983,6 +983,66 @@ def test_primary_checkout_restarts_exact_publication(
     assert "review_cap_checkout" not in after_meta
 
 
+def test_claimed_pr_conflict_rejects_replaced_git_common_dir(
+    tmp_path: Path,
+    git_repo: Path,
+    primary_checkout: tuple[Path, Callable[[], str | None]],
+):
+    checkout, _ = primary_checkout
+    db_path = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', assignee = 'zf-reviewer', "
+            "pr_url = 'https://github.com/example/repo/pull/42'"
+        )
+
+    def route():
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM tasks").fetchone()
+            _handle_pr_conflict_from_github(
+                conn.cursor(), row["id"], row["title"], row["workspace_path"], git_repo,
+                None, db_path, None, 1001, expected_task=row,
+            )
+
+    def interrupt_sync(*args, **kwargs):
+        # The journal must be visible to other connections before network work,
+        # and the checkout coordinator must not own the SQLite writer here.
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+        raise _CheckoutSetupInterrupted
+
+    with (
+        patch("dispatcher.stop_task_worker", return_value=True) as stop,
+        patch("dispatcher.sync_repo_main", side_effect=interrupt_sync),
+        pytest.raises(_CheckoutSetupInterrupted),
+    ):
+        route()
+    stop.assert_called_once()
+    claimed = _primary_checkout_row(tmp_path)
+    journal = json.loads(claimed[3])["pending_checkout_add"]
+    assert journal["phase"] == "claimed"
+    assert journal["purpose"] == "pr_conflict"
+    assert journal["plan"]["common_dir"] == str(git_repo / ".git")
+
+    # Replace just the common dir; the checkout's path and root inode remain
+    # unchanged, so the repository spelling in the claim still matches.
+    original_common = tmp_path / "original-common"
+    (git_repo / ".git").rename(original_common)
+    subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True, capture_output=True)
+    with (
+        patch("dispatcher.stop_task_worker") as stop,
+        patch("dispatcher.sync_repo_main") as sync,
+        patch("dispatcher.worktree.subprocess.run", wraps=subprocess.run) as run,
+    ):
+        route()
+    stop.assert_not_called()
+    sync.assert_not_called()
+    assert _checkout_mutations(run) == []
+    assert _primary_checkout_row(tmp_path) == claimed
+    assert not checkout.exists()
+
+
 @pytest.mark.parametrize("substitute", [None, "missing-receipt", "copied-gitfile"])
 def test_guarded_checkout_resumes_after_advancing_task_branch(
     tmp_path: Path,
@@ -1529,3 +1589,93 @@ def test_github_pr_conflict_rejects_repository_retarget_during_worker_stop(tmp_p
     stop.assert_called_once()
     remove.assert_not_called()
     setup.assert_not_called()
+
+
+@pytest.mark.parametrize("contender", ["retarget", "reservation", "already-reserved"])
+def test_github_pr_conflict_serializes_exact_cleanup(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, contender: str,
+):
+    from dispatcher.scheduler import (
+        _ensure_superseded_worker_stop_table,
+        _reserve_superseded_worker_stop_ledger,
+    )
+
+    db_path = tmp_path / "tasks.db"
+    workspace_root = tmp_path / "workspace-root"
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    checkout = workspace_root / "test-board" / "worktrees" / "conflict" / "primary"
+    checkout.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "task/conflict", str(checkout)],
+        cwd=git_repo, check=True, capture_output=True,
+    )
+    revision = _checkout_revision(str(checkout))
+    assert revision
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        _init_tasks_db(conn)
+        _add_repo_rows(conn, [("test-board", "primary", str(git_repo))])
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.execute(
+            "INSERT INTO tasks (id, status, assignee, board_slug, repo_alias, workspace_path, metadata) "
+            "VALUES ('conflict', 'blocked', 'zf-reviewer', 'test-board', 'primary', ?, '{}')",
+            (str(checkout),),
+        )
+
+    def reserve(writer):
+        _reserve_superseded_worker_stop_ledger(
+            writer.cursor(), "conflict", "replacement", "zf-builder", "test-board", 1001,
+        )
+
+    def stop(*args, **kwargs):
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            if contender == "already-reserved":
+                reserve(writer)
+            else:
+                writer.execute("BEGIN IMMEDIATE")
+        return True
+
+    def remove(path, repo):
+        with (
+            closing(sqlite3.connect(db_path, timeout=0)) as writer,
+            pytest.raises(sqlite3.OperationalError, match="database is locked"),
+        ):
+            if contender == "retarget":
+                writer.execute("UPDATE board_repositories SET git_url = 'new-repo'")
+            else:
+                reserve(writer)
+        _remove_worktree(path, repo)
+
+    def setup(cursor, *args, **kwargs):
+        assert not cursor.connection.in_transaction
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+        return None
+
+    with (
+        closing(sqlite3.connect(db_path)) as conn,
+        patch("dispatcher.stop_task_worker", side_effect=stop) as stopped,
+        patch("dispatcher._remove_worktree", side_effect=remove) as removed,
+        patch("dispatcher.setup_worktree", side_effect=setup) as provisioned,
+    ):
+        conn.row_factory = sqlite3.Row
+        initial = conn.execute("SELECT * FROM tasks").fetchone()
+        _handle_pr_conflict_from_github(
+            conn.cursor(), "conflict", "Conflict", str(checkout), git_repo,
+            None, db_path, "test-board", 1001,
+            expected_checkout=revision, expected_task=initial,
+            expected_repository=("test-board", "primary", (1, "primary", str(git_repo), "main")),
+        )
+        assert not conn.in_transaction
+        assert conn.execute("SELECT git_url FROM board_repositories").fetchone()[0] == str(git_repo)
+        if contender == "already-reserved":
+            assert conn.execute("SELECT * FROM tasks").fetchone() == initial
+
+    stopped.assert_called_once()
+    if contender == "already-reserved":
+        removed.assert_not_called()
+        provisioned.assert_not_called()
+        assert _checkout_revision(str(checkout)) == revision
+    else:
+        removed.assert_called_once_with(str(checkout), git_repo)
+        provisioned.assert_called_once()
+        assert not checkout.exists()

@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 try:
     from ..git_url import parse_git_url
@@ -417,20 +418,21 @@ def _git_common_dir(checkout: Path) -> Path:
     return common.resolve(strict=True)
 
 
-def _require_resolved_repository_link(repo: Path, link: tuple | None) -> None:
-    if link is None:
-        return
-    url = str(link[2] or "").strip()
+def _repository_origin_url(repo: Path) -> str:
+    origin = subprocess.run(
+        ["git", "config", "--local", "--get", "remote.origin.url"],
+        cwd=repo, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    return origin.stdout.strip() if origin.returncode == 0 else ""
+
+
+def _require_resolved_repository_url(repo: Path, url: str | None) -> None:
+    url = (url or "").strip()
     local = resolve_local_git_checkout(url) if url else None
     if local == repo:
         return
-    if local is None and url:
-        origin = subprocess.run(
-            ["git", "config", "--local", "--get", "remote.origin.url"],
-            cwd=repo, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
-        )
-        if origin.returncode == 0 and origin.stdout.strip() == url:
-            return
+    if local is None and url and _repository_origin_url(repo) == url:
+        return
     raise ValueError("resolved Git repository does not match the board link")
 
 
@@ -442,10 +444,51 @@ def _resolve_conflict_repository(dispatcher, cursor, row):
     if failed or repo is None:
         raise ValueError("cannot resolve the task's primary repository")
     repo = repo.resolve(strict=True)
-    _require_resolved_repository_link(repo, link)
+    if link is not None:
+        _require_resolved_repository_url(repo, link[2])
     if _checkout_repository_link(cursor, board_slug, repo_alias) != link:
         raise ValueError("board repository link changed during resolution")
     return repo, (board_slug, repo_alias, link)
+
+
+def _remote_repository_identity(url: str) -> tuple[str, str, str] | None:
+    scp = re.fullmatch(r"[^@/:]+@([^/:]+):(.+)", url)
+    origin = urlsplit(f"ssh://{scp[1]}/{scp[2]}" if scp else url)
+    remote = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+        origin.path.rstrip("/").removesuffix(".git"),
+    )
+    if origin.scheme in {"https", "http", "ssh", "git"} and origin.hostname and remote:
+        return origin.hostname, remote[1].lower(), remote[2].lower()
+    return None
+
+
+def _require_missing_checkout_pr_repository(
+    cursor: sqlite3.Cursor, primary: Path, binding: tuple, pr_url: str,
+) -> None:
+    board_slug, _, link = binding
+    board_url = str(link[2] or "").strip() if link else _zf_board_git_url(cursor, board_slug)
+    if board_url and link is None:
+        _require_resolved_repository_url(primary, board_url)
+
+    pr = urlsplit(pr_url)
+    reference = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/[0-9]+",
+        pr.path.rstrip("/"),
+    )
+    origin_result = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=primary, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    origin_url = origin_result.stdout.strip() if origin_result.returncode == 0 else ""
+    board_remote = _remote_repository_identity(board_url)
+    if not (pr.scheme == "https" and pr.hostname and reference):
+        raise ValueError("cannot identify the saved PR repository")
+    saved = (pr.hostname, reference[1].lower(), reference[2].lower())
+    if _remote_repository_identity(origin_url) != saved or (
+        board_remote is not None and board_remote != saved
+    ):
+        raise ValueError("bound primary repository does not match the saved PR")
 
 
 def _journaled_conflict_repository(pending: dict) -> str:
@@ -571,7 +614,7 @@ def _package_checkout_fence(cursor, row, db_path):
 
 def _recover_package_workspace(
     dispatcher, cursor, row, meta, db_path, repo, repo_alias
-) -> tuple[str | None, sqlite3.Row]:
+) -> tuple[str | None, sqlite3.Row, bool]:
     from .worktree import _validate_worktree_component, _validate_worktree_destination
 
     task_id = str(row["id"])
@@ -584,21 +627,30 @@ def _recover_package_workspace(
             raise ValueError("task checkout setup is in progress")
         owner, raw = _require_package_checkout_owner(cursor, row)
         link = _checkout_repository_link(cursor, board_slug, repo_alias)
-        _require_resolved_repository_link(repo.resolve(strict=True), link)
+        if link is not None:
+            _require_resolved_repository_url(repo.resolve(strict=True), link[2])
         primary_common = None
-        foreign_checkout = False
 
         checked_out = dispatcher._find_checked_out_worktree(repo, f"task/{task_id}")
-        candidates = [task_root / target, task_root / repo.name, task_root]
+        # An unrecorded sibling is not evidence of a primary checkout, even
+        # when its name coincides with the primary repository's directory name.
+        primary_destination = task_root / target
+        candidates = [primary_destination, task_root]
+        if row["workspace_path"]:
+            candidates.append(Path(row["workspace_path"]))
         if checked_out:
-            candidates.insert(0, Path(checked_out))
-        if task_root.exists():
-            candidates.extend(sub for sub in task_root.iterdir() if sub.is_dir())
+            candidates.append(Path(checked_out))
         for candidate in candidates:
+            if not os.path.lexists(candidate):
+                continue
             try:
                 checkout = _validate_worktree_destination(candidate, task_root, worktree_base)
             except (OSError, ValueError):
+                if candidate == primary_destination:
+                    raise
                 continue
+            if candidate == primary_destination and checkout != candidate:
+                raise ValueError("primary workspace cannot be a symlink")
             git_entry = checkout / ".git"
             if not (git_entry.is_file() or git_entry.is_dir()):
                 continue
@@ -609,11 +661,10 @@ def _recover_package_workspace(
             except (OSError, subprocess.SubprocessError, ValueError):
                 belongs_to_primary = False
             if not belongs_to_primary:
-                foreign_checkout = True
-                continue
+                raise ValueError("primary workspace belongs to a different Git repository")
             workspace = str(checkout)
             if meta.get("operator_pr_hold") is True:
-                return workspace, row
+                return workspace, row, False
 
             conn = cursor.connection
             if conn.in_transaction:
@@ -629,10 +680,11 @@ def _recover_package_workspace(
                 ).fetchone()
                 if adopted is None:
                     raise ValueError("task checkout ownership changed during adoption")
-            return workspace, adopted
-        if foreign_checkout:
-            raise ValueError("no recoverable workspace belongs to the primary repository")
-    return None, row
+            return workspace, adopted, False
+        siblings_remain = task_root.is_dir() and any(
+            os.path.lexists(child / ".git") for child in task_root.iterdir()
+        )
+    return None, row, siblings_remain
 
 
 def _spawn_claim_matches(row, assignee, execution_id):
@@ -3538,6 +3590,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             workspace_path = row["workspace_path"]
 
                         repo_for_task: Path | None = None
+                        siblings_remain = False
                         # A parked approval can retain its recorded checkout,
                         # but must never discover one while polling that park.
                         approval_park = (
@@ -3562,7 +3615,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             if failed:
                                 continue
                             try:
-                                workspace_path, row = _recover_package_workspace(
+                                workspace_path, row, siblings_remain = _recover_package_workspace(
                                     _disp, cursor, row, meta, db_path, repo_for_task, repo_alias
                                 )
                             except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
@@ -3665,6 +3718,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     db_path,
                                     now,
                                     terminal_only=True,
+                                    siblings_remain=siblings_remain,
                                 )
                             continue
 
@@ -3707,6 +3761,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 tenant,
                                 db_path,
                                 now,
+                                siblings_remain=siblings_remain,
                             ):
                                 continue
                             if conn.in_transaction:
@@ -4920,6 +4975,8 @@ def _poll_pr_and_route_review(
     db_path: Path,
     now: int,
     terminal_only: bool = False,
+    *,
+    siblings_remain: bool = False,
 ) -> bool:
     """Poll the task's PR and route on its state and review verdicts.
 
@@ -5054,7 +5111,10 @@ def _poll_pr_and_route_review(
             _check_package_snapshot(cursor, row)
             matches_cap = _cap_checkout_matches(polled_checkout)
             replace_workspace = True
-            if matches_cap is not True:
+            if siblings_remain:
+                # The primary is absent. A sibling cannot authorize Git cleanup.
+                removed, remaining = False, None
+            elif matches_cap is not True:
                 removed, remaining = False, None
                 replace_workspace = matches_cap is False
             else:
@@ -5462,7 +5522,11 @@ def _poll_pr_and_route_review(
                 primary, binding = _resolve_conflict_repository(_disp, cursor, row)
                 if primary != repo_path.resolve(strict=True):
                     raise ValueError("PR was polled against a different repository than the bound primary")
-                if binding[2] is not None and workspace_path and Path(workspace_path).exists():
+                if polled_checkout == ():
+                    raise ValueError("cannot establish the observed primary checkout")
+                if not (polled_checkout and workspace_path and Path(workspace_path).exists()):
+                    _require_missing_checkout_pr_repository(cursor, primary, binding, saved_pr_url)
+                elif binding[2] is not None:
                     if _git_common_dir(Path(workspace_path)) != _git_common_dir(primary):
                         raise ValueError("task workspace belongs to a different Git repository")
             except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
@@ -5483,7 +5547,10 @@ def _poll_pr_and_route_review(
                 _disp._handle_pr_conflict_from_github(
                     cursor, task_id, title, workspace_path, primary, tenant, db_path, board_slug, now,
                     expected_task=conflict_task, expected_repository=binding,
-                    **({"expected_checkout": polled_checkout} if cap_checkout else {}),
+                    **(
+                        {"expected_checkout": polled_checkout}
+                        if cap_checkout or binding[2] is not None else {}
+                    ),
                 )
             return True
 
