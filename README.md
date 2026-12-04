@@ -257,6 +257,9 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`).
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required).
 
+`PATCH /tasks/{id}` rejects the `blocked_reason` and `blocked_reason_type` metadata fields (HTTP 400). To change the reason, use `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
+Read previous reasons in the dashboard under **Activities → Timeline**.
+
 ---
 
 ## Session Lifecycle & Architecture

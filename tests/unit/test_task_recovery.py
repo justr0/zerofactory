@@ -93,6 +93,10 @@ class TestTaskRecovery(unittest.TestCase):
             TaskMove(status="blocked", actor="user", reason="Operator pause"),
         )
         self.assertTrue(moved["ok"])
+        with sqlite3.connect(str(self.db_path)) as conn:
+            assert conn.execute(
+                "SELECT blocked_reason FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()[0] == "Operator pause"
 
         # 2. Recover as zf-orchestrator
         res = recover_task(
@@ -126,6 +130,8 @@ class TestTaskRecovery(unittest.TestCase):
             self.assertEqual(saved_meta.get("orchestrator_recovery_count"), 1)
             self.assertEqual(saved_meta.get("recovered_by"), "zf-orchestrator")
             self.assertIsNone(row["blocked_reason"])
+            self.assertNotIn("blocked_reason", saved_meta)
+            self.assertNotIn("blocked_reason_type", saved_meta)
 
             # Verify guidance comment was posted
             comments = conn.execute(
@@ -380,6 +386,7 @@ class TestTaskRecovery(unittest.TestCase):
             meta = json.loads(row["metadata"])
             self.assertEqual(meta["blocked_reason_type"], "human-gate")
             self.assertIn("105", meta["blocked_reason"])
+            self.assertEqual(row["blocked_reason"], meta["blocked_reason"])
 
     @patch("subprocess.run")
     def test_report_task_bug_create_success(self, mock_run):
@@ -440,6 +447,7 @@ class TestTaskRecovery(unittest.TestCase):
             ).fetchone()
             self.assertEqual(row["status"], "blocked")
             meta = json.loads(row["metadata"])
+            self.assertEqual(row["blocked_reason"], meta["blocked_reason"])
             self.assertEqual(
                 meta["zf_bug_report"]["issue_url"],
                 "https://github.com/hotcode-dev/zerofactory/issues/120",
@@ -477,6 +485,7 @@ class TestTaskRecovery(unittest.TestCase):
             ).fetchone()
             self.assertEqual(row["status"], "blocked")
             meta = json.loads(row["metadata"])
+            self.assertEqual(row["blocked_reason"], meta["blocked_reason"])
             self.assertFalse(meta["zf_bug_report"]["issue_created"])
             self.assertEqual(
                 meta["zf_bug_report"]["title"],

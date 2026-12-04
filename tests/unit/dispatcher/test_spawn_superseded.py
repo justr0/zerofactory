@@ -38,6 +38,7 @@ def _init_test_db(db_path: Path) -> None:
                 tenant TEXT,
                 pr_url TEXT,
                 worker_pid INTEGER,
+                started_at INTEGER DEFAULT NULL,
                 repo_alias TEXT,
                 updated_at INTEGER,
                 created_at INTEGER

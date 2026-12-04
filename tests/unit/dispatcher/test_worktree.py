@@ -5,17 +5,20 @@ import os
 import sqlite3
 import subprocess
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from dispatcher import worktree_provision
 from dispatcher.process_manager import StopMarkerError
+from dispatcher.scheduler import _safe_task_workspace_path
 from dispatcher.worktree import (
     _delete_remote_branch,
-    _handle_pr_conflict_from_github,
     _handle_local_merge_conflict,
+    _handle_pr_conflict_from_github,
+    _handle_precommit_failure,
     _remove_worktree,
     resolve_board_repo_path,
     resolve_task_repo_path,
@@ -29,20 +32,24 @@ def _init_tasks_db(conn: sqlite3.Connection):
         CREATE TABLE tasks (
             id TEXT PRIMARY KEY,
             title TEXT,
+            description TEXT,
             status TEXT DEFAULT 'todo',
             assignee TEXT,
             tenant TEXT,
             board_slug TEXT,
             repo_alias TEXT,
             pr_url TEXT,
-            worker_pid INTEGER,
-            started_at INTEGER,
             skills TEXT,
+            tags TEXT,
             metadata TEXT,
             workspace_kind TEXT,
             workspace_path TEXT,
             branch_name TEXT,
-            updated_at INTEGER
+            worker_pid INTEGER DEFAULT NULL,
+            started_at INTEGER DEFAULT NULL,
+            blocked_reason TEXT DEFAULT NULL,
+            updated_at INTEGER,
+            created_at INTEGER NOT NULL DEFAULT 1
         )
         """
     )
@@ -90,6 +97,8 @@ def _setup_worktree_for_test(
     repo_path: Path,
     board_slug: str | None = None,
     repo_alias: str | None = None,
+    *,
+    expected_task: sqlite3.Row | None = None,
 ) -> str | None:
     return setup_worktree(
         cursor,
@@ -101,6 +110,7 @@ def _setup_worktree_for_test(
         board_slug,
         repo_path,
         repo_alias,
+        expected_task=expected_task,
     )
 
 
@@ -249,7 +259,10 @@ def test_handle_local_merge_conflict_blocks_when_max_retries_exceeded():
     _init_tasks_db(conn)
     initial_meta = json.dumps({"conflict_retries": 3})
     conn.execute(
-        "INSERT INTO tasks (id, title, status, assignee, metadata, updated_at) VALUES ('t2', 'Feature 2', 'running', 'zf-builder', ?, 1000)",
+        """
+        INSERT INTO tasks (id, title, status, assignee, metadata, blocked_reason, updated_at)
+        VALUES ('t2', 'Feature 2', 'running', 'zf-builder', ?, 'Previous block', 1000)
+        """,
         (initial_meta,),
     )
     conn.commit()
@@ -260,14 +273,23 @@ def test_handle_local_merge_conflict_blocks_when_max_retries_exceeded():
         conn.commit()
 
     row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = 't2'"
+        "SELECT status, assignee, metadata, blocked_reason FROM tasks WHERE id = 't2'"
     ).fetchone()
     assert row["status"] == "todo"
     assert row["assignee"] == "zf-orchestrator"
     meta = json.loads(row["metadata"])
     assert meta["conflict_retries"] == 4
     assert meta["triage_phase"] == "recovery"
-    assert meta["failure_summary"] == meta["blocked_reason"]
+    diagnosis = "Merge conflict resolution exceeded 3 attempts in: file.py"
+    assert meta["failure_summary"] == diagnosis
+    assert row["blocked_reason"] is None
+    assert "blocked_reason" not in meta
+    assert "Moved to todo for zf-orchestrator recovery." in conn.execute(
+        "SELECT details FROM task_activity WHERE action = 'pr_conflict_failed' ORDER BY id DESC"
+    ).fetchone()[0]
+    assert "**todo** for zf-orchestrator recovery." in conn.execute(
+        "SELECT body FROM task_comments ORDER BY id DESC"
+    ).fetchone()[0]
 
     # Once orchestrator_recovery_count >= 1, exceeding conflict retries moves to blocked (human)
     meta["orchestrator_recovery_count"] = 1
@@ -282,13 +304,54 @@ def test_handle_local_merge_conflict_blocks_when_max_retries_exceeded():
         _handle_local_merge_conflict(cur, "t2", ["file.py"], now=1002)
         conn.commit()
     row2 = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = 't2'"
+        "SELECT status, assignee, metadata, blocked_reason FROM tasks WHERE id = 't2'"
     ).fetchone()
     assert row2["status"] == "blocked"
     assert row2["assignee"] == "human"
     meta2 = json.loads(row2["metadata"])
     assert meta2["conflict_retries"] == 4
+    assert row2["blocked_reason"] == meta2["blocked_reason"] == diagnosis
     assert meta2["blocked_reason_type"] == "stuck"
+    assert "Moved to blocked for manual review and resolution." in conn.execute(
+        "SELECT details FROM task_activity WHERE action = 'pr_conflict_failed' ORDER BY id DESC"
+    ).fetchone()[0]
+    assert "**blocked** for manual review and resolution." in conn.execute(
+        "SELECT body FROM task_comments ORDER BY id DESC"
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("recovery_count", "status", "assignee", "purpose"),
+    [
+        (0, "todo", "zf-orchestrator", "for zf-orchestrator recovery"),
+        (1, "blocked", "human", "for inspection"),
+    ],
+)
+def test_precommit_cap_records_actual_destination(
+    monkeypatch, recovery_count, status, assignee, purpose
+):
+    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
+    meta = {"precommit_retries": 3, "orchestrator_recovery_count": recovery_count}
+    diagnosis = "Deterministic precommit failed after 3 attempts"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        _init_tasks_db(conn)
+        conn.execute(
+            "INSERT INTO tasks (id, status, assignee, metadata, blocked_reason) "
+            "VALUES ('precommit', 'running', 'zf-builder', ?, 'Previous failure')",
+            (json.dumps(meta),),
+        )
+        conn.commit()
+        _handle_precommit_failure(conn.cursor(), "precommit", "", "Lint failed", 1001)
+        state = conn.execute(
+            "SELECT status, assignee, blocked_reason FROM tasks"
+        ).fetchone()
+        assert state == (status, assignee, diagnosis if status == "blocked" else None)
+        assert conn.execute(
+            "SELECT details FROM task_activity WHERE action = 'precommit_failed'"
+        ).fetchone() == (f"{diagnosis}. Moved to {status} {purpose}.",)
+        assert f"Moved task to **{status}** {purpose}." in conn.execute(
+            "SELECT body FROM task_comments"
+        ).fetchone()[0]
 
 
 def test_resolve_task_repo_path_multi_repo(tmp_path: Path):
@@ -672,8 +735,11 @@ def primary_checkout(
         # after the injected interruption cannot commit the interrupted call.
         with closing(sqlite3.connect(tmp_path / "tasks.db")) as conn:
             conn.row_factory = sqlite3.Row
+            task = conn.execute(
+                "SELECT * FROM tasks WHERE id = 't-provision'"
+            ).fetchone()
             return _setup_worktree_for_test(
-                conn.cursor(), tmp_path, "t-provision", git_repo
+                conn.cursor(), tmp_path, "t-provision", git_repo, expected_task=task
             )
 
     checkout = (
@@ -743,12 +809,38 @@ def test_primary_checkout_rejects_repository_link_changed_at_claim(
     assert _primary_checkout_row(tmp_path) == (None, None, None, "{}")
 
 
+def _retire_primary_checkout(tmp_path: Path, repo: Path, checkout: Path) -> dict:
+    old = checkout.stat()
+    fact = {
+        "path": str(checkout),
+        "pr_url": "https://github.com/example/repo/pull/42",
+        "revision": [old.st_dev, old.st_ino, old.st_ctime_ns],
+        "recovery": True,
+    }
+    subprocess.run(["git", "worktree", "remove", str(checkout)], cwd=repo, check=True)
+    with closing(sqlite3.connect(tmp_path / "tasks.db")) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET pr_url = ?, metadata = ? WHERE id = 't-provision'",
+            (fact["pr_url"], json.dumps({"review_cap_checkout": fact})),
+        )
+    return fact
+
+
+@pytest.mark.parametrize("replace_retired", [False, True])
 def test_primary_checkout_restarts_after_materializing_destination(
-    tmp_path: Path, primary_checkout: tuple[Path, Callable[[], str | None]],
+    tmp_path: Path,
+    git_repo: Path,
+    primary_checkout: tuple[Path, Callable[[], str | None]],
+    replace_retired: bool,
 ):
     from dispatcher import worktree
 
     checkout, setup = primary_checkout
+    retired = None
+    published = ("dir", str(checkout), "task/t-provision")
+    if replace_retired:
+        assert setup() == str(checkout)
+        retired = _retire_primary_checkout(tmp_path, git_repo, checkout)
     materialize = worktree.materialize_checkout_add
 
     def interrupt_materialize(plan):
@@ -761,16 +853,22 @@ def test_primary_checkout_restarts_after_materializing_destination(
     ):
         setup()
     before = _primary_checkout_row(tmp_path)
-    assert before[:3] == (None, None, None)
-    assert json.loads(before[3])["pending_checkout_add"]["phase"] == "preparing"
+    assert before[:3] == (published if replace_retired else (None,) * 3)
+    before_meta = json.loads(before[3])
+    pending = before_meta["pending_checkout_add"]
+    assert pending["phase"] == "preparing"
+    if retired is not None:
+        assert before_meta["review_cap_checkout"] == retired
+        assert pending["review_cap_checkout"] == retired
+        assert pending["purpose"] == "fresh_checkout"
     assert not list(checkout.iterdir())
     original_stat = checkout.stat()
 
     assert setup() == str(checkout)
     assert os.path.samestat(original_stat, checkout.stat())
     after = _primary_checkout_row(tmp_path)
-    assert after[:3] == ("dir", str(checkout), "task/t-provision")
-    assert "pending_checkout_add" not in json.loads(after[3])
+    assert after[:3] == published
+    assert json.loads(after[3]) == {}
 
 
 def _checkout_git_lock(checkout: Path) -> Path:
@@ -787,19 +885,27 @@ def _checkout_mutations(run: MagicMock) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("boundary", ["after-add", "before-unlock"])
+@pytest.mark.parametrize("boundary", ["after-add", "before-unlock", "cap-after-add"])
 def test_primary_checkout_restarts_exact_publication(
     tmp_path: Path,
+    git_repo: Path,
     primary_checkout: tuple[Path, Callable[[], str | None]],
     boundary: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
     checkout, setup = primary_checkout
     real_run = subprocess.run
+    published = ("dir", str(checkout), "task/t-provision")
+    old_workspace = (None,) * 3
+    retired = None
+    if boundary == "cap-after-add":
+        assert setup() == str(checkout)
+        retired = _retire_primary_checkout(tmp_path, git_repo, checkout)
+        old_workspace = published
 
     def interrupt(command, **kwargs):
         result = real_run(command, **kwargs)
-        if boundary == "after-add" and command[:3] == ["git", "worktree", "add"]:
+        if boundary.endswith("after-add") and command[:3] == ["git", "worktree", "add"]:
             raise _CheckoutSetupInterrupted
         return result
 
@@ -830,19 +936,51 @@ def test_primary_checkout_restarts_exact_publication(
     assert (checkout / "README.md").read_text(encoding="utf-8") == "# Test Repo\n"
     original_stat = checkout.stat()
 
-    published = ("dir", str(checkout), "task/t-provision")
     before = _primary_checkout_row(tmp_path)
-    assert before[:3] == (published if boundary == "before-unlock" else (None,) * 3)
-    assert "pending_checkout_add" in json.loads(before[3])
+    assert before[:3] == (published if boundary == "before-unlock" else old_workspace)
+    before_meta = json.loads(before[3])
+    pending = before_meta["pending_checkout_add"]
+    if retired is not None:
+        assert pending["phase"] == "adding"
+        assert before_meta["review_cap_checkout"] == retired
+        assert pending["review_cap_checkout"] == retired
+        assert pending["purpose"] == "fresh_checkout"
 
-    with patch("dispatcher.worktree.subprocess.run", wraps=real_run) as run:
+    unlink = worktree_provision._unlink_checkout_lock
+
+    def observe_publication(intent, proof):
+        state = _primary_checkout_row(tmp_path)
+        assert state[:3] == published and lock.is_file()
+        meta = json.loads(state[3])
+        assert "review_cap_checkout" not in meta
+        published_add = meta["pending_checkout_add"]
+        assert published_add["phase"] == "published"
+        assert published_add["purpose"] == "fresh_checkout"
+        assert published_add["review_cap_checkout"] == retired
+        unlink(intent, proof)
+
+    publication = (
+        patch.object(
+            worktree_provision, "_unlink_checkout_lock", side_effect=observe_publication
+        )
+        if retired is not None
+        else nullcontext()
+    )
+    with (
+        patch("dispatcher.worktree.subprocess.run", wraps=real_run) as run,
+        publication as observed,
+    ):
         assert setup() == str(checkout)
+    if retired is not None:
+        observed.assert_called_once()
     assert _checkout_mutations(run) == []
     assert not lock.exists()
     assert os.path.samestat(original_stat, checkout.stat())
     after = _primary_checkout_row(tmp_path)
     assert after[:3] == published
-    assert "pending_checkout_add" not in json.loads(after[3])
+    after_meta = json.loads(after[3])
+    assert "pending_checkout_add" not in after_meta
+    assert "review_cap_checkout" not in after_meta
 
 
 def test_primary_checkout_does_not_overwrite_concurrent_owner_publication(
@@ -1051,201 +1189,171 @@ def test_setup_worktree_preserves_primary_when_sibling_points_outside_task_root(
     assert sentinel.read_bytes() == b"not part of the task"
 
 
-def test_github_pr_conflict_preserves_worktree_when_worker_stop_is_unconfirmed(
-    tmp_path,
-):
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    _init_tasks_db(conn)
-    task_id = "pr-conflict-stop-unconfirmed"
-    worktree = tmp_path / "task-worktree"
-    worktree.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    conn.execute(
-        """
-        INSERT INTO tasks
-            (id, title, status, assignee, metadata, workspace_path, updated_at)
-        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
-        """,
-        (task_id, str(worktree)),
-    )
-    conn.commit()
+class ForeignStopMarkerError(RuntimeError):
+    is_stop_marker_error = True
 
-    dispatcher = MagicMock()
-    dispatcher.stop_task_worker.return_value = False
-    with patch("dispatcher.worktree._d", return_value=dispatcher):
-        _handle_pr_conflict_from_github(
-            conn.cursor(),
-            task_id,
-            "Feature",
-            str(worktree),
-            repo,
-            None,
-            tmp_path / "board.db",
-            None,
-            1001,
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "unconfirmed",
+        "marker-error",
+        "foreign-marker-error",
+        "unrelated-error",
+        "superseded",
+        "superseded-checkout-spelling",
+        "superseded-during-setup",
+        "retry",
+        "recovery",
+        "recovery-dot",
+        "recovery-unowned",
+        "recovery-unsafe",
+        "park",
+        "history-rejected",
+    ],
+)
+def test_github_pr_conflict_checkout_and_reason_outcomes(tmp_path, monkeypatch, outcome):
+    monkeypatch.setenv("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3")
+    rejection = {
+        "marker-error": StopMarkerError,
+        "foreign-marker-error": ForeignStopMarkerError,
+        "unrelated-error": RuntimeError,
+    }.get(outcome)
+    recovery = outcome.startswith("recovery")
+    cap = recovery or outcome in {"park", "history-rejected"}
+    provision = outcome in {"retry", "superseded-during-setup"}
+    stop_fails = rejection is not None or outcome == "unconfirmed"
+    db_path, repo = tmp_path / "board.db", tmp_path / "repo"
+    checkout = tmp_path / "repo-worktrees" / "conflict" / "checkout"
+    checkout.mkdir(parents=True)
+    persisted = str(checkout)
+    if outcome in {"recovery-dot", "superseded-checkout-spelling"}:
+        persisted += "/."
+    other = checkout.with_name("other")
+    validated = str(other) if outcome == "recovery-unowned" else persisted
+    if outcome == "recovery-unsafe":
+        validated = persisted = str(tmp_path / "outside")
+    workspace = _safe_task_workspace_path(validated, None, "conflict", repo, "test")
+    assert workspace == (
+        None if outcome == "recovery-unsafe" else str(Path(validated).resolve())
+    )
+
+    def supersede(column, value):
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer, writer:
+            writer.execute(f"UPDATE tasks SET {column} = ?", (value,))
+        initial[column] = value
+
+    def stop(task_id, cursor, *, worker_teardown_snapshot):
+        assert not cursor.connection.in_transaction
+        assert worker_teardown_snapshot == {
+            key: initial[key]
+            for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        }
+        if rejection:
+            raise rejection("stop failed")
+        if outcome == "superseded":
+            supersede("blocked_reason", "Operator pause")
+        if outcome == "superseded-checkout-spelling":
+            supersede("workspace_path", str(checkout))
+        return not stop_fails
+
+    def setup_checkout(cursor, task_id, *_args, expected_task, **_kwargs):
+        assert not cursor.connection.in_transaction
+        assert dict(expected_task) == initial
+        if outcome == "superseded-during-setup":
+            supersede("blocked_reason", "Operator pause")
+        cursor.execute(
+            "UPDATE tasks SET workspace_path = ?, branch_name = ? WHERE id = ?",
+            (str(other), f"task/{task_id}", task_id),
         )
+        return str(other)
 
-    dispatcher.stop_task_worker.assert_called_once()
-    dispatcher._remove_worktree.assert_not_called()
-    dispatcher.setup_worktree.assert_not_called()
-    row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    assert row["status"] == "running"
-    assert row["assignee"] == "zf-reviewer"
-    assert json.loads(row["metadata"]) == {}
-    assert worktree.is_dir()
-    conn.close()
-
-
-def test_github_pr_conflict_defers_when_worker_stop_marker_fails(tmp_path):
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    _init_tasks_db(conn)
-    task_id = "pr-conflict-stop-marker-error"
-    worktree = tmp_path / "task-worktree"
-    worktree.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    conn.execute(
-        """
-        INSERT INTO tasks
-            (id, title, status, assignee, metadata, workspace_path, updated_at)
-        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
-        """,
-        (task_id, str(worktree)),
-    )
-    conn.commit()
-
-    dispatcher = MagicMock()
-    dispatcher.stop_task_worker.side_effect = StopMarkerError(
-        "marker store unavailable"
-    )
-    with patch("dispatcher.worktree._d", return_value=dispatcher):
-        _handle_pr_conflict_from_github(
-            conn.cursor(),
-            task_id,
-            "Feature",
-            str(worktree),
-            repo,
-            None,
-            tmp_path / "board.db",
-            None,
-            1001,
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        _init_tasks_db(conn)
+        if outcome in {"park", "history-rejected"}:
+            persisted = workspace = None
+        status, assignee = (
+            ("running", "zf-reviewer") if stop_fails else ("blocked", "human")
         )
-
-    dispatcher.stop_task_worker.assert_called_once()
-    dispatcher._remove_worktree.assert_not_called()
-    dispatcher.setup_worktree.assert_not_called()
-    row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    assert row["status"] == "running"
-    assert row["assignee"] == "zf-reviewer"
-    assert json.loads(row["metadata"]) == {}
-    assert worktree.is_dir()
-    conn.close()
-
-
-def test_github_pr_conflict_defers_for_tagged_stop_marker_from_other_import(
-    tmp_path,
-):
-    class ForeignStopMarkerError(RuntimeError):
-        is_stop_marker_error = True
-
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    _init_tasks_db(conn)
-    task_id = "pr-conflict-foreign-stop-marker-error"
-    worktree = tmp_path / "task-worktree"
-    worktree.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    conn.execute(
-        """
-        INSERT INTO tasks
-            (id, title, status, assignee, metadata, workspace_path, updated_at)
-        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
-        """,
-        (task_id, str(worktree)),
-    )
-    conn.commit()
-
-    dispatcher = MagicMock()
-    dispatcher.stop_task_worker.side_effect = ForeignStopMarkerError(
-        "marker store unavailable"
-    )
-    with patch("dispatcher.worktree._d", return_value=dispatcher):
-        _handle_pr_conflict_from_github(
-            conn.cursor(),
-            task_id,
-            "Feature",
-            str(worktree),
-            repo,
-            None,
-            tmp_path / "board.db",
-            None,
-            1001,
-        )
-
-    dispatcher.stop_task_worker.assert_called_once()
-    dispatcher._remove_worktree.assert_not_called()
-    dispatcher.setup_worktree.assert_not_called()
-    row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    assert row["status"] == "running"
-    assert row["assignee"] == "zf-reviewer"
-    assert json.loads(row["metadata"]) == {}
-    assert worktree.is_dir()
-    conn.close()
-
-
-def test_github_pr_conflict_propagates_unrelated_worker_stop_error(tmp_path):
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    _init_tasks_db(conn)
-    task_id = "pr-conflict-unrelated-stop-error"
-    worktree = tmp_path / "task-worktree"
-    worktree.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    conn.execute(
-        """
-        INSERT INTO tasks
-            (id, title, status, assignee, metadata, workspace_path, updated_at)
-        VALUES (?, 'Feature', 'running', 'zf-reviewer', '{}', ?, 1000)
-        """,
-        (task_id, str(worktree)),
-    )
-    conn.commit()
-
-    dispatcher = MagicMock()
-    dispatcher.stop_task_worker.side_effect = RuntimeError("unexpected")
-    with patch("dispatcher.worktree._d", return_value=dispatcher):
-        with pytest.raises(RuntimeError, match="unexpected"):
-            _handle_pr_conflict_from_github(
-                conn.cursor(),
-                task_id,
-                "Feature",
-                str(worktree),
-                repo,
-                None,
-                tmp_path / "board.db",
-                None,
-                1001,
+        reason = None if stop_fails else "Reviewer park"
+        meta = {}
+        if cap:
+            meta.update(
+                conflict_retries=3, orchestrator_recovery_count=int(not recovery)
             )
+            meta["blocked_reason"] = reason
+        conn.execute(
+            "INSERT INTO tasks (id, status, assignee, blocked_reason, metadata, workspace_path) "
+            "VALUES ('conflict', ?, ?, ?, ?, ?)",
+            (status, assignee, reason, json.dumps(meta), persisted),
+        )
+        expected = nullcontext()
+        if outcome == "history-rejected":
+            conn.execute(
+                "CREATE TRIGGER reject_activity BEFORE INSERT ON task_activity "
+                "WHEN NEW.action = 'pr_conflict_failed' "
+                "BEGIN SELECT RAISE(ABORT, 'conflict audit rejected'); END"
+            )
+            expected = pytest.raises(sqlite3.IntegrityError, match="conflict audit rejected")
+        elif outcome == "unrelated-error":
+            expected = pytest.raises(RuntimeError, match="stop failed")
+        conn.commit()
+        expected_task = conn.execute("SELECT * FROM tasks").fetchone()
+        initial = dict(expected_task)
+        with (
+            patch("dispatcher.stop_task_worker", side_effect=stop) as stopped,
+            patch("dispatcher._remove_worktree") as remove,
+            patch("dispatcher.setup_worktree", side_effect=setup_checkout) as setup,
+            expected,
+        ):
+            _handle_pr_conflict_from_github(
+                conn.cursor(), "conflict", "Feature", workspace, repo, None, db_path, None, 1001,
+                expected_task=expected_task,
+            )
+        assert not conn.in_transaction
+        final = dict(conn.execute("SELECT * FROM tasks").fetchone())
+        audit = [tuple(row) for row in conn.execute(
+            "SELECT action, actor, details FROM task_activity ORDER BY id"
+        )]
+        comments = [row[0] for row in conn.execute("SELECT body FROM task_comments")]
 
-    dispatcher.stop_task_worker.assert_called_once()
-    dispatcher._remove_worktree.assert_not_called()
-    dispatcher.setup_worktree.assert_not_called()
-    row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    assert row["status"] == "running"
-    assert row["assignee"] == "zf-reviewer"
-    assert json.loads(row["metadata"]) == {}
-    assert worktree.is_dir()
-    conn.close()
+    recovers = recovery and outcome != "recovery-unowned"
+    assert stopped.call_count == int(outcome != "recovery-unowned")
+    assert setup.call_count == int(provision)
+    if provision or (recovers and workspace is not None):
+        remove.assert_called_once_with(workspace, repo)
+    else:
+        remove.assert_not_called()
+    if not recovers and outcome not in {"retry", "park"}:
+        assert final == initial and not audit and not comments
+        return
+
+    meta = json.loads(final["metadata"])
+    state = (final["status"], final["assignee"], final["blocked_reason"])
+    history = [("status_change", "dispatcher", f"blocked -> {state[0]}")]
+    if outcome == "retry":
+        assert state == ("todo", "zf-builder", None)
+        assert final["workspace_path"] == str(other) and meta["conflict_retries"] == 1
+        assert audit == history + [(
+            "pr_conflict", "dispatcher",
+            "GitHub PR is conflicting with main branch. Routed to zf-builder to resolve conflicts.",
+        )]
+        assert len(comments) == 1
+        return
+
+    diagnosis = "GitHub PR conflict resolution exceeded 3 attempts"
+    assert meta["conflict_retries"] == 4
+    if outcome == "park":
+        assert state == ("blocked", "human", diagnosis)
+        assert (meta["blocked_reason_type"], meta["blocked_reason"]) == ("stuck", diagnosis)
+        history.append(("blocked", "dispatcher", diagnosis))
+        destination = "blocked for manual review and resolution"
+    else:
+        assert state == ("todo", "zf-orchestrator", None)
+        assert meta["failure_summary"] == diagnosis and "blocked_reason" not in meta
+        destination = "todo for zf-orchestrator recovery"
+    assert audit == history + [
+        ("pr_conflict_failed", "dispatcher", f"{diagnosis}. Moved to {destination}.")
+    ]
+    assert f"**{state[0]}** {destination.split(' ', 1)[1]}." in comments[0]

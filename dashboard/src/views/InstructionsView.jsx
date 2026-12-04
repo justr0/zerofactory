@@ -563,6 +563,8 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"
           ),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
           React.createElement(
             "div",
             { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" },

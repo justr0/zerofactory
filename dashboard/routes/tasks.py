@@ -38,9 +38,19 @@ except (ImportError, ValueError):
     )
 
 try:
-    from ...zf_wincompat import IS_WINDOWS, kill_tree
+    from ...dispatcher.block_reason import (
+        keeps_block_reason,
+        park_task_with_reason,
+        record_block_reason_change,
+        resolve_block_reason,
+    )
 except (ImportError, ValueError):
-    from zf_wincompat import IS_WINDOWS, kill_tree  # type: ignore
+    from dispatcher.block_reason import (  # type: ignore
+        keeps_block_reason,
+        park_task_with_reason,
+        record_block_reason_change,
+        resolve_block_reason,
+    )
 
 try:
     from ...dispatcher import transition_task
@@ -154,6 +164,19 @@ except (ImportError, ValueError):
 _log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_REVIEW_CAP_CHECKOUT = "review_cap_checkout"
+
+
+def _reject_reserved_checkout_metadata(metadata: dict[str, Any]) -> None:
+    if "pending_checkout_add" in metadata:
+        raise HTTPException(
+            status_code=400, detail="Checkout provisioning metadata is reserved."
+        )
+    if _REVIEW_CAP_CHECKOUT in metadata:
+        raise HTTPException(
+            status_code=400, detail="Review-cap checkout proof is managed by dispatch."
+        )
 
 
 def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None:
@@ -685,11 +708,19 @@ def create_task(req: TaskCreate):
                 raise HTTPException(
                     status_code=400, detail="PR holds are managed by task transitions."
                 )
-            if "pending_checkout_add" in req.metadata:
-                raise HTTPException(
-                    status_code=400, detail="Checkout provisioning metadata is reserved."
-                )
+            _reject_reserved_checkout_metadata(req.metadata)
             meta.update(req.metadata)
+        requested_reason = meta.get("blocked_reason")
+        blocked_reason = resolve_block_reason(
+            "",
+            None,
+            status_val,
+            requested_reason if isinstance(requested_reason, str) else None,
+        )
+        if blocked_reason is None:
+            meta.pop("blocked_reason", None)
+        if status_val != "blocked":
+            meta.pop("blocked_reason_type", None)
         if dedup_key:
             meta["dedup_key"] = dedup_key
         if req.files:
@@ -745,8 +776,8 @@ def create_task(req: TaskCreate):
             INSERT INTO tasks (
                 id, board_slug, repo_alias, title, description, status, assignee, priority,
                 workspace_path, workspace_kind, branch_name, pr_url, tenant,
-                tags, metadata, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tags, metadata, blocked_reason, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
             (
                 task_id,
@@ -764,6 +795,7 @@ def create_task(req: TaskCreate):
                 req.tenant or "",
                 tags_json,
                 metadata_json,
+                blocked_reason,
                 now,
                 now,
             ),
@@ -789,6 +821,16 @@ def create_task(req: TaskCreate):
 
         log_activity(
             conn, task_id, creator_actor, "create", f"Task created in {status_val}"
+        )
+        record_block_reason_change(
+            cursor,
+            task_id,
+            actor=creator_actor,
+            now=now,
+            previous_status="",
+            previous_reason=None,
+            next_status=status_val,
+            next_reason=blocked_reason,
         )
         conn.commit()
 
@@ -1277,8 +1319,16 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                             s["ended_at"] = now
 
         active_sid = meta.get("session_id")
-        meta["blocked_reason"] = "AI session stopped by user"
-        meta["blocked_reason_type"] = "human-gate"
+        target_status = to_status if to_status in ["blocked", "todo"] else "blocked"
+        blocked_reason = (
+            "AI session stopped by user" if target_status == "blocked" else None
+        )
+        if blocked_reason is not None:
+            meta["blocked_reason"] = blocked_reason
+            meta["blocked_reason_type"] = "human-gate"
+        else:
+            meta.pop("blocked_reason", None)
+            meta.pop("blocked_reason_type", None)
         meta.pop("worker_pid", None)
         meta.pop("worker_process_identity", None)
         meta.pop("worker_execution_id", None)
@@ -1296,16 +1346,12 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         meta.pop("session_id", None)
         meta.pop("started_at", None)
 
-        target_status = to_status if to_status in ["blocked", "todo"] else "blocked"
-        if target_status == "todo":
-            meta.pop("blocked_reason", None)
-            meta.pop("blocked_reason_type", None)
-            if meta.get("operator_pr_hold") is True:
-                meta.pop("operator_pr_hold")
-                transition_metadata_patch = {
-                    **transition_metadata_patch,
-                    "operator_pr_hold": None,
-                }
+        if target_status == "todo" and meta.get("operator_pr_hold") is True:
+            meta.pop("operator_pr_hold")
+            transition_metadata_patch = {
+                **transition_metadata_patch,
+                "operator_pr_hold": None,
+            }
 
         assignee = resolve_status_assignee(
             target_status,
@@ -1317,9 +1363,7 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 task_id,
                 target_status,
                 target_assignee=assignee,
-                blocked_reason="AI session stopped by user"
-                if target_status == "blocked"
-                else None,
+                blocked_reason=blocked_reason,
                 metadata_patch=transition_metadata_patch,
                 actor="user",
                 comment="⏹ AI session manually stopped by user.",
@@ -1331,16 +1375,22 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 caller_managed_transaction=True,
             )
         else:
-            where = "id = ? AND status IS ? AND metadata IS ? AND assignee IS ?"
+            previous_reason = task.get("blocked_reason")
+            where = (
+                "id = ? AND status IS ? AND metadata IS ? AND assignee IS ? "
+                "AND blocked_reason IS ?"
+            )
             params = [
                 target_status,
                 assignee,
+                blocked_reason,
                 json.dumps(meta),
                 now,
                 task_id,
                 worker_teardown_snapshot["status"],
                 worker_teardown_snapshot["metadata"],
                 worker_teardown_snapshot["assignee"],
+                previous_reason,
             ]
             if "worker_pid" in worker_teardown_snapshot:
                 where += " AND worker_pid IS ?"
@@ -1354,7 +1404,7 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 else ""
             )
             cursor.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ?"
+                "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = ?, metadata = ?, updated_at = ?"
                 + worker_clear
                 + " WHERE "
                 + where,
@@ -1364,6 +1414,17 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
                 raise RuntimeError(
                     f"Task {task_id} changed after its worker was stopped"
                 )
+            record_block_reason_change(
+                cursor,
+                task_id,
+                actor="user",
+                now=now,
+                previous_status=worker_teardown_snapshot["status"],
+                previous_reason=previous_reason,
+                next_status=target_status,
+                next_reason=blocked_reason,
+                explicit_block=blocked_reason is not None,
+            )
             cursor.execute(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'user', 'session_aborted', 'AI session stopped by user', ?)",
                 (task_id, now),
@@ -1541,9 +1602,14 @@ def update_task(task_id: str, req: TaskUpdate):
             raise HTTPException(
                 status_code=400, detail="PR holds are managed by task transitions."
             )
-        if cleaned_metadata and "pending_checkout_add" in cleaned_metadata:
+        if cleaned_metadata is not None:
+            _reject_reserved_checkout_metadata(cleaned_metadata)
+        if cleaned_metadata and {"blocked_reason", "blocked_reason_type"}.intersection(
+            cleaned_metadata
+        ):
             raise HTTPException(
-                status_code=400, detail="Checkout provisioning metadata is reserved."
+                status_code=400,
+                detail=f"Blocked reasons are managed by POST /tasks/{task_id}/move.",
             )
         if cleaned_metadata and "target_repos" in cleaned_metadata:
             cleaned_metadata["target_repos"] = _validate_linked_repo_aliases(
@@ -1677,7 +1743,7 @@ def move_task(
         # Serialize the ownership check with checkout provisioning and the move.
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute(
-            "SELECT status, assignee, metadata, board_slug, title, pr_url, worker_pid, started_at FROM tasks WHERE id = ?",
+            "SELECT status, assignee, metadata, board_slug, title, pr_url, worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?",
             (task_id,),
         )
         curr = cursor.fetchone()
@@ -2052,8 +2118,11 @@ def move_task(
             meta.pop("close_pr", None)
             meta_updated = True
 
-        if req.status == "blocked" and req.reason:
-            if req.reason != meta.get("blocked_reason"):
+        requested_block_reason = (
+            (req.reason or None) if req.status == "blocked" else None
+        )
+        if requested_block_reason is not None:
+            if requested_block_reason != meta.get("blocked_reason"):
                 for key in (
                     "spawn_failure_retries",
                     "last_spawn_failure",
@@ -2065,8 +2134,10 @@ def move_task(
             # The pair: free text for humans, canonical code for deterministic
             # routing (agents emit one of BLOCKED_REASON_TYPES verbatim via
             # `block --reason <code>`; other prose classifies as human-gate).
-            meta["blocked_reason"] = req.reason
-            meta["blocked_reason_type"] = normalize_blocked_reason_type(req.reason)
+            meta["blocked_reason"] = requested_block_reason
+            meta["blocked_reason_type"] = normalize_blocked_reason_type(
+                requested_block_reason
+            )
             meta_updated = True
 
         stop_handoff_for_human = (
@@ -2429,7 +2500,7 @@ def move_task(
                     task_id,
                     new_status,
                     target_assignee=resolved_assignee,
-                    blocked_reason=req.reason if req.status == "blocked" else None,
+                    blocked_reason=requested_block_reason,
                     metadata_patch=transition_metadata_patch,
                     actor=req.actor or "user",
                     worker_execution_id=(
@@ -2454,18 +2525,34 @@ def move_task(
                     caller_managed_transaction=worker_teardown_done,
                 )
             else:
+                previous_reason = curr["blocked_reason"]
+                blocked_reason = resolve_block_reason(
+                    prev_status, previous_reason, new_status, requested_block_reason
+                )
+                if not keeps_block_reason(
+                    prev_status, new_status, requested_block_reason
+                ):
+                    if new_status != "blocked":
+                        meta.pop("blocked_reason_type", None)
+                    if blocked_reason is None:
+                        meta.pop("blocked_reason", None)
+                    else:
+                        meta["blocked_reason"] = blocked_reason
                 where = (
-                    "id = ? AND status IS ? AND metadata IS ? AND assignee IS ?"
+                    "id = ? AND status IS ? AND metadata IS ? AND assignee IS ? "
+                    "AND blocked_reason IS ?"
                 )
                 params = [
                     new_status,
                     resolved_assignee,
+                    blocked_reason,
                     json.dumps(meta),
                     now,
                     task_id,
                     worker_teardown_snapshot["status"],
                     worker_teardown_snapshot["metadata"],
                     worker_teardown_snapshot["assignee"],
+                    previous_reason,
                 ]
                 if "worker_pid" in worker_teardown_snapshot:
                     where += " AND worker_pid IS ?"
@@ -2480,7 +2567,8 @@ def move_task(
                     else ""
                 )
                 cursor.execute(
-                    "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ?"
+                    "UPDATE tasks SET status = ?, assignee = ?, "
+                    "blocked_reason = ?, metadata = ?, updated_at = ?"
                     + worker_clear
                     + " WHERE "
                     + where,
@@ -2490,6 +2578,17 @@ def move_task(
                     raise RuntimeError(
                         f"Task {task_id} changed before its transition could be applied"
                     )
+                record_block_reason_change(
+                    cursor,
+                    task_id,
+                    actor=req.actor or "user",
+                    now=now,
+                    previous_status=prev_status,
+                    previous_reason=previous_reason,
+                    next_status=new_status,
+                    next_reason=blocked_reason,
+                    explicit_block=requested_block_reason is not None,
+                )
             actual_status = (
                 transition_result.get("status", new_status)
                 if isinstance(transition_result, dict)
@@ -2521,12 +2620,12 @@ def move_task(
             actual_status = new_status
             pending_transition = False
 
-        if req.status == "blocked" and req.reason:
+        if requested_block_reason is not None:
             actor = req.actor or "user"
             comment_body = (
-                f"Block pending worker teardown: {req.reason}"
+                f"Block pending worker teardown: {requested_block_reason}"
                 if pending_transition
-                else f"Blocked: {req.reason}"
+                else f"Blocked: {requested_block_reason}"
             )
             cursor.execute(
                 "SELECT body FROM task_comments WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -2549,7 +2648,7 @@ def move_task(
                     extract_and_record_memory(
                         conn,
                         board_slug=b_slug,
-                        text=req.reason,
+                        text=requested_block_reason,
                         task_id=task_id,
                         author=actor,
                     )
@@ -2804,6 +2903,7 @@ def triage_task(
         _require_checkout_provisioned(meta, "sending this task to triage")
 
         meta.pop("blocked_reason", None)
+        meta.pop("blocked_reason_type", None)
         target_status = "triage"
         assignee = "zf-orchestrator"
 
@@ -2826,7 +2926,7 @@ def triage_task(
             msg = "Task queued for Grill-with-Docs triage by zf-orchestrator."
 
         cursor.execute(
-            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
             (target_status, assignee, json.dumps(meta), now, task_id),
         )
         log_activity(
@@ -3021,9 +3121,11 @@ def _split_task(conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, n
         meta["decomposed_into"] = child_ids
         meta["decomposed_at"] = now
         meta["target_repos"] = target_repos
+        meta.pop("blocked_reason", None)
+        meta.pop("blocked_reason_type", None)
 
         cursor.execute(
-            "UPDATE tasks SET status = 'done', assignee = 'zf-orchestrator', metadata = ?, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'done', assignee = 'zf-orchestrator', blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
             (json.dumps(meta), now, task_id),
         )
 
@@ -3125,7 +3227,7 @@ def reply_interview(task_id: str, req: InterviewReply):
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
             cursor.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                 (target_status, "zf-orchestrator", json.dumps(meta), now, task_id),
             )
         conn.commit()
@@ -3254,6 +3356,10 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)
+        checkout_proof = meta.get(_REVIEW_CAP_CHECKOUT)
+        if isinstance(checkout_proof, dict):
+            # Retain the park proof, but it cannot authorize cleanup after requeue.
+            checkout_proof["recovery"] = True
         if not resume_reviewer_pr:
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
@@ -3327,15 +3433,13 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             f"Task recovered to {target_status} for {assignee} by {actor} (orchestrator_recovery_count={meta.get('orchestrator_recovery_count', 0)})",
         )
 
-        blocked_reason_update = (
-            ", blocked_reason = NULL"
-            if "blocked_reason"
-            in {row[1] for row in cursor.execute("PRAGMA table_info(tasks)")}
-            else ""
+        blocked_reason = resolve_block_reason(
+            task_row["status"], task_row["blocked_reason"], target_status
         )
         cursor.execute(
-            f"UPDATE tasks SET status = ?, assignee = ?{blocked_reason_update}, metadata = ?, updated_at = ? WHERE id = ?",
-            (target_status, assignee, json.dumps(meta), now, task_id),
+            "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = ?, "
+            "metadata = ?, updated_at = ? WHERE id = ?",
+            (target_status, assignee, blocked_reason, json.dumps(meta), now, task_id),
         )
         conn.commit()
 
@@ -3396,6 +3500,7 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
 
     with get_db_conn() as conn:
         cursor = conn.cursor()
+
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
@@ -3670,9 +3775,16 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
             (task_id, actor, comment_body, now),
         )
-        conn.execute(
-            "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta), now, task_id),
+        park_task_with_reason(
+            conn.cursor(),
+            task_id,
+            actor=actor,
+            now=now,
+            previous_status=current["status"],
+            previous_reason=current["blocked_reason"],
+            reason=meta["blocked_reason"],
+            metadata_json=json.dumps(meta),
+            explicit_block=True,
         )
         if activity:
             log_activity(conn, task_id, actor, *activity)
@@ -3735,8 +3847,10 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         else:
             target_status = "todo"
             assignee = "zf-builder"
+            meta.pop("blocked_reason", None)
+            meta.pop("blocked_reason_type", None)
             cursor.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                 (target_status, assignee, json.dumps(meta), now, task_id),
             )
             comment_body = (
@@ -3822,9 +3936,16 @@ def reject_task(task_id: str, req: TaskRejectRequest):
                 "Maximum spec revision rounds reached (2/2). Human intervention required."
             )
             meta["blocked_reason_type"] = "human-gate"
-            cursor.execute(
-                "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
+            park_task_with_reason(
+                cursor,
+                task_id,
+                actor=actor,
+                now=now,
+                previous_status=task_row["status"],
+                previous_reason=task_row["blocked_reason"],
+                reason=meta["blocked_reason"],
+                metadata_json=json.dumps(meta),
+                explicit_block=True,
             )
             log_activity(
                 conn,
@@ -3835,8 +3956,10 @@ def reject_task(task_id: str, req: TaskRejectRequest):
             )
         else:
             meta["triage_phase"] = "elephant_drafting"
+            meta.pop("blocked_reason", None)
+            meta.pop("blocked_reason_type", None)
             cursor.execute(
-                "UPDATE tasks SET status = 'triage', assignee = 'zf-orchestrator', metadata = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET status = 'triage', assignee = 'zf-orchestrator', blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(meta), now, task_id),
             )
             log_activity(

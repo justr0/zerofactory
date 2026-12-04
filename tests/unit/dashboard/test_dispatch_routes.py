@@ -150,17 +150,21 @@ def _seed_running_worker_task(
         conn.commit()
 
 
-def test_move_route_accepts_explicit_worker_id_without_session_token(
-    api_client, default_board, monkeypatch
+@pytest.mark.parametrize("current_execution", [True, False], ids=["current", "stale"])
+def test_move_route_validates_explicit_worker_id_without_session_token(
+    api_client, default_board, monkeypatch, current_execution
 ):
+    import json
     import uuid
     from unittest.mock import MagicMock
 
+    from dashboard.db import get_db_conn
     from dashboard.routes import tasks as tasks_routes
 
     task_id = f"task-explicit-worker-id-{uuid.uuid4().hex}"
-    execution_id = uuid.uuid4().hex
-    _seed_running_worker_task(default_board, task_id, execution_id)
+    stored_execution_id = uuid.uuid4().hex
+    execution_id = stored_execution_id if current_execution else uuid.uuid4().hex
+    _seed_running_worker_task(default_board, task_id, stored_execution_id)
     monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
 
@@ -184,11 +188,31 @@ def test_move_route_accepts_explicit_worker_id_without_session_token(
     )
 
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "blocked"
     resolve_execution.assert_called_once_with(execution_id, actor="zf-builder")
-    transition.assert_called_once()
-    assert transition.call_args.kwargs["worker_execution_id"] == execution_id
-    assert transition.call_args.kwargs["operator_action"] is False
+    body = response.json()
+    if current_execution:
+        assert body["status"] == "blocked"
+        transition.assert_called_once()
+        assert transition.call_args.kwargs["worker_execution_id"] == execution_id
+        assert transition.call_args.kwargs["operator_action"] is False
+        return
+
+    assert body["ignored"] is True
+    assert body["status"] == "running"
+    transition.assert_not_called()
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT status, metadata, blocked_reason FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        blocked_events = conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'blocked'",
+            (task_id,),
+        ).fetchone()[0]
+    assert row["status"] == "running"
+    assert row["blocked_reason"] is None
+    assert blocked_events == 0
+    assert json.loads(row["metadata"])["worker_execution_id"] == stored_execution_id
 
 
 
@@ -241,6 +265,76 @@ def test_move_route_keeps_reserved_actor_on_automated_legality_path(
     transition.assert_called_once()
     assert transition.call_args.kwargs["operator_action"] is False
     assert transition.call_args.kwargs["expected_assignee"] == "zf-builder"
+
+
+def test_move_fallback_records_exact_block_reason_history(
+    api_client, default_board, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks as tasks_routes
+
+    monkeypatch.setattr(tasks_routes, "transition_task", None)
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    task_id = "task-fallback-block-history"
+    move_url = f"/api/plugins/zerofactory/tasks/{task_id}/move"
+    first_at = now = 1_800_000_000
+    monkeypatch.setattr(tasks_routes, "time", SimpleNamespace(time=lambda: now))
+    first_reason = "First reason\nwith trailing space "
+    changes = (
+        ("operator-a", first_reason),
+        ("operator-b", None),
+        ("zf-orchestrator", ""),
+        ("zf-orchestrator", first_reason),
+        ("operator-b", first_reason),
+    )
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at) "
+            "VALUES (?, ?, 'Fallback history', 'todo', 'zf-builder', 1, 1)",
+            (task_id, default_board),
+        )
+        conn.commit()
+        task_query = "SELECT * FROM tasks WHERE id = ?"
+
+        for actor, reason in changes:
+            payload = {"status": "blocked", "actor": actor}
+            if reason is not None:
+                payload["reason"] = reason
+            response = api_client.post(move_url, json=payload)
+            assert response.status_code == 200, response.text
+            assert response.json()["outcome"] == "blocked"
+            row = conn.execute(task_query, (task_id,)).fetchone()
+            assert (row["status"], row["blocked_reason"]) == ("blocked", first_reason)
+            metadata = json.loads(row["metadata"])
+            assert metadata["blocked_reason"] == first_reason
+            assert metadata["blocked_reason_type"] == "human-gate"
+            if reason:
+                assert row["updated_at"] == now
+            now += 1
+
+        response = api_client.post(
+            move_url, json={"status": "todo", "actor": "operator-a", "reason": None}
+        )
+        assert response.status_code == 200, response.text
+        row = conn.execute(task_query, (task_id,)).fetchone()
+        assert (row["status"], row["blocked_reason"]) == ("todo", None)
+        metadata = json.loads(row["metadata"])
+        assert not {"blocked_reason", "blocked_reason_type"} & metadata.keys()
+
+        history = conn.execute(
+            "SELECT actor, details, created_at FROM task_activity "
+            "WHERE task_id = ? AND action = 'blocked' ORDER BY id",
+            (task_id,),
+        ).fetchall()
+    assert [tuple(row) for row in history] == [
+        ("operator-a", first_reason, first_at),
+        ("zf-orchestrator", first_reason, first_at + 3),
+        ("operator-b", first_reason, first_at + 4),
+    ]
+
 
 def test_move_passes_original_row_snapshot_to_stop_helper(
     api_client, default_board, monkeypatch
@@ -728,55 +822,6 @@ def test_builder_done_route_keeps_execution_token_until_worker_detaches(
     assert metadata["worker_execution_id"] == execution_id
 
 
-def test_move_route_rejects_stale_explicit_worker_id(
-    api_client, default_board, monkeypatch
-):
-    import json
-    import uuid
-    from unittest.mock import MagicMock
-
-    from dashboard.db import get_db_conn
-    from dashboard.routes import tasks as tasks_routes
-
-    task_id = f"task-stale-worker-id-{uuid.uuid4().hex}"
-    stored_execution_id = uuid.uuid4().hex
-    stale_execution_id = uuid.uuid4().hex
-    _seed_running_worker_task(default_board, task_id, stored_execution_id)
-    monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
-    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-
-    resolve_execution = MagicMock(
-        wraps=tasks_routes.resolve_worker_execution_id
-    )
-    transition = MagicMock()
-    monkeypatch.setattr(
-        tasks_routes, "resolve_worker_execution_id", resolve_execution
-    )
-    monkeypatch.setattr(tasks_routes, "transition_task", transition)
-
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "blocked",
-            "actor": "zf-builder",
-            "reason": "changes-requested",
-            "worker_execution_id": stale_execution_id,
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["ignored"] is True
-    assert response.json()["status"] == "running"
-    resolve_execution.assert_called_once_with(
-        stale_execution_id, actor="zf-builder"
-    )
-    transition.assert_not_called()
-    with get_db_conn() as conn:
-        row = conn.execute(
-            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-    assert row["status"] == "running"
-    assert json.loads(row["metadata"])["worker_execution_id"] == stored_execution_id
 def test_block_route_reports_pending_worker_teardown(
     api_client, default_board, monkeypatch
 ):

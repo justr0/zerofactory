@@ -9,7 +9,8 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from functools import partial
 from hashlib import sha256
@@ -274,6 +275,7 @@ def resolve_task_repo_path(
 
 
 _PENDING_CHECKOUT_ADD = "pending_checkout_add"
+_REVIEW_CAP_CHECKOUT = "review_cap_checkout"
 _CHECKOUT_OWNER_COLUMNS = (
     "status",
     "assignee",
@@ -287,9 +289,21 @@ _CHECKOUT_OWNER_COLUMNS = (
     "workspace_path",
     "branch_name",
 )
-_CHECKOUT_OWNER_MATCH = " AND ".join(
-    f"{column} IS ?" for column in _CHECKOUT_OWNER_COLUMNS
+_GUARDED_CHECKOUT_COLUMNS = (
+    *_CHECKOUT_OWNER_COLUMNS[:-3],
+    "created_at", "updated_at", "tags", "title", "description", "blocked_reason",
+    *_CHECKOUT_OWNER_COLUMNS[-3:],
 )
+_CHECKOUT_OWNER_MATCH = " AND ".join(f"{column} IS ?" for column in _CHECKOUT_OWNER_COLUMNS)
+_GUARDED_CHECKOUT_OWNER_MATCH = " AND ".join(
+    f"{column} IS ?" for column in _GUARDED_CHECKOUT_COLUMNS
+)
+
+
+def _checkout_owner_match(owner: list) -> str:
+    if len(owner) == len(_GUARDED_CHECKOUT_COLUMNS):
+        return _GUARDED_CHECKOUT_OWNER_MATCH
+    return _CHECKOUT_OWNER_MATCH
 
 
 def _task_checkout_lock_path(conn: sqlite3.Connection, db_path: Path, task_id: str) -> Path:
@@ -373,14 +387,17 @@ def _run_fenced_checkout_git(fd, *args, **kwargs):
         os.set_handle_inheritable(handle, False)
 
 
-def _checkout_owner_snapshot(row: sqlite3.Row) -> list:
-    return [row[column] for column in _CHECKOUT_OWNER_COLUMNS]
+def _checkout_owner_snapshot(
+    row: sqlite3.Row | dict[str, Any], *, guarded: bool = False
+) -> list:
+    columns = _GUARDED_CHECKOUT_COLUMNS if guarded else _CHECKOUT_OWNER_COLUMNS
+    return [row[column] for column in columns]
 
 
-def _checkout_owner(cursor: sqlite3.Cursor, task_id: str):
+def _checkout_owner(cursor: sqlite3.Cursor, task_id: str, *, guarded: bool = False):
+    columns = _GUARDED_CHECKOUT_COLUMNS if guarded else _CHECKOUT_OWNER_COLUMNS
     row = cursor.execute(
-        f"SELECT {', '.join(_CHECKOUT_OWNER_COLUMNS)}, metadata FROM tasks WHERE id = ?",
-        (task_id,),
+        f"SELECT {', '.join(columns)}, metadata FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         raise ValueError("checkout has no task owner")
@@ -427,6 +444,7 @@ def _commit_checkout_owner(
     publication: tuple[str, str] | None = None,
     claim_repository: tuple[str | None, str | None, tuple | None] | None = None,
     normalization: tuple[str, bool] | None = None,
+    followup: Callable[[str], None] | None = None,
 ) -> None:
     """Commit only our row CAS; never commit or roll back a caller transaction."""
     conn = cursor.connection
@@ -450,12 +468,14 @@ def _commit_checkout_owner(
             if fallback:
                 assignment += ", skills = '[]'"
         cursor.execute(
-            f"UPDATE tasks SET {assignment} WHERE id = ? AND {_CHECKOUT_OWNER_MATCH} "
+            f"UPDATE tasks SET {assignment} WHERE id = ? AND {_checkout_owner_match(owner)} "
             "AND metadata IS ?",
             (*values, task_id, *owner, raw),
         )
         if cursor.rowcount != 1:
             raise ValueError("checkout owner changed during provisioning")
+        if followup is not None:
+            followup(values[0])
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -463,10 +483,29 @@ def _commit_checkout_owner(
         raise
 
 
+def _checkout_metadata_digest(meta):
+    stable = {key: value for key, value in meta.items() if key != _PENDING_CHECKOUT_ADD}
+    return sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
+
+
 def _require_checkout_attempt(cursor, task_id, owner, pending):
-    current, raw, meta = _checkout_owner(cursor, task_id)
+    guarded = _REVIEW_CAP_CHECKOUT in pending
+    strict = pending.get("purpose") in ("fresh_checkout", "pr_conflict")
+    current, raw, meta = _checkout_owner(cursor, task_id, guarded=strict)
     if current != owner or meta.get(_PENDING_CHECKOUT_ADD) != pending:
         raise ValueError("checkout owner changed during provisioning")
+    source_metadata = meta
+    if guarded and pending.get("phase") == "published":
+        if _REVIEW_CAP_CHECKOUT in meta:
+            raise ValueError("published checkout must not retain review-cap authority")
+        source_metadata = {**meta, _REVIEW_CAP_CHECKOUT: pending[_REVIEW_CAP_CHECKOUT]}
+    elif guarded:
+        if _REVIEW_CAP_CHECKOUT not in meta or meta[_REVIEW_CAP_CHECKOUT] != pending[_REVIEW_CAP_CHECKOUT]:
+            raise ValueError("pending checkout no longer owns the review-cap fact")
+    elif _REVIEW_CAP_CHECKOUT in meta or pending.get("purpose") == "fresh_checkout":
+        raise ValueError("checkout add has no matching review-cap authority")
+    if strict and pending.get("metadata_digest") != _checkout_metadata_digest(source_metadata):
+        raise ValueError("protected checkout metadata changed during provisioning")
     return raw, meta
 
 
@@ -543,6 +582,8 @@ def _provision_primary_checkout(
     target_branch,
     claim_repository,
     run_git,
+    *,
+    purpose=None,
 ):
     if cursor.connection.in_transaction:
         raise ValueError("new primary checkout deferred until caller commits")
@@ -553,6 +594,10 @@ def _provision_primary_checkout(
             "phase": "claimed", "owner": owner,
             "destination": [str(repo), str(checkout), ref],
         }
+        if purpose is not None:
+            pending.update(metadata_digest=_checkout_metadata_digest(meta), purpose=purpose)
+        if _REVIEW_CAP_CHECKOUT in meta:
+            pending[_REVIEW_CAP_CHECKOUT] = meta[_REVIEW_CAP_CHECKOUT]
         meta = {**meta, _PENDING_CHECKOUT_ADD: pending}
         _commit_checkout_owner(
             cursor, task_id, owner, raw, meta, claim_repository=claim_repository
@@ -561,6 +606,9 @@ def _provision_primary_checkout(
         pending = meta[_PENDING_CHECKOUT_ADD]
         if not isinstance(pending, dict) or pending.get("owner") != owner:
             raise ValueError("checkout owner no longer matches its pending add")
+        if pending.get("purpose") != purpose:
+            raise ValueError("pending checkout has a different provisioning purpose")
+
     phase = pending.get("phase")
     if phase == "claimed":
         if pending.get("destination") != [str(repo), str(checkout), ref]:
@@ -573,7 +621,8 @@ def _provision_primary_checkout(
             new_branch_from=ref_args[2] if len(ref_args) == 3 else None,
         )
         raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
-        pending = {"plan": asdict(plan), "owner": owner, "phase": "preparing"}
+        pending = {key: value for key, value in pending.items() if key != "destination"}
+        pending.update(plan=asdict(plan), phase="preparing")
         meta[_PENDING_CHECKOUT_ADD] = pending
         _commit_checkout_owner(cursor, task_id, owner, raw, meta)
         phase = "preparing"
@@ -584,10 +633,13 @@ def _provision_primary_checkout(
         _require_checkout_attempt(cursor, task_id, owner, pending)
         intent = materialize_checkout_add(plan)
         raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
-        pending = {"intent": asdict(intent), "owner": owner, "phase": "adding"}
+        pending = {key: value for key, value in pending.items() if key != "plan"}
+        pending.update(intent=asdict(intent), phase="adding")
         meta[_PENDING_CHECKOUT_ADD] = pending
         _commit_checkout_owner(cursor, task_id, owner, raw, meta)
         phase = "adding"
+    if phase not in ("adding", "published"):
+        raise ValueError("invalid pending checkout add phase")
 
     intent = CheckoutAddIntent(**pending["intent"])
     if (intent.repo, intent.checkout, intent.branch_ref) != (str(repo), str(checkout), ref):
@@ -606,6 +658,8 @@ def _provision_primary_checkout(
             "phase": "published",
             "proof": _checkout_proof_identity(proof),
         }
+        if _REVIEW_CAP_CHECKOUT in pending:
+            del meta[_REVIEW_CAP_CHECKOUT]
         meta[_PENDING_CHECKOUT_ADD] = pending
         _commit_checkout_owner(
             cursor, task_id, owner, raw, meta, publication=(str(checkout), branch)
@@ -619,9 +673,7 @@ def _provision_primary_checkout(
         raise ValueError("invalid pending checkout add phase")
 
     _require_checkout_attempt(cursor, task_id, owner, pending)
-    if not finish_checkout_add(intent, proof, run_git=run_git):
-        raise ValueError("cannot confirm unlock of the exact published checkout")
-    return owner, pending, default_branch
+    return owner, pending, default_branch, intent, proof
 
 
 def _checkout_setup_assignee(assignee: str | None) -> tuple[str, bool]:
@@ -636,7 +688,7 @@ def _normalize_checkout_assignee(cursor, task_id, owner, raw, assignee, *, fallb
         skills = ", skills = '[]'" if fallback else ""
         cursor.execute(
             f"UPDATE tasks SET assignee = ?{skills} WHERE id = ? "
-            f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ?",
+            f"AND {_checkout_owner_match(owner)} AND metadata IS ?",
             (assignee, task_id, *owner, raw),
         )
         if cursor.rowcount != 1:
@@ -691,9 +743,11 @@ def setup_worktree(
     repo_path: Path | None = None,
     repo_alias: str | None = None,
     *,
-    expected_task: sqlite3.Row | None = None,
+    expected_task: sqlite3.Row | dict[str, Any] | None = None,
+    _before_finish: Callable[[Path], Callable[[str], None]] | None = None,
 ) -> str | None:
     """Ensure git worktree and branch exist for task execution."""
+
     try:
         task_id = _validate_worktree_component(task_id, "task_id")
         if repo_alias:
@@ -713,27 +767,44 @@ def setup_worktree(
             raise ValueError("repository alias must be linked to a configured board")
         if cursor.connection.in_transaction and not os.environ.get("ZEROFACTORY_SKIP_GIT"):
             return None
-        if expected_task is None:
-            expected_owner, expected_metadata, _ = _checkout_owner(cursor, task_id)
+        eligible = expected_task
+        if eligible is None:
+            eligible = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if eligible is None or eligible["id"] != task_id:
+            raise ValueError("checkout eligibility snapshot belongs to a different task")
+        expected_metadata = eligible["metadata"]
+        eligible_meta = json.loads(expected_metadata or "{}")
+        if not isinstance(eligible_meta, dict):
+            raise ValueError("invalid checkout eligibility metadata")
+        pending = eligible_meta.get(_PENDING_CHECKOUT_ADD)
+        has_pending = _PENDING_CHECKOUT_ADD in eligible_meta
+        if has_pending and not isinstance(pending, dict):
+            raise ValueError("invalid pending checkout add")
+        needs_fresh_checkout = _REVIEW_CAP_CHECKOUT in eligible_meta
+        guarded = needs_fresh_checkout or (has_pending and _REVIEW_CAP_CHECKOUT in pending)
+        if _before_finish is not None:
+            purpose = "pr_conflict"
         else:
-            if expected_task["id"] != task_id:
-                raise ValueError("checkout eligibility snapshot belongs to a different task")
-            expected_owner = _checkout_owner_snapshot(expected_task)
-            expected_metadata = expected_task["metadata"]
-    except (IndexError, sqlite3.Error, TypeError, ValueError) as exc:
+            purpose = "fresh_checkout" if guarded else None
+        if has_pending and pending.get("purpose") != purpose:
+            raise ValueError("pending checkout has a different provisioning purpose")
+        strict_owner = purpose is not None
+        expected_owner = _checkout_owner_snapshot(eligible, guarded=strict_owner)
+    except (IndexError, KeyError, sqlite3.Error, TypeError, ValueError) as exc:
         _log.warning("Worktree setup rejected for task %s: %s", task_id, exc)
         return None
 
     assignee, fallback_assignee = _checkout_setup_assignee(assignee)
 
     if os.environ.get("ZEROFACTORY_SKIP_GIT"):
-        try:
-            _normalize_checkout_assignee(
-                cursor, task_id, expected_owner, expected_metadata, assignee,
-                fallback=fallback_assignee,
-            )
-        except (sqlite3.Error, ValueError) as exc:
-            _log.warning("Worktree setup rejected for task %s: %s", task_id, exc)
+        if not has_pending and not guarded and _before_finish is None:
+            try:
+                _normalize_checkout_assignee(
+                    cursor, task_id, expected_owner, expected_metadata, assignee,
+                    fallback=fallback_assignee,
+                )
+            except (sqlite3.Error, ValueError) as exc:
+                _log.warning("Worktree setup rejected for task %s: %s", task_id, exc)
         return None
 
     steps = StepTracker(task_id)
@@ -792,7 +863,7 @@ def setup_worktree(
         if fence_fd is None:
             raise ValueError("task checkout is already being provisioned")
         run_git = partial(_run_fenced_checkout_git, fence_fd)
-        owner, raw, meta = _checkout_owner(cursor, task_id)
+        owner, raw, meta = _checkout_owner(cursor, task_id, guarded=strict_owner)
         if owner != expected_owner or raw != expected_metadata:
             raise ValueError("task eligibility changed before checkout setup")
         if (owner[2], owner[3], (owner[4] or "").strip() or None) != (
@@ -801,20 +872,36 @@ def setup_worktree(
             raise ValueError("task repository binding changed before checkout setup")
         if _checkout_repository_link(cursor, board_slug, repo_alias) != repository_link:
             raise ValueError("linked repository changed before checkout setup")
-        pending = _PENDING_CHECKOUT_ADD in meta
-        if not pending and not os.path.lexists(worktree_dir):
-            checked_out = _find_checked_out_worktree(repo_path, branch_name)
-            if checked_out is not None:
+        if not has_pending:
+            exists = os.path.lexists(worktree_dir)
+            checked_out = None if exists else _find_checked_out_worktree(repo_path, branch_name)
+            if needs_fresh_checkout:
+                fact = eligible_meta[_REVIEW_CAP_CHECKOUT]
+                retained_path = fact.get("path") if isinstance(fact, dict) else None
+                if not isinstance(fact, dict) or (
+                    retained_path is not None and not isinstance(retained_path, str)
+                ):
+                    raise ValueError("invalid review-cap checkout fact")
+                if (
+                    exists or checked_out is not None
+                    or any(path and os.path.lexists(path) for path in (owner[-2], retained_path))
+                    or os.path.lexists(task_root / ".git")
+                    or (task_root.is_dir() and any(
+                        os.path.lexists(candidate / ".git") for candidate in task_root.iterdir()
+                    ))
+                ):
+                    raise ValueError("retained review-cap checkout cannot be adopted")
+            elif checked_out is not None:
                 worktree_dir = _validate_worktree_destination(
                     checked_out, task_root, worktree_base
                 )
         new_checkout = not os.path.lexists(worktree_dir)
-        supported = (pending or new_checkout) and supports_durable_checkout_add(repo_path)
-        if pending and not supported:
-            raise ValueError("this platform or Git ref backend cannot finish the pending checkout add safely")
-        durable = pending or (new_checkout and supported)
-        if not pending and not new_checkout and not _reusable_primary_checkout(
-            repo_path, worktree_dir, branch_name
+        supported = (has_pending or guarded or new_checkout) and supports_durable_checkout_add(repo_path)
+        if (has_pending or guarded) and not supported:
+            raise ValueError("repository does not support durable guarded checkout provisioning")
+        durable = has_pending or (new_checkout and supported)
+        if not has_pending and not new_checkout and not _reusable_primary_checkout(
+            repo_path, worktree_dir, branch_name,
         ):
             raise ValueError("existing primary destination is not a live task checkout")
         target_branch = (
@@ -822,13 +909,16 @@ def setup_worktree(
         ) or _checkout_target_branch(cursor, board_slug, repo_alias)
         default_branch = None
         if durable:
-            worktree_dir.parent.mkdir(parents=True, exist_ok=True)
-            owner, journal, default_branch = _provision_primary_checkout(
+            if not has_pending:
+                worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+            owner, journal, default_branch, intent, proof = _provision_primary_checkout(
                 cursor, task_id, owner, raw, meta, repo_path, worktree_dir,
                 branch_name, target_branch, (board_slug, repo_alias, repository_link),
-                run_git,
+                run_git, purpose=purpose,
             )
-        if default_branch is None:
+            if not strict_owner and not finish_checkout_add(intent, proof, run_git=run_git):
+                raise ValueError("cannot confirm unlock of the exact published checkout")
+        if default_branch is None and (assignee == "zf-builder" or not durable):
             default_branch = _d().sync_repo_main(repo_path, default_branch=target_branch)
         if new_checkout and not durable:
             # Keep ordinary setup available when exact recovery is unsupported.
@@ -842,8 +932,17 @@ def setup_worktree(
             )
             if not _reusable_primary_checkout(repo_path, worktree_dir, branch_name):
                 raise ValueError("Git did not create a live primary task checkout")
+        if durable and strict_owner:
+            _require_checkout_attempt(cursor, task_id, owner, journal)
         if assignee == "zf-builder":
             _d().pull_and_merge_main(worktree_dir, repo_path, default_branch)
+        followup = _before_finish(worktree_dir) if _before_finish is not None else None
+        if durable and strict_owner:
+            _require_checkout_attempt(cursor, task_id, owner, journal)
+            if not finish_checkout_add(intent, proof, run_git=run_git):
+                raise ValueError("cannot confirm unlock of the exact published checkout")
+        if durable:
+            _require_checkout_attempt(cursor, task_id, owner, journal)
 
         # Provision side-by-side sibling repositories
         if cursor and board_slug:
@@ -926,10 +1025,18 @@ def setup_worktree(
         worktree_dir = _validate_worktree_destination(
             worktree_dir, task_root, worktree_base
         )
-        if not durable:
+        normalization = (assignee, fallback_assignee) if (
+            followup is None and (fallback_assignee or owner[1] != assignee)
+        ) else None
+        if not durable and followup is not None:
+            _commit_checkout_owner(
+                cursor, task_id, owner, raw, meta,
+                publication=(str(worktree_dir), branch_name), followup=followup,
+            )
+        elif not durable:
             cursor.execute(
                 "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, branch_name = ? "
-                f"WHERE id = ? AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ?",
+                f"WHERE id = ? AND {_checkout_owner_match(owner)} AND metadata IS ?",
                 (str(worktree_dir), branch_name, task_id, *owner, raw),
             )
             if cursor.rowcount != 1:
@@ -941,11 +1048,9 @@ def setup_worktree(
         else:
             raw, meta = _require_checkout_attempt(cursor, task_id, owner, journal)
             del meta[_PENDING_CHECKOUT_ADD]
-            normalization = (assignee, fallback_assignee) if (
-                fallback_assignee or owner[1] != assignee
-            ) else None
             _commit_checkout_owner(
-                cursor, task_id, owner, raw, meta, normalization=normalization
+                cursor, task_id, owner, raw, meta,
+                normalization=normalization, followup=followup,
             )
         steps.end("ok", f"{worktree_dir} branch={branch_name}")
         return str(worktree_dir)
@@ -957,11 +1062,7 @@ def setup_worktree(
             repo_path,
             e,
         )
-        if (
-            "task_root" in locals()
-            and isinstance(task_root, Path)
-            and task_root.exists()
-        ):
+        if not guarded and not has_pending and task_root.exists():
             try:
                 if not any(task_root.iterdir()):
                     task_root.rmdir()
@@ -972,121 +1073,200 @@ def setup_worktree(
         fences.close()
 
 
+def _matches_validated_checkout(
+    persisted: str | None, validated: str | None
+) -> bool:
+    """Compare spellings for filesystem work; ownership still uses the raw row."""
+    if persisted == validated:
+        return True
+    if not persisted or not validated:
+        return False
+    try:
+        return Path(persisted).resolve() == Path(validated)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _confirm_packaging_worker_stop(
+    cursor: sqlite3.Cursor,
+    expected_row: sqlite3.Row | dict[str, Any],
+    meta: dict[str, Any],
+    db_path: Path | None,
+) -> bool:
+    from .scheduler import (
+        _has_confirmed_reaped_builder,
+        _has_detached_worker_fields,
+        _has_unresolved_worker_evidence,
+        _owns_committed_snapshot,
+        _review_poll_snapshot,
+        _stop_polled_review_worker,
+    )
+
+    if not _owns_committed_snapshot(
+        cursor.connection, *_review_poll_snapshot(expected_row)
+    ):
+        return False
+    if _has_confirmed_reaped_builder(expected_row, meta):
+        return True
+    return _stop_polled_review_worker(
+        cursor,
+        expected_row,
+        "package.failure",
+        require_target=(
+            not _has_detached_worker_fields(expected_row, meta)
+            or _has_unresolved_worker_evidence(expected_row, meta, db_path)
+        ),
+    )
+
+
+def _load_retry_metadata(
+    cursor: sqlite3.Cursor, task_id: str, row: sqlite3.Row | dict[str, Any] | None
+) -> dict[str, Any]:
+    if row is None:
+        stored = cursor.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        raw_meta = stored[0] if stored is not None else None
+    else:
+        raw_meta = row["metadata"]
+    try:
+        return json.loads(raw_meta or "{}")
+    except (TypeError, ValueError):
+        return {}
+
+
+def _retry_exhausted_destination(
+    meta: dict[str, Any], manual_purpose: str
+) -> tuple[str, str, str]:
+    if int(meta.get("orchestrator_recovery_count", 0)) < 1:
+        meta["triage_phase"] = "recovery"
+        return "todo", "zf-orchestrator", "for zf-orchestrator recovery"
+    meta["blocked_reason_type"] = "stuck"
+    return "blocked", "human", manual_purpose
+
+
+def _record_retry(
+    cursor: sqlite3.Cursor,
+    task_id: str,
+    now: int,
+    status: str,
+    assignee: str,
+    reason: str | None,
+    meta: dict[str, Any],
+    action: str,
+    details: str,
+    comment: str,
+    *,
+    worker_snapshot: dict[str, Any] | None,
+    warn_on_comment_error: bool = False,
+) -> None:
+    """Write retry results within the transaction and ownership scope set by the caller."""
+    guarded = worker_snapshot is not None
+    transition_task(
+        cursor.connection,
+        task_id,
+        status,
+        target_assignee=assignee,
+        blocked_reason=reason,
+        metadata_patch=meta,
+        actor="dispatcher",
+        worker_teardown_done=guarded,
+        worker_teardown_snapshot=worker_snapshot,
+        worker_execution_id=meta.get("worker_execution_id") if guarded else None,
+        caller_managed_transaction=guarded,
+    )
+    cursor.execute(
+        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', ?, ?, ?)",
+        (task_id, action, details, now),
+    )
+    try:
+        cursor.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'dispatcher', ?, ?)",
+            (task_id, comment, now),
+        )
+    except sqlite3.Error as exc:
+        if warn_on_comment_error:
+            _log.warning(
+                "Failed to insert precommit failure comment for task %s: %s", task_id, exc
+            )
+        else:
+            _log.debug("Failed to record task comment for conflict: %s", exc)
+
+
 def _handle_local_merge_conflict(
     cursor: sqlite3.Cursor,
     task_id: str,
     conflict_files: list[str],
     now: int,
+    *,
+    expected_row: sqlite3.Row | dict[str, Any] | None = None,
+    db_path: Path | None = None,
 ) -> None:
     """Handle a local merge conflict when syncing task branch with main before push."""
     max_conflict_retries = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
 
-    cursor.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,))
-    row = cursor.fetchone()
-    meta = {}
-    if row and row[0]:
-        try:
-            meta = json.loads(row[0])
-        except Exception:
-            meta = {}
+    from .scheduler import _lock_packaging_snapshot
 
-    retries = int(meta.get("conflict_retries", 0))
-    if retries > max_conflict_retries:
-        _log.debug(
-            "Task %s has already reached conflict retries limit (%d > %d); skipping duplicate conflict failure handling",
-            task_id,
-            retries,
-            max_conflict_retries,
-        )
-        return
-    retries += 1
-    meta["conflict_retries"] = retries
-    meta.pop("awaiting_pr", None)
+    conn = cursor.connection
+    guarded = expected_row is not None
+    try:
+        if guarded and expected_row["id"] != task_id:
+            return
+        meta = _load_retry_metadata(cursor, task_id, expected_row)
 
-    file_msg = f" in: {', '.join(conflict_files)}" if conflict_files else ""
-
-    if retries > max_conflict_retries:
-        meta["blocked_reason"] = (
-            f"Merge conflict resolution exceeded {max_conflict_retries} attempts{file_msg}"
-        )
-        meta["failure_summary"] = meta["blocked_reason"]
-        if int(meta.get("orchestrator_recovery_count", 0)) < 1:
-            meta.pop("awaiting_pr", None)
-            meta["triage_phase"] = "recovery"
-            transition_task(
-                cursor.connection,
+        retries = int(meta.get("conflict_retries", 0))
+        if retries > max_conflict_retries:
+            _log.debug(
+                "Task %s has already reached conflict retries limit (%d > %d); skipping duplicate conflict failure handling",
                 task_id,
-                "todo",
-                target_assignee="zf-orchestrator",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
+                retries,
+                max_conflict_retries,
+            )
+            return
+        if guarded and not _confirm_packaging_worker_stop(
+            cursor, expected_row, meta, db_path
+        ):
+            return
+        retries += 1
+        meta["conflict_retries"] = retries
+        meta.pop("awaiting_pr", None)
+
+        file_msg = f" in: {', '.join(conflict_files)}" if conflict_files else ""
+        reason = None
+        if retries > max_conflict_retries:
+            reason = f"Merge conflict resolution exceeded {max_conflict_retries} attempts{file_msg}"
+            meta.update(blocked_reason=reason, failure_summary=reason)
+            status, assignee, purpose = _retry_exhausted_destination(
+                meta, "for manual review and resolution"
+            )
+            action = "pr_conflict_failed"
+            details = f"{reason}. Moved to {status} {purpose}."
+            comment = (
+                f"🚨 **Merge Conflict Resolution Failed**: Pulling latest main branch encountered conflicts{file_msg}. "
+                f"Automatic resolution was attempted {retries - 1} times without success. "
+                f"Task has been moved to **{status}** {purpose}."
             )
         else:
-            meta["blocked_reason_type"] = "stuck"
-            transition_task(
-                cursor.connection,
-                task_id,
-                "blocked",
-                target_assignee="human",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
-            )
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pr_conflict_failed', ?, ?)",
-            (
-                task_id,
-                f"Merge conflict resolution exceeded {max_conflict_retries} attempts{file_msg}. Moved to blocked.",
-                now,
-            ),
-        )
-        try:
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (
-                    task_id,
-                    "dispatcher",
-                    f"🚨 **Merge Conflict Resolution Failed**: Pulling latest main branch encountered conflicts{file_msg}. "
-                    f"Automatic resolution was attempted {retries - 1} times without success. "
-                    f"Task has been moved to **blocked** for manual review and resolution.",
-                    now,
-                ),
-            )
-        except Exception as e:
-            _log.debug("Failed to record task comment for conflict limit: %s", e)
-        return
-
-    transition_task(
-        cursor.connection,
-        task_id,
-        "todo",
-        target_assignee="zf-builder",
-        metadata_patch=meta,
-        actor="dispatcher",
-    )
-    cursor.execute(
-        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pr_conflict', ?, ?)",
-        (
-            task_id,
-            f"Merge conflict with main branch detected{file_msg}. Routed back to zf-builder for resolution.",
-            now,
-        ),
-    )
-    try:
-        cursor.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (
-                task_id,
-                "dispatcher",
+            status, assignee = "todo", "zf-builder"
+            action = "pr_conflict"
+            details = f"Merge conflict with main branch detected{file_msg}. Routed back to zf-builder for resolution."
+            comment = (
                 f"🚨 **Merge Conflict Detected**: Pulling latest main branch encountered conflicts{file_msg}. "
-                f"Worktree has been left with conflict markers for resolution. "
-                f"Please reconcile conflict markers, verify tests pass, and commit.",
-                now,
-            ),
-        )
-    except Exception as e:
-        _log.debug("Failed to record task comment for conflict: %s", e)
+                "Worktree has been left with conflict markers for resolution. "
+                "Please reconcile conflict markers, verify tests pass, and commit."
+            )
+
+        with conn if guarded else nullcontext():
+            if guarded and _lock_packaging_snapshot(cursor, expected_row) is None:
+                return
+            _record_retry(
+                cursor, task_id, now, status, assignee, reason, meta, action, details, comment,
+                worker_snapshot=dict(expected_row) if guarded else None,
+            )
+    except sqlite3.Error as exc:
+        if not guarded:
+            raise
+        _log.warning("Task %s could not record conflict retry: %s", task_id, exc)
 
 
 def _delete_remote_branch(task_id: str, repo_path: Path) -> None:
@@ -1266,24 +1446,71 @@ def _handle_pr_conflict_from_github(
     db_path: Path,
     board_slug: str | None,
     now: int,
+    *,
+    expected_checkout: tuple[int, int, int] | None = None,
+    expected_task: sqlite3.Row | dict[str, Any] | None = None,
 ) -> None:
     """Handle a PR that has merge conflicts on GitHub by routing back to builder."""
-    max_conflict_retries = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
+    from .scheduler import (
+        _checkout_revision,
+        _has_registered_worker_for_db,
+        _owns_committed_snapshot,
+        _remove_observed_pr_checkout,
+        _review_poll_snapshot,
+        _safe_task_workspace_path,
+    )
 
-    cursor.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,))
-    row = cursor.fetchone()
-    meta = {}
-    if row and row[0]:
-        try:
-            meta = json.loads(row[0])
-        except Exception:
-            meta = {}
-    if _PENDING_CHECKOUT_ADD in meta:
-        _log.warning("PR conflict handling deferred for %s: checkout add pending", task_id)
+    conn = cursor.connection
+    if expected_task is None:
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    elif expected_task["id"] == task_id and _owns_committed_snapshot(
+        conn, *_review_poll_snapshot(expected_task)
+    ):
+        row = expected_task
+    else:
         return
+    if row is None:
+        return
+    # Only a supplied path can authorize removal. Compare canonical spellings
+    # for Git, while retaining the exact raw path for all row ownership checks.
+    if workspace_path:
+        workspace_path = _safe_task_workspace_path(
+            workspace_path, board_slug, task_id, repo_path, "pr_conflict",
+        )
+        if not workspace_path or not _matches_validated_checkout(row["workspace_path"], workspace_path):
+            return
+    max_conflict_retries = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
+    meta = _load_retry_metadata(cursor, task_id, row)
+    pending = meta.get(_PENDING_CHECKOUT_ADD)
+    resuming = isinstance(pending, dict) and pending.get("purpose") == "pr_conflict"
+    if _PENDING_CHECKOUT_ADD in meta and not resuming:
+        return
+    cap_checkout = _REVIEW_CAP_CHECKOUT in meta
+    if cap_checkout and not resuming:
+        fact = meta[_REVIEW_CAP_CHECKOUT]
+        if not (
+            isinstance(fact, dict) and fact.get("recovery") is not True
+            and fact.get("path") == row["workspace_path"]
+            and fact.get("pr_url") == row["pr_url"]
+            and _matches_validated_checkout(row["workspace_path"], workspace_path)
+            and "revision" in fact
+            and expected_checkout != ()
+        ):
+            return
+        original = fact["revision"]
+        if original is not None and (
+            not isinstance(original, list) or len(original) != 3
+            or any(type(part) is not int for part in original)
+        ):
+            return
+        # A poll after interruption can prove the old path is now absent,
+        # but cannot grant authority over a different checkout incarnation.
+        if expected_checkout is not None and list(expected_checkout) != original:
+            return
 
     retries = int(meta.get("conflict_retries", 0))
-    if retries > max_conflict_retries:
+    owner_db = database_path_for_connection(conn, db_path)
+    if not resuming and retries > max_conflict_retries:
         _log.debug(
             "Task %s has already reached conflict retries limit (%d > %d); skipping duplicate PR conflict failure handling",
             task_id,
@@ -1295,114 +1522,136 @@ def _handle_pr_conflict_from_github(
     meta["conflict_retries"] = retries
     meta.pop("awaiting_pr", None)
 
-    try:
-        worker_stopped = _d().stop_task_worker(task_id, cursor)
-    except Exception as exc:
-        if getattr(exc, "is_stop_marker_error", False) is not True:
-            raise
-        _log.warning(
-            "PR conflict handling for task %s deferred because its worker stop "
-            "could not be confirmed: %s",
-            task_id,
-            exc,
-        )
+    where, expected = _review_poll_snapshot(row)
+    worker_snapshot = {
+        key: row[key]
+        for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        if key in row.keys()
+    }
+    if not _owns_committed_snapshot(conn, where, expected):
         return
-    if not worker_stopped:
-        _log.warning(
-            "PR conflict handling for task %s deferred because its worker stop "
-            "could not be confirmed",
-            task_id,
-        )
+    setup_retry = resuming or retries <= max_conflict_retries
+    if (resuming or (cap_checkout and setup_retry)) and not supports_durable_checkout_add(repo_path):
         return
-    if workspace_path and Path(workspace_path).exists():
+    if not resuming:
+        try:
+            worker_stopped = _d().stop_task_worker(
+                task_id, cursor, worker_teardown_snapshot=worker_snapshot
+            )
+        except Exception as exc:
+            if getattr(exc, "is_stop_marker_error", False) is not True:
+                raise
+            _log.warning(
+                "PR conflict handling for task %s deferred because its worker stop "
+                "could not be confirmed: %s",
+                task_id, exc,
+            )
+            return
+        if not worker_stopped or not _owns_committed_snapshot(conn, where, expected):
+            return
+    if _has_registered_worker_for_db(task_id, owner_db):
+        return
+    if cap_checkout and not resuming:
+        if _checkout_revision(workspace_path) != expected_checkout:
+            return
+        if workspace_path and expected_checkout:
+            removed, remaining = _remove_observed_pr_checkout(workspace_path, repo_path, expected_checkout)
+            if removed is None and remaining is not None and not _has_registered_worker_for_db(
+                task_id, owner_db,
+            ):
+                # The remover pinned this inode through the failed attempt.
+                # Refresh its revision without recording a conflict route.
+                updated = json.loads(row["metadata"])
+                updated[_REVIEW_CAP_CHECKOUT]["revision"] = remaining
+                with conn:
+                    cursor.execute(
+                        f"UPDATE tasks SET metadata = ? WHERE {where}",
+                        (json.dumps(updated), *expected),
+                    )
+            if not removed:
+                return
+    elif not resuming and workspace_path and Path(workspace_path).exists():
         _d()._remove_worktree(workspace_path, repo_path)
 
-    # PR author lives in metadata (set at packaging); titles carry no state.
-    author = normalize_assignee(meta.get("packaged_by") or "zf-builder")
-    if author == "zf-reviewer":
-        author = "zf-builder"
+    reason = None
+    if not resuming and retries > max_conflict_retries:
+        reason = f"GitHub PR conflict resolution exceeded {max_conflict_retries} attempts"
+        status, assignee, purpose = _retry_exhausted_destination(
+            meta, "for manual review and resolution"
+        )
+        action = "pr_conflict_failed"
+        details = f"{reason}. Moved to {status} {purpose}."
+        comment = (
+            "🚨 **PR Conflict Resolution Failed**: GitHub reports mergeable state is CONFLICTING. "
+            f"Automatic resolution was attempted {retries - 1} times without success. "
+            f"Task has been moved to **{status}** {purpose}."
+        )
+    else:
+        assignee = normalize_assignee(meta.get("packaged_by") or "zf-builder")
+        if assignee == "zf-reviewer":
+            assignee = "zf-builder"
+        status, action = "todo", "pr_conflict"
+        details = f"GitHub PR is conflicting with main branch. Routed to {assignee} to resolve conflicts."
+        comment = (
+            "🚨 **PR Conflict Detected**: GitHub reports mergeable state is CONFLICTING. "
+            "Please resolve all conflict markers, verify tests pass, and commit."
+        )
+        if setup_retry:
+            meta.pop(_PENDING_CHECKOUT_ADD, None)
+            if cap_checkout:
+                meta.pop(_REVIEW_CAP_CHECKOUT)
+            routed = False
 
-    if retries > max_conflict_retries:
-        meta["blocked_reason"] = (
-            f"GitHub PR conflict resolution exceeded {max_conflict_retries} attempts"
-        )
-        if int(meta.get("orchestrator_recovery_count", 0)) < 1:
-            meta.pop("awaiting_pr", None)
-            meta["triage_phase"] = "recovery"
-            transition_task(
-                cursor.connection,
-                task_id,
-                "todo",
-                target_assignee="zf-orchestrator",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
-            )
-        else:
-            meta["blocked_reason_type"] = "stuck"
-            transition_task(
-                cursor.connection,
-                task_id,
-                "blocked",
-                target_assignee="human",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
-            )
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pr_conflict_failed', ?, ?)",
-            (
-                task_id,
-                f"GitHub PR conflict resolution exceeded {max_conflict_retries} attempts. Moved to blocked.",
-                now,
-            ),
-        )
-        try:
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (
-                    task_id,
-                    "dispatcher",
-                    f"🚨 **PR Conflict Resolution Failed**: GitHub reports mergeable state is CONFLICTING. "
-                    f"Automatic resolution was attempted {retries - 1} times without success. "
-                    f"Task has been moved to **blocked** for manual review and resolution.",
-                    now,
-                ),
-            )
-        except Exception as e:
-            _log.debug("Failed to record task comment for conflict limit: %s", e)
-        return
+            def finish_route(checkout):
+                _verified, files, _error = _d().check_unresolved_conflicts_safe(checkout)
+                file_details = f"Conflicts in {', '.join(files)}. " if files else ""
 
-    transition_task(
-        cursor.connection,
-        task_id,
-        "todo",
-        target_assignee=author,
-        metadata_patch=meta,
-        actor="dispatcher",
-    )
-    cursor.execute(
-        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pr_conflict', ?, ?)",
-        (
-            task_id,
-            f"GitHub PR is conflicting with main branch. Routed to {author} to resolve conflicts.",
-            now,
-        ),
-    )
-    try:
-        cursor.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (
-                task_id,
-                "dispatcher",
-                "🚨 **PR Conflict Detected**: GitHub reports mergeable state is CONFLICTING. "
-                "The dispatcher will prepare the worktree with the latest main branch before starting the builder. "
-                "Please resolve all conflict markers, verify tests pass, and commit.",
-                now,
-            ),
+                def record_route(final_metadata):
+                    nonlocal routed
+                    if _has_registered_worker_for_db(task_id, owner_db):
+                        raise ValueError("a worker registered during conflict checkout provisioning")
+                    _record_retry(
+                        cursor, task_id, now, status, assignee, reason, meta, action,
+                        file_details + details, comment,
+                        worker_snapshot={**worker_snapshot, "metadata": final_metadata},
+                    )
+                    routed = True
+
+                return record_route
+
+            # The durable add owns this route until unlock and retry recording
+            # commit together. Resume never removes the old or new checkout.
+            wt_path = _d().setup_worktree(
+                cursor, task_id, title, assignee, tenant, db_path,
+                board_slug=board_slug, repo_path=repo_path,
+                expected_task=row, _before_finish=finish_route,
+            )
+            if routed or cap_checkout or resuming:
+                return
+            if wt_path is not None:
+                # A setup provider that publishes without the follow-up still
+                # has to prove the original row plus the new path before routing.
+                where, expected = _review_poll_snapshot(
+                    dict(row, workspace_path=wt_path, branch_name=f"task/{task_id}")
+                )
+                if Path(wt_path).exists():
+                    _verified, files, _error = _d().check_unresolved_conflicts_safe(Path(wt_path))
+                    if files:
+                        details = f"Conflicts in {', '.join(files)}. " + details
+
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if (
+            _has_registered_worker_for_db(task_id, owner_db)
+            or cursor.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone() is None
+        ):
+            conn.rollback()
+            return
+        _record_retry(
+            cursor, task_id, now, status, assignee, reason, meta, action, details, comment,
+            worker_snapshot=worker_snapshot,
         )
-    except Exception as e:
-        _log.debug("Failed to record task comment for conflict: %s", e)
 
 
 def run_deterministic_precommit(workspace_path: Path) -> tuple[bool, str, int]:
@@ -1504,138 +1753,96 @@ def _handle_precommit_failure(
     err_output: str,
     now: int,
     code: int = 0,
+    *,
+    expected_row: sqlite3.Row | dict[str, Any] | None = None,
+    db_path: Path | None = None,
 ) -> None:
-    """Handle deterministic precommit check failure before git commit/push.
-
-    ``code`` is the runner's exit code: a pure timeout is surfaced as ``-1``
-    (see ``run_deterministic_precommit``), distinct from a genuine test/lint
-    failure (a real non-zero exit). On a timeout we clear any stale build
-    output before routing back to the builder so the next retry does not trip
-    over a half-written artifact (e.g. astro's ``renderers.mjs`` error on a
-    leftover ``build/`` dir from a killed run).
-    """
+    """Handle deterministic precommit check failure before git commit/push."""
     max_retries = int(os.environ.get("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3"))
 
-    cursor.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,))
-    row = cursor.fetchone()
-    meta = {}
-    if row and row[0]:
-        try:
-            meta = json.loads(row[0])
-        except Exception:
-            meta = {}
+    from .scheduler import (
+        _lock_packaging_snapshot,
+        _owns_committed_snapshot,
+        _review_poll_snapshot,
+    )
 
-    retries = int(meta.get("precommit_retries", 0)) + 1
-    meta["precommit_retries"] = retries
-    meta["last_precommit_error"] = err_output[:2500]
+    conn = cursor.connection
+    guarded = expected_row is not None
+    try:
+        if guarded and expected_row["id"] != task_id:
+            return
+        meta = _load_retry_metadata(cursor, task_id, expected_row)
+        if guarded and not _confirm_packaging_worker_stop(
+            cursor, expected_row, meta, db_path
+        ):
+            return
 
-    snippet = err_output.strip()
-    if len(snippet) > 1500:
-        snippet = snippet[-1500:]
+        retries = int(meta.get("precommit_retries", 0)) + 1
+        meta["precommit_retries"] = retries
+        meta["last_precommit_error"] = err_output[:2500]
 
-    if retries > max_retries:
-        meta["blocked_reason"] = (
-            f"Deterministic precommit failed after {max_retries} attempts"
-        )
-        if int(meta.get("orchestrator_recovery_count", 0)) < 1:
-            meta.pop("awaiting_pr", None)
-            meta["triage_phase"] = "recovery"
-            transition_task(
-                cursor.connection,
-                task_id,
-                "todo",
-                target_assignee="zf-orchestrator",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
-            )
-        else:
-            meta["blocked_reason_type"] = "stuck"
-            transition_task(
-                cursor.connection,
-                task_id,
-                "blocked",
-                target_assignee="human",
-                blocked_reason=meta["blocked_reason"],
-                metadata_patch=meta,
-                actor="dispatcher",
-            )
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'precommit_failed', ?, ?)",
-            (
-                task_id,
-                f"Deterministic precommit failed after {max_retries} attempts. Moved to blocked.",
-                now,
-            ),
-        )
-        try:
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (
-                    task_id,
-                    "dispatcher",
-                    f"🚨 **Deterministic Precommit Failed**: Execution of `.zerofactory/precommit.sh` failed after {max_retries} attempts.\n\n```\n{snippet}\n```\nMoved task to **blocked** for inspection.",
-                    now,
-                ),
-            )
-        except Exception as e:
-            _log.warning(
-                "Failed to insert precommit failure comment for task %s: %s", task_id, e
-            )
-    else:
-        # Route back to the builder as a claimable 'todo' retry (the precommit
-        # failure output is injected into the respawned worker's prompt); clear
-        # awaiting_pr — this is builder work again, not the packaging phase.
-        meta.pop("awaiting_pr", None)
-        if code == -1:
-            # Pure timeout: a killed run may have left stale build output
-            # (astro's renderers.mjs error on a leftover build/ dir) that would
-            # fail the next retry deterministically. Clear it so the re-run
-            # starts clean. Guarded by existence check; single minimal step,
-            # no new config surface.
+        # A timeout may leave partial build output. Clean it after confirming
+        # the worker stopped but before taking the SQLite writer lock.
+        if retries <= max_retries and code == -1 and workspace_path:
+            if guarded and (
+                not _matches_validated_checkout(
+                    expected_row["workspace_path"], workspace_path
+                )
+                or not _owns_committed_snapshot(
+                    conn, *_review_poll_snapshot(expected_row)
+                )
+            ):
+                return
             stale_build = Path(workspace_path) / "build"
-            if stale_build.exists():
-                try:
+            try:
+                if stale_build.exists():
                     shutil.rmtree(stale_build)
                     _log.info(
-                        "Task %s: cleared stale %s after precommit timeout",
-                        task_id,
-                        stale_build,
+                        "Task %s: cleared stale %s after precommit timeout", task_id, stale_build
                     )
-                except Exception as e:
-                    _log.warning(
-                        "Task %s: failed to clear stale build dir %s: %s",
-                        task_id,
-                        stale_build,
-                        e,
-                    )
-        transition_task(
-            cursor.connection,
-            task_id,
-            "todo",
-            target_assignee="zf-builder",
-            metadata_patch=meta,
-            actor="dispatcher",
-        )
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'precommit_failed_retry', ?, ?)",
-            (
-                task_id,
-                f"Deterministic precommit failed (attempt {retries}/{max_retries}); routing back to zf-builder",
-                now,
-            ),
-        )
-        try:
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (
-                    task_id,
-                    "dispatcher",
-                    f"🚨 **Deterministic Precommit Failed** (Attempt {retries}/{max_retries})\n\nExecution of `.zerofactory/precommit.sh` failed with output:\n```\n{snippet}\n```\nPlease fix the formatting, build, or test failures and mark done.",
-                    now,
-                ),
+            except OSError as exc:
+                _log.warning(
+                    "Task %s: failed to clear stale build dir %s: %s", task_id, stale_build, exc
+                )
+
+        snippet = err_output.strip()[-1500:]
+        reason = None
+        if retries > max_retries:
+            reason = f"Deterministic precommit failed after {max_retries} attempts"
+            meta["blocked_reason"] = reason
+            status, assignee, purpose = _retry_exhausted_destination(meta, "for inspection")
+            if status == "todo":
+                meta.pop("awaiting_pr", None)
+            action = "precommit_failed"
+            details = f"{reason}. Moved to {status} {purpose}."
+            comment = (
+                "🚨 **Deterministic Precommit Failed**: Execution of `.zerofactory/precommit.sh` "
+                f"failed after {max_retries} attempts.\n\n```\n{snippet}\n```\n"
+                f"Moved task to **{status}** {purpose}."
             )
-        except Exception as e:
-            _log.warning(
-                "Failed to insert precommit retry comment for task %s: %s", task_id, e
+        else:
+            # Builder work again, not the packaging phase.
+            meta.pop("awaiting_pr", None)
+            status, assignee = "todo", "zf-builder"
+            action = "precommit_failed_retry"
+            details = (
+                f"Deterministic precommit failed (attempt {retries}/{max_retries}); routing back to zf-builder"
             )
+            comment = (
+                f"🚨 **Deterministic Precommit Failed** (Attempt {retries}/{max_retries})\n\n"
+                f"Execution of `.zerofactory/precommit.sh` failed with output:\n```\n{snippet}\n```\n"
+                "Please fix the formatting, build, or test failures and mark done."
+            )
+
+        with conn if guarded else nullcontext():
+            if guarded and _lock_packaging_snapshot(cursor, expected_row) is None:
+                return
+            _record_retry(
+                cursor, task_id, now, status, assignee, reason, meta, action, details, comment,
+                worker_snapshot=dict(expected_row) if guarded else None,
+                warn_on_comment_error=True,
+            )
+    except sqlite3.Error as exc:
+        if not guarded:
+            raise
+        _log.warning("Task %s could not record precommit retry: %s", task_id, exc)

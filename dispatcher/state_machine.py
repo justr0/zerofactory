@@ -7,6 +7,11 @@ import sqlite3
 import time
 from typing import Any, Dict, Mapping, Optional
 
+from .block_reason import (
+    keeps_block_reason,
+    record_block_reason_change,
+    resolve_block_reason,
+)
 from .config import resolve_status_assignee
 from .process_manager import (
     WorkerTeardownUnconfirmed,
@@ -639,7 +644,10 @@ def transition_task(
 
     if is_operator:
         meta.pop("last_worker_failure", None)
-        meta.pop("permanently_blocked", None)
+        if target_status != "blocked" or not (
+            metadata_patch and metadata_patch.get("permanently_blocked") is True
+        ):
+            meta.pop("permanently_blocked", None)
         meta.pop("worker_failure_retries", None)
         meta.pop("spawn_failure_retries", None)
         meta.pop("last_spawn_failure", None)
@@ -664,20 +672,58 @@ def transition_task(
         meta.pop("pending_worker_transition", None)
         meta.pop("pending_worker_timeout", None)
 
-    if current_status == "blocked" and target_status != "blocked":
-        new_blocked_reason = None
-        meta.pop("worker_failure_retries", None)
-        meta.pop("spawn_failure_retries", None)
-        meta.pop("last_spawn_failure", None)
-        meta.pop("last_worker_failure", None)
-        meta.pop("blocked_reason_type", None)
-        meta.pop("permanently_blocked", None)
-        if not (metadata_patch and "blocked_reason" in metadata_patch):
+    requested_reason = blocked_reason
+    patch_reason = (metadata_patch or {}).get("blocked_reason")
+    if (
+        requested_reason is None
+        and isinstance(patch_reason, str)
+        and patch_reason != current_meta.get("blocked_reason")
+    ):
+        requested_reason = patch_reason
+    new_blocked_reason = resolve_block_reason(
+        current_status, current_blocked_reason, target_status, requested_reason
+    )
+    if target_status == "blocked":
+        if keeps_block_reason(current_status, target_status, requested_reason):
+            # The legacy column and metadata can disagree; keep each as stored.
+            if "blocked_reason" in current_meta:
+                meta["blocked_reason"] = current_meta["blocked_reason"]
+            else:
+                meta.pop("blocked_reason", None)
+        elif new_blocked_reason is None:
             meta.pop("blocked_reason", None)
-    elif target_status == "blocked":
-        new_blocked_reason = blocked_reason or current_blocked_reason
+            if current_status != "blocked" and "blocked_reason_type" not in (
+                metadata_patch or {}
+            ):
+                meta.pop("blocked_reason_type", None)
+        else:
+            meta["blocked_reason"] = new_blocked_reason
     else:
-        new_blocked_reason = blocked_reason if blocked_reason is not None else None
+        if current_status == "blocked":
+            meta.pop("worker_failure_retries", None)
+            meta.pop("spawn_failure_retries", None)
+            meta.pop("last_spawn_failure", None)
+            meta.pop("last_worker_failure", None)
+            meta.pop("permanently_blocked", None)
+        if meta.get("triage_phase") == "recovery":
+            was_in_recovery = current_meta.get("triage_phase") == "recovery"
+            legacy_reason = (
+                current_meta.get("blocked_reason")
+                if was_in_recovery and current_status != "blocked"
+                else None
+            )
+            if isinstance(legacy_reason, str) and legacy_reason:
+                # Legacy active diagnoses are newer than any saved summary.
+                meta["failure_summary"] = legacy_reason
+            else:
+                summary = blocked_reason or meta.get("blocked_reason")
+                if isinstance(summary, str) and summary:
+                    if was_in_recovery:
+                        meta.setdefault("failure_summary", summary)
+                    else:
+                        meta["failure_summary"] = summary
+        meta.pop("blocked_reason", None)
+        meta.pop("blocked_reason_type", None)
 
     if is_exiting_running:
         new_worker_pid = None
@@ -711,6 +757,12 @@ def transition_task(
         blocked_reason_type=meta.get("blocked_reason_type"),
         triage_phase=meta.get("triage_phase"),
     )
+    if (
+        current_assignee != "human"
+        or new_assignee != "human"
+        or not keeps_block_reason(current_status, target_status, requested_reason)
+    ):
+        meta.pop("pending_review_park_cleanup", None)
     spawn_route_changed = (
         new_assignee != current_assignee
         or previous_triage_phase != meta.get("triage_phase")
@@ -834,6 +886,8 @@ def transition_task(
             raw_meta,
             current_assignee,
         )
+    where = "id = ?"
+    where_params: list[Any] = [task_id]
     if final_guard is not None:
         (
             guarded_status,
@@ -845,14 +899,15 @@ def transition_task(
         if has_worker_pid_column:
             where = (
                 "id = ? AND status IS ? AND worker_pid IS ? "
-                "AND started_at IS ? AND metadata IS ?"
+                "AND started_at IS ? AND metadata IS ? AND blocked_reason IS ?"
             )
-            where_params: list[Any] = [
+            where_params = [
                 task_id,
                 guarded_status,
                 guarded_pid,
                 guarded_started_at,
                 guarded_metadata,
+                current_blocked_reason,
             ]
         else:
             where = "id = ? AND status IS ? AND metadata IS ?"
@@ -864,69 +919,37 @@ def transition_task(
                 if expected_assignee is not None
                 else guarded_assignee
             )
-        if has_worker_pid_column:
-            cursor.execute(
-                "UPDATE tasks "
-                "SET status = ?, assignee = ?, blocked_reason = ?, worker_pid = ?, "
-                "started_at = ?, metadata = ?, updated_at = ? WHERE " + where,
-                [
-                    target_status,
-                    new_assignee,
-                    new_blocked_reason,
-                    new_worker_pid,
-                    new_started_at,
-                    json.dumps(meta),
-                    now,
-                    *where_params,
-                ],
-            )
-        else:
-            cursor.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? "
-                "WHERE " + where,
-                [target_status, new_assignee, json.dumps(meta), now, *where_params],
-            )
-        if cursor.rowcount != 1:
+    if final_guard is not None and not has_worker_pid_column:
+        cursor.execute(
+            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, updated_at = ? "
+            "WHERE " + where,
+            [target_status, new_assignee, json.dumps(meta), now, *where_params],
+        )
+    else:
+        cursor.execute(
+            "UPDATE tasks "
+            "SET status = ?, assignee = ?, blocked_reason = ?, worker_pid = ?, "
+            "started_at = ?, metadata = ?, updated_at = ? WHERE " + where,
+            [
+                target_status,
+                new_assignee,
+                new_blocked_reason,
+                new_worker_pid,
+                new_started_at,
+                json.dumps(meta),
+                now,
+                *where_params,
+            ],
+        )
+    if cursor.rowcount != 1:
+        if final_guard is not None:
             raise WorkerTeardownUnconfirmed(
                 f"Worker outcome for task {task_id} changed before it could be applied",
                 task_id=task_id,
                 pid=guarded_pid,
                 db_path=database_path_for_connection(conn),
             )
-    else:
-        try:
-            cursor.execute(
-                """
-                UPDATE tasks
-                SET status = ?, assignee = ?, blocked_reason = ?, worker_pid = ?, started_at = ?, metadata = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    target_status,
-                    new_assignee,
-                    new_blocked_reason,
-                    new_worker_pid,
-                    new_started_at,
-                    json.dumps(meta),
-                    now,
-                    task_id,
-                ),
-            )
-        except sqlite3.OperationalError:
-            cursor.execute(
-                """
-                UPDATE tasks
-                SET status = ?, assignee = ?, metadata = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    target_status,
-                    new_assignee,
-                    json.dumps(meta),
-                    now,
-                    task_id,
-                ),
-            )
+        raise ValueError(f"Task '{task_id}' disappeared before its transition")
 
     cursor.execute(
         """
@@ -939,6 +962,17 @@ def transition_task(
             f"{current_status} -> {target_status}",
             now,
         ),
+    )
+    record_block_reason_change(
+        cursor,
+        task_id,
+        actor=actor,
+        now=now,
+        previous_status=current_status,
+        previous_reason=current_blocked_reason,
+        next_status=target_status,
+        next_reason=new_blocked_reason,
+        explicit_block=is_operator and blocked_reason is not None,
     )
 
     if comment:

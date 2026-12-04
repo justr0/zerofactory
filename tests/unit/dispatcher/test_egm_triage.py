@@ -304,12 +304,17 @@ def test_approve_single_repo(test_db: Path):
                     {
                         "triage_phase": "human_approval",
                         "awaiting_approval": True,
+                        "blocked_reason": "Old gate",
+                        "blocked_reason_type": "human-gate",
                         "specification": "Single repo implementation spec",
                     }
                 ),
                 now,
                 now,
             ),
+        )
+        conn.execute(
+            "UPDATE tasks SET blocked_reason = 'Old gate' WHERE id = 'task-appr-1'"
         )
         conn.commit()
 
@@ -321,6 +326,9 @@ def test_approve_single_repo(test_db: Path):
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM tasks WHERE id = 'task-appr-1'").fetchone()
         meta = json.loads(row["metadata"])
+        assert row["blocked_reason"] is None
+        assert "blocked_reason" not in meta
+        assert "blocked_reason_type" not in meta
         assert meta["triage_phase"] == "approved"
         assert meta.get("awaiting_approval") is None
         assert meta["approved_by"] == "reviewer"
@@ -398,12 +406,17 @@ def test_reject_first_round_returns_to_elephant(test_db: Path):
                     {
                         "triage_phase": "human_approval",
                         "awaiting_approval": True,
+                        "blocked_reason": "Old gate",
+                        "blocked_reason_type": "human-gate",
                         "specification": "Initial spec draft",
                     }
                 ),
                 now,
                 now,
             ),
+        )
+        conn.execute(
+            "UPDATE tasks SET blocked_reason = 'Old gate' WHERE id = 'task-rej-1'"
         )
         conn.commit()
 
@@ -420,6 +433,9 @@ def test_reject_first_round_returns_to_elephant(test_db: Path):
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM tasks WHERE id = 'task-rej-1'").fetchone()
         meta = json.loads(row["metadata"])
+        assert row["blocked_reason"] is None
+        assert "blocked_reason" not in meta
+        assert "blocked_reason_type" not in meta
         assert meta["revision_count"] == 1
         assert meta["triage_phase"] == "elephant_drafting"
         assert meta.get("awaiting_approval") is None
@@ -469,6 +485,7 @@ def test_reject_second_round_blocks_task(test_db: Path):
         assert meta["revision_count"] == 2
         assert meta.get("permanently_blocked") is True
         assert "Maximum spec revision rounds reached" in meta.get("blocked_reason", "")
+        assert row["blocked_reason"] == meta["blocked_reason"]
 
 
 def test_goldfish_prompt_generation(tmp_path: Path):

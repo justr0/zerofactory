@@ -1479,40 +1479,149 @@ def test_pending_worker_verdict_cas_preserves_replacement_claim(db_conn):
     assert json.loads(row["metadata"]) == replacement_meta
 
 
-def test_transition_exiting_blocked_clears_blocked_state(db_conn):
+def _insert_block_reason_task(conn, status, reason, metadata, *, assignee=None):
+    with conn:
+        conn.execute(
+            "INSERT INTO tasks "
+            "(id, title, status, assignee, blocked_reason, metadata, created_at, updated_at) "
+            "VALUES ('t4', 'Title 4', ?, ?, ?, ?, 1000, 1000)",
+            (status, assignee, reason, json.dumps(metadata)),
+        )
+
+
+@pytest.mark.parametrize("target_status", ["todo", "triage", "running", "done"])
+def test_transition_exiting_blocked_clears_blocked_state(db_conn, target_status):
     """Verify exiting blocked clears blocked_reason and failure retries from metadata."""
-    meta = json.dumps(
+    _insert_block_reason_task(
+        db_conn,
+        "blocked",
+        "crash",
         {
             "worker_failure_retries": 3,
             "last_worker_failure": "Crashed",
+            "blocked_reason": "crash",
             "blocked_reason_type": "crash",
             "custom_key": "preserve_me",
-        }
+        },
+        assignee="human",
     )
+
+    res = transition_task(
+        db_conn, "t4", target_status, metadata_patch={"blocked_reason": "stale replacement"}
+    )
+    assert (res["status"], res["blocked_reason"], res["metadata"]) == (
+        target_status, None, {"custom_key": "preserve_me"}
+    )
+    row = db_conn.execute(
+        "SELECT blocked_reason, metadata FROM tasks WHERE id = 't4'"
+    ).fetchone()
+    assert (row["blocked_reason"], json.loads(row["metadata"])) == (None, res["metadata"])
+
+
+@pytest.mark.parametrize(
+    "status,target,reason", [("todo", "blocked", "new"), ("blocked", "todo", None)]
+)
+def test_failed_block_reason_write_aborts_transition(db_conn, status, target, reason):
+    metadata = {"blocked_reason": "old"}
+    _insert_block_reason_task(db_conn, status, "old", metadata)
+    db_conn.create_function("reject", 0, MagicMock(side_effect=sqlite3.OperationalError))
     db_conn.execute(
-        """
-        INSERT INTO tasks (id, title, status, assignee, blocked_reason, metadata, created_at, updated_at)
-        VALUES ('t4', 'Title 4', 'blocked', 'human', 'crash', ?, 1000, 1000)
-        """,
-        (meta,),
+        "CREATE TRIGGER reject_reason BEFORE UPDATE OF blocked_reason ON tasks "
+        "BEGIN SELECT reject(); END"
     )
     db_conn.commit()
 
-    res = transition_task(db_conn, "t4", "todo", target_assignee="zf-builder")
-    assert res["status"] == "todo"
-    assert res["blocked_reason"] is None
-    assert "worker_failure_retries" not in res["metadata"]
-    assert "last_worker_failure" not in res["metadata"]
-    assert res["metadata"]["custom_key"] == "preserve_me"
+    with pytest.raises(sqlite3.OperationalError, match="user-defined function"):
+        transition_task(db_conn, "t4", target, blocked_reason=reason, comment="Move task")
 
-    cur = db_conn.cursor()
-    cur.execute("SELECT blocked_reason, metadata FROM tasks WHERE id = 't4'")
-    row = cur.fetchone()
-    assert row["blocked_reason"] is None
-    saved_meta = json.loads(row["metadata"])
-    assert "worker_failure_retries" not in saved_meta
-    assert "last_worker_failure" not in saved_meta
-    assert saved_meta["custom_key"] == "preserve_me"
+    row = db_conn.execute("SELECT status, blocked_reason, metadata FROM tasks").fetchone()
+    assert (row["status"], row["blocked_reason"], row["metadata"]) == (
+        status, "old", json.dumps(metadata)
+    )
+    assert db_conn.execute("SELECT 1 FROM task_activity").fetchone() is None
+    assert db_conn.execute("SELECT 1 FROM task_comments").fetchone() is None
+
+
+@pytest.mark.parametrize("column_reason", [None, "Obsolete worker failure"])
+@pytest.mark.parametrize("echo_reason", [False, True])
+def test_blocked_bookkeeping_preserves_legacy_reasons(
+    db_conn, column_reason, echo_reason
+):
+    approval_reason = "Reviewer approved; awaiting human merge"
+    _insert_block_reason_task(
+        db_conn,
+        "blocked",
+        column_reason,
+        {"blocked_reason": approval_reason, "close_pr": True},
+        assignee="human",
+    )
+
+    metadata_patch: dict[str, str | None] = {"close_pr": None}
+    if echo_reason:
+        metadata_patch["blocked_reason"] = approval_reason
+    result = transition_task(
+        db_conn, "t4", "blocked", actor="user", metadata_patch=metadata_patch
+    )
+
+    assert (result["status"], result["blocked_reason"], result["metadata"]) == (
+        "blocked", column_reason, {"blocked_reason": approval_reason}
+    )
+    saved = db_conn.execute(
+        "SELECT blocked_reason, metadata FROM tasks WHERE id = 't4'"
+    ).fetchone()
+    assert (saved["blocked_reason"], json.loads(saved["metadata"])) == (
+        result["blocked_reason"], result["metadata"]
+    )
+    assert db_conn.execute(
+        "SELECT 1 FROM task_activity WHERE task_id = 't4' AND action = 'blocked'"
+    ).fetchone() is None
+
+
+def test_new_and_replaced_block_reasons_have_history(db_conn, monkeypatch):
+    from types import SimpleNamespace
+
+    from dispatcher import state_machine
+
+    now = start = 1_800_000_000
+    reason = "Review cap reached"
+    monkeypatch.setattr(state_machine, "time", SimpleNamespace(time=lambda: now))
+    _insert_block_reason_task(
+        db_conn, "todo", "stale", {"blocked_reason": "stale"}, assignee="zf-reviewer"
+    )
+    first = transition_task(db_conn, "t4", "blocked", actor="dispatcher")
+    assert first["blocked_reason"] is None
+    assert "blocked_reason" not in first["metadata"]
+
+    second = transition_task(
+        db_conn, "t4", "blocked", actor="dispatcher", metadata_patch={"blocked_reason": reason}
+    )
+    assert second["blocked_reason"] == second["metadata"]["blocked_reason"] == reason
+    transition_task(db_conn, "t4", "blocked", blocked_reason=reason, actor="dispatcher")
+    for actor in ("operator-a", "operator-b"):
+        now += 1
+        transition_task(db_conn, "t4", "blocked", blocked_reason=reason, actor=actor)
+    now += 1
+    exact = transition_task(db_conn, "t4", "blocked", blocked_reason="", actor="user")
+    assert exact["blocked_reason"] == exact["metadata"]["blocked_reason"] == ""
+    transition_task(db_conn, "t4", "todo", actor="user")
+    saved = db_conn.execute(
+        "SELECT blocked_reason, metadata FROM tasks WHERE id = 't4'"
+    ).fetchone()
+    assert saved["blocked_reason"] is None
+    assert "blocked_reason" not in json.loads(saved["metadata"])
+    assert [
+        tuple(row)
+        for row in db_conn.execute(
+            "SELECT actor, details, created_at FROM task_activity "
+            "WHERE task_id = 't4' AND action = 'blocked' ORDER BY id"
+        )
+    ] == [
+        ("dispatcher", "No reason provided", start),
+        ("dispatcher", reason, start),
+        ("operator-a", reason, start + 1),
+        ("operator-b", reason, start + 2),
+        ("user", "", start + 3),
+    ]
 
 
 def test_transition_to_todo_clears_interview_flags(db_conn):

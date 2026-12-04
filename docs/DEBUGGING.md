@@ -67,6 +67,9 @@ sqlite3 -readonly "$DB" "SELECT datetime(created_at,'unixepoch'), author, substr
                         FROM task_comments WHERE task_id='<task_id>' ORDER BY id DESC LIMIT 10;"
 ```
 
+`PATCH /tasks/{id}` returns HTTP 400 for `blocked_reason` or `blocked_reason_type` in metadata; set a new reason via `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
+Read previous reasons in the dashboard under **Activities → Timeline**, or in the `details` column of the `task_activity` query above.
+
 Reading the `metadata` blob is the fastest "why" check:
 
 | Key | Tells you |
