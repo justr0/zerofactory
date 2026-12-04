@@ -33,7 +33,7 @@ _PROBE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 _SUPPORTS_DURABLE_CHECKOUT = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
-    and {os.open, os.stat, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd
+    and {os.open, os.stat, os.mkdir, os.rename, os.link, os.unlink} <= os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
     and (hasattr(os.stat_result, "st_birthtime_ns") or hasattr(os, "setxattr"))
 )
@@ -104,9 +104,11 @@ def _git(run_git, cwd: Path, *args: str, timeout: int = _PROBE_TIMEOUT) -> bytes
         # Let Git flush reference backend and index writes; the checkout
         # gitfile, reciprocal links and containing directories need our sync.
         config_index = int(env.get("GIT_CONFIG_COUNT", "0"))
-        env[f"GIT_CONFIG_KEY_{config_index}"] = "core.fsync"
-        env[f"GIT_CONFIG_VALUE_{config_index}"] = "reference,index"
-        env["GIT_CONFIG_COUNT"] = str(config_index + 1)
+        for key, value in (("core.fsync", "reference,index"), ("core.preferSymlinkRefs", "false")):
+            env[f"GIT_CONFIG_KEY_{config_index}"] = key
+            env[f"GIT_CONFIG_VALUE_{config_index}"] = value
+            config_index += 1
+        env["GIT_CONFIG_COUNT"] = str(config_index)
     return run_git(
         ["git", *args], cwd=cwd, env=env, capture_output=True,
         check=True, timeout=timeout,
@@ -143,6 +145,28 @@ def _inode(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _persistent_inode(fd: int, info: os.stat_result | None = None) -> str:
+    info = os.fstat(fd) if info is None else info
+    fsid = os.fstatvfs(fd).f_fsid
+    if fsid == 0 or info.st_ino <= 0:
+        raise ValueError("Filesystem cannot establish durable inode identity")
+    # Normal Btrfs mounts derive this from the on-disk UUID and subvolume
+    # root ID, unlike anonymous st_dev. Cloned/temporary-fsid mounts can
+    # add device-derived salt; a changed fsid deliberately fails closed.
+    return f"{fsid:x}:{info.st_ino}"
+
+
+def _directory_id(path: Path, info: os.stat_result) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        if _inode(opened) != _inode(info):
+            raise ValueError(f"Directory was replaced: {path}")
+        return _persistent_inode(fd, opened)
+    finally:
+        os.close(fd)
+
+
 def _directory(path: Path) -> os.stat_result:
     info = _canonical(path).lstat()
     if not stat.S_ISDIR(info.st_mode):
@@ -154,7 +178,9 @@ def _file_id(info: os.stat_result) -> str:
     return f"{_inode(info)}:{info.st_ctime_ns}"
 
 
-def _read_regular(path: Path | str, *, dir_fd: int | None = None) -> tuple[bytes, str]:
+def _read_regular(
+    path: Path | str, *, dir_fd: int | None = None, persistent_id: bool = False,
+) -> tuple[bytes, str]:
     before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode):
         raise ValueError(f"Not a regular file: {path}")
@@ -170,7 +196,11 @@ def _read_regular(path: Path | str, *, dir_fd: int | None = None) -> tuple[bytes
         after = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
         if len(data) > _METADATA_LIMIT or _file_id(after) != _file_id(current):
             raise ValueError(f"Invalid or replaced Git metadata: {path}")
-    return data, _file_id(current)
+        identity = (
+            f"{_persistent_inode(file.fileno(), current)}:{current.st_ctime_ns}"
+            if persistent_id else _file_id(current)
+        )
+        return data, identity
 
 
 def _linked_path(base: Path, raw: bytes) -> Path:
@@ -254,6 +284,8 @@ def _prepare_add_plan(
     if detached_oid is not None and new_branch_from is not None:
         raise ValueError("A detached checkout cannot create a branch")
     common = _common_dir(repo, subprocess.run)
+    if detached_oid is None:
+        _git(subprocess.run, repo, "check-ref-format", branch_ref)
     common_info = _directory(common)
     common_witness = _directory_witness(
         common, common_info, _COMMON_WITNESS_XATTR, initialize=uuid4().hex, shared=True,
@@ -264,7 +296,7 @@ def _prepare_add_plan(
     )
     return CheckoutAddPlan(
         str(repo), str(checkout), branch_ref, nonce, str(_stage_path(checkout, nonce)),
-        str(common), _inode(common_info), common_witness, detached_oid, start_oid,
+        str(common), _directory_id(common, common_info), common_witness, detached_oid, start_oid,
     )
 
 
@@ -285,10 +317,10 @@ def plan_checkout_add(
 
 
 def _intent_for_destination(
-    plan: CheckoutAddPlan, info: os.stat_result, witness: str,
+    plan: CheckoutAddPlan, directory_id: str, witness: str,
 ) -> CheckoutAddIntent:
     return CheckoutAddIntent(
-        plan.repo, plan.checkout, plan.branch_ref, plan.nonce, _inode(info), witness,
+        plan.repo, plan.checkout, plan.branch_ref, plan.nonce, directory_id, witness,
         plan.common_dir, plan.common_dir_id, plan.common_dir_witness, plan.detached_oid, plan.start_oid,
     )
 
@@ -303,8 +335,8 @@ def _move_stage(parent_fd: int, stage: Path, checkout: Path) -> None:
         raise OSError(code, os.strerror(code), str(stage), None, str(checkout))
 
 
-def _stage_stamp(plan: CheckoutAddPlan, info: os.stat_result) -> str:
-    return f"{plan.nonce}:{_inode(info)}"
+def _stage_stamp(plan: CheckoutAddPlan, directory_id: str) -> str:
+    return f"{plan.nonce}:{directory_id}"
 
 
 def materialize_checkout_add(plan: CheckoutAddPlan) -> CheckoutAddIntent:
@@ -330,24 +362,26 @@ def materialize_checkout_add(plan: CheckoutAddPlan) -> CheckoutAddIntent:
             except FileExistsError:
                 pass
             info = _directory(stage)
+            directory_id = _directory_id(stage, info)
             if not _empty(stage):
                 raise ValueError(f"Checkout stage is not empty: {stage}")
             witness = _directory_witness(
-                stage, info, _WITNESS_XATTR, initialize=_stage_stamp(plan, info),
+                stage, info, _WITNESS_XATTR, initialize=_stage_stamp(plan, directory_id),
                 shared=True, require_xattr=True,
             )
-            if witness != "xattr:" + _stage_stamp(plan, info):
+            if witness != "xattr:" + _stage_stamp(plan, directory_id):
                 raise ValueError(f"Checkout stage belongs to another intent: {stage}")
             _move_stage(parent_fd, stage, checkout)
-            intent = _intent_for_destination(plan, info, witness)
+            intent = _intent_for_destination(plan, directory_id, witness)
         else:
             # No Git may have run in the plan-only phase. An empty final
             # directory is ours only if the atomic move brought its stamp.
             info = _directory(checkout)
+            directory_id = _directory_id(checkout, info)
             witness = _directory_witness(checkout, info, _WITNESS_XATTR, require_xattr=True)
-            if witness != "xattr:" + _stage_stamp(plan, info) or os.path.lexists(stage):
+            if witness != "xattr:" + _stage_stamp(plan, directory_id) or os.path.lexists(stage):
                 raise ValueError(f"Checkout is not the materialized plan: {checkout}")
-            intent = _intent_for_destination(plan, info, witness)
+            intent = _intent_for_destination(plan, directory_id, witness)
         if not _same_common_directory(plan) or not _same_destination(intent) or not _empty(checkout):
             raise ValueError(f"Checkout changed during materialization: {checkout}")
         os.fsync(parent_fd)
@@ -367,7 +401,7 @@ def prepare_checkout_add(
     if not _empty(checkout):
         raise ValueError(f"Checkout directory is not empty: {checkout}")
     witness = _directory_witness(checkout, info, _WITNESS_XATTR, initialize=nonce)
-    intent = _intent_for_destination(plan, info, witness)
+    intent = _intent_for_destination(plan, _directory_id(checkout, info), witness)
     if not _same_common_directory(intent) or not _same_destination(intent) or not _empty(checkout):
         raise ValueError(f"Checkout directory changed during preparation: {checkout}")
     _sync_directory(checkout.parent)
@@ -378,7 +412,7 @@ def _same_destination(intent: CheckoutAddIntent) -> bool:
     checkout = Path(intent.checkout)
     info = _directory(checkout)
     return (
-        _inode(info) == intent.directory_id
+        _directory_id(checkout, info) == intent.directory_id
         and _directory_witness(
             checkout, info, _WITNESS_XATTR,
             require_xattr=intent.directory_witness.startswith("xattr:"),
@@ -390,7 +424,7 @@ def _same_common_directory(intent: CheckoutAddPlan | CheckoutAddIntent) -> bool:
     common = Path(intent.common_dir)
     info = _directory(common)
     return (
-        _inode(info) == intent.common_dir_id
+        _directory_id(common, info) == intent.common_dir_id
         and _directory_witness(common, info, _COMMON_WITNESS_XATTR) == intent.common_dir_witness
     )
 
@@ -406,21 +440,26 @@ def _receipt(intent: CheckoutAddIntent, proof: CheckoutAddProof) -> bytes:
     return json.dumps({"intent": asdict(intent), "proof": identity}, sort_keys=True).encode()
 
 
-def _registration(intent: CheckoutAddIntent) -> tuple[Path, str, str]:
+def _registration(
+    intent: CheckoutAddIntent, *, require_common: bool = True,
+) -> tuple[Path, str, str]:
     checkout = Path(intent.checkout)
     common = Path(intent.common_dir)
     git_file = checkout / ".git"
-    pointer, pointer_id = _read_regular(git_file)
+    pointer, pointer_id = _read_regular(git_file, persistent_id=True)
     if not pointer.startswith(b"gitdir: "):
         raise ValueError(f"Expected a linked checkout gitfile: {git_file}")
     git_dir = _linked_path(checkout, pointer[8:])
     if git_dir.parent != common / "worktrees":
         raise ValueError(f"Unexpected linked checkout registration: {checkout}")
-    admin_id = _inode(_directory(git_dir))
+    admin_id = _directory_id(git_dir, _directory(git_dir))
     backlink, _ = _read_regular(git_dir / "gitdir")
-    commondir, _ = _read_regular(git_dir / "commondir")
-    if _linked_path(git_dir, backlink) != git_file or _linked_path(git_dir, commondir) != common:
+    if _linked_path(git_dir, backlink) != git_file:
         raise ValueError(f"Git registration does not point back to checkout: {checkout}")
+    if require_common:
+        commondir, _ = _read_regular(git_dir / "commondir")
+        if _linked_path(git_dir, commondir) != common:
+            raise ValueError(f"Git registration has a different common directory: {checkout}")
     return git_dir, admin_id, pointer_id
 
 
@@ -467,6 +506,8 @@ def load_checkout_add(intent: CheckoutAddIntent, *, run_git=subprocess.run) -> C
     try:
         proof = _probe_registration(intent, run_git)
         if proof.locked:
+            if intent.start_oid is not None:
+                _verify_branch_claim(intent, run_git)
             _sync_checkout_registration(intent, proof)
         elif not _sync_finished_checkout_add(intent, proof):
             return None
@@ -475,22 +516,80 @@ def load_checkout_add(intent: CheckoutAddIntent, *, run_git=subprocess.run) -> C
         return None
 
 
+def _missing_admin_file(
+    admin_fd: int, git_dir: Path, name: str, expected: bytes, *, path: Path | None = None,
+) -> bool:
+    try:
+        actual, _ = _read_regular(name, dir_fd=admin_fd)
+    except FileNotFoundError:
+        return True
+    if (_linked_path(git_dir, actual) == path if path is not None else actual == expected):
+        return False
+    raise ValueError(f"Conflicting existing Git registration metadata: {git_dir / name}")
+
+
+def _install_admin_file(admin_fd: int, name: str, data: bytes) -> None:
+    temp = f".zf-checkout-add-{uuid4().hex}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=admin_fd)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        # An interrupted write must not leave an incomplete standard file
+        # or overwrite a file installed concurrently.
+        os.link(temp, name, src_dir_fd=admin_fd, dst_dir_fd=admin_fd, follow_symlinks=False)
+        os.fsync(admin_fd)
+    finally:
+        os.unlink(temp, dir_fd=admin_fd)
+
+
+def _repair_registration(intent: CheckoutAddIntent, run_git) -> None:
+    checkout = Path(intent.checkout)
+    git_dir, admin_id, pointer_id = _registration(intent, require_common=False)
+    proof = CheckoutAddProof(str(git_dir), admin_id, pointer_id, True)
+    fd = _open_proven_admin(intent, proof, require_common=False)
+    try:
+        reason, _ = _read_regular("locked", dir_fd=fd)
+        if (
+            not _matches_lock_nonce(reason, intent.nonce)
+            or os.path.lexists(git_dir / "index")
+            or os.path.lexists(git_dir / "index.lock")
+            or not _empty(checkout, ignore=".git")
+        ):
+            # Partial working files or Git's index lock could be user writes.
+            # Preserve them rather than reset, clean or remove.
+            raise ValueError(f"Cannot safely resume Git checkout with existing files or index: {checkout}")
+        common = Path(intent.common_dir)
+        needs_common = _missing_admin_file(fd, git_dir, "commondir", b"../..\n", path=common)
+        if _uses_reftable(intent, run_git):
+            if needs_common or not os.path.lexists(git_dir / "HEAD"):
+                raise ValueError(f"Cannot reconstruct an incomplete reftable registration: {git_dir}")
+        else:
+            if intent.detached_oid is not None:
+                oid = _commit_oid(run_git, Path(intent.repo), intent.detached_oid)
+                if oid != intent.detached_oid:
+                    raise ValueError(f"Pinned detached commit is unavailable: {checkout}")
+                head = oid.encode("ascii") + b"\n"
+            else:
+                _commit_oid(run_git, Path(intent.repo), intent.branch_ref)
+                head = b"ref: " + os.fsencode(intent.branch_ref) + b"\n"
+            needs_head = _missing_admin_file(fd, git_dir, "HEAD", head)
+            if needs_common:
+                _install_admin_file(fd, "commondir", b"../..\n")
+            if needs_head:
+                _install_admin_file(fd, "HEAD", head)
+    finally:
+        os.close(fd)
+
+
 def _resume_partial_checkout(intent: CheckoutAddIntent, run_git) -> None:
     checkout = Path(intent.checkout)
-    proof = _probe_registration(intent, run_git)
-    git_dir = Path(proof.git_dir)
-    if (
-        not proof.locked
-        or os.path.lexists(git_dir / "index")
-        or os.path.lexists(git_dir / "index.lock")
-        or not _empty(checkout, ignore=".git")
-    ):
-        # An interrupted checkout may have written files or left Git's own
-        # lock. We cannot distinguish those files from user writes. Preserve
-        # the entire registration and path rather than reset, clean or remove.
-        raise ValueError(f"Cannot safely resume Git checkout with existing files or index: {checkout}")
-    if intent.start_oid is not None and _commit_oid(run_git, checkout, "HEAD") != intent.start_oid:
-        raise ValueError(f"Checkout branch moved during interrupted add: {checkout}")
+    if intent.start_oid is not None:
+        _verify_branch_claim(intent, run_git)
+    _repair_registration(intent, run_git)
+    if not _probe_registration(intent, run_git).locked or not _empty(checkout, ignore=".git"):
+        raise ValueError(f"Checkout changed during interrupted add: {checkout}")
     _git(run_git, checkout, "read-tree", "-m", "-u", "HEAD", timeout=_WORKTREE_ADD_TIMEOUT)
 
 
@@ -509,6 +608,64 @@ def _create_or_recover_branch(intent: CheckoutAddIntent, run_git) -> None:
             run_git, repo, "update-ref", "--create-reflog", "-m", message,
             "--no-deref", intent.branch_ref, start, "0" * len(start),
         )
+    _verify_branch_claim(intent, run_git)
+
+
+def _uses_reftable(intent: CheckoutAddIntent, run_git) -> bool:
+    try:
+        backend = _git_line(
+            run_git, Path(intent.repo), "config", "--local", "--get", "extensions.refStorage",
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        return False
+    if backend not in (b"files", b"reftable"):
+        raise ValueError("Unsupported Git reference backend")
+    return backend == b"reftable"
+
+
+def _sync_path_chain(path: Path, common: Path) -> None:
+    if common not in path.parents:
+        raise ValueError(f"Git reference file is outside the common directory: {path}")
+    _directory(path.parent)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _sync_file(path.name, fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = path.parent
+    while directory != common:
+        directory = directory.parent
+        _sync_directory(directory)
+
+
+def _sync_reftable(directory: Path) -> None:
+    _directory(directory)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tables, tables_id = _read_regular("tables.list", dir_fd=fd)
+        for table in tables.split(b"\n"):
+            if not table:
+                continue
+            if re.fullmatch(rb"[a-zA-Z0-9_.-]+\.ref", table) is None:
+                raise ValueError(f"Invalid Git reftable name in {directory}")
+            _sync_file(os.fsdecode(table), fd)
+        _sync_file("tables.list", fd, expected_id=tables_id)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_branch_claim(intent: CheckoutAddIntent, run_git) -> None:
+    repo = Path(intent.repo)
+    common = Path(intent.common_dir)
+    start = intent.start_oid
+    if start is None or not _same_repository(intent, run_git):
+        raise ValueError("Cannot verify branch creation without its pinned repository and source")
+    _git(run_git, repo, "check-ref-format", intent.branch_ref)
+    message = f"zerofactory checkout add {intent.nonce}"
     reflog = _git_line(
         run_git, repo, "reflog", "show", "-1", "--format=%H%x00%gs", intent.branch_ref, "--",
     )
@@ -516,6 +673,13 @@ def _create_or_recover_branch(intent: CheckoutAddIntent, run_git) -> None:
         _commit_oid(run_git, repo, intent.branch_ref) != start
     ):
         raise ValueError(f"Cannot prove Git branch belongs to checkout intent: {intent.branch_ref}")
+    if _uses_reftable(intent, run_git):
+        _sync_reftable(common / "reftable")
+        _sync_directory(common)
+    else:
+        ref = common / intent.branch_ref
+        _sync_path_chain(ref if os.path.lexists(ref) else common / "packed-refs", common)
+        _sync_path_chain(common / "logs" / intent.branch_ref, common)
 
 
 def add_locked_checkout(
@@ -567,11 +731,18 @@ def _sync_directory(directory: Path) -> None:
             os.close(fd)
 
 
-def _sync_file(name: str, directory_fd: int, *, expected_id: str | None = None) -> None:
+def _sync_file(
+    name: str, directory_fd: int, *, expected_id: str | None = None, persistent_id: bool = False,
+) -> None:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (expected_id is not None and _file_id(info) != expected_id):
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Cannot sync non-regular Git file: {name}")
+        identity = (
+            f"{_persistent_inode(fd, info)}:{info.st_ctime_ns}" if persistent_id else _file_id(info)
+        )
+        if expected_id is not None and identity != expected_id:
             raise ValueError(f"Cannot sync changed Git file: {name}")
         os.fsync(fd)
     finally:
@@ -589,6 +760,8 @@ def _sync_checkout_registration(intent: CheckoutAddIntent, proof: CheckoutAddPro
         _sync_file("locked", admin_fd, expected_id=lock_id)
         for name in ("HEAD", "index", "gitdir", "commondir"):
             _sync_file(name, admin_fd)
+        if os.path.lexists(git_dir / "reftable"):
+            _sync_reftable(git_dir / "reftable")
         os.fsync(admin_fd)
     finally:
         os.close(admin_fd)
@@ -596,23 +769,26 @@ def _sync_checkout_registration(intent: CheckoutAddIntent, proof: CheckoutAddPro
     _sync_directory(Path(intent.common_dir))
     checkout_fd = os.open(intent.checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if _inode(os.fstat(checkout_fd)) != intent.directory_id or not _same_destination(intent):
+        if _persistent_inode(checkout_fd) != intent.directory_id or not _same_destination(intent):
             raise ValueError(f"Checkout directory was replaced: {intent.checkout}")
-        _sync_file(".git", checkout_fd, expected_id=proof.git_file_id)
+        _sync_file(".git", checkout_fd, expected_id=proof.git_file_id, persistent_id=True)
         os.fsync(checkout_fd)
     finally:
         os.close(checkout_fd)
 
 
-def _open_proven_admin(intent: CheckoutAddIntent, proof: CheckoutAddProof) -> int:
+def _open_proven_admin(
+    intent: CheckoutAddIntent, proof: CheckoutAddProof, *, require_common: bool = True,
+) -> int:
     git_dir = Path(proof.git_dir)
     fd = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if (
-            _inode(os.fstat(fd)) != proof.git_dir_id
+            _persistent_inode(fd) != proof.git_dir_id
             or not _same_destination(intent)
             or not _same_common_directory(intent)
-            or _registration(intent) != (git_dir, proof.git_dir_id, proof.git_file_id)
+            or _registration(intent, require_common=require_common)
+            != (git_dir, proof.git_dir_id, proof.git_file_id)
         ):
             raise ValueError(f"Git registration was replaced: {git_dir}")
     except BaseException:

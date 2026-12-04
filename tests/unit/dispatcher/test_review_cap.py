@@ -22,6 +22,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +33,7 @@ from dispatcher import (
     run_dispatch_cycle,
 )
 from dispatcher.github_pr import is_reviewer_pass_verdict
+from migrations import run_migrations
 
 
 class TestReviewerApprovalComment:
@@ -164,86 +166,47 @@ class TestActionableReviewComment:
         )
 
 
-def _init_test_db(db_path: Path):
+def _init_test_db(db_path: Path) -> None:
+    with sqlite3.connect(str(db_path)) as conn:
+        run_migrations(conn)
+        # Keep the unboarded worktree layout while satisfying the task foreign key.
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES ('', 0, 0)"
+        )
+
+
+def _seed_blocked_pr(
+    db_path: Path,
+    task_id: str,
+    title: str,
+    pr_url: str,
+    meta: dict,
+    *,
+    assignee: str,
+    workspace: Path | str | None = None,
+) -> None:
+    now = int(time.time())
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT,
-                description TEXT,
-                status TEXT DEFAULT 'todo',
-                assignee TEXT,
-                priority TEXT DEFAULT 'P1',
-                metadata TEXT,
-                skills TEXT,
-                workspace_kind TEXT,
-                workspace_path TEXT,
-                branch_name TEXT,
-                board_slug TEXT,
-                tenant TEXT,
-                pr_url TEXT,
-                updated_at INTEGER,
-                created_at INTEGER
+            INSERT INTO tasks (
+                id, title, status, assignee, pr_url, metadata, workspace_kind,
+                workspace_path, branch_name, created_at, updated_at
             )
-            """
+            VALUES (?, ?, 'blocked', ?, ?, ?, 'dir', ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                title,
+                assignee,
+                pr_url,
+                json.dumps(meta),
+                str(workspace) if workspace is not None else None,
+                f"task/{task_id}",
+                now,
+                now,
+            ),
         )
-        conn.execute(
-            """
-            CREATE TABLE task_links (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                parent_id TEXT,
-                child_id TEXT,
-                link_type TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                actor TEXT,
-                action TEXT,
-                details TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                author TEXT,
-                body TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE boards (
-                slug TEXT PRIMARY KEY,
-                name TEXT,
-                description TEXT,
-                git_url TEXT,
-                target_branch TEXT,
-                max_concurrent_running INTEGER DEFAULT 1
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at INTEGER
-            )
-            """
-        )
-        conn.commit()
 
 
 def _managed_workspace(repo_path: Path, task_id: str) -> Path:
@@ -268,20 +231,15 @@ class TestReviewCapPerCommit:
             "packaged_by": "zf-builder",
         }
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2', ?, ?)
-                """,
-                (
-                    task_id,
-                    "feat: structured verdict",
-                    json.dumps(initial_meta),
-                    str(workspace),
-                ),
-            )
-            conn.commit()
+        _seed_blocked_pr(
+            db_path,
+            task_id,
+            "feat: structured verdict",
+            "https://github.com/acme/repo/pull/2",
+            initial_meta,
+            assignee="zf-reviewer",
+            workspace=workspace,
+        )
 
         fake_pr_data = {
             "state": "OPEN",
@@ -294,7 +252,7 @@ class TestReviewCapPerCommit:
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=1 if cmd[0] == "git" else 0, stdout="")
 
         import dispatcher
 
@@ -344,20 +302,15 @@ class TestReviewCapPerCommit:
             "blocked_reason_type": "changes-requested",
         }
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/1', ?, ?)
-                """,
-                (
-                    task_id,
-                    "feat: test review cap",
-                    json.dumps(initial_meta),
-                    str(workspace),
-                ),
-            )
-            conn.commit()
+        _seed_blocked_pr(
+            db_path,
+            task_id,
+            "feat: test review cap",
+            "https://github.com/acme/repo/pull/1",
+            initial_meta,
+            assignee="zf-reviewer",
+            workspace=workspace,
+        )
 
         fake_pr_data = {
             "state": "OPEN",
@@ -380,7 +333,7 @@ class TestReviewCapPerCommit:
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=1 if cmd[0] == "git" else 0, stdout="")
 
         import dispatcher
 
@@ -461,20 +414,15 @@ class TestReviewCapPerCommit:
             "blocked_reason_type": "changes-requested",
         }
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2', ?, ?)
-                """,
-                (
-                    task_id,
-                    "feat: test new commit cumulative cap",
-                    json.dumps(initial_meta),
-                    str(workspace),
-                ),
-            )
-            conn.commit()
+        _seed_blocked_pr(
+            db_path,
+            task_id,
+            "feat: test new commit cumulative cap",
+            "https://github.com/acme/repo/pull/2",
+            initial_meta,
+            assignee="zf-reviewer",
+            workspace=workspace,
+        )
 
         fake_pr_data = {
             "state": "OPEN",
@@ -497,7 +445,7 @@ class TestReviewCapPerCommit:
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=1 if cmd[0] == "git" else 0, stdout="")
 
         import dispatcher
 
@@ -580,20 +528,15 @@ class TestReviewCapPerCommit:
             "processed_review_comment_ids": [],
         }
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/3', ?, ?)
-                """,
-                (
-                    task_id,
-                    "feat: test builder note",
-                    json.dumps(initial_meta),
-                    str(workspace),
-                ),
-            )
-            conn.commit()
+        _seed_blocked_pr(
+            db_path,
+            task_id,
+            "feat: test builder note",
+            "https://github.com/acme/repo/pull/3",
+            initial_meta,
+            assignee="zf-reviewer",
+            workspace=workspace,
+        )
 
         fake_pr_data = {
             "state": "OPEN",
@@ -616,7 +559,7 @@ class TestReviewCapPerCommit:
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=1 if cmd[0] == "git" else 0, stdout="")
 
         import dispatcher
 
@@ -669,21 +612,19 @@ class TestApprovedParkIdempotent:
     `approved` activity rows from the non-idempotent branch)."""
 
     def _seed_task(self, db_path: Path, task_id: str, meta: dict, assignee: str):
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', ?, 'https://github.com/acme/repo/pull/7', ?, ?)
-                """,
-                (
-                    task_id,
-                    "feat: approved once",
-                    assignee,
-                    json.dumps(meta),
-                    str(db_path / "wt"),
-                ),
-            )
-            conn.commit()
+        _seed_blocked_pr(
+            db_path,
+            task_id,
+            "feat: approved once",
+            "https://github.com/acme/repo/pull/7",
+            meta,
+            assignee=assignee,
+            workspace=(
+                _managed_workspace(db_path.parent, task_id)
+                if assignee == "zf-reviewer"
+                else None
+            ),
+        )
 
     def _run_cycles(self, db_path: Path, n: int, comments, decision: str = ""):
         # Lock path must be a plain sibling file — under the sqlite file it
@@ -700,7 +641,7 @@ class TestApprovedParkIdempotent:
         def fake_subprocess_run(cmd, *args, **kwargs):
             if "view" in cmd:
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=1 if cmd[0] == "git" else 0, stdout="")
 
         import dispatcher
 
@@ -709,7 +650,9 @@ class TestApprovedParkIdempotent:
                 dispatcher, "get_dispatcher_lock_path", return_value=lock_file
             ),
             patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
-            patch.object(dispatcher, "resolve_task_repo_path", return_value=db_path),
+            patch.object(
+                dispatcher, "resolve_task_repo_path", return_value=db_path.parent
+            ),
             patch(
                 "dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run
             ),

@@ -92,9 +92,18 @@ def test_checkout_proof_round_trips_git_path_bytes(
     assert (checkout / "README.md").read_bytes().startswith(b"# Test Repo")
 
 
-@pytest.mark.parametrize("owner_entry", [False, True])
-def test_partial_locked_git_registration_recovers_only_without_owner_entries(
-    git_repo: Path, tmp_path: Path, owner_entry: bool
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "before-index",
+        "before-admin",
+        "owner-entry",
+        "conflicting-head",
+        "conflicting-common",
+    ],
+)
+def test_partial_locked_git_registration_recovery(
+    git_repo: Path, tmp_path: Path, cut: str
 ):
     checkout = tmp_path / "checkout"
     args = ["-b", _BRANCH, _branch_oid(git_repo)]
@@ -103,16 +112,29 @@ def test_partial_locked_git_registration_recovers_only_without_owner_entries(
     )
     proof = provision.add_locked_checkout(intent, args)
     admin = Path(proof.git_dir)
-    # Simulate the admin files and reciprocal .git link Git writes before
-    # installing the index and tracked checkout contents.
+    # Keep Git's reciprocal checkout link and nonce lock while stopping
+    # before some of Git's remaining admin and checkout writes.
     (admin / "index").unlink()
     tracked = checkout / "README.md"
     tracked.unlink()
     pointer = (checkout / ".git").read_bytes()
     lock = admin / "locked"
     reason = lock.read_bytes()
+    head = admin / "HEAD"
+    common = admin / "commondir"
+    original_head = head.read_bytes()
     owner_file = checkout / "keep.txt"
-    if owner_entry:
+    if cut in {"before-admin", "owner-entry"}:
+        for path in (head, common):
+            path.unlink()
+    conflict = {
+        "conflicting-head": (head, b"ref: refs/heads/main\n"),
+        "conflicting-common": (common, b"../unrelated-repo\n"),
+    }.get(cut)
+    if conflict is not None:
+        path, data = conflict
+        path.write_bytes(data)
+    if cut == "owner-entry":
         owner_file.write_bytes(b"manual addition")
 
     mutations = []
@@ -122,19 +144,29 @@ def test_partial_locked_git_registration_recovers_only_without_owner_entries(
             mutations.append(command[1:])
         return subprocess.run(command, **kwargs)
 
-    if owner_entry:
-        with pytest.raises((OSError, ValueError)):
-            provision.add_locked_checkout(intent, args, run_git=record_recovery)
-        assert mutations == []
-        assert owner_file.read_bytes() == b"manual addition"
-        assert not tracked.exists()
-        assert not (admin / "index").exists()
-    else:
+    if cut in {"before-index", "before-admin"}:
         recovered = provision.add_locked_checkout(intent, args, run_git=record_recovery)
         assert mutations == [["read-tree", "-m", "-u", "HEAD"]]
         assert recovered == proof and recovered.locked
         assert tracked.read_bytes().startswith(b"# Test Repo")
         assert (admin / "index").is_file()
+        assert head.read_bytes() == original_head
+        assert (admin / os.fsdecode(common.read_bytes().removesuffix(b"\n"))).resolve() == (
+            git_repo / ".git"
+        ).resolve()
+    else:
+        with pytest.raises((OSError, ValueError)):
+            provision.add_locked_checkout(intent, args, run_git=record_recovery)
+        assert mutations == []
+        assert not tracked.exists()
+        assert not (admin / "index").exists()
+        if cut == "owner-entry":
+            assert not head.exists() and not common.exists()
+            assert owner_file.read_bytes() == b"manual addition"
+        else:
+            assert conflict is not None
+            path, data = conflict
+            assert path.read_bytes() == data
     assert (checkout / ".git").read_bytes() == pointer
     assert lock.read_bytes() == reason
 

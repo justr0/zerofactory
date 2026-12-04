@@ -6282,6 +6282,141 @@ def test_packaging_defers_fallback_when_provisioning_starts_after_selection(tmp_
     assert json.loads(row["metadata"]) == pending
 
 
+@pytest.mark.parametrize("pr_state", ["MERGED", "CLOSED"])
+def test_terminal_poll_preserves_checkout_claim_created_during_view(
+    tmp_path: Path, git_repo: Path, pr_state: str,
+):
+    import dispatcher
+    from dispatcher import scheduler, worktree
+
+    if not worktree.supports_durable_checkout_add():
+        pytest.skip("requires durable checkout add support")
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-checkout-during-pr-view"
+    pr_url = "https://github.com/o/r/pull/29"
+    meta = {"awaiting_pr": True}
+    _insert_task(
+        db_path, id=task_id, title="Pack", status="running", assignee="zf-builder",
+        board_slug="", pr_url=pr_url, metadata=json.dumps(meta),
+    )
+    checkout = git_repo.parent / f"{git_repo.name}-worktrees" / task_id / git_repo.name
+    real_run = subprocess.run
+    claimed = None
+
+    class InterruptedAfterAdd(BaseException):
+        pass
+
+    def poll(command, *args, **kwargs):
+        nonlocal claimed
+        if command[:3] == ["gh", "pr", "view"]:
+            assert not checkout.exists()
+            # A second packaging cycle can begin an add after the first found
+            # no workspace. Use the real protocol on an independent connection.
+            with sqlite3.connect(db_path, timeout=0) as other:
+                other.row_factory = sqlite3.Row
+                with pytest.raises(InterruptedAfterAdd):
+                    dispatcher.setup_worktree(
+                        other.cursor(), task_id, "Pack", "zf-builder", "", db_path,
+                        board_slug="", repo_path=git_repo,
+                    )
+            claimed = _read_task(db_path, task_id)
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps({"state": pr_state, "url": pr_url}),
+            )
+        result = real_run(command, *args, **kwargs)
+        if command[:3] == ["git", "worktree", "add"]:
+            raise InterruptedAfterAdd
+        return result
+
+    with (
+        _dispatch_context(db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "sync_repo_main", return_value="main"),
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
+        patch.object(dispatcher, "_remove_worktree", wraps=dispatcher._remove_worktree) as remove,
+        patch.object(dispatcher, "_delete_remote_branch") as delete,
+        patch.object(scheduler.subprocess, "run", side_effect=poll),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert claimed is not None
+    latest = _read_task(db_path, task_id)
+    assert latest == claimed
+    assert latest["status"] == "running"
+    assert latest["workspace_path"] == ""
+    journal = json.loads(latest["metadata"])["pending_checkout_add"]
+    assert journal["phase"] == "adding"
+    administrative_dir = (checkout / ".git").read_text().strip().removeprefix("gitdir: ")
+    assert (checkout / administrative_dir / "locked").is_file()
+    stop.assert_not_called()
+    remove.assert_not_called()
+    delete.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement", ["during-view", "during-merge", "other-pr"])
+def test_approval_automerge_serializes_pr_replacement(tmp_path: Path, replacement: str):
+    import dispatcher
+    from dispatcher import scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-automerge-pr-binding"
+    pr_url = "https://github.com/o/r/pull/29"
+    replacement_url = "https://github.com/o/r/pull/30"
+    _insert_task(
+        db_path, id=task_id, title="Approved", status="blocked",
+        assignee="zf-reviewer", pr_url=pr_url,
+    )
+
+    def replace_pr():
+        with sqlite3.connect(db_path, timeout=0) as other:
+            other.execute(
+                "UPDATE tasks SET pr_url = ? WHERE id = ?", (replacement_url, task_id)
+            )
+
+    def poll(command, **kwargs):
+        assert command[:3] == ["gh", "pr", "view"]
+        if replacement == "during-view":
+            replace_pr()
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps({
+                "state": "OPEN", "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+                "url": replacement_url if replacement == "other-pr" else pr_url,
+            }),
+        )
+
+    def merge(url, _repo):
+        assert url == pr_url
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            replace_pr()
+        return True, "merged"
+
+    with (
+        _dispatch_context(db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "is_task_automerge_enabled", return_value=True),
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]),
+        patch.object(dispatcher, "attempt_pr_automerge", side_effect=merge) as attempt,
+        patch.object(dispatcher, "stop_task_worker", return_value=True),
+        patch.object(dispatcher, "_remove_worktree"),
+        patch.object(dispatcher, "_delete_remote_branch"),
+        patch.object(scheduler.subprocess, "run", side_effect=poll),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    row = _read_task(db_path, task_id)
+    if replacement == "during-merge":
+        attempt.assert_called_once_with(pr_url, tmp_path)
+        assert (row["status"], row["pr_url"]) == ("done", pr_url)
+    else:
+        attempt.assert_not_called()
+        expected_url = replacement_url if replacement == "during-view" else pr_url
+        assert (row["status"], row["pr_url"]) == ("blocked", expected_url)
+
+
 @pytest.mark.parametrize(
     ("status", "handoff", "should_retry"),
     [
@@ -8912,10 +9047,16 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         return gh_result
 
     def remove_while_fenced(*_args):
-        if hold != "legacy":
-            with sqlite3.connect(str(db_path), timeout=0) as other:
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    other.execute("BEGIN IMMEDIATE")
+        with sqlite3.connect(db_path, timeout=0) as other:
+            fence = scheduler._task_checkout_lock_path(other, db_path, task_id)
+            with scheduler._checkout_file_lock(fence) as fd:
+                assert fd is None
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+
+    def delete_without_writer(*_args):
+        with sqlite3.connect(db_path, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
 
     with (
         patch.object(
@@ -8938,7 +9079,9 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         patch.object(
             dispatcher, "_remove_worktree", side_effect=remove_while_fenced
         ) as remove_worktree,
-        patch.object(dispatcher, "_delete_remote_branch") as delete_branch,
+        patch.object(
+            dispatcher, "_delete_remote_branch", side_effect=delete_without_writer
+        ) as delete_branch,
         patch.object(dispatcher, "setup_worktree") as setup_worktree,
         patch.object(scheduler.subprocess, "run", side_effect=poll) as gh_view,
         patch.object(scheduler, "_package_candidate_safely") as package,

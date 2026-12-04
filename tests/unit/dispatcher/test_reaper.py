@@ -437,9 +437,11 @@ def test_reap_active_workers_parks_exhausted_stuck_task(tmp_path: Path):
     assert saved_meta2["blocked_reason_type"] == "stuck"
 
 
-def _spawn_grace_conn(task_id: str, meta: dict, now: int) -> sqlite3.Connection:
+def _spawn_grace_conn(
+    task_id: str, meta: dict, now: int, db_path: str | Path = ":memory:"
+) -> sqlite3.Connection:
     """Minimal running-task harness for orphan-recovery tests."""
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -1240,6 +1242,78 @@ def test_reaper_recovers_stalled_workerless_packaging_after_spawn_grace():
         ).fetchone()[0]
         == 1
     )
+
+
+@pytest.mark.parametrize("journal", [{"phase": "published"}, None])
+def test_reaper_preserves_workerless_packaging_with_pending_checkout(journal):
+    now = 5000
+    task_id = "t-packaging-checkout"
+    metadata = {
+        "awaiting_pr": True,
+        "spawning_at": now - 400,
+        "pending_checkout_add": journal,
+    }
+    with closing(_spawn_grace_conn(task_id, metadata, now - 400)) as conn:
+        assert reap_active_workers(conn.cursor(), now=now) == 0
+        row = conn.execute(
+            "SELECT status, metadata, updated_at FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert tuple(row) == ("running", json.dumps(metadata), now - 400)
+        assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change", ["journal", "routing", "claim_time", "worker"])
+def test_reaper_does_not_apply_stale_orphan_recovery(tmp_path, monkeypatch, change):
+    now = 5000
+    task_id = "t-packaging-changed-after-scan"
+    db_path = tmp_path / "board.db"
+    metadata = {"awaiting_pr": True}
+    current_metadata = json.dumps(
+        {**metadata, "pending_checkout_add": {"phase": "claimed"}}
+        if change == "journal"
+        else metadata
+    )
+    with closing(_spawn_grace_conn(task_id, metadata, now - 400, db_path)) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT")
+
+        def change_after_scan(*_args):
+            with closing(sqlite3.connect(db_path)) as writer, writer:
+                if change == "journal":
+                    writer.execute(
+                        "UPDATE tasks SET metadata = ? WHERE id = ?",
+                        (current_metadata, task_id),
+                    )
+                elif change == "routing":
+                    writer.execute(
+                        "UPDATE tasks SET assignee = 'zf-reviewer' WHERE id = ?",
+                        (task_id,),
+                    )
+                elif change == "claim_time":
+                    writer.execute(
+                        "UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id)
+                    )
+                else:
+                    writer.execute(
+                        "UPDATE tasks SET worker_pid = 2222 WHERE id = ?", (task_id,)
+                    )
+            return None, None
+
+        monkeypatch.setattr("dispatcher.reaper._probe_worker", change_after_scan)
+        with patch("dispatcher.state_machine.terminate_task_worker") as stop:
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 0
+        stop.assert_not_called()
+        row = conn.execute(
+            "SELECT status, assignee, metadata, updated_at, worker_pid FROM tasks "
+            "WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert row["status"] == "running"
+        assert row["assignee"] == ("zf-reviewer" if change == "routing" else "zf-builder")
+        assert row["metadata"] == current_metadata
+        assert row["updated_at"] == (now if change == "claim_time" else now - 400)
+        assert row["worker_pid"] == (2222 if change == "worker" else None)
+        assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0
 
 
 def _reaper_db_file(tmp_path: Path) -> Path:

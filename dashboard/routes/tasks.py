@@ -3373,6 +3373,17 @@ def _sanitize_defect_body(text: str) -> str:
     return text
 
 
+def _bug_report_recovery_count(metadata: dict[str, Any], *, outcome: str = "") -> int:
+    try:
+        return max(1, int(metadata.get("orchestrator_recovery_count", 0)))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Correct task metadata 'orchestrator_recovery_count' to an integer "
+            f"before recording a defect.{outcome}",
+        ) from exc
+
+
 @router.post("/tasks/{task_id}/report-bug")
 @router.put("/tasks/{task_id}/report-bug")
 def report_task_bug(task_id: str, req: TaskReportBugRequest):
@@ -3380,11 +3391,10 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
     import subprocess
 
     init_db()
-    now = int(time.time())
     actor = req.actor or get_active_profile() or "user"
+    raw_title = req.title.strip()
 
     with get_db_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -3392,21 +3402,12 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
 
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
-        _require_checkout_provisioned(meta, "blocking this task for a platform defect")
-
-        meta.pop("triage_phase", None)
-        meta["orchestrator_recovery_count"] = max(
-            1, int(meta.get("orchestrator_recovery_count", 0))
+        metadata = task.get("metadata")
+        original_meta = metadata if isinstance(metadata, dict) else {}
+        _require_checkout_provisioned(
+            original_meta, "blocking this task for a platform defect"
         )
-
-        task_title = task.get("title", "")
-        board_slug = task.get("board_slug", "default")
-        repo_alias = task.get("repo_alias", "default")
+        _bug_report_recovery_count(original_meta)
 
         # Check whether GitHub issue creation is requested / enabled
         settings = load_settings(conn)
@@ -3416,50 +3417,11 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             else settings.get("auto_create_github_issues", False)
         )
 
-        if not should_create_issue:
-            comment_body = (
-                f"🛠️ **[Zero Factory Defect Recorded Locally]** Platform defect reported by `{actor}`: **{req.title.strip()}**\n\n"
-                f"{(req.body or 'No additional description provided.').strip()}\n\n"
-                f"*(GitHub issue creation skipped: optional auto-create disabled)*"
-            )
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (task_id, actor, comment_body, now),
-            )
-            meta["zf_bug_report"] = {
-                "title": req.title.strip(),
-                "body": req.body,
-                "reported_at": now,
-                "reported_by": actor,
-                "issue_created": False,
-            }
-            meta["blocked_reason"] = (
-                f"Internal Zero Factory defect: {req.title.strip()}"
-            )
-            meta["blocked_reason_type"] = "human-gate"
-            cursor.execute(
-                "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            log_activity(
-                conn,
-                task_id,
-                actor,
-                "zf_bug_recorded",
-                f"Internal bug recorded locally: {req.title.strip()}",
-            )
-            conn.commit()
-            return {
-                "ok": True,
-                "duplicate": False,
-                "issue_created": False,
-                "issue_url": None,
-                "task_id": task_id,
-                "message": f"Zero Factory defect recorded locally for task '{task_id}' (GitHub issue creation skipped).",
-            }
-
+    # Do not hold a SQLite writer while looking up or creating an upstream issue.
+    existing_url = None
+    issue_url = None
+    if should_create_issue:
         # Check existing issues in ZEROFACTORY_REPO to prevent duplicates
-        existing_url = None
         try:
             res = subprocess.run(
                 [
@@ -3496,35 +3458,12 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
         except Exception as e:
             _log.debug("Failed checking existing issues on %s: %s", ZEROFACTORY_REPO, e)
 
-        if existing_url:
-            comment_body = f"⚠️ **[Zero Factory Defect Already Tracked]** Similar open issue detected on `{ZEROFACTORY_REPO}`: {existing_url}"
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (task_id, actor, comment_body, now),
-            )
-            meta["zf_bug_report"] = {
-                "issue_url": existing_url,
-                "duplicate": True,
-                "reported_at": now,
-            }
-            meta["blocked_reason"] = f"Waiting on Zero Factory bug fix: {existing_url}"
-            meta["blocked_reason_type"] = "human-gate"
-            cursor.execute(
-                "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            conn.commit()
-            return {
-                "ok": True,
-                "duplicate": True,
-                "issue_created": False,
-                "issue_url": existing_url,
-                "task_id": task_id,
-                "message": f"Matching issue already open on {ZEROFACTORY_REPO}: {existing_url}",
-            }
+    if should_create_issue and not existing_url:
+        task_title = task.get("title", "")
+        board_slug = task.get("board_slug", "default")
+        repo_alias = task.get("repo_alias", "default")
 
         # Format issue title with [Bug]: prefix matching .github/ISSUE_TEMPLATE/bug_report.yml
-        raw_title = req.title.strip()
         issue_title = (
             raw_title
             if raw_title.lower().startswith("[bug]:")
@@ -3562,16 +3501,16 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             "",
             "**Actual Behavior:**",
         ]
-        if meta.get("last_worker_failure"):
+        if original_meta.get("last_worker_failure"):
             body_lines.extend(
                 [
                     "",
                     "#### Last Worker Failure",
-                    f"```json\n{json.dumps(meta.get('last_worker_failure'), indent=2)}\n```",
+                    f"```json\n{json.dumps(original_meta.get('last_worker_failure'), indent=2)}\n```",
                 ]
             )
-        if meta.get("last_precommit_error"):
-            snippet = str(meta.get("last_precommit_error")).strip()
+        if original_meta.get("last_precommit_error"):
+            snippet = str(original_meta.get("last_precommit_error")).strip()
             if len(snippet) > 1500:
                 snippet = snippet[-1500:]
             body_lines.extend(
@@ -3581,7 +3520,9 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
                     f"```\n{snippet}\n```",
                 ]
             )
-        if not meta.get("last_worker_failure") and not meta.get("last_precommit_error"):
+        if not original_meta.get("last_worker_failure") and not original_meta.get(
+            "last_precommit_error"
+        ):
             body_lines.append(f"Internal defect observed: {raw_title}")
 
         body_lines.extend(
@@ -3597,7 +3538,6 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
         full_body = _sanitize_defect_body("\n".join(body_lines))
 
         # File issue using gh CLI matching ISSUE_TEMPLATE labels and title
-        issue_url = None
         try:
             cmd = [
                 "gh",
@@ -3626,76 +3566,128 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
         except Exception as e:
             _log.warning("gh issue create raised exception: %s", e)
 
-        if not issue_url:
-            fallback_msg = f"Failed to auto-create GitHub issue on {ZEROFACTORY_REPO}. Defect recorded locally."
-            cursor.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                (
-                    task_id,
-                    actor,
-                    f"⚠️ **[Zero Factory Defect Recorded Locally]** {fallback_msg}\n\n**{req.title.strip()}**\n{req.body or ''}",
-                    now,
-                ),
-            )
-            meta["zf_bug_report"] = {
-                "title": req.title.strip(),
-                "body": req.body,
-                "reported_at": now,
-                "reported_by": actor,
-                "issue_created": False,
-                "error": fallback_msg,
-            }
-            meta["blocked_reason"] = (
-                f"Internal Zero Factory defect: {req.title.strip()}"
-            )
-            meta["blocked_reason_type"] = "human-gate"
-            cursor.execute(
-                "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            conn.commit()
-            return {
-                "ok": True,
-                "issue_created": False,
-                "issue_url": None,
-                "task_id": task_id,
-                "message": fallback_msg,
-            }
-
+    activity = None
+    issue_outcome = "GitHub issue creation was skipped."
+    if existing_url:
+        message = f"Matching issue already open on {ZEROFACTORY_REPO}: {existing_url}"
+        issue_outcome = message
+        comment_body = f"⚠️ **[Zero Factory Defect Already Tracked]** Similar open issue detected on `{ZEROFACTORY_REPO}`: {existing_url}"
+        report = {"issue_url": existing_url, "duplicate": True}
+    elif issue_url:
+        message = f"Bug reported to {ZEROFACTORY_REPO}: {issue_url}"
+        issue_outcome = f"GitHub issue created: {issue_url}"
         comment_body = f"🐛 **[Zero Factory Defect Filed]** Issue created on `{ZEROFACTORY_REPO}`: {issue_url}"
-        cursor.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (task_id, actor, comment_body, now),
-        )
-        meta["zf_bug_report"] = {
-            "issue_url": issue_url,
-            "title": req.title.strip(),
-            "reported_at": now,
-            "issue_created": True,
-        }
-        meta["blocked_reason"] = f"Waiting on Zero Factory bug fix: {issue_url}"
-        meta["blocked_reason_type"] = "human-gate"
-        cursor.execute(
-            "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta), now, task_id),
-        )
-        log_activity(
-            conn,
-            task_id,
-            actor,
+        report = {"issue_url": issue_url, "title": raw_title, "issue_created": True}
+        activity = (
             "zf_bug_reported",
             f"Internal bug reported to {ZEROFACTORY_REPO}: {issue_url}",
         )
+    else:
+        report = {
+            "title": raw_title,
+            "body": req.body,
+            "reported_by": actor,
+            "issue_created": False,
+        }
+        if should_create_issue:
+            message = f"Failed to auto-create GitHub issue on {ZEROFACTORY_REPO}. Defect recorded locally."
+            issue_outcome = "No GitHub issue creation was confirmed."
+            comment_body = f"⚠️ **[Zero Factory Defect Recorded Locally]** {message}\n\n**{raw_title}**\n{req.body or ''}"
+            report["error"] = message
+        else:
+            message = f"Zero Factory defect recorded locally for task '{task_id}' (GitHub issue creation skipped)."
+            comment_body = (
+                f"🛠️ **[Zero Factory Defect Recorded Locally]** Platform defect reported by `{actor}`: **{raw_title}**\n\n"
+                f"{(req.body or 'No additional description provided.').strip()}\n\n"
+                f"*(GitHub issue creation skipped: optional auto-create disabled)*"
+            )
+            activity = ("zf_bug_recorded", f"Internal bug recorded locally: {raw_title}")
+
+    # Recheck ownership with the final update, and merge into current metadata
+    # so independent edits made during the GitHub calls are not lost.
+    with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current_row = conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        not_recorded = f"Defect was not recorded on the task. {issue_outcome}"
+        if current_row is None:
+            raise HTTPException(
+                status_code=404, detail=f"Task '{task_id}' not found. {not_recorded}"
+            )
+        current = row_to_dict(current_row)
+        metadata = current.get("metadata")
+        meta = metadata if isinstance(metadata, dict) else {}
+        if "pending_checkout_add" in meta:
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve pending checkout provisioning before blocking this "
+                f"task for a platform defect. {not_recorded}",
+            )
+        if any(
+            current.get(key) != task.get(key)
+            for key in (
+                "created_at",
+                "status",
+                "assignee",
+                "tenant",
+                "board_slug",
+                "repo_alias",
+                "pr_url",
+                "worker_pid",
+                "started_at",
+                "workspace_kind",
+                "workspace_path",
+                "branch_name",
+            )
+        ) or any(
+            meta.get(key) != original_meta.get(key)
+            for key in (
+                "target_repos",
+                "worker_execution_id",
+                "worker_process_identity",
+                "zf_bug_report",
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Task status, ownership, or defect report changed. {not_recorded}",
+            )
+
+        recovery_count = _bug_report_recovery_count(meta, outcome=f" {not_recorded}")
+        now = int(time.time())
+        meta.pop("triage_phase", None)
+        meta["orchestrator_recovery_count"] = recovery_count
+        meta["zf_bug_report"] = {**report, "reported_at": now}
+        tracked_url = issue_url or existing_url
+        meta["blocked_reason"] = (
+            f"Waiting on Zero Factory bug fix: {tracked_url}"
+            if tracked_url
+            else f"Internal Zero Factory defect: {raw_title}"
+        )
+        meta["blocked_reason_type"] = "human-gate"
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (task_id, actor, comment_body, now),
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', assignee = 'human', metadata = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(meta), now, task_id),
+        )
+        if activity:
+            log_activity(conn, task_id, actor, *activity)
         conn.commit()
 
-    return {
+    result = {
         "ok": True,
-        "duplicate": False,
-        "issue_created": True,
-        "issue_url": issue_url,
+        "issue_created": bool(issue_url),
+        "issue_url": tracked_url,
         "task_id": task_id,
-        "message": f"Bug reported to {ZEROFACTORY_REPO}: {issue_url}",
+        "message": message,
     }
+    if not should_create_issue or tracked_url:
+        result["duplicate"] = bool(existing_url)
+    return result
 
 
 @router.post("/tasks/{task_id}/approve")

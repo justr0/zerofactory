@@ -1,6 +1,7 @@
 """Integration tests for Task API endpoints (/api/plugins/zerofactory/tasks)."""
 
 import json
+import subprocess
 from collections.abc import Mapping
 
 from fastapi.testclient import TestClient
@@ -432,6 +433,149 @@ def test_pending_checkout_rejects_lifecycle_without_changing_published_task(
     assert details_after["activity"] == details_before["activity"]
     with get_db_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == count
+
+
+def test_report_bug_rejects_invalid_recovery_count_before_github(
+    api_client: TestClient, default_board: str, monkeypatch
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    created = api_client.post(
+        tasks,
+        json={
+            "title": "Task with invalid metadata",
+            "board_slug": default_board,
+            "metadata": {"orchestrator_recovery_count": None},
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    before = _task_row(task_id)
+    assert json.loads(before["metadata"])["orchestrator_recovery_count"] is None
+    details_before = api_client.get(task_url).json()["task"]
+
+    def unexpected_gh(cmd, **kwargs):
+        pytest.fail(f"Invalid recovery count must not reach GitHub: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_gh)
+    response = api_client.post(
+        f"{task_url}/report-bug", json={"title": "Test defect", "create_issue": True}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "orchestrator_recovery_count" in response.json()["detail"]
+    assert _task_row(task_id) == before
+    assert api_client.get(task_url).json()["task"] == details_before
+
+
+@pytest.mark.parametrize(
+    ("change", "conflict"),
+    [
+        ("pending", "pending checkout provisioning"),
+        ("status", "ownership"),
+        ("owner", "ownership"),
+        ("deleted", "not found"),
+        ("invalid_counter", "orchestrator_recovery_count"),
+        ("metadata", None),
+    ],
+)
+def test_report_bug_rechecks_task_after_unlocked_github_calls(
+    api_client: TestClient,
+    default_board: str,
+    monkeypatch,
+    change: str,
+    conflict: str | None,
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    task_id, other_id = (
+        api_client.post(
+            tasks, json={"title": title, "board_slug": default_board, "status": "todo"}
+        ).json()["id"]
+        for title in ("Task with a defect", "Unrelated task")
+    )
+    task_url = f"{tasks}/{task_id}"
+    before = api_client.get(task_url).json()["task"]
+    issue_url = "https://github.com/hotcode-dev/zerofactory/issues/73"
+    calls = []
+    concurrent_row = None
+
+    def run_gh(cmd, **kwargs):
+        nonlocal concurrent_row
+        assert cmd[:2] == ["gh", "issue"]
+        action = cmd[2]
+        with get_db_conn() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (action, other_id))
+            if action == "create":
+                if change == "pending":
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, "
+                        "'$.pending_checkout_add', json(?)) WHERE id = ?",
+                        (json.dumps({"phase": "published"}), task_id),
+                    )
+                elif change == "status":
+                    conn.execute(
+                        "UPDATE tasks SET status = 'triage' WHERE id = ?", (task_id,)
+                    )
+                elif change == "owner":
+                    conn.execute(
+                        "UPDATE tasks SET assignee = 'zf-reviewer' WHERE id = ?",
+                        (task_id,),
+                    )
+                elif change == "deleted":
+                    conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+                elif change == "invalid_counter":
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, "
+                        "'$.orchestrator_recovery_count', NULL) WHERE id = ?",
+                        (task_id,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, '$.note', ?) "
+                        "WHERE id = ?",
+                        ("concurrent edit", task_id),
+                    )
+            conn.commit()
+        concurrent_row = _task_row(task_id)
+        calls.append(action)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="[]" if action == "list" else f"{issue_url}\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run_gh)
+    response = api_client.post(
+        f"{task_url}/report-bug", json={"title": "Test defect", "create_issue": True}
+    )
+
+    assert calls == ["list", "create"]
+    assert _task_row(other_id)["title"] == "create"
+    if change == "deleted":
+        assert response.status_code == 404, response.text
+        detail = response.json()["detail"]
+        assert conflict and conflict in detail
+        assert "Defect was not recorded on the task." in detail
+        assert f"GitHub issue created: {issue_url}" in detail
+        assert _task_row(task_id) is None
+        return
+    after = api_client.get(task_url).json()["task"]
+    if change == "metadata":
+        assert response.status_code == 200, response.text
+        assert response.json()["issue_url"] == issue_url
+        assert after["status"] == "blocked"
+        assert after["assignee"] == "human"
+        assert after["metadata"]["note"] == "concurrent edit"
+        assert after["metadata"]["zf_bug_report"]["issue_url"] == issue_url
+        assert len(after["comments"]) == len(before["comments"]) + 1
+    else:
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert conflict and conflict in detail
+        assert f"GitHub issue created: {issue_url}" in detail
+        assert "Defect was not recorded on the task." in detail
+        assert _task_row(task_id) == concurrent_row
+        assert after["comments"] == before["comments"]
+        assert after["activity"] == before["activity"]
 
 
 @pytest.mark.parametrize(
