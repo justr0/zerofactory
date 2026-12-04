@@ -459,7 +459,14 @@ def _remote_repository_identity(url: str) -> tuple[str, str, str] | None:
         origin.path.rstrip("/").removesuffix(".git"),
     )
     host = origin.hostname
-    if origin.scheme == "ssh" and origin.netloc == "git@ssh.github.com:443":
+    port = origin.port  # Invalid ports raise and defer conflict recovery.
+    if (
+        origin.scheme == "ssh"
+        and host == "ssh.github.com"
+        and origin.username == "git"
+        and origin.password is None
+        and port == 443
+    ):
         host = "github.com"
     if origin.scheme in {"https", "http", "ssh", "git"} and host and remote:
         return host, remote[1].lower(), remote[2].lower()
@@ -3703,12 +3710,13 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             continue
 
                         # Siblings cannot authorize routing or packaging for a missing primary.
-                        if siblings_remain or meta.get("operator_pr_hold") is True or (
+                        operator_hold = meta.get("operator_pr_hold") is True
+                        if siblings_remain or operator_hold or (
                             status == "blocked"
                             and assignee == "human"
                             and meta.get("reviewer_handoff_pending")
                         ):
-                            if row["pr_url"]:
+                            if row["pr_url"] and (operator_hold or status != "triage"):
                                 conn.commit()
                                 _poll_pr_and_route_review(
                                     conn,

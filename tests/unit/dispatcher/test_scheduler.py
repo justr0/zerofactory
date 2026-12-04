@@ -6933,10 +6933,16 @@ def test_pr_conflict_refuses_board_alias_retarget(tmp_path: Path, lane: str):
         ("https://github.com/O/Prior.git", False, True),
         ("git@github.com:o/prior.git", True, True),
         ("ssh://git@ssh.github.com:443/O/Prior.git", False, True),
+        ("ssh://git@SSH.GITHUB.COM:443/O/Prior.git", False, True),
+        ("ssh://git@ssh.github.com:0443/o/prior.git", False, True),
         ("https://ssh.github.com:443/o/prior.git", False, False),
         ("ssh://git@ssh.github.com/o/prior.git", False, False),
         ("ssh://git@ssh.github.com:22/o/prior.git", False, False),
+        ("ssh://git@ssh.github.com:invalid/o/prior.git", False, False),
+        ("ssh://git@ssh.github.com:65536/o/prior.git", False, False),
         ("ssh://other@ssh.github.com:443/o/prior.git", False, False),
+        ("ssh://git:password@ssh.github.com:443/o/prior.git", False, False),
+        ("ssh://git:@ssh.github.com:443/o/prior.git", False, False),
         ("ssh://git@ssh.elsewhere.example:443/o/prior.git", False, False),
     ],
 )
@@ -7000,12 +7006,17 @@ def test_checkout_less_conflict_requires_saved_pr_repository(
         assert _read_task(db_path, task_id) == before
 
 
-@pytest.mark.parametrize(("pr_state", "foreign_primary"), [
-    ("MERGED", False), ("CLOSED", False), ("MERGED", True),
-    ("OPEN", False),
+@pytest.mark.parametrize(("pr_state", "foreign_primary", "status", "operator_hold"), [
+    ("MERGED", False, "blocked", False),
+    ("CLOSED", False, "blocked", False),
+    ("MERGED", True, "blocked", False),
+    ("OPEN", False, "blocked", False),
+    ("MERGED", False, "triage", False),
+    ("MERGED", False, "triage", True),
 ])
 def test_pr_poll_ignores_sibling_without_adopting_it(
     tmp_path: Path, git_repo: Path, pr_state: str, foreign_primary: bool,
+    status: str, operator_hold: bool,
 ):
     import dispatcher
 
@@ -7032,8 +7043,9 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
         cwd=sibling_repo, check=True,
     )
     _insert_task(
-        db_path, id=task_id, title="Terminal PR", status="blocked", assignee="human",
+        db_path, id=task_id, title="Terminal PR", status=status, assignee="human",
         repo_alias=main_alias, pr_url=pr_url,
+        metadata=json.dumps({"operator_pr_hold": True} if operator_hold else {}),
         workspace_path=None if foreign_primary else str(primary_checkout),
     )
     before = _read_task(db_path, task_id)
@@ -7069,7 +7081,7 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
     feedback.assert_not_called()
     assert (leftover / ".git").is_file()
     latest = _read_task(db_path, task_id)
-    if foreign_primary:
+    if foreign_primary or (status == "triage" and not operator_hold):
         assert selectors == []
         assert latest == before
     elif pr_state == "OPEN":
@@ -7080,7 +7092,7 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
                 "SELECT 1 FROM task_activity WHERE task_id = ?", (task_id,),
             ).fetchone()
     else:
-        assert selectors == [f"task/{task_id}"]
+        assert selectors == [pr_url if operator_hold else f"task/{task_id}"]
         assert (latest["status"], latest["workspace_path"], latest["pr_url"]) == (
             "done", None, pr_url,
         )
