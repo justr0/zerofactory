@@ -677,6 +677,10 @@ def create_task(req: TaskCreate):
                 raise HTTPException(
                     status_code=400, detail="PR holds are managed by task transitions."
                 )
+            if "pending_checkout_add" in req.metadata:
+                raise HTTPException(
+                    status_code=400, detail="Checkout provisioning metadata is reserved."
+                )
             meta.update(req.metadata)
         if dedup_key:
             meta["dedup_key"] = dedup_key
@@ -1503,6 +1507,23 @@ def update_task(task_id: str, req: TaskUpdate):
                 )
             except Exception:
                 existing_meta = {}
+        if "pending_checkout_add" in existing_meta and any(
+            value is not None
+            for value in (
+                req.assignee,
+                req.board_slug,
+                req.repo_alias,
+                req.tenant,
+                req.pr_url,
+                req.workspace_kind,
+                req.workspace_path,
+                req.branch_name,
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve pending checkout provisioning before changing task ownership.",
+            )
 
         effective_alias = (
             req.repo_alias if req.repo_alias is not None else m_row["repo_alias"]
@@ -1525,6 +1546,10 @@ def update_task(task_id: str, req: TaskUpdate):
         if cleaned_metadata and "operator_pr_hold" in cleaned_metadata:
             raise HTTPException(
                 status_code=400, detail="PR holds are managed by task transitions."
+            )
+        if cleaned_metadata and "pending_checkout_add" in cleaned_metadata:
+            raise HTTPException(
+                status_code=400, detail="Checkout provisioning metadata is reserved."
             )
         if cleaned_metadata and "target_repos" in cleaned_metadata:
             cleaned_metadata["target_repos"] = _validate_linked_repo_aliases(
@@ -2607,6 +2632,16 @@ def delete_task(task_id: str):
     """Delete a task and all associated comments, links, and activity."""
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        conn.execute("BEGIN IMMEDIATE")
+        if cursor.execute(
+            "SELECT 1 FROM tasks WHERE id = ? AND CASE WHEN json_valid(metadata) "
+            "THEN json_type(metadata, '$.pending_checkout_add') IS NOT NULL END",
+            (task_id,),
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve pending checkout provisioning before deleting this task.",
+            )
         cursor.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")

@@ -175,6 +175,131 @@ def test_task_api_validates_linked_aliases_on_create_update_and_board_move(
     assert task["metadata"]["target_repos"] == ["backend"]
 
 
+def _task_row(task_id: str) -> dict | None:
+    with get_db_conn() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+
+@pytest.mark.parametrize("proof", [{"phase": "published"}, None], ids=["proof", "null"])
+def test_task_create_and_patch_reject_reserved_checkout_metadata(
+    api_client: TestClient, default_board: str, proof: dict | None
+):
+    endpoint = "/api/plugins/zerofactory/tasks"
+    existing = api_client.post(
+        endpoint, json={"title": "Existing task", "board_slug": default_board}
+    )
+    assert existing.status_code == 200
+    task_id = existing.json()["id"]
+    before = _task_row(task_id)
+    assert before is not None
+
+    metadata = {"pending_checkout_add": proof}
+    create = api_client.post(
+        endpoint,
+        json={
+            "task_id": "zf-forged-checkout",
+            "title": "Forged checkout",
+            "board_slug": default_board,
+            "metadata": metadata,
+        },
+    )
+    update = api_client.patch(
+        f"{endpoint}/{task_id}", json={"title": "Unexpected edit", "metadata": metadata}
+    )
+    for response in (create, update):
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Checkout provisioning metadata is reserved."
+    assert _task_row("zf-forged-checkout") is None
+    assert _task_row(task_id) == before
+
+
+@pytest.mark.parametrize("proof", [{"phase": "published"}, None], ids=["proof", "null"])
+def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
+    api_client: TestClient, default_board: str, tmp_path, proof: dict | None
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    boards = "/api/plugins/zerofactory/boards"
+    other_board = "other-board"
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, 1, 1)",
+            (other_board,),
+        )
+        conn.executemany(
+            "INSERT INTO board_repositories "
+            "(board_slug, repo_alias, git_url, created_at, updated_at) VALUES (?, ?, ?, 1, 1)",
+            [
+                (default_board, "alternate", "https://example.com/alternate.git"),
+                (other_board, "zerofactory", "https://example.com/zerofactory.git"),
+            ],
+        )
+        conn.commit()
+
+    created = api_client.post(
+        tasks,
+        json={
+            "title": "Pending checkout",
+            "board_slug": default_board,
+            "repo_alias": "zerofactory",
+        },
+    )
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    board_url = f"{boards}/{default_board}"
+
+    # Seed the persisted marker directly: the public API does not own it.
+    metadata = {"pending_checkout_add": proof, "note": "keep"}
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ?, metadata = ? WHERE id = ?",
+            (str(tmp_path / "checkout"), f"task/{task_id}", json.dumps(metadata), task_id),
+        )
+        conn.commit()
+    before = _task_row(task_id)
+    assert before is not None
+
+    for changes in (
+        {"workspace_path": str(tmp_path / "replacement")},
+        {"workspace_kind": "worktree"},
+        {"branch_name": "task/replacement"},
+        {"repo_alias": "alternate"},
+        {"board_slug": other_board},
+    ):
+        response = api_client.patch(task_url, json=changes)
+        assert response.status_code == 409, response.text
+        assert _task_row(task_id) == before
+
+    for url in (task_url, board_url):
+        response = api_client.delete(url)
+        assert response.status_code == 409, response.text
+        assert _task_row(task_id) == before
+    assert api_client.get(board_url).status_code == 200
+
+    # An ordinary PATCH can merge metadata without disturbing the marker.
+    edited = api_client.patch(
+        task_url, json={"title": "Edited title", "metadata": {"note": "updated"}}
+    )
+    assert edited.status_code == 200
+    after = _task_row(task_id)
+    assert after is not None
+    assert after["title"] == "Edited title"
+    assert json.loads(after["metadata"]) == {**metadata, "note": "updated"}
+
+    unrelated = api_client.post(
+        tasks, json={"title": "Unrelated task", "board_slug": default_board}
+    )
+    assert unrelated.status_code == 200
+    unrelated_id = unrelated.json()["id"]
+    assert api_client.delete(f"{tasks}/{unrelated_id}").status_code == 200
+    assert _task_row(unrelated_id) is None
+    assert api_client.delete(f"{boards}/{other_board}").status_code == 200
+    assert api_client.get(f"{boards}/{other_board}").status_code == 404
+    assert _task_row(task_id) == after
+
+
 @pytest.mark.parametrize(
     ("metadata", "expected_progress"),
     [

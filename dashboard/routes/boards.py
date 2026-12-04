@@ -809,6 +809,16 @@ def delete_board(slug: str):
     """Delete a board and its associated tasks."""
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        conn.execute("BEGIN IMMEDIATE")
+        if cursor.execute(
+            "SELECT 1 FROM tasks WHERE board_slug = ? AND CASE WHEN json_valid(metadata) "
+            "THEN json_type(metadata, '$.pending_checkout_add') IS NOT NULL END LIMIT 1",
+            (slug,),
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="Resolve pending checkout provisioning on this board before deleting it.",
+            )
         cursor.execute("DELETE FROM board_memories WHERE board_slug = ?", (slug,))
         cursor.execute("DELETE FROM tasks WHERE board_slug = ?", (slug,))
         cursor.execute("DELETE FROM boards WHERE slug = ?", (slug,))

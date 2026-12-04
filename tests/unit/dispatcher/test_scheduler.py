@@ -6134,6 +6134,168 @@ def test_dispatch_aborts_when_worktree_setup_fails(tmp_path: Path):
         assert task["assignee"] == "zf-builder"
 
 
+@pytest.mark.parametrize(
+    ("status", "handoff", "should_retry"),
+    [
+        ("todo", False, True),
+        ("blocked", False, True),
+        ("blocked", True, False),
+        ("done", False, False),
+    ],
+)
+def test_pending_checkout_add_fences_existing_workspace(
+    tmp_path: Path, status: str, handoff: bool, should_retry: bool
+):
+    import dispatcher
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-pending-checkout"
+    workspace = _task_workspace(tmp_path, task_id)
+    # Even a malformed marker must not make an existing path usable.
+    metadata = {"pending_checkout_add": None}
+    if handoff:
+        metadata["reviewer_handoff_pending"] = True
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Pending checkout",
+        status=status,
+        assignee="zf-builder",
+        metadata=json.dumps(metadata),
+        workspace_path=str(workspace),
+        pr_url="https://github.com/o/r/pull/7" if handoff else "",
+    )
+    spawn = MagicMock()
+    with (
+        _dispatch_context(db_path, tmp_path, spawn, ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "setup_worktree", return_value=None) as setup,
+        patch.object(scheduler, "_package_candidate_safely") as package,
+        patch.object(scheduler, "_poll_pr_and_route_review") as poll,
+        patch.object(scheduler, "_finalize_terminal_done") as finalize,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    if should_retry:
+        setup.assert_called_once()
+        assert setup.call_args.args[1] == task_id
+    else:
+        setup.assert_not_called()
+    spawn.assert_not_called()
+    package.assert_not_called()
+    poll.assert_not_called()
+    finalize.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == status
+    assert json.loads(row["metadata"]) == metadata
+
+
+def test_failed_checkout_setup_cannot_make_old_path_usable(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-interrupted-checkout"
+    workspace = tmp_path / "b1" / "worktrees" / task_id / "repo"
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Interrupted checkout",
+        status="todo",
+        assignee="zf-builder",
+        workspace_path=str(workspace),
+    )
+    metadata = {"pending_checkout_add": {"version": 1}}
+
+    def interrupt_setup(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        cursor.connection.commit()
+        workspace.mkdir(parents=True)
+        return None
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path,
+            tmp_path,
+            spawn,
+            ZEROFACTORY_SKIP_GIT="",
+            ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "setup_worktree", side_effect=interrupt_setup),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "check_unresolved_conflicts_safe") as inspect_checkout,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert workspace.exists()
+    inspect_checkout.assert_not_called()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "todo"
+    assert json.loads(row["metadata"]) == metadata
+
+
+@pytest.mark.parametrize("already_pending", [False, True])
+def test_dispatch_uses_fresh_workspace_snapshot_after_setup(
+    tmp_path: Path, already_pending: bool
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-resumed-checkout"
+    workspace = _task_workspace(tmp_path, task_id)
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Resume checkout",
+        status="todo",
+        assignee="zf-builder",
+        workspace_path=str(workspace) if already_pending else None,
+        metadata=(
+            '{"pending_checkout_add": {"version": 1}, "category": "fix"}'
+            if already_pending
+            else '{"category":"fix"}'
+        ),
+    )
+    branch = f"task/{task_id}"
+
+    def finish_setup(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET metadata = ?, workspace_path = ?, branch_name = ? WHERE id = ?",
+            (json.dumps({"category": "fix"}), str(workspace), branch, task_id),
+        )
+        cursor.connection.commit()
+        return str(workspace)
+
+    spawn = MagicMock(side_effect=_spawn_registered_test_worker)
+    with (
+        _dispatch_context(db_path, tmp_path, spawn, ZEROFACTORY_SKIP_GIT=""),
+        patch.dict(dispatcher.config._active_workers),
+        patch.dict(os.environ, {"ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)}),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(
+            dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], None)
+        ),
+        patch.object(dispatcher, "pull_and_merge_main", return_value=(True, [], "")),
+        patch.object(dispatcher, "setup_worktree", side_effect=finish_setup) as setup,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    setup.assert_called_once()
+    spawn.assert_called_once()
+    assert spawn.call_args.args[5:7] == (str(workspace), branch)
+    assert "pending_checkout_add" not in json.loads(spawn.call_args.kwargs["metadata"])
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "running"
+    assert "pending_checkout_add" not in json.loads(row["metadata"])
+
+
 def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
     """When awaiting_pr is True and workspace_path is None, packaging attempts setup_worktree even if pr_url is None."""
     import dispatcher

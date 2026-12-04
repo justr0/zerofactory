@@ -380,6 +380,64 @@ def _resolve_task_repo(
         return None, True
 
 
+def _resume_checkout_add(
+    dispatcher: Any,
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row,
+    meta: dict[str, Any],
+    db_path: Path,
+    phase: str,
+    repo_alias: str | None,
+) -> tuple[sqlite3.Row, dict[str, Any]] | None:
+    """Retry the durable setup before consumers can use its recorded workspace."""
+    task_id = str(row["id"])
+    workspace = dispatcher.setup_worktree(
+        cursor,
+        task_id,
+        row["title"],
+        row["assignee"],
+        row["tenant"],
+        db_path,
+        board_slug=row["board_slug"],
+        repo_alias=repo_alias,
+    )
+    if workspace and Path(workspace).exists():
+        resumed = _checkout_setup_snapshot(cursor, row, meta, workspace)
+        if resumed is not None:
+            return resumed
+    log_step_state(phase, task_id, "deferred", "checkout provisioning is still pending")
+    return None
+
+
+def _checkout_setup_snapshot(
+    cursor: sqlite3.Cursor, row: sqlite3.Row, meta: dict[str, Any], workspace: str
+) -> tuple[sqlite3.Row, dict[str, Any]] | None:
+    # Setup may have committed the intent, publication and unlock on its own.
+    # Do not write back the pre-setup metadata or apply a stale candidate.
+    latest = cursor.execute(
+        "SELECT * FROM tasks WHERE id = ?", (row["id"],)
+    ).fetchone()
+    if latest is None or any(
+        latest[key] != row[key]
+        for key in ("status", "tenant", "board_slug", "repo_alias", "pr_url")
+        if key in row.keys() and key in latest.keys()
+    ):
+        return None
+    if "pending_checkout_add" in meta and (
+        latest["workspace_path"] != workspace or latest["assignee"] != row["assignee"]
+    ):
+        return None
+    try:
+        latest_meta = json.loads(latest["metadata"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if latest_meta != {
+        key: value for key, value in meta.items() if key != "pending_checkout_add"
+    }:
+        return None
+    return latest, latest_meta
+
+
 def _spawn_claim_matches(row, assignee, execution_id):
     if row is None or row["status"] != "running":
         return False
@@ -1705,6 +1763,13 @@ def _recover_pending_reviewer_handoffs(
             meta = {}
         if not isinstance(meta, dict) or not meta.get("reviewer_handoff_pending"):
             continue
+        if "pending_checkout_add" in meta:
+            pending_ids.add(task_id)
+            attempted_ids.add(task_id)
+            log_step_state(
+                "package", task_id, "deferred", "checkout provisioning is still pending"
+            )
+            continue
         if _has_pending_worker_outcome(meta):
             pending_ids.add(task_id)
             attempted_ids.add(task_id)
@@ -2008,6 +2073,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                     except (TypeError, ValueError):
                         row_meta = {}
                     if _has_unresolved_worker_evidence(row, row_meta, db_path):
+                        continue
+                    if isinstance(row_meta, dict) and "pending_checkout_add" in row_meta:
+                        # Keep the provisioning status binding until its lane can resume it.
                         continue
                     if _waits_on_a_decision(
                         row_meta, status=row["status"], assignee=row["assignee"]
@@ -2382,7 +2450,22 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
-                        if not workspace_path or not Path(workspace_path).exists():
+                        if "pending_checkout_add" in cand_meta:
+                            resumed = _resume_checkout_add(
+                                _disp,
+                                cursor,
+                                row,
+                                cand_meta,
+                                db_path,
+                                "dispatch",
+                                repo_alias,
+                            )
+                            if resumed is None:
+                                continue
+                            row, cand_meta = resumed
+                            workspace_path = row["workspace_path"]
+                            branch_name = row["branch_name"]
+                        elif not workspace_path or not Path(workspace_path).exists():
                             wt = _disp.setup_worktree(
                                 cursor,
                                 task_id,
@@ -2395,6 +2478,17 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             if wt:
                                 workspace_path = wt
+                                refreshed = _checkout_setup_snapshot(
+                                    cursor, row, cand_meta, workspace_path
+                                )
+                                if refreshed is None:
+                                    continue
+                                row, cand_meta = refreshed
+                                branch_name = row["branch_name"]
+                            else:
+                                # A failed add can still create the old path. Only
+                                # a successful setup can make that path usable.
+                                workspace_path = None
 
                         if (
                             workspace_path
@@ -2434,11 +2528,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
-                        meta = {}
-                        try:
-                            meta = json.loads(row["metadata"] or "{}")
-                        except Exception:
-                            pass
+                        meta = cand_meta
 
                         is_conflict_resolution = int(
                             meta.get("conflict_retries", 0)
@@ -2531,6 +2621,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             SET status = ?, updated_at = ?, metadata = ?
                             WHERE id = ?
                             AND (status = 'todo' OR (status = 'triage' AND assignee = 'zf-orchestrator'))
+                            AND metadata IS ?
                             AND NOT EXISTS (
                                 SELECT 1 FROM task_links tl
                                 JOIN tasks parent ON parent.id = tl.parent_id
@@ -2544,6 +2635,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 now,
                                 json.dumps({**meta, "spawning_at": now}),
                                 task_id,
+                                row["metadata"],
                             ),
                         )
                         if cursor.rowcount == 0:
@@ -3143,6 +3235,35 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
+                        if isinstance(meta, dict) and "pending_checkout_add" in meta:
+                            if (
+                                assignee in ("zf-reviewer", "human", "zf-orchestrator")
+                                or status in ("done", "triage")
+                                or (
+                                    row["pr_url"]
+                                    and status != "blocked"
+                                    and not meta.get("awaiting_pr")
+                                )
+                                or meta.get("operator_pr_hold") is True
+                                or meta.get("reviewer_handoff_pending")
+                                or meta.get("permanently_blocked")
+                                or meta.get("last_worker_failure")
+                            ):
+                                log_step_state(
+                                    "package",
+                                    task_id,
+                                    "deferred",
+                                    "checkout provisioning is still pending",
+                                )
+                                continue
+                            resumed = _resume_checkout_add(
+                                _disp, cursor, row, meta, db_path, "package", repo_alias
+                            )
+                            if resumed is None:
+                                continue
+                            row, meta = resumed
+                            workspace_path = row["workspace_path"]
+
                         repo_for_task: Path | None = None
                         if not workspace_path or not Path(workspace_path).exists():
                             repo_for_task, failed = _resolve_task_repo(
@@ -3374,16 +3495,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             ):
                                 continue
                         if (
-                            assignee
-                            not in (
-                                "zf-reviewer",
-                                "human",
-                                "zf-orchestrator",
-                            )
-                            and row["status"] != "triage"
+                            assignee not in ("zf-reviewer", "human", "zf-orchestrator")
+                            and status != "triage"
                             and (
                                 not row["pr_url"]
-                                or row["status"] in ("done", "blocked")
+                                or status == "blocked"
                                 or meta.get("awaiting_pr")
                             )
                         ):
@@ -3412,6 +3528,12 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 )
                                 if wt and Path(wt).exists():
                                     workspace_path = wt
+                                    refreshed = _checkout_setup_snapshot(
+                                        cursor, row, meta, workspace_path
+                                    )
+                                    if refreshed is None:
+                                        continue
+                                    row, meta = refreshed
                                 else:
                                     log_step_state(
                                         "package",
