@@ -54,6 +54,7 @@ from .config import (
     log_step_state,
     normalize_assignee,
 )
+from .github_pr import IncompleteReviewFeedbackError
 from .process_manager import (
     _identity_is_valid,
     _kernel_boot_id,
@@ -1963,6 +1964,23 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
         try:
             with sqlite3.connect(str(db_path), timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout=15000;")
+                # Direct callers can supply a database that dashboard startup
+                # has not initialized. Check the required schema on this connection.
+                mirror_schema = (
+                    "SELECT task_id, github_item_id FROM github_review_mirrors LIMIT 0"
+                )
+                try:
+                    conn.execute(mirror_schema)
+                except sqlite3.OperationalError:
+                    from migrations import run_migrations
+
+                    try:
+                        run_migrations(conn)
+                        conn.execute(mirror_schema)
+                    except (OSError, sqlite3.Error) as exc:
+                        raise RuntimeError(
+                            f"Database migration check failed for {db_path}: {exc}"
+                        ) from exc
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 _load_superseded_worker_stops(cursor, db_path)
@@ -4634,6 +4652,22 @@ def _poll_pr_and_route_review(
             )
             return True
 
+        # The aggregate verdict is not safe to act on without its feedback.
+        # Use a single fetched snapshot for both park checks and routing.
+        review_comments = [
+            c
+            for c in _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            )
+            if not _cap_arb.is_protocol_comment(c)
+        ]
+
         # A reviewer's approval answers the commit an arbitration FIX round
         # produced, whatever the PR's merge state: close the round before any
         # routing, or conflict routing requeues a builder and the open brief
@@ -4664,24 +4698,6 @@ def _poll_pr_and_route_review(
                 (json.dumps(meta), now, task_id),
             )
 
-        def _unprocessed_feedback(processed_ids: set[str]) -> list[dict]:
-            """PR comments this task has not processed, minus the arbitration
-            protocol's own records: requests and verdicts are not feedback."""
-            return [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if not _review_comment_handled(c, processed_ids)
-                and not _cap_arb.is_protocol_comment(c)
-            ]
-
         # A park waits on a person, whatever GitHub reports about the PR. On a
         # quiet poll - no unprocessed comment that is feedback - a plain
         # review-cap park (arbitration off, spent or unavailable) and a stuck
@@ -4694,8 +4710,9 @@ def _poll_pr_and_route_review(
             _cap_arb.is_review_cap_park(meta, status=row["status"], assignee=assignee)
             or _park_type == "stuck"
         ):
-            if not _unprocessed_feedback(
-                set(meta.get("processed_review_comment_ids", []))
+            processed_ids = set(meta.get("processed_review_comment_ids", []))
+            if not any(
+                not _review_comment_handled(c, processed_ids) for c in review_comments
             ):
                 log_step_state(
                     "pr_poll",
@@ -4756,17 +4773,6 @@ def _poll_pr_and_route_review(
                 )
             return True
 
-        if assignee not in ("zf-reviewer", "human") and (
-            row["status"] in ("done", "blocked") or meta.get("awaiting_pr")
-        ):
-            log_step_state(
-                "pr_poll",
-                task_id,
-                "skip",
-                f"assignee={assignee} owns task (status={row['status']}, awaiting_pr={bool(meta.get('awaiting_pr'))}); verdict routing deferred",
-            )
-            return False
-
         task_meta = {}
         try:
             cursor.execute(
@@ -4780,7 +4786,11 @@ def _poll_pr_and_route_review(
             pass
 
         processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
-        new_pr_comments = _unprocessed_feedback(processed_cmt_ids)
+        new_pr_comments = [
+            c
+            for c in review_comments
+            if not _review_comment_handled(c, processed_cmt_ids)
+        ]
 
         # PR author lives in metadata (set at
         # packaging); titles carry no state.
@@ -4816,6 +4826,23 @@ def _poll_pr_and_route_review(
         is_approved = (
             _pr_approval or blocked_type == "approved"
         ) and not has_actionable_feedback
+
+        if assignee not in ("zf-reviewer", "human") and (
+            row["status"] in ("done", "blocked") or meta.get("awaiting_pr")
+        ):
+            # The current owner can still package, but only a later review
+            # poll may handle the feedback.
+            for c in new_pr_comments:
+                _mirror_review_comment(
+                    cursor, task_id, c, now, audit=has_actionable_feedback
+                )
+            log_step_state(
+                "pr_poll",
+                task_id,
+                "skip",
+                f"assignee={assignee} owns task (status={row['status']}, awaiting_pr={bool(meta.get('awaiting_pr'))}); verdict routing deferred",
+            )
+            return False
 
         if has_actionable_feedback and (
             row["status"] in ("blocked", "todo")
@@ -5024,15 +5051,18 @@ def _poll_pr_and_route_review(
                 (task_id, reason_text, now),
             )
             return True
-        elif not is_approved and not has_actionable_feedback and new_pr_comments:
+        elif not is_approved and new_pr_comments:
             for c in new_pr_comments:
-                _mirror_review_comment(cursor, task_id, c, now)
-                processed_cmt_ids.add(c["comment_id"])
-            task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
-            cursor.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(task_meta), now, task_id),
-            )
+                _mirror_review_comment(
+                    cursor, task_id, c, now, audit=has_actionable_feedback
+                )
+            if not has_actionable_feedback:
+                processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+                task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
+                cursor.execute(
+                    "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(task_meta), now, task_id),
+                )
         elif is_approved and row["status"] in (
             "blocked",
             "todo",
@@ -5210,6 +5240,9 @@ def _poll_pr_and_route_review(
             f"state={pr_state} decision={decision or '-'} blocked_type={blocked_type} new_comments={len(new_pr_comments)}; no routing action",
         )
         return False
+    except IncompleteReviewFeedbackError as e:
+        log_step_state("pr_poll", task_id, "skip", str(e))
+        return True
     except Exception as e:
         log_step_state("pr_poll", task_id, "error", str(e))
         _log.info("Reviewer PR check skipped for task %s: %s", task_id, e)

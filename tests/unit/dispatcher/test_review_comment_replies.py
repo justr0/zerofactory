@@ -16,7 +16,10 @@ import os
 import subprocess
 from unittest.mock import patch
 
+import pytest
+
 from dispatcher import fetch_pr_review_comments, format_task_comment_body
+from dispatcher.github_pr import IncompleteReviewFeedbackError
 from tests.unit.dispatcher.test_reviewer_prompt import (
     mock_native_worker,
     prompt_from_native_worker,
@@ -66,6 +69,8 @@ def _fetch_comments(
         elif endpoint == "repos/acme/widget/pulls/7/comments":
             payload = inline
         elif endpoint == "repos/acme/widget/pulls/7/reviews":
+            if reviews is None:
+                return subprocess.CompletedProcess(cmd, 1, "", "rate limited")
             payload = reviews
         else:
             assert endpoint == "repos/acme/widget/issues/7/comments?per_page=100&page=1"
@@ -128,15 +133,26 @@ class TestFetchPrReviewCommentsReplySupport:
 
 
 class TestCanonicalReviewCommentIDs:
-    def test_review_summary_uses_one_key_across_metadata_and_rest(self, tmp_path):
+    def test_later_rest_review_replaces_metadata_payload_without_losing_alias(
+        self, tmp_path
+    ):
         comments = _fetch_comments(
             tmp_path,
             pr_data={
-                "reviews": [_metadata_item("PRR_review", body="Summary from metadata")],
+                "reviews": [
+                    _metadata_item(
+                        "PRR_review", body="Looks good to me", state="COMMENTED"
+                    )
+                ],
             },
             reviews=[
-                _rest_item(41, node_id="PRR_review"),
-                _rest_item(42, node_id="PRR_other", body="Summary from metadata"),
+                _rest_item(
+                    41,
+                    node_id="PRR_review",
+                    body="Fix the race before merging.",
+                    state="COMMENTED",
+                ),
+                _rest_item(42, body="Looks good to me", state="COMMENTED"),
             ],
         )
         assert [comment["comment_id"] for comment in comments] == [
@@ -144,7 +160,8 @@ class TestCanonicalReviewCommentIDs:
             "review_42",
         ]
         assert comments[0]["legacy_comment_ids"] == ["review_PRR_review"]
-        assert comments[0]["body"] == comments[1]["body"] == "Summary from metadata"
+        assert comments[0]["body"] == "Fix the race before merging."
+        assert comments[1]["body"] == "Looks good to me"
 
     def test_equal_body_and_numeric_ids_do_not_merge_kinds_or_thread_items(
         self, tmp_path
@@ -176,7 +193,6 @@ class TestCanonicalReviewCommentIDs:
                     _metadata_item(
                         "PRR_review", databaseId=41, state="CHANGES_REQUESTED", body=""
                     ),
-                    _metadata_item("PRR_unknown"),
                 ],
             },
             skip_api=True,
@@ -184,6 +200,42 @@ class TestCanonicalReviewCommentIDs:
         assert [comment["comment_id"] for comment in comments] == ["review_41"]
         assert comments[0]["legacy_comment_ids"] == ["review_PRR_review"]
         assert comments[0]["body"] == "Review submitted with state: CHANGES_REQUESTED"
+
+    @pytest.mark.parametrize("skip_api", [False, True])
+    def test_no_feedback_is_empty(self, tmp_path, skip_api):
+        assert _fetch_comments(tmp_path, skip_api=skip_api) == []
+
+    def test_unresolved_fetched_review_defers_when_rest_fetch_fails(self, tmp_path):
+        with pytest.raises(IncompleteReviewFeedbackError, match="review feedback"):
+            _fetch_comments(
+                tmp_path,
+                pr_data={
+                    "reviewDecision": "CHANGES_REQUESTED",
+                    "reviews": [_metadata_item("PRR_unknown", state="CHANGES_REQUESTED")],
+                },
+                reviews=None,
+                graphql=lambda _: {"data": {"n0": None}},
+            )
+
+    @pytest.mark.parametrize(
+        ("source", "namespace"),
+        [("inline", "inline"), ("reviews", "review"), ("issues", "issue")],
+    )
+    def test_trusted_rest_feedback_with_missing_id_is_incomplete(
+        self, tmp_path, source, namespace
+    ):
+        with pytest.raises(IncompleteReviewFeedbackError, match=f"{namespace} feedback"):
+            _fetch_comments(tmp_path, **{source: [_rest_item(None)]})
+
+    def test_unresolved_fetched_review_is_incomplete_even_when_api_is_disabled(
+        self, tmp_path
+    ):
+        with pytest.raises(IncompleteReviewFeedbackError, match="review feedback"):
+            _fetch_comments(
+                tmp_path,
+                pr_data={"reviews": [_metadata_item("PRR_unknown")]},
+                skip_api=True,
+            )
 
     def test_exact_node_fallback_matches_later_rest_poll(self, tmp_path):
         def graphql(cmd):
@@ -238,31 +290,24 @@ class TestCanonicalReviewCommentIDs:
             "review_PRR_other_encoding",
         ]
 
-    def test_unresolved_metadata_never_mints_a_key_or_matches_by_body(self, tmp_path):
+    @pytest.mark.parametrize(
+        "resolved_node",
+        [None, {"__typename": "IssueComment", "fullDatabaseId": "41"}],
+    )
+    def test_unresolved_metadata_does_not_match_rest_by_body(
+        self, tmp_path, resolved_node
+    ):
         def graphql(cmd):
-            assert 'n0: node(id: "PRR_missing")' in cmd[4]
-            assert 'n1: node(id: "PRR_wrong_type")' in cmd[4]
-            return {
-                "data": {
-                    "n0": None,
-                    "n1": {"__typename": "IssueComment", "fullDatabaseId": "41"},
-                },
-                "errors": [{"message": "Could not resolve node"}],
-            }
+            assert 'n0: node(id: "PRR_unknown")' in cmd[4]
+            return {"data": {"n0": resolved_node}}
 
-        comments = _fetch_comments(
-            tmp_path,
-            pr_data={
-                "reviews": [
-                    _metadata_item("PRR_missing"),
-                    _metadata_item("PRR_wrong_type"),
-                ],
-            },
-            reviews=[_rest_item(41)],
-            graphql=graphql,
-        )
-        assert [comment["comment_id"] for comment in comments] == ["review_41"]
-        assert "legacy_comment_ids" not in comments[0]
+        with pytest.raises(IncompleteReviewFeedbackError, match="review feedback"):
+            _fetch_comments(
+                tmp_path,
+                pr_data={"reviews": [_metadata_item("PRR_unknown")]},
+                reviews=[_rest_item(41)],
+                graphql=graphql,
+            )
 
 
 class TestFormatTaskCommentBodyReplySupport:

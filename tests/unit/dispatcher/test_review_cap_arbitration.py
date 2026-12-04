@@ -1038,7 +1038,7 @@ class TestConversationPagination:
     def test_review_fetch_sees_conversation_comments_beyond_the_first_page(
         self, tmp_path
     ):
-        page1 = [_convo(i, "noise", author="zf-reviewer") for i in range(100)]
+        page1 = [_convo(i, "noise", author="zf-reviewer") for i in range(1, 101)]
         page2 = [
             _convo(
                 500,

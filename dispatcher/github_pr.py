@@ -128,6 +128,10 @@ def _resolve_review_node_ids(
         return {}
 
 
+class IncompleteReviewFeedbackError(RuntimeError):
+    """Trusted GitHub feedback was fetched but cannot be identified canonically."""
+
+
 def fetch_pr_review_comments(
     repo_path: Path,
     pr_url: str | None = None,
@@ -148,6 +152,8 @@ def fetch_pr_review_comments(
 
     Returns standardized comment dicts keyed by namespaced numeric GitHub IDs.
     An item's optional legacy_comment_ids holds exact pre-normalization aliases.
+    Raises IncompleteReviewFeedbackError if fetched feedback cannot be identified
+    canonically. The caller must defer routing rather than use an incomplete batch.
     """
     if os.environ.get("ZEROFACTORY_SKIP_GIT"):
         return []
@@ -245,13 +251,20 @@ def fetch_pr_review_comments(
     def add_comment(
         namespace: str, numeric_id: str, comment: dict[str, Any], node_id: str
     ) -> None:
+        if not numeric_id:
+            raise IncompleteReviewFeedbackError(
+                f"Missing canonical GitHub ID for {namespace} feedback"
+            )
         cid = f"{namespace}_{numeric_id}"
-        stored = comments.setdefault(cid, comment)
-        stored["comment_id"] = cid
+        previous = comments.get(cid)
+        if previous and "legacy_comment_ids" in previous:
+            comment["legacy_comment_ids"] = previous["legacy_comment_ids"]
+        comment["comment_id"] = cid
+        comments[cid] = comment
         if node_id:
             legacy_id = f"{namespace}_{node_id}"
             if legacy_id != cid:
-                aliases = stored.setdefault("legacy_comment_ids", [])
+                aliases = comment.setdefault("legacy_comment_ids", [])
                 if legacy_id not in aliases:
                     aliases.append(legacy_id)
 
@@ -327,18 +340,11 @@ def fetch_pr_review_comments(
         else {}
     )
     for namespace, node_id, numeric_id, comment in metadata_comments:
-        # Never emit a competing opaque key if the exact numeric ID is unknown.
-        numeric_id = numeric_id or resolved.get((namespace, node_id))
-        if numeric_id:
-            add_comment(namespace, numeric_id, comment, node_id)
+        # Never emit a competing opaque key or route with missing feedback.
+        numeric_id = numeric_id or resolved.get((namespace, node_id), "")
+        add_comment(namespace, numeric_id, comment, node_id)
 
     for item in raw_inline:
-        numeric_id = _numeric_github_id(item.get("id"))
-        if not numeric_id:
-            continue
-        cid = f"inline_{numeric_id}"
-        if cid in comments:
-            continue
         author = (item.get("user") or {}).get("login") or ""
         if not is_trusted_reviewer(author, item.get("author_association") or ""):
             continue
@@ -346,26 +352,29 @@ def fetch_pr_review_comments(
         if not body:
             continue
         sugg_match = re.search(r"```suggestion\r?\n(.*?)\r?\n```", body, re.DOTALL)
-        comments[cid] = {
-            "comment_id": cid,
-            "type": "inline_review",
-            "author": author,
-            "state": "COMMENTED",
-            "body": body,
-            "path": item.get("path"),
-            "line": item.get("line") or item.get("original_line"),
-            "start_line": item.get("start_line") or item.get("original_start_line"),
-            "diff_hunk": item.get("diff_hunk"),
-            "suggestion": sugg_match.group(1) if sugg_match else None,
-            "in_reply_to": item.get("in_reply_to_id") or None,
-            "created_at": item.get("created_at") or "",
-        }
+        add_comment(
+            "inline",
+            _numeric_github_id(item.get("id")),
+            {
+                "type": "inline_review",
+                "author": author,
+                "state": "COMMENTED",
+                "body": body,
+                "path": item.get("path"),
+                "line": item.get("line") or item.get("original_line"),
+                "start_line": item.get("start_line") or item.get("original_start_line"),
+                "diff_hunk": item.get("diff_hunk"),
+                "suggestion": sugg_match.group(1) if sugg_match else None,
+                "in_reply_to": item.get("in_reply_to_id") or None,
+                "created_at": item.get("created_at") or "",
+            },
+            "",
+        )
 
     for namespace, items in rest_groups:
         for item, comment in summaries(items, namespace):
             numeric_id = _numeric_github_id(item.get("id"))
-            if numeric_id:
-                add_comment(namespace, numeric_id, comment, item.get("node_id") or "")
+            add_comment(namespace, numeric_id, comment, item.get("node_id") or "")
     return list(comments.values())
 
 

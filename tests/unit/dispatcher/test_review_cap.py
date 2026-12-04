@@ -31,7 +31,8 @@ from dispatcher import (
     is_reviewer_approval_comment,
     run_dispatch_cycle,
 )
-from dispatcher.github_pr import is_reviewer_pass_verdict
+from dispatcher import review_cap_arbitration as arb
+from dispatcher.github_pr import IncompleteReviewFeedbackError, is_reviewer_pass_verdict
 from migrations.runner import run_migrations
 
 
@@ -614,7 +615,15 @@ class TestApprovedParkIdempotent:
     park side effects every dispatch cycle (zf-hdz-4dc03cee: 450 duplicate
     `approved` activity rows from the non-idempotent branch)."""
 
-    def _seed_task(self, db_path: Path, task_id: str, meta: dict, assignee: str):
+    def _seed_task(
+        self,
+        db_path: Path,
+        task_id: str,
+        meta: dict,
+        assignee: str,
+        *,
+        status: str = "blocked",
+    ):
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
@@ -622,12 +631,13 @@ class TestApprovedParkIdempotent:
                     id, title, status, assignee, pr_url, metadata, workspace_path,
                     created_at, updated_at
                 )
-                VALUES (?, ?, 'blocked', ?, 'https://github.com/acme/repo/pull/7',
+                VALUES (?, ?, ?, ?, 'https://github.com/acme/repo/pull/7',
                         ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
                     "feat: approved once",
+                    status,
                     assignee,
                     json.dumps(meta),
                     str(db_path / "wt"),
@@ -636,7 +646,14 @@ class TestApprovedParkIdempotent:
             conn.commit()
 
     def _run_cycles(
-        self, db_path: Path, n: int, comments, decision: str = "", *, stop_result=True
+        self,
+        db_path: Path,
+        n: int,
+        comments,
+        decision: str = "",
+        *,
+        stop_result=True,
+        feedback_error: Exception | None = None,
     ):
         # Lock path must be a plain sibling file — under the sqlite file it
         # would raise ENOTDIR and the cycle would silently skip.
@@ -647,6 +664,11 @@ class TestApprovedParkIdempotent:
             "url": "https://github.com/acme/repo/pull/7",
             "mergeable": "MERGEABLE",
             "headRefOid": "sha_park",
+            "reviews": (
+                [{"state": "APPROVED", "commit": {"oid": "sha_park"}}]
+                if decision == "APPROVED"
+                else []
+            ),
         }
 
         def fake_subprocess_run(cmd, *args, **kwargs):
@@ -665,7 +687,12 @@ class TestApprovedParkIdempotent:
             patch(
                 "dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run
             ),
-            patch.object(dispatcher, "fetch_pr_review_comments", return_value=comments),
+            patch.object(
+                dispatcher,
+                "fetch_pr_review_comments",
+                return_value=comments,
+                side_effect=feedback_error,
+            ),
             patch.object(
                 dispatcher, "stop_task_worker", return_value=stop_result
             ) as mock_stop,
@@ -899,6 +926,105 @@ class TestApprovedParkIdempotent:
                 assert meta == initial_meta
                 assert workspace == str(db_path / "wt")
                 assert actions == [("review_comment",)]
+
+    @pytest.mark.parametrize("assignee", ["zf-reviewer", "human", "zf-orchestrator"])
+    def test_awaiting_pr_mirrors_feedback_without_consuming_it(
+        self, tmp_path: Path, monkeypatch, assignee: str
+    ):
+        db_path = tmp_path / "test.db"
+        _init_test_db(db_path)
+        monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
+        task_id = "t-awaiting-pr-feedback"
+        meta = {"awaiting_pr": True, "packaged_by": "zf-builder"}
+        self._seed_task(db_path, task_id, meta, assignee, status="running")
+        comments = [
+            {
+                "comment_id": "review_41",
+                "author": "human-reviewer",
+                "body": "Please check the error handling and fix the lost status.",
+                "state": "CHANGES_REQUESTED",
+                "type": "review",
+            },
+            {
+                "comment_id": "issue_42",
+                "author": "human-reviewer",
+                "body": "The rollout note looks good to me.",
+                "state": "COMMENTED",
+                "type": "pr_comment",
+            },
+        ]
+
+        mock_stop, mock_remove = self._run_cycles(db_path, n=2, comments=comments)
+        mock_stop.assert_not_called()
+        mock_remove.assert_not_called()
+        with sqlite3.connect(db_path) as conn:
+            status, owner, metadata = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (status, owner, json.loads(metadata)) == ("running", assignee, meta)
+            before = conn.execute(
+                "SELECT id, body FROM task_comments WHERE task_id = ? ORDER BY id",
+                (task_id,),
+            ).fetchall()
+            assert len(before) == 2
+            assert all(c["body"] in row[1] for c, row in zip(comments, before))
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'zf-reviewer', "
+                "metadata = ? WHERE id = ?",
+                (json.dumps({"packaged_by": "zf-builder"}), task_id),
+            )
+
+        mock_stop, mock_remove = self._run_cycles(db_path, n=1, comments=comments)
+        mock_stop.assert_called_once()
+        mock_remove.assert_called_once()
+        with sqlite3.connect(db_path) as conn:
+            status, owner, metadata = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (status, owner) == ("todo", "zf-builder")
+            assert set(json.loads(metadata)["processed_review_comment_ids"]) == {
+                "review_41",
+                "issue_42",
+            }
+            assert conn.execute(
+                "SELECT id, body FROM task_comments WHERE task_id = ? ORDER BY id",
+                (task_id,),
+            ).fetchall() == before
+
+    @pytest.mark.parametrize("decision", ["CHANGES_REQUESTED", "APPROVED"])
+    def test_incomplete_feedback_defers_verdict_without_closing_fix_round(
+        self, tmp_path: Path, decision: str
+    ):
+        db_path = tmp_path / "test.db"
+        _init_test_db(db_path)
+        task_id = "t-incomplete-review"
+        meta = {
+            "packaged_by": "zf-builder",
+            arb.STATE_KEY: {
+                "status": arb.STATUS_FIX_REQUESTED,
+                "decision_body": "Fix the failure to flush updates.",
+            },
+        }
+        self._seed_task(db_path, task_id, meta, "zf-reviewer")
+
+        mock_stop, mock_remove = self._run_cycles(
+            db_path,
+            n=1,
+            comments=[],
+            decision=decision,
+            feedback_error=IncompleteReviewFeedbackError("Missing canonical review ID"),
+        )
+        mock_stop.assert_not_called()
+        mock_remove.assert_not_called()
+        with sqlite3.connect(db_path) as conn:
+            status, owner, metadata = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (status, owner, json.loads(metadata)) == (
+                "blocked",
+                "zf-reviewer",
+                meta,
+            )
 
 
 # Verbatim review of aesop-engine PR #23 (2026-11-25). The reviewer passed the code and
