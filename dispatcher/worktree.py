@@ -809,9 +809,9 @@ def setup_worktree(
                     checked_out, task_root, worktree_base
                 )
         new_checkout = not os.path.lexists(worktree_dir)
-        supported = supports_durable_checkout_add()
+        supported = (pending or new_checkout) and supports_durable_checkout_add(repo_path)
         if pending and not supported:
-            raise ValueError("this platform cannot safely finish the pending checkout add")
+            raise ValueError("this platform or Git ref backend cannot finish the pending checkout add safely")
         durable = pending or (new_checkout and supported)
         if not pending and not new_checkout and not _reusable_primary_checkout(
             repo_path, worktree_dir, branch_name
@@ -831,7 +831,7 @@ def setup_worktree(
         if default_branch is None:
             default_branch = _d().sync_repo_main(repo_path, default_branch=target_branch)
         if new_checkout and not durable:
-            # This platform cannot release a locked add by proven identity.
+            # Keep ordinary setup available when exact recovery is unsupported.
             worktree_dir.parent.mkdir(parents=True, exist_ok=True)
             *options, ref = _checkout_add_ref_args(repo_path, branch_name, default_branch, run_git)
             if os.path.lexists(worktree_dir):

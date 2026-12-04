@@ -97,6 +97,9 @@ def test_checkout_proof_round_trips_git_path_bytes(
     [
         "before-index",
         "before-admin",
+        "missing-pointer",
+        "empty-pointer",
+        "conflicting-pointer",
         "owner-entry",
         "conflicting-head",
         "conflicting-common",
@@ -117,19 +120,35 @@ def test_partial_locked_git_registration_recovery(
     (admin / "index").unlink()
     tracked = checkout / "README.md"
     tracked.unlink()
-    pointer = (checkout / ".git").read_bytes()
+    gitfile = checkout / ".git"
+    pointer = gitfile.read_bytes()
+    unrelated = tmp_path / "unrelated"
+    _git(
+        git_repo, "worktree", "add", "--detach", "--lock", "--reason",
+        "unrelated owner", str(unrelated), "HEAD",
+    )
+    foreign_gitfile = (unrelated / ".git").read_bytes()
+    foreign_path = os.fsdecode(foreign_gitfile.removeprefix(b"gitdir: ").rstrip(b"\n"))
+    foreign_admin = (unrelated / foreign_path).resolve()
+    foreign_lock = (foreign_admin / "locked").read_bytes()
+    foreign_link = (foreign_admin / "gitdir").read_bytes()
     lock = admin / "locked"
     reason = lock.read_bytes()
     head = admin / "HEAD"
     common = admin / "commondir"
     original_head = head.read_bytes()
     owner_file = checkout / "keep.txt"
-    if cut in {"before-admin", "owner-entry"}:
+    if cut in {"before-admin", "owner-entry", "missing-pointer", "empty-pointer"}:
         for path in (head, common):
             path.unlink()
+    if cut == "missing-pointer":
+        gitfile.unlink()
+    elif cut == "empty-pointer":
+        gitfile.write_bytes(b"")
     conflict = {
         "conflicting-head": (head, b"ref: refs/heads/main\n"),
         "conflicting-common": (common, b"../unrelated-repo\n"),
+        "conflicting-pointer": (gitfile, b"gitdir: ../unrelated-repo\n"),
     }.get(cut)
     if conflict is not None:
         path, data = conflict
@@ -144,10 +163,15 @@ def test_partial_locked_git_registration_recovery(
             mutations.append(command[1:])
         return subprocess.run(command, **kwargs)
 
-    if cut in {"before-index", "before-admin"}:
+    if cut in {"before-index", "before-admin", "missing-pointer", "empty-pointer"}:
         recovered = provision.add_locked_checkout(intent, args, run_git=record_recovery)
         assert mutations == [["read-tree", "-m", "-u", "HEAD"]]
-        assert recovered == proof and recovered.locked
+        assert recovered.locked and recovered.git_dir_id == proof.git_dir_id
+        assert Path(recovered.git_dir) == admin
+        assert provision.load_checkout_add(intent) == recovered
+        if cut not in {"missing-pointer", "empty-pointer"}:
+            assert recovered.git_file_id == proof.git_file_id
+            assert gitfile.read_bytes() == pointer
         assert tracked.read_bytes().startswith(b"# Test Repo")
         assert (admin / "index").is_file()
         assert head.read_bytes() == original_head
@@ -167,8 +191,37 @@ def test_partial_locked_git_registration_recovery(
             assert conflict is not None
             path, data = conflict
             assert path.read_bytes() == data
-    assert (checkout / ".git").read_bytes() == pointer
+        if cut != "conflicting-pointer":
+            assert gitfile.read_bytes() == pointer
     assert lock.read_bytes() == reason
+    assert (unrelated / ".git").read_bytes() == foreign_gitfile
+    assert (foreign_admin / "locked").read_bytes() == foreign_lock
+    assert (foreign_admin / "gitdir").read_bytes() == foreign_link
+
+
+def test_reftable_rejection_does_not_stage_or_stamp_checkout(tmp_path: Path):
+    repo = tmp_path / "reftable"
+    init = subprocess.run(
+        ["git", "init", "--ref-format=reftable", "-b", "main", str(repo)],
+        capture_output=True,
+        timeout=5,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if b"unknown option" in init.stderr and b"ref-format" in init.stderr:
+        pytest.skip("installed Git predates reftable repositories")
+    init.check_returncode()
+    assert _git(repo, "rev-parse", "--show-ref-format").strip() == b"reftable"
+    common = repo / ".git"
+    attrs = set(os.listxattr(common))
+    checkout = tmp_path / "checkout"
+
+    assert not provision.supports_durable_checkout_add(repo)
+    with pytest.raises(ValueError, match="files reference backend"):
+        provision.plan_checkout_add(repo, checkout, _REF, _NONCE)
+
+    assert set(tmp_path.iterdir()) == {repo}
+    assert set(os.listxattr(common)) == attrs
+    assert not (common / "worktrees").exists()
 
 
 def test_replay_uses_branch_claim_after_atomic_ref_creation(
