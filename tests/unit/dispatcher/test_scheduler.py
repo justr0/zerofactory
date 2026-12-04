@@ -6932,6 +6932,12 @@ def test_pr_conflict_refuses_board_alias_retarget(tmp_path: Path, lane: str):
         ("https://elsewhere.example/o/prior.git", True, False),
         ("https://github.com/O/Prior.git", False, True),
         ("git@github.com:o/prior.git", True, True),
+        ("ssh://git@ssh.github.com:443/O/Prior.git", False, True),
+        ("https://ssh.github.com:443/o/prior.git", False, False),
+        ("ssh://git@ssh.github.com/o/prior.git", False, False),
+        ("ssh://git@ssh.github.com:22/o/prior.git", False, False),
+        ("ssh://other@ssh.github.com:443/o/prior.git", False, False),
+        ("ssh://git@ssh.elsewhere.example:443/o/prior.git", False, False),
     ],
 )
 def test_checkout_less_conflict_requires_saved_pr_repository(
@@ -6996,6 +7002,7 @@ def test_checkout_less_conflict_requires_saved_pr_repository(
 
 @pytest.mark.parametrize(("pr_state", "foreign_primary"), [
     ("MERGED", False), ("CLOSED", False), ("MERGED", True),
+    ("OPEN", False),
 ])
 def test_pr_poll_ignores_sibling_without_adopting_it(
     tmp_path: Path, git_repo: Path, pr_state: str, foreign_primary: bool,
@@ -7040,6 +7047,7 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
         selectors.append(cmd[3])
         return subprocess.CompletedProcess(cmd, 0, json.dumps({
             "state": pr_state, "url": pr_url,
+            **({"reviewDecision": "CHANGES_REQUESTED"} if pr_state == "OPEN" else {}),
         }), "")
 
     with (
@@ -7050,16 +7058,27 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
         patch.object(subprocess, "run", side_effect=poll),
         patch.object(dispatcher, "_remove_worktree") as remove,
         patch.object(dispatcher, "_delete_remote_branch") as delete,
+        patch.object(dispatcher, "setup_worktree") as setup,
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]) as feedback,
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
 
     remove.assert_not_called()
     delete.assert_not_called()
+    setup.assert_not_called()
+    feedback.assert_not_called()
     assert (leftover / ".git").is_file()
     latest = _read_task(db_path, task_id)
     if foreign_primary:
         assert selectors == []
         assert latest == before
+    elif pr_state == "OPEN":
+        assert selectors == [f"task/{task_id}"]
+        assert latest == before
+        with sqlite3.connect(db_path) as conn:
+            assert not conn.execute(
+                "SELECT 1 FROM task_activity WHERE task_id = ?", (task_id,),
+            ).fetchone()
     else:
         assert selectors == [f"task/{task_id}"]
         assert (latest["status"], latest["workspace_path"], latest["pr_url"]) == (

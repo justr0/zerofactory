@@ -458,8 +458,11 @@ def _remote_repository_identity(url: str) -> tuple[str, str, str] | None:
         r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
         origin.path.rstrip("/").removesuffix(".git"),
     )
-    if origin.scheme in {"https", "http", "ssh", "git"} and origin.hostname and remote:
-        return origin.hostname, remote[1].lower(), remote[2].lower()
+    host = origin.hostname
+    if origin.scheme == "ssh" and origin.netloc == "git@ssh.github.com:443":
+        host = "github.com"
+    if origin.scheme in {"https", "http", "ssh", "git"} and host and remote:
+        return host, remote[1].lower(), remote[2].lower()
     return None
 
 
@@ -3699,7 +3702,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
-                        if meta.get("operator_pr_hold") is True or (
+                        # Siblings cannot authorize routing or packaging for a missing primary.
+                        if siblings_remain or meta.get("operator_pr_hold") is True or (
                             status == "blocked"
                             and assignee == "human"
                             and meta.get("reviewer_handoff_pending")
@@ -3761,7 +3765,6 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 tenant,
                                 db_path,
                                 now,
-                                siblings_remain=siblings_remain,
                             ):
                                 continue
                             if conn.in_transaction:
