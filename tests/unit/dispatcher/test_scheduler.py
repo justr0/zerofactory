@@ -19,6 +19,7 @@ import pytest
 
 from dispatcher import fcntl
 from dispatcher.scheduler import run_dispatch_cycle
+from migrations.runner import get_migrations_dir
 
 
 _TASK_COLS = "(id, title, description, status, assignee, priority, metadata, skills, workspace_kind, workspace_path, branch_name, board_slug, tenant, pr_url, updated_at, created_at)"
@@ -128,7 +129,11 @@ def _init_test_db(db_path: Path):
             )
             """
         )
-        conn.commit()
+        conn.executescript(
+            (get_migrations_dir() / "0002_github_review_mirrors.sql").read_text(
+                encoding="utf-8"
+            )
+        )
 
 _TEST_WORKER_PIDS = count(700_000)
 

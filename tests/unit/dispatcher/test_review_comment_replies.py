@@ -11,6 +11,7 @@ Covers:
   review comment on GitHub.
 """
 
+import json
 import os
 import subprocess
 from unittest.mock import patch
@@ -22,29 +23,71 @@ from tests.unit.dispatcher.test_reviewer_prompt import (
 )
 
 
-def _gh_api_response(payload):
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout=payload, stderr="")
+_PR_URL = "https://github.com/acme/widget/pull/7"
+_BODY = "Fix the race."
 
 
-def _fetch_inline(repo_path, items):
-    """Drive the gh-api fetch path of fetch_pr_review_comments with fake output."""
-    import json
+def _rest_item(item_id, **fields):
+    return {
+        "id": item_id,
+        "user": {"login": "human1"},
+        "author_association": "OWNER",
+        "body": _BODY,
+        **fields,
+    }
 
+
+def _metadata_item(node_id, **fields):
+    return {
+        "id": node_id,
+        "author": {"login": "human1"},
+        "authorAssociation": "OWNER",
+        "body": _BODY,
+        **fields,
+    }
+
+
+def _fetch_comments(
+    repo_path,
+    *,
+    inline=(),
+    reviews=(),
+    issues=(),
+    pr_data=None,
+    graphql=None,
+    skip_api=False,
+):
     def fake_run(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "gh":
-            if len(cmd) > 2 and "pulls/7/comments" in cmd[2]:
-                return _gh_api_response(json.dumps(items))
-            return _gh_api_response("[]")
-        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+        assert cmd[:2] == ["gh", "api"]
+        endpoint = cmd[2]
+        if endpoint == "graphql":
+            assert graphql is not None, "Unexpected GraphQL node resolution"
+            payload = graphql(cmd)
+        elif endpoint == "repos/acme/widget/pulls/7/comments":
+            payload = inline
+        elif endpoint == "repos/acme/widget/pulls/7/reviews":
+            payload = reviews
+        else:
+            assert endpoint == "repos/acme/widget/issues/7/comments?per_page=100&page=1"
+            payload = issues
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
 
     with (
-        patch("subprocess.run", side_effect=fake_run),
-        patch.dict(os.environ, {}, clear=False),
+        patch("dispatcher.github_pr.subprocess.run", side_effect=fake_run) as run,
+        patch.dict(
+            os.environ,
+            {
+                "ZEROFACTORY_SKIP_GIT": "",
+                "ZEROFACTORY_SKIP_GH_API": "1" if skip_api else "",
+            },
+        ),
     ):
-        os.environ.pop("ZEROFACTORY_SKIP_GIT", None)
-        return fetch_pr_review_comments(
-            repo_path=repo_path, pr_url="https://github.com/acme/widget/pull/7"
+        items = fetch_pr_review_comments(
+            repo_path=repo_path, pr_url=_PR_URL, pr_data=pr_data
         )
+    if skip_api:
+        run.assert_not_called()
+    return items
 
 
 class TestFetchPrReviewCommentsReplySupport:
@@ -62,7 +105,7 @@ class TestFetchPrReviewCommentsReplySupport:
                 "created_at": "2026-09-29T00:00:00Z",
             }
         ]
-        comments = _fetch_inline(tmp_path, items)
+        comments = _fetch_comments(tmp_path, inline=items)
         assert len(comments) == 1
         assert comments[0]["comment_id"] == "inline_111"
         assert comments[0]["in_reply_to"] == 100
@@ -80,8 +123,146 @@ class TestFetchPrReviewCommentsReplySupport:
                 "created_at": "2026-09-29T00:00:00Z",
             }
         ]
-        comments = _fetch_inline(tmp_path, items)
+        comments = _fetch_comments(tmp_path, inline=items)
         assert comments[0]["in_reply_to"] is None
+
+
+class TestCanonicalReviewCommentIDs:
+    def test_review_summary_uses_one_key_across_metadata_and_rest(self, tmp_path):
+        comments = _fetch_comments(
+            tmp_path,
+            pr_data={
+                "reviews": [_metadata_item("PRR_review", body="Summary from metadata")],
+            },
+            reviews=[
+                _rest_item(41, node_id="PRR_review"),
+                _rest_item(42, node_id="PRR_other", body="Summary from metadata"),
+            ],
+        )
+        assert [comment["comment_id"] for comment in comments] == [
+            "review_41",
+            "review_42",
+        ]
+        assert comments[0]["legacy_comment_ids"] == ["review_PRR_review"]
+        assert comments[0]["body"] == comments[1]["body"] == "Summary from metadata"
+
+    def test_equal_body_and_numeric_ids_do_not_merge_kinds_or_thread_items(
+        self, tmp_path
+    ):
+        comments = _fetch_comments(
+            tmp_path,
+            inline=[_rest_item(41), _rest_item(42, in_reply_to_id=41)],
+            reviews=[_rest_item(41)],
+            issues=[_rest_item(41, node_id="IC_conversation")],
+            pr_data={"comments": [_metadata_item("IC_conversation")]},
+        )
+        by_id = {comment["comment_id"]: comment for comment in comments}
+        assert len(comments) == 4
+        assert {key: item["type"] for key, item in by_id.items()} == {
+            "inline_41": "inline_review",
+            "inline_42": "inline_review",
+            "review_41": "review_summary",
+            "issue_41": "pr_comment",
+        }
+        assert by_id["inline_42"]["in_reply_to"] == 41
+        assert by_id["issue_41"]["legacy_comment_ids"] == ["issue_IC_conversation"]
+        assert {comment["body"] for comment in comments} == {_BODY}
+
+    def test_metadata_database_id_works_without_api(self, tmp_path):
+        comments = _fetch_comments(
+            tmp_path,
+            pr_data={
+                "reviews": [
+                    _metadata_item(
+                        "PRR_review", databaseId=41, state="CHANGES_REQUESTED", body=""
+                    ),
+                    _metadata_item("PRR_unknown"),
+                ],
+            },
+            skip_api=True,
+        )
+        assert [comment["comment_id"] for comment in comments] == ["review_41"]
+        assert comments[0]["legacy_comment_ids"] == ["review_PRR_review"]
+        assert comments[0]["body"] == "Review submitted with state: CHANGES_REQUESTED"
+
+    def test_exact_node_fallback_matches_later_rest_poll(self, tmp_path):
+        def graphql(cmd):
+            assert cmd[3] == "-f"
+            assert 'n0: node(id: "IC_conversation")' in cmd[4]
+            assert 'n1: node(id: "PRR_review")' in cmd[4]
+            assert "fullDatabaseId" in cmd[4]
+            return {
+                "data": {
+                    "n0": {"__typename": "IssueComment", "fullDatabaseId": "5678901234"},
+                    "n1": {
+                        "__typename": "PullRequestReview",
+                        "fullDatabaseId": "6789012345",
+                    },
+                },
+            }
+
+        fallback = _fetch_comments(
+            tmp_path,
+            pr_data={
+                "reviews": [_metadata_item("PRR_review")],
+                "comments": [_metadata_item("IC_conversation")],
+            },
+            graphql=graphql,
+        )
+        rest = _fetch_comments(
+            tmp_path,
+            reviews=[_rest_item(6789012345, node_id="PRR_review")],
+            issues=[_rest_item(5678901234, node_id="IC_conversation")],
+        )
+        assert fallback == rest
+        assert [comment["comment_id"] for comment in fallback] == [
+            "review_6789012345",
+            "issue_5678901234",
+        ]
+
+        mixed_id_formats = _fetch_comments(
+            tmp_path,
+            pr_data={
+                "reviews": [_metadata_item("PRR_review")],
+                "comments": [_metadata_item("IC_conversation")],
+            },
+            reviews=[_rest_item(6789012345, node_id="PRR_other_encoding")],
+            graphql=graphql,
+        )
+        assert [item["comment_id"] for item in mixed_id_formats] == [
+            "review_6789012345",
+            "issue_5678901234",
+        ]
+        assert mixed_id_formats[0]["legacy_comment_ids"] == [
+            "review_PRR_review",
+            "review_PRR_other_encoding",
+        ]
+
+    def test_unresolved_metadata_never_mints_a_key_or_matches_by_body(self, tmp_path):
+        def graphql(cmd):
+            assert 'n0: node(id: "PRR_missing")' in cmd[4]
+            assert 'n1: node(id: "PRR_wrong_type")' in cmd[4]
+            return {
+                "data": {
+                    "n0": None,
+                    "n1": {"__typename": "IssueComment", "fullDatabaseId": "41"},
+                },
+                "errors": [{"message": "Could not resolve node"}],
+            }
+
+        comments = _fetch_comments(
+            tmp_path,
+            pr_data={
+                "reviews": [
+                    _metadata_item("PRR_missing"),
+                    _metadata_item("PRR_wrong_type"),
+                ],
+            },
+            reviews=[_rest_item(41)],
+            graphql=graphql,
+        )
+        assert [comment["comment_id"] for comment in comments] == ["review_41"]
+        assert "legacy_comment_ids" not in comments[0]
 
 
 class TestFormatTaskCommentBodyReplySupport:

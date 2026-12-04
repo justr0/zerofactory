@@ -12,10 +12,18 @@ import pytest
 
 from dispatcher.github_pr import attempt_pr_automerge, is_task_automerge_enabled
 from dispatcher.worker_spawner import spawn_agent_worker
+from migrations.runner import get_migrations_dir
 from tests.unit.dispatcher.test_reviewer_prompt import (
     mock_native_worker,
     prompt_from_native_worker,
 )
+
+
+@pytest.fixture
+def review_mirror_migration():
+    return (get_migrations_dir() / "0002_github_review_mirrors.sql").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_is_task_automerge_enabled_board_default():
@@ -163,7 +171,9 @@ def test_worker_prompt_automerge_injection(
         assert directive in prompt
 
 
-def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
+def test_scheduler_automerge_on_approval(
+    tmp_path, monkeypatch, review_mirror_migration
+):
     """When zf-reviewer approves and automerge is enabled, scheduler auto-merges and moves task to done."""
     from dispatcher.scheduler import _poll_pr_and_route_review
 
@@ -195,6 +205,7 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
     conn.execute(
         "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
     )
+    conn.executescript(review_mirror_migration)
 
     conn.execute("INSERT INTO boards VALUES ('test-board', 1)")
     conn.execute("INSERT INTO board_repositories VALUES ('test-board', 'repo-1', '[]')")
@@ -267,7 +278,9 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
     conn.close()
 
 
-def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monkeypatch):
+def test_scheduler_automerge_on_approval_with_task_tags_override(
+    tmp_path, monkeypatch, review_mirror_migration
+):
     """When board automerge is disabled (0), task tag 'automerge' still triggers auto-merge on approval."""
     from dispatcher.scheduler import _poll_pr_and_route_review
 
@@ -300,6 +313,7 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
     conn.execute(
         "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
     )
+    conn.executescript(review_mirror_migration)
 
     # Board default is 0 (disabled)
     conn.execute("INSERT INTO boards VALUES ('test-board', 0)")
@@ -373,7 +387,9 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
     conn.close()
 
 
-def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypatch):
+def test_scheduler_automerge_on_approval_fallback_tags_query(
+    tmp_path, monkeypatch, review_mirror_migration
+):
     """If row is missing tags column, scheduler falls back to querying tags from tasks table."""
     from dispatcher.scheduler import _poll_pr_and_route_review
 
@@ -405,6 +421,7 @@ def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypat
     conn.execute(
         "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
     )
+    conn.executescript(review_mirror_migration)
 
     conn.execute("INSERT INTO boards VALUES ('test-board', 0)")
     conn.execute("INSERT INTO board_repositories VALUES ('test-board', 'repo-1', '[]')")

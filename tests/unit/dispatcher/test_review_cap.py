@@ -32,6 +32,7 @@ from dispatcher import (
     run_dispatch_cycle,
 )
 from dispatcher.github_pr import is_reviewer_pass_verdict
+from migrations.runner import run_migrations
 
 
 class TestReviewerApprovalComment:
@@ -165,85 +166,7 @@ class TestActionableReviewComment:
 
 
 def _init_test_db(db_path: Path):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT,
-                description TEXT,
-                status TEXT DEFAULT 'todo',
-                assignee TEXT,
-                priority TEXT DEFAULT 'P1',
-                metadata TEXT,
-                skills TEXT,
-                workspace_kind TEXT,
-                workspace_path TEXT,
-                branch_name TEXT,
-                board_slug TEXT,
-                tenant TEXT,
-                pr_url TEXT,
-                updated_at INTEGER,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_links (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                parent_id TEXT,
-                child_id TEXT,
-                link_type TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                actor TEXT,
-                action TEXT,
-                details TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                author TEXT,
-                body TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE boards (
-                slug TEXT PRIMARY KEY,
-                name TEXT,
-                description TEXT,
-                git_url TEXT,
-                target_branch TEXT,
-                max_concurrent_running INTEGER DEFAULT 1
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at INTEGER
-            )
-            """
-        )
-        conn.commit()
+    run_migrations(db_path)
 
 
 def _managed_workspace(repo_path: Path, task_id: str) -> Path:
@@ -271,8 +194,12 @@ class TestReviewCapPerCommit:
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2', ?, ?)
+                INSERT INTO tasks (
+                    id, title, status, assignee, pr_url, metadata, workspace_path,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2',
+                        ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
@@ -347,8 +274,12 @@ class TestReviewCapPerCommit:
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/1', ?, ?)
+                INSERT INTO tasks (
+                    id, title, status, assignee, pr_url, metadata, workspace_path,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/1',
+                        ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
@@ -464,8 +395,12 @@ class TestReviewCapPerCommit:
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2', ?, ?)
+                INSERT INTO tasks (
+                    id, title, status, assignee, pr_url, metadata, workspace_path,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/2',
+                        ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
@@ -583,8 +518,12 @@ class TestReviewCapPerCommit:
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/3', ?, ?)
+                INSERT INTO tasks (
+                    id, title, status, assignee, pr_url, metadata, workspace_path,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'blocked', 'zf-reviewer', 'https://github.com/acme/repo/pull/3',
+                        ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
@@ -637,8 +576,9 @@ class TestReviewCapPerCommit:
             patch.object(dispatcher, "stop_task_worker") as mock_stop,
             patch.object(dispatcher, "setup_worktree") as mock_setup,
         ):
-            res = run_dispatch_cycle(db_path)
-            assert res["ok"] is True
+            for _ in range(2):
+                res = run_dispatch_cycle(db_path)
+                assert res["ok"] is True
             mock_stop.assert_not_called()
             mock_setup.assert_not_called()
 
@@ -652,11 +592,17 @@ class TestReviewCapPerCommit:
             assert row["status"] == "blocked"
 
             # Comment was recorded in task_comments
-            comment_row = conn.execute(
+            (comment_row,) = conn.execute(
                 "SELECT author, body FROM task_comments WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            assert comment_row is not None
+            ).fetchall()
             assert "[AI:zf-builder] Builder verification" in comment_row["body"]
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM task_activity WHERE task_id = ? AND action = 'review_comment'",
+                    (task_id,),
+                ).fetchone()
+                is None
+            )
 
             # ID added to processed_review_comment_ids
             meta = json.loads(row["metadata"])
@@ -672,8 +618,12 @@ class TestApprovedParkIdempotent:
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path)
-                VALUES (?, ?, 'blocked', ?, 'https://github.com/acme/repo/pull/7', ?, ?)
+                INSERT INTO tasks (
+                    id, title, status, assignee, pr_url, metadata, workspace_path,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'blocked', ?, 'https://github.com/acme/repo/pull/7',
+                        ?, ?, unixepoch(), unixepoch())
                 """,
                 (
                     task_id,
@@ -685,7 +635,9 @@ class TestApprovedParkIdempotent:
             )
             conn.commit()
 
-    def _run_cycles(self, db_path: Path, n: int, comments, decision: str = ""):
+    def _run_cycles(
+        self, db_path: Path, n: int, comments, decision: str = "", *, stop_result=True
+    ):
         # Lock path must be a plain sibling file — under the sqlite file it
         # would raise ENOTDIR and the cycle would silently skip.
         lock_file = db_path.parent / "dispatcher.lock"
@@ -714,7 +666,9 @@ class TestApprovedParkIdempotent:
                 "dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run
             ),
             patch.object(dispatcher, "fetch_pr_review_comments", return_value=comments),
-            patch.object(dispatcher, "stop_task_worker") as mock_stop,
+            patch.object(
+                dispatcher, "stop_task_worker", return_value=stop_result
+            ) as mock_stop,
             patch.object(dispatcher, "_remove_worktree") as mock_remove,
             patch.object(dispatcher, "setup_worktree"),
         ):
@@ -804,36 +758,53 @@ class TestApprovedParkIdempotent:
                 "blocked_reason": "Reviewer approved; awaiting human merge",
                 "blocked_reason_type": "approved",
                 "packaged_by": "zf-builder",
-                "processed_review_comment_ids": ["cmt_old"],
+                "processed_review_comment_ids": ["issue_IC_old"],
             },
             assignee="human",
         )
         late_comment = [
             {
-                "comment_id": "cmt_late",
+                "comment_id": "issue_8",
+                "legacy_comment_ids": ["issue_IC_old_suffix"],
                 "author": "reviewer1",
-                "body": "One more nit on naming.",
+                "body": "Looks good to me.",
+                "state": "APPROVED",
+            },
+            {
+                "comment_id": "issue_7",
+                "legacy_comment_ids": ["issue_IC_old"],
+                "author": "reviewer1",
+                "body": "Please fix the previous issue.",
                 "state": "COMMENTED",
-            }
+            },
         ]
 
-        self._run_cycles(db_path, n=2, comments=late_comment)
+        mock_stop, mock_remove = self._run_cycles(db_path, n=2, comments=late_comment)
+        mock_stop.assert_not_called()
+        mock_remove.assert_not_called()
 
         assert self._approved_rows(db_path, task_id) == 0
         with sqlite3.connect(str(db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            bodies = [
-                r["body"]
-                for r in conn.execute(
-                    "SELECT body FROM task_comments WHERE task_id = ?", (task_id,)
-                )
-            ]
-            assert any("One more nit" in b for b in bodies)
+            ((body,),) = conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            assert "Looks good to me." in body
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'review_comment'",
+                    (task_id,),
+                ).fetchone()[0]
+                == 1
+            )
             meta_row = conn.execute(
                 "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
             meta = json.loads(meta_row["metadata"])
-            assert "cmt_late" in meta["processed_review_comment_ids"]
+            assert set(meta["processed_review_comment_ids"]) == {
+                "issue_IC_old",
+                "issue_8",
+            }
 
     def test_actionable_comment_on_parked_approved_task_unparks_to_builder(
         self, tmp_path: Path
@@ -875,6 +846,59 @@ class TestApprovedParkIdempotent:
             assert "blocked_reason" not in meta
             assert "blocked_reason_type" not in meta
             assert "cmt_human_feedback" in meta["processed_review_comment_ids"]
+
+    def test_stop_deferral_does_not_duplicate_or_consume_feedback(
+        self, tmp_path: Path, monkeypatch
+    ):
+        db_path = tmp_path / "test.db"
+        _init_test_db(db_path)
+        monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
+        task_id = "t-feedback-stop-deferred"
+        initial_meta = {"packaged_by": "zf-builder", "blocked_reason_type": "approved"}
+        self._seed_task(db_path, task_id, initial_meta, assignee="human")
+        comments = [
+            {
+                "comment_id": "issue_123",
+                "author": "human-reviewer",
+                "body": "Please fix CORS: clients cannot read the status.",
+                "state": "COMMENTED",
+                "type": "pr_comment",
+            }
+        ]
+
+        for stopped in (False, False, True):
+            # No aggregate changes-requested verdict: the comment is the only trigger.
+            mock_stop, mock_remove = self._run_cycles(
+                db_path, n=1, comments=comments, stop_result=stopped
+            )
+            mock_stop.assert_called_once()
+            assert mock_remove.call_count == int(stopped)
+
+            with sqlite3.connect(db_path) as conn:
+                status, assignee, raw_meta, workspace = conn.execute(
+                    "SELECT status, assignee, metadata, workspace_path FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                meta = json.loads(raw_meta)
+                ((body,),) = conn.execute(
+                    "SELECT body FROM task_comments WHERE task_id = ?", (task_id,)
+                ).fetchall()
+                assert "Please fix CORS" in body
+                actions = conn.execute(
+                    "SELECT action FROM task_activity WHERE task_id = ? "
+                    "AND action IN ('review_comment', 'changes_requested') ORDER BY id",
+                    (task_id,),
+                ).fetchall()
+            if stopped:
+                assert (status, assignee) == ("todo", "zf-builder")
+                assert meta["review_round"] == 1
+                assert meta["processed_review_comment_ids"] == ["issue_123"]
+                assert actions == [("review_comment",), ("changes_requested",)]
+            else:
+                assert (status, assignee) == ("blocked", "human")
+                assert meta == initial_meta
+                assert workspace == str(db_path / "wt")
+                assert actions == [("review_comment",)]
 
 
 # Verbatim review of aesop-engine PR #23 (2026-11-25). The reviewer passed the code and

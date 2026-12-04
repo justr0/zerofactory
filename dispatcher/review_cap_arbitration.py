@@ -582,8 +582,12 @@ def normalize_conversation_comment(item: dict[str, Any]) -> dict[str, Any]:
     cid = str(raw_id) if raw_id is not None else ""
     if cid and not cid.startswith("issue_"):
         cid = f"issue_{cid}"
+    aliases = item.get("legacy_comment_ids", ())
+    if item.get("node_id") and (alias := f"issue_{item['node_id']}") != cid:
+        aliases = (*aliases, alias)
     return {
         "comment_id": cid,
+        "legacy_comment_ids": aliases,
         "type": "pr_comment",
         "author": user.get("login") or item.get("author") or "",
         "body": str(item.get("body") or ""),
@@ -707,6 +711,7 @@ def find_arbitration_verdict(
         decision = {
             "verdict": match.group("verdict").upper(),
             "comment_id": comment["comment_id"],
+            "legacy_comment_ids": comment["legacy_comment_ids"],
             "author": comment["author"],
             "body": body.strip(),
             "first_line": first_line,
