@@ -31,9 +31,13 @@ except (ImportError, ValueError):
     from git_url import parse_git_url
 
 try:
-    from ..paths import derive_task_stage, validate_zerofactory_db_path
+    from ..paths import (
+        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+    )
 except (ImportError, ValueError):
-    from paths import derive_task_stage, validate_zerofactory_db_path
+    from paths import (
+        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+    )
 
 from .block_reason import (
     park_task_with_reason,
@@ -60,6 +64,7 @@ from .config import (
     log_step_state,
     normalize_assignee,
 )
+from .git_ops import git_subprocess_env
 from .process_manager import (
     _active_worker_db_identity,
     _identity_is_valid,
@@ -80,6 +85,7 @@ from .worktree import (
     _checkout_file_lock,
     _checkout_owner,
     _checkout_owner_snapshot,
+    _checkout_repository_link,
     _checkout_setup_assignee,
     _task_checkout_lock_path,
 )
@@ -398,6 +404,64 @@ def _resolve_task_repo(
         return None, True
 
 
+def _git_common_dir(checkout: Path) -> Path:
+    if not (checkout / ".git").exists():
+        raise ValueError("path is not a Git checkout")
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=checkout, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    common = Path(result.stdout.strip())
+    if result.returncode or not common.is_absolute():
+        raise ValueError("cannot establish Git checkout repository")
+    return common.resolve(strict=True)
+
+
+def _require_resolved_repository_link(repo: Path, link: tuple | None) -> None:
+    if link is None:
+        return
+    url = str(link[2] or "").strip()
+    local = resolve_local_git_checkout(url) if url else None
+    if local == repo:
+        return
+    if local is None and url:
+        origin = subprocess.run(
+            ["git", "config", "--local", "--get", "remote.origin.url"],
+            cwd=repo, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+        )
+        if origin.returncode == 0 and origin.stdout.strip() == url:
+            return
+    raise ValueError("resolved Git repository does not match the board link")
+
+
+def _resolve_conflict_repository(dispatcher, cursor, row):
+    board_slug = row["board_slug"]
+    repo_alias = (row["repo_alias"] or "").strip() or None
+    link = _checkout_repository_link(cursor, board_slug, repo_alias)
+    repo, failed = _resolve_task_repo(dispatcher, cursor, row, repo_alias, "pr_conflict")
+    if failed or repo is None:
+        raise ValueError("cannot resolve the task's primary repository")
+    repo = repo.resolve(strict=True)
+    _require_resolved_repository_link(repo, link)
+    if _checkout_repository_link(cursor, board_slug, repo_alias) != link:
+        raise ValueError("board repository link changed during resolution")
+    return repo, (board_slug, repo_alias, link)
+
+
+def _journaled_conflict_repository(pending: dict) -> str:
+    phase = pending.get("phase")
+    if phase == "claimed":
+        destination = pending.get("destination")
+        repo = destination[0] if isinstance(destination, list) and len(destination) == 3 else None
+    else:
+        key = "plan" if phase == "preparing" else "intent"
+        record = pending.get(key)
+        repo = record.get("repo") if isinstance(record, dict) else None
+    if phase not in ("claimed", "preparing", "adding", "published") or not isinstance(repo, str):
+        raise ValueError("conflict checkout has no exact journaled repository")
+    return repo
+
+
 def _resume_checkout_add(
     dispatcher: Any,
     cursor: sqlite3.Cursor,
@@ -519,6 +583,10 @@ def _recover_package_workspace(
         if fd is None:
             raise ValueError("task checkout setup is in progress")
         owner, raw = _require_package_checkout_owner(cursor, row)
+        link = _checkout_repository_link(cursor, board_slug, repo_alias)
+        _require_resolved_repository_link(repo.resolve(strict=True), link)
+        primary_common = None
+        foreign_checkout = False
 
         checked_out = dispatcher._find_checked_out_worktree(repo, f"task/{task_id}")
         candidates = [task_root / target, task_root / repo.name, task_root]
@@ -534,6 +602,15 @@ def _recover_package_workspace(
             git_entry = checkout / ".git"
             if not (git_entry.is_file() or git_entry.is_dir()):
                 continue
+            if primary_common is None:
+                primary_common = _git_common_dir(repo)
+            try:
+                belongs_to_primary = _git_common_dir(checkout) == primary_common
+            except (OSError, subprocess.SubprocessError, ValueError):
+                belongs_to_primary = False
+            if not belongs_to_primary:
+                foreign_checkout = True
+                continue
             workspace = str(checkout)
             if meta.get("operator_pr_hold") is True:
                 return workspace, row
@@ -542,6 +619,9 @@ def _recover_package_workspace(
             if conn.in_transaction:
                 raise ValueError("workspace adoption requires an idle connection")
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if _checkout_repository_link(cursor, board_slug, repo_alias) != link:
+                    raise ValueError("board repository link changed during workspace adoption")
                 adopted = cursor.execute(
                     "UPDATE tasks SET workspace_path = ? WHERE id = ? "
                     f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ? RETURNING *",
@@ -550,6 +630,8 @@ def _recover_package_workspace(
                 if adopted is None:
                     raise ValueError("task checkout ownership changed during adoption")
             return workspace, adopted
+        if foreign_checkout:
+            raise ValueError("no recoverable workspace belongs to the primary repository")
     return None, row
 
 
@@ -3407,21 +3489,24 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             ):
                                 if meta.get("operator_pr_hold") is True:
                                     continue
-                                repo_path, failed = _resolve_task_repo(
-                                    _disp, cursor, row, repo_alias, "package"
-                                )
-                                if not failed and repo_path and repo_path.exists():
-                                    validated_workspace = None
-                                    if workspace_path and Path(workspace_path).exists():
-                                        validated_workspace = _safe_task_workspace_path(
-                                            workspace_path, board_slug, task_id,
-                                            repo_path, "package",
-                                        )
-                                    _disp._handle_pr_conflict_from_github(
-                                        cursor, task_id, title, validated_workspace,
-                                        repo_path, tenant, db_path, board_slug, now,
-                                        expected_task=row,
+                                try:
+                                    repo_path, binding = _resolve_conflict_repository(_disp, cursor, row)
+                                    if _journaled_conflict_repository(pending_checkout) != str(repo_path):
+                                        raise ValueError("journaled repository does not match the bound primary")
+                                except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+                                    log_step_state("pr_conflict", task_id, "deferred", str(exc))
+                                    continue
+                                validated_workspace = None
+                                if workspace_path and Path(workspace_path).exists():
+                                    validated_workspace = _safe_task_workspace_path(
+                                        workspace_path, board_slug, task_id,
+                                        repo_path, "package",
                                     )
+                                _disp._handle_pr_conflict_from_github(
+                                    cursor, task_id, title, validated_workspace,
+                                    repo_path, tenant, db_path, board_slug, now,
+                                    expected_task=row, expected_repository=binding,
+                                )
                                 continue
                             if (
                                 assignee in ("zf-reviewer", "human", "zf-orchestrator")
@@ -3480,7 +3565,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 workspace_path, row = _recover_package_workspace(
                                     _disp, cursor, row, meta, db_path, repo_for_task, repo_alias
                                 )
-                            except (OSError, ValueError) as exc:
+                            except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
                                 log_step_state("package", task_id, "deferred", str(exc))
                                 continue
                         else:
@@ -5371,7 +5456,19 @@ def _poll_pr_and_route_review(
             if cap_checkout and not _checkout_matches_poll():
                 return True
             limit = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
-            if _persist_poll_metadata() and int(meta.get("conflict_retries", 0)) <= limit:
+            if int(meta.get("conflict_retries", 0)) > limit:
+                return True
+            try:
+                primary, binding = _resolve_conflict_repository(_disp, cursor, row)
+                if primary != repo_path.resolve(strict=True):
+                    raise ValueError("PR was polled against a different repository than the bound primary")
+                if binding[2] is not None and workspace_path and Path(workspace_path).exists():
+                    if _git_common_dir(Path(workspace_path)) != _git_common_dir(primary):
+                        raise ValueError("task workspace belongs to a different Git repository")
+            except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+                log_step_state("pr_conflict", task_id, "deferred", str(exc))
+                return True
+            if _persist_poll_metadata():
                 conflict_task = row
                 if voided_request or fix_round_closed:
                     conflict_task = cursor.execute(
@@ -5384,8 +5481,8 @@ def _poll_pr_and_route_review(
                     return True
                 fence.close()  # The conflict provisioner owns its own fence/transaction.
                 _disp._handle_pr_conflict_from_github(
-                    cursor, task_id, title, workspace_path, repo_path, tenant, db_path, board_slug, now,
-                    expected_task=conflict_task,
+                    cursor, task_id, title, workspace_path, primary, tenant, db_path, board_slug, now,
+                    expected_task=conflict_task, expected_repository=binding,
                     **({"expected_checkout": polled_checkout} if cap_checkout else {}),
                 )
             return True

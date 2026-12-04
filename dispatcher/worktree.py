@@ -276,6 +276,7 @@ def resolve_task_repo_path(
 
 _PENDING_CHECKOUT_ADD = "pending_checkout_add"
 _REVIEW_CAP_CHECKOUT = "review_cap_checkout"
+_CheckoutRepositoryBinding = tuple[str | None, str | None, tuple | None]
 _CHECKOUT_OWNER_COLUMNS = (
     "status",
     "assignee",
@@ -442,7 +443,7 @@ def _commit_checkout_owner(
     meta: dict,
     *,
     publication: tuple[str, str] | None = None,
-    claim_repository: tuple[str | None, str | None, tuple | None] | None = None,
+    claim_repository: _CheckoutRepositoryBinding | None = None,
     normalization: tuple[str, bool] | None = None,
     followup: Callable[[str], None] | None = None,
 ) -> None:
@@ -744,6 +745,7 @@ def setup_worktree(
     repo_alias: str | None = None,
     *,
     expected_task: sqlite3.Row | dict[str, Any] | None = None,
+    expected_repository: _CheckoutRepositoryBinding | None = None,
     _before_finish: Callable[[Path], Callable[[str], None]] | None = None,
 ) -> str | None:
     """Ensure git worktree and branch exist for task execution."""
@@ -763,6 +765,10 @@ def setup_worktree(
                     str(t_row[0]).strip(), "repo_alias"
                 )
         repository_link = _checkout_repository_link(cursor, board_slug, repo_alias)
+        if expected_repository is not None and expected_repository != (
+            board_slug, repo_alias, repository_link,
+        ):
+            raise ValueError("linked repository changed before checkout setup")
         if repo_alias and not board_slug:
             raise ValueError("repository alias must be linked to a configured board")
         if cursor.connection.in_transaction and not os.environ.get("ZEROFACTORY_SKIP_GIT"):
@@ -916,7 +922,10 @@ def setup_worktree(
                 branch_name, target_branch, (board_slug, repo_alias, repository_link),
                 run_git, purpose=purpose,
             )
-            if not strict_owner and not finish_checkout_add(intent, proof, run_git=run_git):
+            # A locked add may still require the original branch creation reflog.
+            # Persist its exact receipt before merging, and retain the DB journal
+            # until setup and any follow-up route commit together.
+            if not finish_checkout_add(intent, proof, run_git=run_git):
                 raise ValueError("cannot confirm unlock of the exact published checkout")
         if default_branch is None and (assignee == "zf-builder" or not durable):
             default_branch = _d().sync_repo_main(repo_path, default_branch=target_branch)
@@ -932,15 +941,19 @@ def setup_worktree(
             )
             if not _reusable_primary_checkout(repo_path, worktree_dir, branch_name):
                 raise ValueError("Git did not create a live primary task checkout")
+        if expected_repository is not None and (
+            _checkout_repository_link(cursor, board_slug, repo_alias) != repository_link
+        ):
+            raise ValueError("linked repository changed before checkout update")
         if durable and strict_owner:
             _require_checkout_attempt(cursor, task_id, owner, journal)
         if assignee == "zf-builder":
             _d().pull_and_merge_main(worktree_dir, repo_path, default_branch)
-        followup = _before_finish(worktree_dir) if _before_finish is not None else None
         if durable and strict_owner:
-            _require_checkout_attempt(cursor, task_id, owner, journal)
-            if not finish_checkout_add(intent, proof, run_git=run_git):
-                raise ValueError("cannot confirm unlock of the exact published checkout")
+            current = load_checkout_add(intent, run_git=run_git)
+            if current is None or current.locked or current != proof:
+                raise ValueError("updated checkout no longer has its exact add receipt")
+        followup = _before_finish(worktree_dir) if _before_finish is not None else None
         if durable:
             _require_checkout_attempt(cursor, task_id, owner, journal)
 
@@ -1032,6 +1045,7 @@ def setup_worktree(
             _commit_checkout_owner(
                 cursor, task_id, owner, raw, meta,
                 publication=(str(worktree_dir), branch_name), followup=followup,
+                claim_repository=expected_repository,
             )
         elif not durable:
             cursor.execute(
@@ -1050,7 +1064,7 @@ def setup_worktree(
             del meta[_PENDING_CHECKOUT_ADD]
             _commit_checkout_owner(
                 cursor, task_id, owner, raw, meta,
-                normalization=normalization, followup=followup,
+                claim_repository=expected_repository, normalization=normalization, followup=followup,
             )
         steps.end("ok", f"{worktree_dir} branch={branch_name}")
         return str(worktree_dir)
@@ -1449,10 +1463,12 @@ def _handle_pr_conflict_from_github(
     *,
     expected_checkout: tuple[int, int, int] | None = None,
     expected_task: sqlite3.Row | dict[str, Any] | None = None,
+    expected_repository: _CheckoutRepositoryBinding | None = None,
 ) -> None:
     """Handle a PR that has merge conflicts on GitHub by routing back to builder."""
     from .scheduler import (
         _checkout_revision,
+        _git_common_dir,
         _has_registered_worker_for_db,
         _owns_committed_snapshot,
         _remove_observed_pr_checkout,
@@ -1470,6 +1486,20 @@ def _handle_pr_conflict_from_github(
     else:
         return
     if row is None:
+        return
+
+    def owns_repository() -> bool:
+        if expected_repository is None:
+            return True
+        alias = (row["repo_alias"] or "").strip() or None
+        if expected_repository[:2] != (board_slug, alias):
+            return False
+        try:
+            return _checkout_repository_link(cursor, board_slug, alias) == expected_repository[2]
+        except (sqlite3.Error, ValueError):
+            return False
+
+    if not owns_repository():
         return
     # Only a supplied path can authorize removal. Compare canonical spellings
     # for Git, while retaining the exact raw path for all row ownership checks.
@@ -1547,10 +1577,23 @@ def _handle_pr_conflict_from_github(
                 task_id, exc,
             )
             return
-        if not worker_stopped or not _owns_committed_snapshot(conn, where, expected):
+        if (
+            not worker_stopped
+            or not _owns_committed_snapshot(conn, where, expected)
+            or not owns_repository()
+        ):
             return
     if _has_registered_worker_for_db(task_id, owner_db):
         return
+    if (
+        not resuming and workspace_path and os.path.lexists(workspace_path)
+        and expected_repository is not None and expected_repository[2] is not None
+    ):
+        try:
+            if _git_common_dir(Path(workspace_path)) != _git_common_dir(repo_path):
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
     if cap_checkout and not resuming:
         if _checkout_revision(workspace_path) != expected_checkout:
             return
@@ -1624,7 +1667,8 @@ def _handle_pr_conflict_from_github(
             wt_path = _d().setup_worktree(
                 cursor, task_id, title, assignee, tenant, db_path,
                 board_slug=board_slug, repo_path=repo_path,
-                expected_task=row, _before_finish=finish_route,
+                expected_task=row, expected_repository=expected_repository,
+                _before_finish=finish_route,
             )
             if routed or cap_checkout or resuming:
                 return
@@ -1644,6 +1688,7 @@ def _handle_pr_conflict_from_github(
             conn.execute("BEGIN IMMEDIATE")
         if (
             _has_registered_worker_for_db(task_id, owner_db)
+            or not owns_repository()
             or cursor.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone() is None
         ):
             conn.rollback()

@@ -6828,6 +6828,102 @@ def test_pending_checkout_add_fences_existing_workspace(
     assert json.loads(row["metadata"]) == metadata
 
 
+@pytest.mark.parametrize("lane", ["recorded", "fallback", "replay", "stale-alias"])
+def test_pr_conflict_refuses_board_alias_retarget(tmp_path: Path, lane: str):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-conflict-retarget"
+    pr_url = "https://github.com/o/r/pull/7"
+    primary_repo = tmp_path / "primary"
+    if lane == "stale-alias":
+        prior_repo = tmp_path / "b1" / "repos" / "linked"
+        prior_repo.parent.mkdir(parents=True)
+        old_link = "https://github.com/o/prior.git"
+        new_link = "https://github.com/o/primary.git"
+    else:
+        prior_repo = tmp_path / "prior"
+        old_link = str(prior_repo)
+        new_link = str(primary_repo)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url) VALUES (?, ?, ?)",
+            ("b1", "linked", old_link),
+        )
+    for repo in (prior_repo, primary_repo):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    if lane == "stale-alias":
+        subprocess.run(["git", "remote", "add", "origin", old_link], cwd=prior_repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "Initial", "--allow-empty"],
+        cwd=prior_repo, check=True,
+    )
+    workspace = tmp_path / "b1" / "worktrees" / task_id / "linked"
+    workspace.parent.mkdir(parents=True)
+    branch = f"task/{task_id}"
+    subprocess.run(
+        ["git", "worktree", "add", "-qb", branch, str(workspace)],
+        cwd=prior_repo, check=True,
+    )
+    metadata = {}
+    if lane == "replay":
+        metadata["pending_checkout_add"] = {
+            "phase": "claimed",
+            "purpose": "pr_conflict",
+            "destination": [str(prior_repo), str(workspace), f"refs/heads/{branch}"],
+        }
+    _insert_task(
+        db_path, id=task_id, title="Conflict", status="blocked", assignee="human",
+        repo_alias="linked", branch_name=branch, pr_url=pr_url,
+        workspace_path=None if lane == "fallback" else str(workspace),
+        metadata=json.dumps(metadata),
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE board_repositories SET git_url = ? WHERE board_slug = 'b1' AND repo_alias = 'linked'",
+            (new_link,),
+        )
+    before = _read_task(db_path, task_id)
+    run = subprocess.run
+    polls = []
+
+    def poll(cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            polls.append(Path(kwargs["cwd"]))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "state": "OPEN", "url": pr_url, "mergeable": "CONFLICTING",
+            }), "")
+        return run(cmd, *args, **kwargs)
+
+    with (
+        _dispatch_context(
+            db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT="",
+            ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(subprocess, "run", side_effect=poll),
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
+        patch.object(dispatcher, "_remove_worktree") as remove,
+        patch.object(dispatcher, "setup_worktree") as setup,
+        patch.object(
+            dispatcher, "_handle_pr_conflict_from_github",
+            wraps=dispatcher._handle_pr_conflict_from_github,
+        ) as conflict,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert polls == ([prior_repo] if lane in ("recorded", "stale-alias") else [])
+    for mutation in (conflict, stop, remove, setup):
+        mutation.assert_not_called()
+    assert _read_task(db_path, task_id) == before
+    assert workspace.is_dir()
+    with sqlite3.connect(db_path) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM task_activity WHERE task_id = ?", (task_id,),
+        ).fetchone()
+
+
 @pytest.mark.parametrize(
     ("status", "valid_workspace", "operator_hold"),
     [("todo", True, False), ("done", False, False), ("blocked", True, True)],
@@ -6846,7 +6942,10 @@ def test_pending_pr_conflict_resumes_only_in_conflict_lane(
     else:
         workspace = tmp_path / "outside-task-root"
         workspace.mkdir()
-    metadata = {"pending_checkout_add": {"purpose": "pr_conflict"}}
+    metadata = {"pending_checkout_add": {
+        "purpose": "pr_conflict", "phase": "claimed",
+        "destination": [str(tmp_path), str(workspace), f"refs/heads/task/{task_id}"],
+    }}
     if operator_hold:
         metadata["operator_pr_hold"] = True
     _insert_task(
@@ -6860,7 +6959,12 @@ def test_pending_pr_conflict_resumes_only_in_conflict_lane(
         pr_url="https://github.com/o/r/pull/7",
     )
 
-    def resume_conflict(cursor, resumed_id, _title, observed_workspace, *_args, expected_task):
+    def resume_conflict(
+        cursor, resumed_id, _title, observed_workspace, observed_repo, *_args,
+        expected_task, expected_repository,
+    ):
+        assert observed_repo == tmp_path
+        assert expected_repository == ("b1", None, None)
         assert resumed_id == task_id
         assert observed_workspace == (str(workspace) if valid_workspace else None)
         assert not cursor.connection.in_transaction

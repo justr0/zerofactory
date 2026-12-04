@@ -1689,6 +1689,15 @@ def update_task(task_id: str, req: TaskUpdate):
         if not updates:
             return {"ok": True, "message": "No changes requested"}
 
+        # Purpose-bound journals pin updated_at even for edits to unrelated fields.
+        if isinstance(existing_meta, dict):
+            pending = existing_meta.get("pending_checkout_add")
+            if isinstance(pending, dict) and pending.get("purpose") in (
+                "fresh_checkout",
+                "pr_conflict",
+            ):
+                _require_checkout_provisioned(existing_meta, "editing this task")
+
         updates.append("updated_at = ?")
         params.append(now)
         params.append(task_id)

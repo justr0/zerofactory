@@ -624,6 +624,7 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
         task_url,
         json={
             "title": "Edited title",
+            "priority": "P0",
             "board_slug": default_board,
             "workspace_path": before["workspace_path"],
             "metadata": {"note": "updated"},
@@ -633,6 +634,7 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     after = _task_row(task_id)
     assert after is not None
     assert after["title"] == "Edited title"
+    assert after["priority"] == "P0"
     assert json.loads(after["metadata"]) == {**metadata, "note": "updated"}
     assert (
         api_client.post(
@@ -652,6 +654,49 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     assert api_client.delete(f"{boards}/{other_board}").status_code == 200
     assert api_client.get(f"{boards}/{other_board}").status_code == 404
     assert _task_row(task_id) == after
+
+
+@pytest.mark.parametrize("purpose", ["fresh_checkout", "pr_conflict"])
+def test_pending_purpose_bound_checkout_rejects_task_patch_writes(
+    api_client: TestClient, default_board: str, purpose: str
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    title = "Pending exact checkout"
+    created = api_client.post(tasks, json={"title": title, "board_slug": default_board})
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+
+    # Only dispatch can install a journal. Use a fixed old timestamp so any
+    # attempted write, even one that sets an unchanged value, is observable.
+    metadata = {"pending_checkout_add": {"purpose": purpose, "phase": "published"}}
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ?, updated_at = 1 WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        conn.commit()
+    before = _task_row(task_id)
+    assert before is not None
+
+    for changes in (
+        {"title": "Edited title"},
+        {"description": "Edited description"},
+        {"tags": ["edited"]},
+        {"metadata": {"note": "edited"}},
+        {"priority": "P0"},
+        {"title": title},
+    ):
+        response = api_client.patch(task_url, json=changes)
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == (
+            "Resolve pending checkout provisioning before editing this task."
+        )
+        assert _task_row(task_id) == before
+
+    response = api_client.patch(task_url, json={})
+    assert response.status_code == 200, response.text
+    assert _task_row(task_id) == before
 
 
 @pytest.mark.parametrize(

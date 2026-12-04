@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dispatcher import worktree_provision
+from dispatcher import pull_and_merge_main, worktree_provision
 from dispatcher.process_manager import StopMarkerError
 from dispatcher.scheduler import _safe_task_workspace_path
 from dispatcher.worktree import (
@@ -983,6 +983,141 @@ def test_primary_checkout_restarts_exact_publication(
     assert "review_cap_checkout" not in after_meta
 
 
+@pytest.mark.parametrize("substitute", [None, "missing-receipt", "copied-gitfile"])
+def test_guarded_checkout_resumes_after_advancing_task_branch(
+    tmp_path: Path,
+    git_repo: Path,
+    primary_checkout: tuple[Path, Callable[[], str | None]],
+    substitute: str | None,
+):
+    checkout, _ = primary_checkout
+    db_path = tmp_path / "tasks.db"
+    pr_url = "https://github.com/example/repo/pull/42"
+    cap_fact = {"path": None, "pr_url": pr_url, "revision": None}
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', assignee = 'zf-reviewer', pr_url = ?, metadata = ?",
+            (pr_url, json.dumps({"review_cap_checkout": cap_fact})),
+        )
+
+    def route():
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM tasks").fetchone()
+            _handle_pr_conflict_from_github(
+                conn.cursor(), row["id"], row["title"], row["workspace_path"], git_repo,
+                None, db_path, None, 1001, expected_task=row,
+            )
+
+    def route_state():
+        with closing(sqlite3.connect(db_path)) as conn:
+            return conn.execute(
+                "SELECT status, assignee, (SELECT COUNT(*) FROM task_activity), "
+                "(SELECT COUNT(*) FROM task_comments) FROM tasks"
+            ).fetchone()
+
+    real_run = subprocess.run
+
+    def git_head(path):
+        return real_run(
+            ["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    original_head = git_head(git_repo)
+    upstream_contents = b"# Test Repo\nUpstream advance\n"
+
+    def advance_upstream_and_interrupt(command, **kwargs):
+        result = real_run(command, **kwargs)
+        if command[:3] == ["git", "worktree", "add"]:
+            assert git_head(checkout) == original_head
+            (git_repo / "README.md").write_bytes(upstream_contents)
+            real_run(
+                ["git", "commit", "-am", "Advance default branch after add"],
+                cwd=git_repo, check=True, capture_output=True,
+            )
+        if command[:3] == ["git", "merge", "origin/main"] and Path(kwargs["cwd"]) == checkout:
+            result.check_returncode()
+            raise _CheckoutSetupInterrupted
+        return result
+
+    with (
+        patch("dispatcher.stop_task_worker", return_value=True) as stop,
+        patch("dispatcher.worktree.subprocess.run", side_effect=advance_upstream_and_interrupt),
+        pytest.raises(_CheckoutSetupInterrupted),
+    ):
+        route()
+    stop.assert_called_once()
+
+    published = _primary_checkout_row(tmp_path)
+    assert published[:3] == ("dir", str(checkout), "task/t-provision")
+    published_meta = json.loads(published[3])
+    assert "review_cap_checkout" not in published_meta
+    journal = published_meta["pending_checkout_add"]
+    assert journal["phase"] == "published" and journal["purpose"] == "pr_conflict"
+    assert journal["review_cap_checkout"] == cap_fact
+    assert journal["intent"]["start_oid"] == original_head
+    assert git_head(checkout) == git_head(git_repo) != original_head
+    assert route_state() == ("blocked", "zf-reviewer", 0, 0)
+    lock = _checkout_git_lock(checkout)
+    assert not lock.exists()
+    receipt = lock.with_name("zerofactory-checkout-add")
+    receipt_bytes = receipt.read_bytes()
+    gitfile = (checkout / ".git").read_bytes()
+    original_stat = checkout.stat()
+
+    if substitute == "missing-receipt":
+        receipt.unlink()
+    elif substitute == "copied-gitfile":
+        checkout.rename(checkout.with_name("displaced"))
+        checkout.mkdir()
+        (checkout / ".git").write_bytes(gitfile)
+        (checkout / "README.md").write_bytes(upstream_contents)
+    destination = checkout.stat()
+
+    with (
+        patch("dispatcher.stop_task_worker") as stop,
+        patch("dispatcher._remove_worktree") as remove,
+        patch("dispatcher.pull_and_merge_main", wraps=pull_and_merge_main) as merge,
+        patch("dispatcher.worktree.subprocess.run", wraps=real_run) as run,
+    ):
+        if substitute is None:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.execute(
+                    "CREATE TRIGGER reject_route BEFORE INSERT ON task_activity "
+                    "WHEN NEW.action = 'pr_conflict' "
+                    "BEGIN SELECT RAISE(ABORT, 'conflict audit rejected'); END"
+                )
+            route()
+            assert _primary_checkout_row(tmp_path) == published
+            assert route_state() == ("blocked", "zf-reviewer", 0, 0)
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.execute("DROP TRIGGER reject_route")
+        route()
+    stop.assert_not_called()
+    remove.assert_not_called()
+    assert _checkout_mutations(run) == []
+    assert not lock.exists()
+    assert os.path.samestat(checkout.stat(), destination)
+    assert (checkout / ".git").read_bytes() == gitfile
+    assert (checkout / "README.md").read_bytes() == upstream_contents
+    if substitute is not None:
+        merge.assert_not_called()
+        assert _primary_checkout_row(tmp_path) == published
+        assert route_state() == ("blocked", "zf-reviewer", 0, 0)
+        if substitute == "missing-receipt":
+            assert not receipt.exists()
+        else:
+            assert os.path.samestat(original_stat, checkout.with_name("displaced").stat())
+            assert receipt.read_bytes() == receipt_bytes
+    else:
+        assert merge.call_count == 2
+        final = _primary_checkout_row(tmp_path)
+        assert final[:3] == published[:3]
+        assert json.loads(final[3]) == {"conflict_retries": 1}
+        assert route_state() == ("todo", "zf-builder", 2, 1)
+        assert receipt.read_bytes() == receipt_bytes
+
+
 def test_primary_checkout_does_not_overwrite_concurrent_owner_publication(
     tmp_path: Path, primary_checkout: tuple[Path, Callable[[], str | None]]
 ):
@@ -1357,3 +1492,40 @@ def test_github_pr_conflict_checkout_and_reason_outcomes(tmp_path, monkeypatch, 
         ("pr_conflict_failed", "dispatcher", f"{diagnosis}. Moved to {destination}.")
     ]
     assert f"**{state[0]}** {destination.split(' ', 1)[1]}." in comments[0]
+
+
+def test_github_pr_conflict_rejects_repository_retarget_during_worker_stop(tmp_path):
+    db_path = tmp_path / "tasks.db"
+    repo = tmp_path / "repo"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        _init_tasks_db(conn)
+        _add_repo_rows(conn, [("test-board", "primary", str(repo))])
+        conn.execute(
+            "INSERT INTO tasks (id, status, assignee, board_slug, repo_alias, metadata) "
+            "VALUES ('conflict', 'blocked', 'zf-reviewer', 'test-board', 'primary', '{}')"
+        )
+
+    def retarget(*args, **kwargs):
+        with closing(sqlite3.connect(db_path)) as writer, writer:
+            writer.execute("UPDATE board_repositories SET git_url = 'another-repository'")
+        return True
+
+    with (
+        closing(sqlite3.connect(db_path)) as conn,
+        patch("dispatcher.stop_task_worker", side_effect=retarget) as stop,
+        patch("dispatcher._remove_worktree") as remove,
+        patch("dispatcher.setup_worktree") as setup,
+    ):
+        conn.row_factory = sqlite3.Row
+        initial = conn.execute("SELECT * FROM tasks").fetchone()
+        _handle_pr_conflict_from_github(
+            conn.cursor(), "conflict", "Conflict", None, repo, None, db_path, "test-board", 1001,
+            expected_task=initial,
+            expected_repository=("test-board", "primary", (1, "primary", str(repo), "main")),
+        )
+        assert not conn.in_transaction
+        assert conn.execute("SELECT * FROM tasks").fetchone() == initial
+        assert not conn.execute("SELECT * FROM task_activity").fetchall()
+    stop.assert_called_once()
+    remove.assert_not_called()
+    setup.assert_not_called()
