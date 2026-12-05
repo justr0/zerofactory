@@ -163,10 +163,7 @@ def test_worker_prompt_automerge_injection(
         assert directive in prompt
 
 
-def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
-    """When zf-reviewer approves and automerge is enabled, scheduler auto-merges and moves task to done."""
-    from dispatcher.scheduler import _poll_pr_and_route_review
-
+def _init_automerge_poll_task(tmp_path, starting_status, *, board_automerge=1, tags=()):
     db_file = tmp_path / "kanban.db"
     conn = sqlite3.connect(str(db_file))
     conn.row_factory = sqlite3.Row
@@ -183,7 +180,8 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
             tags TEXT,
             workspace_path TEXT,
             metadata TEXT,
-            updated_at INTEGER
+            updated_at INTEGER,
+            blocked_reason TEXT
         )"""
     )
     conn.execute(
@@ -196,16 +194,32 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
         "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
     )
 
-    conn.execute("INSERT INTO boards VALUES ('test-board', 1)")
+    conn.execute("INSERT INTO boards VALUES ('test-board', ?)", (board_automerge,))
     conn.execute("INSERT INTO board_repositories VALUES ('test-board', 'repo-1', '[]')")
+    metadata = {
+        "blocked_reason": "Approved for merge",
+        "blocked_reason_type": "approved",
+    }
+    if starting_status == "todo":
+        metadata["reviewer_orphan_recovered"] = True
     conn.execute(
         """INSERT INTO tasks VALUES (
-            'task-100', 'Auto-merge feature', 'zf-reviewer', 'blocked', 'test-board',
-            'repo-1', 'https://github.com/org/repo/pull/100', '[]', '/tmp/ws/100',
-            '{"blocked_reason_type": "approved"}', 1000
-        )"""
+            'task-100', 'Auto-merge feature', 'zf-reviewer', ?, 'test-board',
+            'repo-1', 'https://github.com/org/repo/pull/100', ?, '/tmp/ws/100',
+            ?, 1000, 'Approved for merge'
+        )""",
+        (starting_status, json.dumps(tags), json.dumps(metadata)),
     )
     conn.commit()
+    return conn, db_file
+
+
+@pytest.mark.parametrize("starting_status", ["blocked", "todo"])
+def test_scheduler_automerge_on_approval(tmp_path, starting_status):
+    """When zf-reviewer approves and automerge is enabled, scheduler auto-merges and moves task to done."""
+    from dispatcher.scheduler import _poll_pr_and_route_review
+
+    conn, db_file = _init_automerge_poll_task(tmp_path, starting_status)
 
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM tasks WHERE id = 'task-100'")
@@ -239,7 +253,7 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
             conn=conn,
             cursor=cursor,
             row=row,
-            meta={"blocked_reason_type": "approved"},
+            meta=json.loads(row["metadata"]),
             workspace_path="/tmp/ws/100",
             repo_path=tmp_path,
             board_slug="test-board",
@@ -251,9 +265,12 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
         assert result is True
 
         # Task should now be in 'done' status
-        cursor.execute("SELECT status, metadata FROM tasks WHERE id = 'task-100'")
+        cursor.execute("SELECT status, blocked_reason, metadata FROM tasks WHERE id = 'task-100'")
         updated_task = cursor.fetchone()
         assert updated_task["status"] == "done"
+        assert updated_task["blocked_reason"] is None
+        assert "blocked_reason" not in json.loads(updated_task["metadata"])
+        assert "blocked_reason_type" not in json.loads(updated_task["metadata"])
 
         # Activity row should record 'automerged'
         cursor.execute(
@@ -267,64 +284,130 @@ def test_scheduler_automerge_on_approval(tmp_path, monkeypatch):
     conn.close()
 
 
-def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ordinary_park_first", [False, True])
+def test_scheduler_approval_park_history_survives_merge(tmp_path, ordinary_park_first):
+    from dispatcher.scheduler import _poll_pr_and_route_review
+
+    conn, db_file = _init_automerge_poll_task(tmp_path, "blocked")
+    task_id = "task-100"
+    pr_data = {
+        "state": "OPEN",
+        "reviewDecision": "APPROVED",
+        "url": "https://github.com/org/repo/pull/100",
+        "mergeable": "MERGEABLE",
+    }
+
+    def poll(now):
+        # The dispatch cycle commits prior writes before each GitHub poll.
+        conn.commit()
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert _poll_pr_and_route_review(
+            conn,
+            cursor,
+            row,
+            json.loads(row["metadata"]),
+            row["workspace_path"],
+            tmp_path,
+            "test-board",
+            None,
+            db_file,
+            now,
+        )
+        return cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+    def blocked_history():
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT actor, details, created_at FROM task_activity "
+                "WHERE task_id = ? AND action = 'blocked' ORDER BY id",
+                (task_id,),
+            )
+        ]
+
+    with (
+        patch(
+            "subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=json.dumps(pr_data)),
+        ),
+        patch("dispatcher.fetch_pr_review_comments", return_value=[]),
+        patch("dispatcher.stop_task_worker", return_value=True),
+        patch("dispatcher._remove_worktree"),
+        patch("dispatcher._delete_remote_branch"),
+        patch("dispatcher.attempt_pr_automerge") as attempt,
+    ):
+        expected = []
+        if ordinary_park_first:
+            conn.execute("UPDATE boards SET automerge = 0")
+            reason = "Reviewer approved; awaiting human merge"
+            first = poll(2000)
+            assert (first["status"], first["assignee"], first["blocked_reason"]) == (
+                "blocked",
+                "human",
+                reason,
+            )
+            assert json.loads(first["metadata"])["blocked_reason"] == reason
+            poll(2100)
+            attempt.assert_not_called()
+            expected.append(("dispatcher", reason, 2000))
+            assert blocked_history() == expected
+            conn.execute("UPDATE boards SET automerge = 1")
+        else:
+            # The park's SQL wrote no row, so no status history may be emitted.
+            conn.execute(
+                "CREATE TRIGGER ignore_park BEFORE UPDATE ON tasks "
+                "WHEN NEW.assignee = 'human' BEGIN SELECT RAISE(IGNORE); END"
+            )
+            attempt.return_value = (False, "Failure on a superseded park.")
+            unchanged = poll(2100)
+            assert unchanged["assignee"] == "zf-reviewer"
+            assert unchanged["blocked_reason"] == "Approved for merge"
+            assert not blocked_history()
+            conn.execute("DROP TRIGGER ignore_park")
+
+        error = f"Merge failed: {'x' * 110}\nAdditional diagnostic detail."
+        for step, detail in [(2200, error), (2400, "A different merge failure.")]:
+            attempt.return_value = (False, detail)
+            reason = f"Reviewer approved; auto-merge failed ({detail[:80]}); awaiting human merge"
+            for now in (step, step + 100):
+                parked = poll(now)
+                assert (parked["status"], parked["assignee"], parked["blocked_reason"]) == (
+                    "blocked",
+                    "human",
+                    reason,
+                )
+                assert json.loads(parked["metadata"])["blocked_reason"] == reason
+            expected.append(("dispatcher", reason, step))
+            assert blocked_history() == expected
+
+        attempt.return_value = (True, "Squash merged successfully")
+        merged = poll(2600)
+        assert (merged["status"], merged["blocked_reason"]) == ("done", None)
+        assert "blocked_reason" not in json.loads(merged["metadata"])
+        assert blocked_history() == expected
+        assert conn.execute(
+            "SELECT count(*) FROM task_activity WHERE task_id = ? AND action = 'approved'",
+            (task_id,),
+        ).fetchone()[0] == len(expected)
+
+    conn.close()
+
+
+def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path):
     """When board automerge is disabled (0), task tag 'automerge' still triggers auto-merge on approval."""
     from dispatcher.scheduler import _poll_pr_and_route_review
 
-    db_file = tmp_path / "kanban.db"
-    conn = sqlite3.connect(str(db_file))
-    conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE boards (slug TEXT PRIMARY KEY, automerge INTEGER)")
-    conn.execute(
-        """CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            description TEXT,
-            assignee TEXT,
-            status TEXT,
-            board_slug TEXT,
-            repo_alias TEXT,
-            pr_url TEXT,
-            tags TEXT,
-            workspace_path TEXT,
-            metadata TEXT,
-            updated_at INTEGER
-        )"""
+    conn, db_file = _init_automerge_poll_task(
+        tmp_path, "blocked", board_automerge=0, tags=["automerge", "cat:documentation"]
     )
-    conn.execute(
-        "CREATE TABLE board_repositories (board_slug TEXT, repo_alias TEXT, additional_reviewer_usernames TEXT)"
-    )
-    conn.execute(
-        "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
-    )
-    conn.execute(
-        "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
-    )
-
-    # Board default is 0 (disabled)
-    conn.execute("INSERT INTO boards VALUES ('test-board', 0)")
-    conn.execute("INSERT INTO board_repositories VALUES ('test-board', 'repo-1', '[]')")
-    # Task has explicit 'automerge' tag
-    conn.execute(
-        """INSERT INTO tasks VALUES (
-            'task-101', 'Docs sync task', 'Documentation sync', 'zf-reviewer', 'blocked', 'test-board',
-            'repo-1', 'https://github.com/org/repo/pull/101', '["automerge", "cat:documentation"]', '/tmp/ws/101',
-            '{"blocked_reason_type": "approved"}', 1000
-        )"""
-    )
-    conn.commit()
-
     cursor = conn.cursor()
-    # Query matching run_dispatch_cycle SELECT
-    cursor.execute(
-        "SELECT id, title, description, workspace_path, assignee, pr_url, board_slug, status, tags, metadata, repo_alias FROM tasks WHERE id = 'task-101'"
-    )
-    row = cursor.fetchone()
+    row = cursor.execute("SELECT * FROM tasks WHERE id = 'task-100'").fetchone()
 
     fake_pr_view = {
         "state": "OPEN",
         "reviewDecision": "APPROVED",
-        "url": "https://github.com/org/repo/pull/101",
+        "url": row["pr_url"],
         "mergeable": "MERGEABLE",
         "headRefOid": "def5678",
     }
@@ -348,8 +431,8 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
             conn=conn,
             cursor=cursor,
             row=row,
-            meta={"blocked_reason_type": "approved"},
-            workspace_path="/tmp/ws/101",
+            meta=json.loads(row["metadata"]),
+            workspace_path=row["workspace_path"],
             repo_path=tmp_path,
             board_slug="test-board",
             tenant=None,
@@ -359,12 +442,12 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
 
         assert result is True
 
-        cursor.execute("SELECT status, metadata FROM tasks WHERE id = 'task-101'")
+        cursor.execute("SELECT status FROM tasks WHERE id = 'task-100'")
         updated_task = cursor.fetchone()
         assert updated_task["status"] == "done"
 
         cursor.execute(
-            "SELECT action, details FROM task_activity WHERE task_id = 'task-101'"
+            "SELECT action, details FROM task_activity WHERE task_id = 'task-100'"
         )
         act = cursor.fetchone()
         assert act is not None
@@ -373,54 +456,17 @@ def test_scheduler_automerge_on_approval_with_task_tags_override(tmp_path, monke
     conn.close()
 
 
-def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypatch):
+def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path):
     """If row is missing tags column, scheduler falls back to querying tags from tasks table."""
     from dispatcher.scheduler import _poll_pr_and_route_review
 
-    db_file = tmp_path / "kanban.db"
-    conn = sqlite3.connect(str(db_file))
-    conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE boards (slug TEXT PRIMARY KEY, automerge INTEGER)")
-    conn.execute(
-        """CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            assignee TEXT,
-            status TEXT,
-            board_slug TEXT,
-            repo_alias TEXT,
-            pr_url TEXT,
-            tags TEXT,
-            workspace_path TEXT,
-            metadata TEXT,
-            updated_at INTEGER
-        )"""
+    conn, db_file = _init_automerge_poll_task(
+        tmp_path, "blocked", board_automerge=0, tags=["automerge"]
     )
-    conn.execute(
-        "CREATE TABLE board_repositories (board_slug TEXT, repo_alias TEXT, additional_reviewer_usernames TEXT)"
-    )
-    conn.execute(
-        "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
-    )
-    conn.execute(
-        "CREATE TABLE task_activity (id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
-    )
-
-    conn.execute("INSERT INTO boards VALUES ('test-board', 0)")
-    conn.execute("INSERT INTO board_repositories VALUES ('test-board', 'repo-1', '[]')")
-    conn.execute(
-        """INSERT INTO tasks VALUES (
-            'task-102', 'Feature task', 'zf-reviewer', 'blocked', 'test-board',
-            'repo-1', 'https://github.com/org/repo/pull/102', '["automerge"]', '/tmp/ws/102',
-            '{"blocked_reason_type": "approved"}', 1000
-        )"""
-    )
-    conn.commit()
-
     cursor = conn.cursor()
     # Explicitly omit tags column from row to test the fallback query
     cursor.execute(
-        "SELECT id, title, assignee, status, board_slug, repo_alias, pr_url, workspace_path, metadata FROM tasks WHERE id = 'task-102'"
+        "SELECT id, title, assignee, status, board_slug, repo_alias, pr_url, workspace_path, metadata FROM tasks WHERE id = 'task-100'"
     )
     row = cursor.fetchone()
     assert "tags" not in row.keys()
@@ -428,7 +474,7 @@ def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypat
     fake_pr_view = {
         "state": "OPEN",
         "reviewDecision": "APPROVED",
-        "url": "https://github.com/org/repo/pull/102",
+        "url": row["pr_url"],
         "mergeable": "MERGEABLE",
         "headRefOid": "ghi9012",
     }
@@ -452,8 +498,8 @@ def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypat
             conn=conn,
             cursor=cursor,
             row=row,
-            meta={"blocked_reason_type": "approved"},
-            workspace_path="/tmp/ws/102",
+            meta=json.loads(row["metadata"]),
+            workspace_path=row["workspace_path"],
             repo_path=tmp_path,
             board_slug="test-board",
             tenant=None,
@@ -463,7 +509,7 @@ def test_scheduler_automerge_on_approval_fallback_tags_query(tmp_path, monkeypat
 
         assert result is True
 
-        cursor.execute("SELECT status FROM tasks WHERE id = 'task-102'")
+        cursor.execute("SELECT status FROM tasks WHERE id = 'task-100'")
         assert cursor.fetchone()["status"] == "done"
 
     conn.close()

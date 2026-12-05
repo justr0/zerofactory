@@ -3,6 +3,7 @@
 import json
 import subprocess
 from collections.abc import Mapping
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -10,26 +11,20 @@ import pytest
 from dashboard.db import get_db_conn
 
 
-def test_task_lifecycle_crud(api_client: TestClient, default_board: str):
+def test_task_lifecycle_crud(api_client, create_task):
     """Verify task creation, details fetch, updating, moving, and listing."""
     # 1. Create task
-    create_res = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Build Integration Test Suite",
-            "description": "Create modular pytest suites",
-            "board_slug": default_board,
-            "status": "triage",
-            "priority": "P1",
-            "assignee": "zf-builder",
-        },
+    task_id, url = create_task(
+        "Build Integration Test Suite",
+        description="Create modular pytest suites",
+        status="triage",
+        priority="P1",
+        assignee="zf-builder",
     )
-    assert create_res.status_code == 200
-    task_id = create_res.json()["id"]
     assert task_id.startswith("zf-")
 
     # 2. Get task
-    get_res = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}")
+    get_res = api_client.get(url)
     assert get_res.status_code == 200
     task = get_res.json()["task"]
     assert task["title"] == "Build Integration Test Suite"
@@ -37,32 +32,21 @@ def test_task_lifecycle_crud(api_client: TestClient, default_board: str):
     assert task["priority"] == "P1"
 
     # 3. Move task
-    move_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "user"},
-    )
-    assert move_res.status_code == 200
-    assert move_res.json()["status"] == "todo"
+    assert _post(api_client, f"{url}/move", status="todo", actor="user")["status"] == "todo"
 
     # 4. Update task
     update_res = api_client.patch(
-        f"/api/plugins/zerofactory/tasks/{task_id}",
+        url,
         json={"title": "Build Integration Test Suite (Updated)", "priority": "P0"},
     )
     assert update_res.status_code == 200
     assert update_res.json()["ok"] is True
 
     # 5. Add comment
-    comment_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/comments",
-        json={"author": "zf-reviewer", "body": "Looking good so far!"},
-    )
-    assert comment_res.status_code == 200
+    _post(api_client, f"{url}/comments", author="zf-reviewer", body="Looking good so far!")
 
     # 6. Verify comments & activities in details
-    task_updated = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-        "task"
-    ]
+    task_updated = api_client.get(url).json()["task"]
     assert task_updated["title"] == "Build Integration Test Suite (Updated)"
     assert task_updated["priority"] == "P0"
     assert len(task_updated["comments"]) == 1
@@ -74,6 +58,301 @@ def test_task_lifecycle_crud(api_client: TestClient, default_board: str):
     assert list_res.status_code == 200
     filtered_tasks = list_res.json()["tasks"]
     assert any(t["id"] == task_id for t in filtered_tasks)
+
+
+ISSUE_URL = "https://github.com/example/zerofactory/issues/42"
+TASKS_URL = "/api/plugins/zerofactory/tasks"
+
+
+def _post(api_client, url, **payload):
+    response = api_client.post(url, json=payload or None)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.fixture
+def create_task(api_client, default_board):
+    def create(title, **fields):
+        task_id = _post(
+            api_client, TASKS_URL, title=title, board_slug=default_board, **fields
+        )["id"]
+        return task_id, f"{TASKS_URL}/{task_id}"
+
+    return create
+
+
+def _stub_bug_issues(monkeypatch, path, issue_title, before_write=None):
+    run = subprocess.run
+    issue = {"title": issue_title, "url": ISSUE_URL}
+    issues = [issue] if path == "duplicate" else []
+
+    def gh(command, **kwargs):
+        if command[:2] != ["gh", "issue"]:
+            return run(command, **kwargs)
+        listing = command[2] == "list"
+        if before_write and (not listing or path == "duplicate"):
+            before_write()
+        if listing:
+            return subprocess.CompletedProcess(command, 0, json.dumps(issues), "")
+        assert command[2] == "create"
+        if path == "failed":
+            return subprocess.CompletedProcess(command, 1, "", "creation failed")
+        assert path == "created"
+        issues.append(issue)
+        return subprocess.CompletedProcess(command, 0, ISSUE_URL, "")
+
+    monkeypatch.setattr(subprocess, "run", gh)
+
+
+def _persisted_task(task_id):
+    with get_db_conn() as conn:
+        return conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+
+def _persisted_activity(task_id):
+    with get_db_conn() as conn:
+        return conn.execute(
+            "SELECT action, actor, details, created_at FROM task_activity "
+            "WHERE task_id = ? ORDER BY id",
+            (task_id,),
+        ).fetchall()
+
+
+def _set_block_reason(task_id, reason, metadata):
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET blocked_reason = ?, metadata = ? WHERE id = ?",
+            (reason, json.dumps(metadata), task_id),
+        )
+        conn.commit()
+
+
+def _set_human_gate(task_id, reason, /, **metadata):
+    metadata.update(blocked_reason=reason, blocked_reason_type="human-gate")
+    _set_block_reason(task_id, reason, metadata)
+
+
+def _assert_no_block_reason(task):
+    assert task["blocked_reason"] is None
+    assert not {"blocked_reason", "blocked_reason_type"} & task["metadata"].keys()
+
+
+def _activity(task, action):
+    return [event for event in task["activity"] if event["action"] == action]
+
+
+@pytest.mark.parametrize("status", ["blocked", "todo"])
+def test_task_creation_reason_and_patch_guards(
+    api_client, create_task, monkeypatch, status
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    reason = "Waiting for operator input\nKeep exact spacing. "
+    metadata = dict(blocked_reason=reason, blocked_reason_type="human-gate")
+    _, url = create_task(
+        "Create task with a reason",
+        status=status,
+        actor="operator",
+        metadata={**metadata, "source": "operator intake"},
+    )
+    created = api_client.get(url).json()["task"]
+    assert created["status"] == status
+    assert created["metadata"]["source"] == "operator intake"
+    assert [(e["actor"], e["details"]) for e in _activity(created, "create")] == [
+        ("operator", f"Task created in {status}")
+    ]
+    for payload in (
+        {"status": "running"},
+        {"metadata": {"blocked_reason": "Replacement reason"}},
+        {"metadata": {"blocked_reason_type": "changes-requested"}},
+    ):
+        rejected = api_client.patch(url, json=payload)
+        assert rejected.status_code == 400, rejected.text
+        if "metadata" in payload:
+            assert "/move" in rejected.json()["detail"]
+        after = api_client.get(url).json()["task"]
+        for key in ("status", "blocked_reason", "metadata", "activity"):
+            assert after[key] == created[key]
+
+    history = _activity(created, "blocked")
+    if status == "todo":
+        _assert_no_block_reason(created)
+        assert history == []
+        return
+    assert created["blocked_reason"] == created["metadata"]["blocked_reason"] == reason
+    assert created["metadata"]["blocked_reason_type"] == "human-gate"
+    assert [(e["actor"], e["details"], e["created_at"]) for e in history] == [
+        ("operator", reason, created["created_at"])
+    ]
+    _post(api_client, f"{url}/recover", actor="operator")
+    recovered = api_client.get(url).json()["task"]
+    assert recovered["status"] == "todo"
+    _assert_no_block_reason(recovered)
+    assert recovered["metadata"]["source"] == "operator intake"
+    assert _activity(recovered, "blocked") == history
+
+
+@pytest.mark.parametrize("submitted_proof", [None, {"revision": [1, 2, 3]}])
+def test_generic_task_writes_cannot_set_review_cap_checkout(
+    api_client, default_board, create_task, submitted_proof
+):
+    key = "review_cap_checkout"
+    metadata = {key: submitted_proof}
+    created = api_client.post(
+        TASKS_URL,
+        json={"title": "Untrusted proof", "board_slug": default_board, "metadata": metadata},
+    )
+    assert created.status_code == 400, created.text
+
+    task_id, url = create_task("Task with dispatcher-owned proof", status="blocked")
+    _set_block_reason(task_id, None, {key: {"revision": [4, 5, 6]}})
+    before = _persisted_task(task_id)
+    patched = api_client.patch(url, json={"title": "Unexpected edit", "metadata": metadata})
+    assert patched.status_code == 400, patched.text
+    after = _persisted_task(task_id)
+    assert (after["title"], after["metadata"]) == (before["title"], before["metadata"])
+
+
+def test_recover_retires_review_cap_checkout_authority_without_discarding_proof(
+    api_client, create_task, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    key = "review_cap_checkout"
+    workspace_path = str(tmp_path)
+    pr_url = "https://github.com/example/repo/pull/42"
+    task_id, url = create_task(
+        "Review-cap recovery",
+        status="blocked",
+        assignee="human",
+        workspace_path=workspace_path,
+        pr_url=pr_url,
+    )
+    entry = tmp_path.lstat()
+    proof = {
+        "path": workspace_path,
+        "pr_url": pr_url,
+        "revision": [entry.st_dev, entry.st_ino, entry.st_ctime_ns],
+    }
+    reason = "Review cap reached; human decision required"
+    _set_block_reason(
+        task_id,
+        reason,
+        {key: proof, "review_cap_reached": True, "blocked_reason": reason},
+    )
+
+    assert _post(api_client, f"{url}/recover", actor="operator")["status"] == "todo"
+    recovered = _persisted_task(task_id)
+    metadata = json.loads(recovered["metadata"])
+    assert metadata[key] == {**proof, "recovery": True}
+    assert "review_cap_reached" not in metadata
+    assert (recovered["workspace_path"], recovered["pr_url"]) == (workspace_path, pr_url)
+    _assert_no_block_reason({**recovered, "metadata": metadata})
+
+
+@pytest.mark.parametrize(
+    ("path", "actions"),
+    [
+        ("local", ("zf_bug_recorded", "zf_bug_recorded")),
+        ("duplicate", (None, None)),
+        ("failed", (None, None)),
+        ("created", ("zf_bug_reported", None)),
+        ("reject", ("reject_spec", "reject_spec")),
+    ],
+)
+def test_dashboard_park_history_survives_recovery(
+    api_client, create_task, monkeypatch, path, actions
+):
+    from dashboard.routes import tasks as tasks_routes
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    now = 1_800_000_000
+    monkeypatch.setattr(tasks_routes, "time", SimpleNamespace(time=lambda: now))
+    title = "Worker queue stalls\non an empty board"
+    rejecting, linked_issue = path == "reject", path in ("created", "duplicate")
+    if rejecting:
+        endpoint, payload = "reject", {"feedback": "Revise."}
+        reason = (
+            "Maximum spec revision rounds reached (2/2). Human intervention required."
+        )
+    else:
+        _stub_bug_issues(monkeypatch, path, f"[Bug]: {title}")
+        endpoint, payload = "report-bug", {"title": title, "create_issue": path != "local"}
+        reason = (
+            f"Waiting on Zero Factory bug fix: {ISSUE_URL}"
+            if linked_issue
+            else f"Internal Zero Factory defect: {title}"
+        )
+    task_id, url = create_task(title, status="triage" if rejecting else "blocked")
+    _set_block_reason(
+        task_id,
+        None if rejecting else "Different active reason",
+        {"revision_count": 1, "blocked_reason": reason},
+    )
+    setup = _persisted_activity(task_id)
+    expected_actions, expected_history = [], []
+    for actor, action in zip(("reporter", "repeat-reporter"), actions, strict=True):
+        result = _post(api_client, f"{url}/{endpoint}", actor=actor, **payload)
+        if not rejecting:
+            created_issue = action == "zf_bug_reported"
+            assert result["issue_created"] == created_issue
+            assert result.get("duplicate", False) == (linked_issue and not created_issue)
+            assert result["issue_url"] == (ISSUE_URL if linked_issue else None)
+        row = _persisted_task(task_id)
+        assert (row["status"], row["assignee"]) == ("blocked", "human")
+        assert (row["blocked_reason"], row["updated_at"]) == (reason, now)
+        assert json.loads(row["metadata"])["blocked_reason"] == reason
+        expected_history.append(("blocked", actor, reason, now))
+        expected_actions.extend(("blocked", action) if action else ("blocked",))
+        now += 1
+
+    _post(api_client, f"{url}/recover", actor="operator")
+    recovered = _persisted_task(task_id)
+    assert recovered["status"] == "todo"
+    _assert_no_block_reason({**recovered, "metadata": json.loads(recovered["metadata"])})
+    activities = _persisted_activity(task_id)
+    assert activities[: len(setup)] == setup
+    new_activity = activities[len(setup) :]
+    assert [row["action"] for row in new_activity] == [*expected_actions, "recover_task"]
+    assert [
+        tuple(row) for row in new_activity if row["action"] == "blocked"
+    ] == expected_history
+
+
+@pytest.mark.parametrize(
+    ("path", "column", "value"),
+    [
+        ("duplicate", "blocked_reason", "Operator pause"),
+        ("duplicate", "status", "todo"),
+        ("failed", "metadata", '{"operator_pr_hold": true}'),
+        ("created", "assignee", "operator"),
+        ("created", "title", "Renamed by operator"),
+    ],
+)
+def test_dashboard_bug_report_does_not_park_superseded_task(
+    api_client, create_task, monkeypatch, path, column, value
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    title = "Worker queue stalls"
+    task_id, url = create_task(title, status="blocked")
+    _set_block_reason(task_id, "Waiting for triage", {})
+    before = dict(_persisted_task(task_id))
+    original_activity = _persisted_activity(task_id)
+
+    def operator_update():
+        with get_db_conn() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
+            conn.commit()
+
+    _stub_bug_issues(monkeypatch, path, title, before_write=operator_update)
+    payload = dict(title=title, create_issue=True, actor="reporter")
+    result = api_client.post(f"{url}/report-bug", json=payload)
+    assert result.status_code == 409, result.text
+    detail = result.json()["detail"]
+    assert "Task changed" in detail
+    assert (ISSUE_URL in detail) == (path == "created")
+    assert dict(_persisted_task(task_id)) == {**before, column: value}
+    assert _persisted_activity(task_id) == original_activity
+    assert api_client.get(url).json()["task"]["comments"] == []
 
 
 @pytest.mark.parametrize("unsafe", ["/tmp/outside", "../outside"])
@@ -345,6 +624,7 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
         task_url,
         json={
             "title": "Edited title",
+            "priority": "P0",
             "board_slug": default_board,
             "workspace_path": before["workspace_path"],
             "metadata": {"note": "updated"},
@@ -354,6 +634,7 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     after = _task_row(task_id)
     assert after is not None
     assert after["title"] == "Edited title"
+    assert after["priority"] == "P0"
     assert json.loads(after["metadata"]) == {**metadata, "note": "updated"}
     assert (
         api_client.post(
@@ -373,6 +654,49 @@ def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
     assert api_client.delete(f"{boards}/{other_board}").status_code == 200
     assert api_client.get(f"{boards}/{other_board}").status_code == 404
     assert _task_row(task_id) == after
+
+
+@pytest.mark.parametrize("purpose", ["fresh_checkout", "pr_conflict"])
+def test_pending_purpose_bound_checkout_rejects_task_patch_writes(
+    api_client: TestClient, default_board: str, purpose: str
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    title = "Pending exact checkout"
+    created = api_client.post(tasks, json={"title": title, "board_slug": default_board})
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+
+    # Only dispatch can install a journal. Use a fixed old timestamp so any
+    # attempted write, even one that sets an unchanged value, is observable.
+    metadata = {"pending_checkout_add": {"purpose": purpose, "phase": "published"}}
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ?, updated_at = 1 WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        conn.commit()
+    before = _task_row(task_id)
+    assert before is not None
+
+    for changes in (
+        {"title": "Edited title"},
+        {"description": "Edited description"},
+        {"tags": ["edited"]},
+        {"metadata": {"note": "edited"}},
+        {"priority": "P0"},
+        {"title": title},
+    ):
+        response = api_client.patch(task_url, json=changes)
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == (
+            "Resolve pending checkout provisioning before editing this task."
+        )
+        assert _task_row(task_id) == before
+
+    response = api_client.patch(task_url, json={})
+    assert response.status_code == 200, response.text
+    assert _task_row(task_id) == before
 
 
 @pytest.mark.parametrize(
@@ -603,12 +927,9 @@ def test_report_bug_rechecks_task_after_unlocked_github_calls(
     ids=["dict-metadata", "invalid-metadata", "non-object-metadata"],
 )
 def test_list_tasks_normalizes_metadata_for_session_progress(
-    api_client: TestClient, default_board: str, metadata: str, expected_progress: bool
+    api_client, create_task, metadata: str, expected_progress: bool
 ):
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={"title": "Metadata listing regression", "board_slug": default_board},
-    ).json()["id"]
+    task_id, _ = create_task("Metadata listing regression")
     with get_db_conn() as conn:
         conn.execute("UPDATE tasks SET metadata = ? WHERE id = ?", (metadata, task_id))
         conn.commit()
@@ -634,25 +955,17 @@ def test_list_tasks_normalizes_metadata_for_session_progress(
     ids=["numeric-strings", "invalid-counters", "integer-counters"],
 )
 def test_list_tasks_handles_malformed_session_counters(
-    api_client: TestClient,
-    default_board: str,
+    api_client,
+    create_task,
     turn_count: object,
     message_count: object,
     expected_turns: int,
     expected_messages: int,
 ):
-    created = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Malformed session counter listing",
-            "board_slug": default_board,
-            "metadata": {
-                "sessions": [{"turn_count": turn_count, "message_count": message_count}]
-            },
-        },
+    task_id, _ = create_task(
+        "Malformed session counter listing",
+        metadata={"sessions": [{"turn_count": turn_count, "message_count": message_count}]},
     )
-    assert created.status_code == 200
-    task_id = created.json()["id"]
 
     response = api_client.get("/api/plugins/zerofactory/tasks")
 
@@ -664,23 +977,16 @@ def test_list_tasks_handles_malformed_session_counters(
 
 @pytest.mark.parametrize("route", ["session", "sessions"])
 def test_task_session_routes_share_response_and_not_found_behavior(
-    api_client: TestClient, default_board: str, route: str
+    api_client, create_task, route
 ):
-    created = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Session endpoint compatibility",
-            "board_slug": default_board,
-            "metadata": {
-                "session_id": "session-1",
-                "sessions": [{"session_id": "session-1", "status": "ongoing"}],
-            },
+    _, url = create_task(
+        "Session endpoint compatibility",
+        metadata={
+            "session_id": "session-1",
+            "sessions": [{"session_id": "session-1", "status": "ongoing"}],
         },
     )
-    assert created.status_code == 200
-    task_id = created.json()["id"]
-
-    response = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}/{route}")
+    response = api_client.get(f"{url}/{route}")
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
@@ -688,7 +994,7 @@ def test_task_session_routes_share_response_and_not_found_behavior(
     assert body["sessions"] == body["session_progress"]["sessions"]
     assert body["sessions"][0]["session_id"] == "session-1"
 
-    missing = api_client.get(f"/api/plugins/zerofactory/tasks/missing-task/{route}")
+    missing = api_client.get(f"{TASKS_URL}/missing-task/{route}")
     assert missing.status_code == 404
     assert missing.json()["detail"] == "Task 'missing-task' not found"
 
@@ -774,36 +1080,22 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
     assert not any(parent["id"] == t1_id for parent in child_after.get("parents", []))
 
 
-def test_task_grill_with_docs_triage_and_interview_reply(
-    api_client: TestClient, default_board: str
-):
+def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task):
     """Verify Grill-with-Docs triage dispatch and human interview reply workflow."""
-    # 1. Create a task in blocked awaiting input
-    create_res = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Add Database Sharding",
-            "description": "Partition tenant database across nodes",
-            "board_slug": default_board,
-            "status": "blocked",
-            "assignee": "zf-builder",
-        },
+    task_id, url = create_task(
+        "Add Database Sharding",
+        description="Partition tenant database across nodes",
+        status="blocked",
+        assignee="zf-builder",
     )
-    assert create_res.status_code == 200
-    task_id = create_res.json()["id"]
+    _set_human_gate(task_id, "Waiting for triage")
 
-    # 2. Trigger Grill-with-Docs triage dispatch
-    triage_res = api_client.post(f"/api/plugins/zerofactory/tasks/{task_id}/triage")
-    assert triage_res.status_code == 200
-    assert triage_res.json()["status"] == "triage"
-    assert triage_res.json()["assignee"] == "zf-orchestrator"
-
-    # Verify task state in database
-    task_details = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-        "task"
-    ]
+    triage = _post(api_client, f"{url}/triage")
+    assert (triage["status"], triage["assignee"]) == ("triage", "zf-orchestrator")
+    task_details = api_client.get(url).json()["task"]
     assert task_details["status"] == "triage"
     assert task_details["assignee"] == "zf-orchestrator"
+    _assert_no_block_reason(task_details)
 
     # 3. Simulate zf-orchestrator posting a Grill-with-Docs question
     question_body = (
@@ -813,283 +1105,229 @@ def test_task_grill_with_docs_triage_and_interview_reply(
         "- [ ] **Option B:** Geographic Region (latency optimized)\n"
         "**Documentation Context:** openwiki/architecture.md recommends tenant isolation."
     )
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/comments",
-        json={"author": "zf-orchestrator", "body": question_body},
-    )
-    with get_db_conn() as conn:
-        conn.execute(
-            "UPDATE tasks SET metadata = ? WHERE id = ?",
-            (
-                json.dumps(
-                    {
-                        "awaiting_interview": True,
-                        "blocked_reason": "stale",
-                        "blocked_reason_type": "human-gate",
-                    }
-                ),
-                task_id,
-            ),
-        )
-        conn.commit()
+    _post(api_client, f"{url}/comments", author="zf-orchestrator", body=question_body)
+    _set_human_gate(task_id, "stale", awaiting_interview=True)
 
-    # 4. Human replies via interactive interview endpoint
-    reply_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/interview-reply",
-        json={
-            "selection": "Option A: Tenant ID hash (even distribution)",
-            "notes": "Ensure consistent hashing is used with 128 virtual nodes.",
-            "advance": False,
-        },
+    reply = _post(
+        api_client,
+        f"{url}/interview-reply",
+        selection="Option A: Tenant ID hash (even distribution)",
+        notes="Ensure consistent hashing is used with 128 virtual nodes.",
+        advance=False,
     )
-    assert reply_res.status_code == 200
-    assert reply_res.json()["ok"] is True
-    assert reply_res.json()["status"] == "triage"
-
-    # 5. Verify the comment and metadata were recorded
-    task_after = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-        "task"
-    ]
+    assert reply["ok"] is True
+    assert reply["status"] == "triage"
+    task_after = api_client.get(url).json()["task"]
     comments = task_after.get("comments", [])
     assert any("[Grill-with-Docs Human Response]" in c["body"] for c in comments)
     assert any("Option A" in c["body"] for c in comments)
     assert any("consistent hashing" in c["body"] for c in comments)
     assert "awaiting_interview" not in task_after["metadata"]
-    assert "blocked_reason" not in task_after["metadata"]
-    assert "blocked_reason_type" not in task_after["metadata"]
+    _assert_no_block_reason(task_after)
 
 
 @pytest.mark.parametrize("status", ["done", "running", "triage"])
 def test_interview_reply_rejects_non_pending_task_without_mutation(
-    api_client: TestClient, default_board: str, status: str
+    api_client, create_task, status
 ):
     """Replies are accepted only while a triage task explicitly awaits input."""
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Not awaiting interview",
-            "board_slug": default_board,
-            "status": status,
-            "assignee": "zf-builder",
-        },
-    ).json()["id"]
-    with get_db_conn() as conn:
-        conn.execute(
-            "UPDATE tasks SET metadata = ? WHERE id = ?",
-            (
-                json.dumps(
-                    {"blocked_reason": "keep", "blocked_reason_type": "human-gate"}
-                ),
-                task_id,
-            ),
-        )
-        conn.commit()
-
-    before = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    task_id, url = create_task(
+        "Not awaiting interview", status=status, assignee="zf-builder"
+    )
+    _set_block_reason(
+        task_id, None, {"blocked_reason": "keep", "blocked_reason_type": "human-gate"}
+    )
+    before = api_client.get(url).json()["task"]
     reply_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/interview-reply",
-        json={"selection": "Option A", "advance": False},
+        f"{url}/interview-reply", json={"selection": "Option A", "advance": False}
     )
     assert reply_res.status_code == 400
-    after = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
-    assert after["status"] == before["status"]
-    assert after["assignee"] == before["assignee"]
-    assert after["metadata"] == before["metadata"]
-    assert after["comments"] == before["comments"]
-    assert after["activity"] == before["activity"]
+    after = api_client.get(url).json()["task"]
+    for field in ("status", "assignee", "metadata", "comments", "activity"):
+        assert after[field] == before[field]
 
 
-def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
-    api_client: TestClient, default_board: str
-):
-    """A human move to 'done' is terminal (task is never re-dispatched), while an
-    agent (zf-builder) move to 'done' flags the task for dispatcher PR packaging."""
+def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(api_client, create_task):
+    """Human moves are terminal; builder completion queues PR packaging."""
+    task_id, url = create_task("Done Semantics Task", status="todo", assignee="zf-builder")
+    move_url = f"{url}/move"
 
-    def _metadata(task_id: str) -> dict:
-        task = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-            "task"
-        ]
-        meta = task.get("metadata") or {}
-        if isinstance(meta, str):
-            meta = json.loads(meta or "{}")
-        return meta
+    def metadata():
+        return api_client.get(url).json()["task"]["metadata"]
 
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Done Semantics Task",
-            "board_slug": default_board,
-            "status": "todo",
-            "assignee": "zf-builder",
-        },
-    ).json()["id"]
+    _post(api_client, move_url, status="done", actor="user")
+    assert metadata().get("awaiting_pr") is None
+    _post(api_client, move_url, status="todo", actor="user")
+    assert metadata().get("awaiting_pr") is None
 
-    # Human closes the task -> terminal: no awaiting_pr flag set
-    res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "user"},
-    )
-    assert res.status_code == 200
-    assert _metadata(task_id).get("awaiting_pr") is None
-
-    # Revive, then let the builder report completion -> PR packaging may proceed
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "user"},
-    )
-    assert _metadata(task_id).get("awaiting_pr") is None
-
+    # Give the builder an owned execution before reporting completion.
     with get_db_conn() as conn:
         conn.execute(
             "UPDATE tasks SET status = 'running', metadata = ? WHERE id = ?",
             (json.dumps({"worker_execution_id": "execution-current"}), task_id),
         )
         conn.commit()
-    completion = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "done",
-            "actor": "zf-builder",
-            "worker_execution_id": "execution-current",
-        },
+    completion = _post(
+        api_client,
+        move_url,
+        status="done",
+        actor="zf-builder",
+        worker_execution_id="execution-current",
     )
-    assert completion.status_code == 200
-    assert completion.json().get("ignored") is not True
-    assert _metadata(task_id).get("awaiting_pr") is True
-    assert _metadata(task_id).get("worker_execution_id") is None
+    assert completion.get("ignored") is not True
+    meta = metadata()
+    assert meta.get("awaiting_pr") is True
+    assert meta.get("worker_execution_id") is None
 
-    # Reviving clears the flag again so the task dispatches normally
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "zf-builder"},
-    )
-    assert _metadata(task_id).get("awaiting_pr") is None
+    _post(api_client, move_url, status="todo", actor="zf-builder")
+    assert metadata().get("awaiting_pr") is None
 
-    # A human close with an open PR additionally marks it for archival
-    # (dispatcher closes the PR and deletes the remote branch)
-    api_client.patch(
-        f"/api/plugins/zerofactory/tasks/{task_id}",
-        json={"pr_url": "https://github.com/example/repo/pull/42"},
-    )
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "user"},
-    )
-    meta = _metadata(task_id)
+    # A human close with an open PR marks it for archival until requeued.
+    api_client.patch(url, json={"pr_url": "https://github.com/example/repo/pull/42"})
+    _post(api_client, move_url, status="done", actor="user")
+    meta = metadata()
     assert meta.get("close_pr") is True
     assert meta.get("awaiting_pr") is None
-
-    # Reviving the task drops the archival marker as well
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "user"},
-    )
-    assert _metadata(task_id).get("close_pr") is None
+    _post(api_client, move_url, status="todo", actor="user")
+    assert metadata().get("close_pr") is None
 
 
-def test_blocked_assigns_human_except_changes_requested(
-    api_client: TestClient, default_board: str
+@pytest.mark.parametrize(
+    ("reason", "assignee", "legacy_column_reason"),
+    [
+        ("approved", "human", None),
+        ("changes-requested", "zf-reviewer", None),
+        ("Human Review & Merge", "human", None),
+        ("Human Review & Merge", "human", "Obsolete worker failure"),
+    ],
+)
+def test_blocked_assignment_and_same_status_reason(
+    api_client, create_task, reason, assignee, legacy_column_reason
 ):
-    """'blocked' parks the task on the human queue (assignee=human); the sole
-    exception is 'changes-requested', which is builder-bound feedback."""
+    task_id, url = create_task("Review verdict", status="todo", assignee="zf-reviewer")
+    move_url = f"{url}/move"
+    _post(api_client, move_url, status="blocked", actor="zf-reviewer", reason=reason)
+    parked = api_client.get(url).json()["task"]
+    assert parked["assignee"] == assignee
+    if reason != "Human Review & Merge":
+        return
+    assert parked["blocked_reason"] == reason
 
-    def _assignee(task_id: str) -> str:
-        return api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-            "task"
-        ]["assignee"]
+    replacement = "Updated manual reason"
+    _post(api_client, move_url, status="blocked", actor="user", reason=replacement)
+    parked = api_client.get(url).json()["task"]
+    assert parked["assignee"] == "human"
+    assert parked["blocked_reason"] == parked["metadata"]["blocked_reason"] == replacement
+    history = _activity(parked, "blocked")
+    assert [event["details"] for event in history].count(replacement) == 1
 
-    def _new_task(title: str) -> str:
-        return api_client.post(
-            "/api/plugins/zerofactory/tasks",
-            json={
-                "title": title,
-                "board_slug": default_board,
-                "status": "todo",
-                "assignee": "zf-reviewer",
-            },
-        ).json()["id"]
-
-    # 1. Reviewer verdict prose (classifies as human-gate) -> human queue
-    t1 = _new_task("Approved Merge Gate")
-    res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{t1}/move",
-        json={
-            "status": "blocked",
-            "actor": "zf-reviewer",
-            "reason": "Human Review & Merge",
-        },
+    # Force a write without replacing the reason by clearing old packaging metadata.
+    _set_block_reason(
+        task_id, legacy_column_reason, {**parked["metadata"], "close_pr": True}
     )
-    assert res.status_code == 200
-    assert _assignee(t1) == "human"
+    _post(api_client, move_url, status="blocked", actor="user")
+    kept = api_client.get(url).json()["task"]
+    assert kept["status"] == "blocked"
+    assert "close_pr" not in kept["metadata"]
+    assert kept["blocked_reason"] == legacy_column_reason
+    assert kept["metadata"]["blocked_reason"] == replacement
+    assert kept["metadata"]["blocked_reason_type"] == "human-gate"
+    assert _activity(kept, "blocked") == history
 
-    # 2. Canonical 'approved' code -> human queue
-    t2 = _new_task("Approved Canonical Code")
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{t2}/move",
-        json={"status": "blocked", "actor": "zf-reviewer", "reason": "approved"},
+
+def test_approved_review_reason_survives_pr_edits_and_recovery_keeps_history(
+    api_client, create_task, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    pr_url, workspace = "https://github.com/example/repo/pull/42", str(tmp_path)
+    reason = "Reviewer approved; awaiting human merge"
+    task_id, url = create_task(
+        "Approved review park",
+        status="blocked",
+        assignee="human",
+        pr_url=pr_url,
+        workspace_path=workspace,
+        metadata={"blocked_reason": reason, "blocked_reason_type": "approved"},
     )
-    assert _assignee(t2) == "human"
+    history = _activity(api_client.get(url).json()["task"], "blocked")
+    for payload in (
+        {"title": "Parked", "pr_url": pr_url, "metadata": {"source": "operator"}},
+        {"pr_url": "https://github.com/example/repo/pull/43"},
+        {"pr_url": pr_url},
+    ):
+        response = api_client.patch(url, json=payload)
+        assert response.status_code == 200, response.text
+        saved = api_client.get(url).json()["task"]
+        assert (saved["pr_url"], saved["blocked_reason"]) == (payload["pr_url"], reason)
+        assert saved["metadata"]["source"] == "operator"
+        assert saved["metadata"]["blocked_reason_type"] == "approved"
+        assert _activity(saved, "blocked") == history
 
-    # 3. 'changes-requested' is builder-bound feedback -> the handler leaves the
-    #    assignee alone (the dispatcher routes the task to the builder)
-    t3 = _new_task("Changes Requested Feedback")
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{t3}/move",
-        json={
-            "status": "blocked",
-            "actor": "zf-reviewer",
-            "reason": "changes-requested",
-        },
+    assert _post(api_client, f"{url}/recover", actor="operator")["status"] == "todo"
+    _assert_no_block_reason(api_client.get(url).json()["task"])
+    manual_reason = "Paused for operator edits"
+    _post(
+        api_client, f"{url}/move", status="blocked", actor="operator", reason=manual_reason
     )
-    assert _assignee(t3) == "zf-reviewer"
+    reblocked = api_client.get(url).json()["task"]
+    assert (reblocked["status"], reblocked["assignee"]) == ("blocked", "human")
+    assert (reblocked["pr_url"], reblocked["workspace_path"]) == (pr_url, workspace)
+    assert reblocked["blocked_reason"] == manual_reason
+    assert reblocked["metadata"]["blocked_reason"] == manual_reason
+    assert [
+        e["details"]
+        for e in _persisted_activity(task_id)
+        if e["action"] == "blocked"
+    ] == [reason, manual_reason]
 
 
-def test_unknown_status_rejected(api_client: TestClient, default_board: str):
+def test_blocked_move_with_empty_reason_preserves_typed_park(api_client, create_task):
+    reason = "  Stuck  "
+    task_id, url = create_task(
+        "Stuck task",
+        status="blocked",
+        assignee="human",
+        metadata={"blocked_reason": reason, "blocked_reason_type": "stuck"},
+    )
+    parked = _persisted_task(task_id)
+    metadata = json.loads(parked["metadata"])
+    assert parked["blocked_reason"] == metadata["blocked_reason"] == reason
+    assert metadata["blocked_reason_type"] == "stuck"
+    history = _persisted_activity(task_id)
+    assert [row["details"] for row in history if row["action"] == "blocked"] == [reason]
+
+    move_url = f"{url}/move"
+    for payload in ({}, {"reason": ""}):
+        # Clear obsolete packaging metadata through a real same-status write.
+        _set_block_reason(task_id, reason, {**metadata, "close_pr": True})
+        moved = _post(api_client, move_url, status="blocked", actor="operator", **payload)
+        saved = _persisted_task(task_id)
+        assert moved["status"] == saved["status"] == "blocked"
+        assert saved["blocked_reason"] == reason
+        assert json.loads(saved["metadata"]) == metadata
+        assert _persisted_activity(task_id) == history
+
+    _post(api_client, move_url, status="blocked", actor="operator", reason=reason)
+    saved = _persisted_task(task_id)
+    assert saved["blocked_reason"] == reason
+    assert json.loads(saved["metadata"]) == metadata
+    activity = _persisted_activity(task_id)
+    assert activity[: len(history)] == history
+    assert [
+        tuple(row) for row in activity[len(history) :] if row["action"] == "blocked"
+    ] == [("blocked", "operator", reason, saved["updated_at"])]
+
+
+def test_unknown_status_rejected(api_client, create_task):
     """Unknown status values are rejected by the move endpoint."""
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Status validation",
-            "board_slug": default_board,
-            "status": "todo",
-        },
-    ).json()["id"]
+    _, url = create_task("Status validation", status="todo")
 
-    res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "bogus-status", "actor": "user"},
-    )
+    res = api_client.post(f"{url}/move", json={"status": "bogus-status", "actor": "user"})
     # Rejected by model validation (422) or status validation (400)
     assert res.status_code in (400, 422)
 
 
-def test_patch_cannot_change_status(api_client: TestClient, default_board: str):
-    """Status is a lifecycle transition owned by /move — PATCH must reject it."""
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Patch status guard",
-            "board_slug": default_board,
-            "status": "todo",
-        },
-    ).json()["id"]
-
-    res = api_client.patch(
-        f"/api/plugins/zerofactory/tasks/{task_id}",
-        json={"status": "running"},
-    )
-    assert res.status_code == 400
-    assert (
-        api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"][
-            "status"
-        ]
-        == "todo"
-    )
-
-
-def test_stale_agent_completion_cannot_clobber_parked_state(
-    api_client: TestClient, default_board: str
-):
+def test_stale_agent_completion_cannot_clobber_parked_state(api_client, create_task):
     """Regression (zf-hdz-4dc03cee): a zombie builder's `move done` flipped an
     approved-for-merge task back to running and wiped its blocked_reason.
 
@@ -1099,15 +1337,9 @@ def test_stale_agent_completion_cannot_clobber_parked_state(
     (The reviewer parks its own task; a reviewer report on a builder-owned task
     is stale and covered by the re-route test below.)
     """
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Stale completion guard",
-            "board_slug": default_board,
-            "status": "todo",
-            "assignee": "zf-reviewer",
-        },
-    ).json()["id"]
+    task_id, url = create_task(
+        "Stale completion guard", status="todo", assignee="zf-reviewer"
+    )
 
     # Parked states: approved / human-gate / stuck must all reject the zombie.
     for parked_reason in ("approved", "human-gate", "stuck"):
@@ -1126,9 +1358,7 @@ def test_stale_agent_completion_cannot_clobber_parked_state(
         assert stale_res.json()["status"] == "blocked"
 
         # State unchanged: still blocked, and the block reason survives.
-        check = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-            "task"
-        ]
+        check = api_client.get(url).json()["task"]
         assert check["status"] == "blocked"
         assert check["metadata"]["blocked_reason_type"] == parked_reason
 
@@ -1185,38 +1415,29 @@ def test_stale_agent_completion_cannot_clobber_parked_state(
     )
     assert late_res.status_code == 200
     assert late_res.json()["ignored"] is True
-    assert (
-        api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"][
-            "status"
-        ]
-        == "done"
-    )
+    assert api_client.get(url).json()["task"]["status"] == "done"
 
 
 def test_late_builder_completion_rejected_after_reviewer_handoff(
-    api_client: TestClient, default_board: str
+    api_client, create_task
 ):
     """A builder report from an untracked worker cannot reclaim reviewer work."""
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Reviewer handoff late completion",
-            "board_slug": default_board,
-            "status": "running",
-            "assignee": "zf-reviewer",
-            "metadata": {"review_round": 1},
-        },
-    ).json()["id"]
+    _, url = create_task(
+        "Reviewer handoff late completion",
+        status="running",
+        assignee="zf-reviewer",
+        metadata={"review_round": 1},
+    )
 
-    before = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    before = api_client.get(url).json()["task"]
     response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        f"{url}/move",
         json={"status": "done", "actor": "zf-builder"},
     )
 
     assert response.status_code == 200
     assert response.json()["ignored"] is True
-    after = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    after = api_client.get(url).json()["task"]
     assert after["status"] == before["status"] == "running"
     assert after["assignee"] == before["assignee"] == "zf-reviewer"
     assert after["metadata"] == before["metadata"]
@@ -1224,70 +1445,51 @@ def test_late_builder_completion_rejected_after_reviewer_handoff(
 
 
 def test_agent_running_or_done_report_requires_current_worker_execution(
-    api_client: TestClient, default_board: str
+    api_client, create_task
 ):
     """Only the execution currently tracked for a running assignee can report completion."""
-    endpoint = "/api/plugins/zerofactory/tasks"
 
     # No tracked execution: a workerless todo task cannot be claimed by an agent report.
-    no_worker = api_client.post(
-        endpoint,
-        json={
-            "title": "Workerless completion report",
-            "board_slug": default_board,
-            "status": "todo",
-            "assignee": "zf-builder",
-        },
-    ).json()["id"]
+    _, url = create_task(
+        "Workerless completion report", status="todo", assignee="zf-builder"
+    )
     response = api_client.post(
-        f"{endpoint}/{no_worker}/move",
-        json={"status": "running", "actor": "zf-builder"},
+        f"{url}/move", json={"status": "running", "actor": "zf-builder"}
     )
     assert response.status_code == 200
     assert response.json()["ignored"] is True
-    task = api_client.get(f"{endpoint}/{no_worker}").json()["task"]
+    task = api_client.get(url).json()["task"]
     assert task["status"] == "todo"
     assert task["metadata"].get("worker_execution_id") is None
     assert any(item["action"] == "move_rejected" for item in task["activity"])
 
     # Matching assignee is not enough when a running row has no tracked execution.
-    workerless_running = api_client.post(
-        endpoint,
-        json={
-            "title": "Workerless running completion report",
-            "board_slug": default_board,
-            "status": "running",
-            "assignee": "zf-builder",
-            "metadata": {"review_round": 1},
-        },
-    ).json()["id"]
-    original_metadata = api_client.get(f"{endpoint}/{workerless_running}").json()[
-        "task"
-    ]["metadata"]
+    _, url = create_task(
+        "Workerless running completion report",
+        status="running",
+        assignee="zf-builder",
+        metadata={"review_round": 1},
+    )
+    original_metadata = api_client.get(url).json()["task"]["metadata"]
     response = api_client.post(
-        f"{endpoint}/{workerless_running}/move",
-        json={"status": "done", "actor": "zf-builder"},
+        f"{url}/move", json={"status": "done", "actor": "zf-builder"}
     )
     assert response.status_code == 200
     assert response.json()["ignored"] is True
-    task = api_client.get(f"{endpoint}/{workerless_running}").json()["task"]
+    task = api_client.get(url).json()["task"]
     assert task["status"] == "running"
     assert task["metadata"] == original_metadata
     assert any(item["action"] == "move_rejected" for item in task["activity"])
 
     # A replacement builder has the same role but a different dispatcher execution id.
-    replaced = api_client.post(
-        endpoint,
-        json={
-            "title": "Replaced worker completion report",
-            "board_slug": default_board,
-            "status": "running",
-            "assignee": "zf-builder",
-            "metadata": {"worker_execution_id": "execution-new"},
-        },
-    ).json()["id"]
+    _, url = create_task(
+        "Replaced worker completion report",
+        status="running",
+        assignee="zf-builder",
+        metadata={"worker_execution_id": "execution-new"},
+    )
     response = api_client.post(
-        f"{endpoint}/{replaced}/move",
+        f"{url}/move",
         json={
             "status": "done",
             "actor": "zf-builder",
@@ -1295,33 +1497,23 @@ def test_agent_running_or_done_report_requires_current_worker_execution(
         },
     )
     assert response.json()["ignored"] is True
-    task = api_client.get(f"{endpoint}/{replaced}").json()["task"]
+    task = api_client.get(url).json()["task"]
     assert task["status"] == "running"
     assert task["metadata"]["worker_execution_id"] == "execution-new"
     assert any(item["action"] == "move_rejected" for item in task["activity"])
 
 
 def test_recovered_reviewer_marker_clears_when_task_ownership_changes(
-    api_client: TestClient, default_board: str
+    api_client, create_task
 ):
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Recovered reviewer ownership change",
-            "board_slug": default_board,
-            "status": "todo",
-            "assignee": "zf-reviewer",
-            "metadata": {"reviewer_orphan_recovered": True},
-        },
-    ).json()["id"]
-
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "assignee": "zf-builder", "actor": "user"},
+    _, url = create_task(
+        "Recovered reviewer ownership change",
+        status="todo",
+        assignee="zf-reviewer",
+        metadata={"reviewer_orphan_recovered": True},
     )
-
-    assert response.status_code == 200
-    task = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    _post(api_client, f"{url}/move", status="todo", assignee="zf-builder", actor="user")
+    task = api_client.get(url).json()["task"]
     assert task["assignee"] == "zf-builder"
     assert "reviewer_orphan_recovered" not in task["metadata"]
 
@@ -1347,49 +1539,40 @@ def test_triage_task_split_multi_repo(api_client: TestClient):
     board_slug = board_res.json()["slug"]
 
     # 2. Create a triage task targeting both repositories
-    task_res = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "[Triage] [Bug] Session token serialization mismatch",
-            "description": "Token signature mismatch across gateway and service",
-            "board_slug": board_slug,
-            "status": "triage",
-            "priority": "P0",
-            "target_repos": ["frontend", "backend"],
-        },
-    )
-    assert task_res.status_code == 200
-    parent_id = task_res.json()["id"]
-
-    # Verify task details expose target_repos
-    detail_res = api_client.get(f"/api/plugins/zerofactory/tasks/{parent_id}")
+    parent_id = _post(
+        api_client,
+        TASKS_URL,
+        title="[Triage] [Bug] Session token serialization mismatch",
+        description="Token signature mismatch across gateway and service",
+        board_slug=board_slug,
+        status="triage",
+        priority="P0",
+        target_repos=["frontend", "backend"],
+    )["id"]
+    url = f"{TASKS_URL}/{parent_id}"
+    detail_res = api_client.get(url)
     assert detail_res.status_code == 200
     parent_task = detail_res.json()["task"]
     assert parent_task["status"] == "triage"
     assert parent_task.get("target_repos") == ["frontend", "backend"]
+    _set_human_gate(parent_id, "Old split gate", **parent_task["metadata"])
 
     # 3. Call split endpoint
-    split_res = api_client.post(f"/api/plugins/zerofactory/tasks/{parent_id}/split")
-    assert split_res.status_code == 200
-    split_data = split_res.json()
+    split_data = _post(api_client, f"{url}/split")
     assert split_data["ok"] is True
     assert split_data["parent_task_id"] == parent_id
     created = split_data["created_tasks"]
     assert len(created) == 2
-
-    front_task = next(c for c in created if c["repo_alias"] == "frontend")
-    back_task = next(c for c in created if c["repo_alias"] == "backend")
-    assert front_task["status"] == "todo"
-    assert front_task["assignee"] == "zf-builder"
-    assert back_task["status"] == "todo"
-    assert back_task["assignee"] == "zf-builder"
+    assert {(c["repo_alias"], c["status"], c["assignee"]) for c in created} == {
+        ("frontend", "todo", "zf-builder"),
+        ("backend", "todo", "zf-builder"),
+    }
 
     # 4. Verify parent task moved to done and has task_links and summary comments
-    parent_after = api_client.get(f"/api/plugins/zerofactory/tasks/{parent_id}").json()[
-        "task"
-    ]
+    parent_after = api_client.get(url).json()["task"]
     assert parent_after["status"] == "done"
     assert parent_after["assignee"] == "zf-orchestrator"
+    _assert_no_block_reason(parent_after)
     children = parent_after.get("children", [])
     assert len(children) == 2
     assert all(c["link_type"] == "relates_to" for c in children)
@@ -1397,91 +1580,55 @@ def test_triage_task_split_multi_repo(api_client: TestClient):
     assert any("Triage Decomposition Complete" in c["body"] for c in comments)
 
 
-def test_move_task_preserves_title_without_mutating(
-    api_client: TestClient, default_board: str
-):
+def test_move_task_preserves_title_without_mutating(api_client, create_task):
     """Moving a task from triage to todo/running preserves the title intact as-is."""
     raw_title = "[Triage] [Bug] Invalid name in npm comman in readme.md"
-    create_res = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": raw_title,
-            "board_slug": default_board,
-            "status": "triage",
-            "assignee": "zf-orchestrator",
-        },
-    )
-    assert create_res.status_code == 200
-    task_id = create_res.json()["id"]
+    _, url = create_task(raw_title, status="triage", assignee="zf-orchestrator")
 
     # Orchestrator promotes single-repo task to todo
-    move_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "todo",
-            "assignee": "zf-builder",
-            "actor": "zf-orchestrator",
-        },
+    _post(
+        api_client,
+        f"{url}/move",
+        status="todo",
+        assignee="zf-builder",
+        actor="zf-orchestrator",
     )
-    assert move_res.status_code == 200
 
-    task = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    task = api_client.get(url).json()["task"]
     assert task["status"] == "todo"
     assert task["assignee"] == "zf-builder"
     assert task["title"] == raw_title
 
 
-def test_4_column_move_human_and_stage_derivation(
-    api_client: TestClient, default_board: str
-):
+def test_4_column_move_human_and_stage_derivation(api_client, create_task):
     """Verify 4-column UI drop ('human' / 'todo'), stage derivation, and assignee auto-normalization."""
-    create_res = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Stage Derivation Test",
-            "board_slug": default_board,
-            "status": "triage",
-        },
-    )
-    assert create_res.status_code == 200
-    task_id = create_res.json()["id"]
+    _, url = create_task("Stage Derivation Test", status="triage")
+    move_url = f"{url}/move"
 
-    t0 = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    t0 = api_client.get(url).json()["task"]
     assert t0["assignee"] == "human"
     assert t0["stage"] == "triage"
     assert t0["ui_column"] == "human"
 
     # Move from triage(human) -> todo without assignee auto-assigns zf-builder
-    m1 = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "user"},
-    )
-    assert m1.status_code == 200
-    t1 = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    _post(api_client, move_url, status="todo", actor="user")
+    t1 = api_client.get(url).json()["task"]
     assert t1["status"] == "todo"
     assert t1["assignee"] == "zf-builder"
     assert t1["stage"] == "building"
     assert t1["ui_column"] == "todo"
 
     # Drop onto 'human' column from todo maps to blocked(human)
-    m2 = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "human", "actor": "user"},
-    )
-    assert m2.status_code == 200
-    t2 = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    _post(api_client, move_url, status="human", actor="user")
+    t2 = api_client.get(url).json()["task"]
     assert t2["status"] == "blocked"
     assert t2["assignee"] == "human"
     assert t2["stage"] == "blocked"
     assert t2["ui_column"] == "human"
 
     # Drop from blocked(human) back onto 'todo' auto-assigns zf-builder
-    m3 = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "user"},
-    )
-    assert m3.status_code == 200
-    t3 = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    _post(api_client, move_url, status="todo", actor="user")
+    t3 = api_client.get(url).json()["task"]
     assert t3["status"] == "todo"
     assert t3["assignee"] == "zf-builder"
     assert t3["stage"] == "building"
@@ -1489,69 +1636,48 @@ def test_4_column_move_human_and_stage_derivation(
 
 
 def test_late_report_from_earlier_stage_cannot_pull_rerouted_task_back(
-    api_client: TestClient, default_board: str
+    api_client, create_task
 ):
     """Regression (zf-jae-035201b6): a task re-routed builder -> reviewer was pulled
     back to running/packaging by the builder whose terminate had been skipped, and
     later gated a second time by a reviewer that outlived its own re-route. A `done`
     or reviewer `blocked` report from the profile that no longer owns the task is
     stale and changes nothing."""
-    task_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Stale stage report guard",
-            "board_slug": default_board,
-            "status": "todo",
-            "assignee": "zf-builder",
-        },
-    ).json()["id"]
+    _, url = create_task("Stale stage report guard", status="todo", assignee="zf-builder")
+    move_url = f"{url}/move"
 
     # builder's stage: a reviewer's block belongs to a later stage
-    late_block = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "blocked",
-            "actor": "zf-reviewer",
-            "reason": "changes-requested",
-        },
+    late_block = _post(
+        api_client,
+        move_url,
+        status="blocked",
+        actor="zf-reviewer",
+        reason="changes-requested",
     )
-    assert late_block.status_code == 200
-    assert late_block.json()["ignored"] is True
-    assert late_block.json()["status"] == "todo"
+    assert late_block["ignored"] is True
+    assert late_block["status"] == "todo"
 
     # handed to the reviewer: the builder's late completion is stale
-    move_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "assignee": "zf-reviewer", "actor": "user"},
-    )
-    assert move_res.status_code == 200
-    late_done = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "zf-builder"},
-    )
-    assert late_done.status_code == 200
-    assert late_done.json()["ignored"] is True
-    assert late_done.json()["status"] == "todo"
+    _post(api_client, move_url, status="todo", assignee="zf-reviewer", actor="user")
+    late_done = _post(api_client, move_url, status="done", actor="zf-builder")
+    assert late_done["ignored"] is True
+    assert late_done["status"] == "todo"
 
-    detail = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()["task"]
+    detail = api_client.get(url).json()["task"]
     assert detail["status"] == "todo"
     assert detail["assignee"] == "zf-reviewer"
     assert "awaiting_pr" not in str(detail.get("metadata"))
 
     # the owner's own report still applies
-    own = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "blocked",
-            "actor": "zf-reviewer",
-            "reason": "changes-requested",
-        },
+    own = _post(
+        api_client,
+        move_url,
+        status="blocked",
+        actor="zf-reviewer",
+        reason="changes-requested",
     )
-    assert own.status_code == 200
-    assert not own.json().get("ignored")
-    assert own.json()["status"] == "blocked"
-    own_detail = api_client.get(f"/api/plugins/zerofactory/tasks/{task_id}").json()[
-        "task"
-    ]
+    assert not own.get("ignored")
+    assert own["status"] == "blocked"
+    own_detail = api_client.get(url).json()["task"]
     # the handler parks it; routing to the builder is the dispatcher's job
     assert own_detail["assignee"] == "zf-reviewer"

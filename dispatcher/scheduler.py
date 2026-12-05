@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 try:
     from ..git_url import parse_git_url
@@ -31,10 +32,19 @@ except (ImportError, ValueError):
     from git_url import parse_git_url
 
 try:
-    from ..paths import derive_task_stage, validate_zerofactory_db_path
+    from ..paths import (
+        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+    )
 except (ImportError, ValueError):
-    from paths import derive_task_stage, validate_zerofactory_db_path
+    from paths import (
+        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+    )
 
+from .block_reason import (
+    park_task_with_reason,
+    record_block_reason_change,
+    resolve_block_reason,
+)
 from .config import (
     DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
     DEFAULT_IDLE_SCAN_MAX_TODO,
@@ -55,11 +65,14 @@ from .config import (
     log_step_state,
     normalize_assignee,
 )
+from .git_ops import git_subprocess_env
 from .process_manager import (
+    _active_worker_db_identity,
     _identity_is_valid,
     _kernel_boot_id,
     _windows_boot_identity,
     WorkerTeardownUnconfirmed,
+    database_path_for_connection,
     get_worker_process_identity,
     is_pid_alive,
 )
@@ -73,6 +86,7 @@ from .worktree import (
     _checkout_file_lock,
     _checkout_owner,
     _checkout_owner_snapshot,
+    _checkout_repository_link,
     _checkout_setup_assignee,
     _task_checkout_lock_path,
 )
@@ -391,6 +405,116 @@ def _resolve_task_repo(
         return None, True
 
 
+def _git_common_dir(checkout: Path) -> Path:
+    if not (checkout / ".git").exists():
+        raise ValueError("path is not a Git checkout")
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=checkout, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    common = Path(result.stdout.strip())
+    if result.returncode or not common.is_absolute():
+        raise ValueError("cannot establish Git checkout repository")
+    return common.resolve(strict=True)
+
+
+def _repository_origin_url(repo: Path) -> str:
+    origin = subprocess.run(
+        ["git", "config", "--local", "--get", "remote.origin.url"],
+        cwd=repo, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    return origin.stdout.strip() if origin.returncode == 0 else ""
+
+
+def _require_resolved_repository_url(repo: Path, url: str | None) -> None:
+    url = (url or "").strip()
+    local = resolve_local_git_checkout(url) if url else None
+    if local == repo:
+        return
+    if local is None and url and _repository_origin_url(repo) == url:
+        return
+    raise ValueError("resolved Git repository does not match the board link")
+
+
+def _resolve_conflict_repository(dispatcher, cursor, row):
+    board_slug = row["board_slug"]
+    repo_alias = (row["repo_alias"] or "").strip() or None
+    link = _checkout_repository_link(cursor, board_slug, repo_alias)
+    repo, failed = _resolve_task_repo(dispatcher, cursor, row, repo_alias, "pr_conflict")
+    if failed or repo is None:
+        raise ValueError("cannot resolve the task's primary repository")
+    repo = repo.resolve(strict=True)
+    if link is not None:
+        _require_resolved_repository_url(repo, link[2])
+    if _checkout_repository_link(cursor, board_slug, repo_alias) != link:
+        raise ValueError("board repository link changed during resolution")
+    return repo, (board_slug, repo_alias, link)
+
+
+def _remote_repository_identity(url: str) -> tuple[str, str, str] | None:
+    scp = re.fullmatch(r"[^@/:]+@([^/:]+):(.+)", url)
+    origin = urlsplit(f"ssh://{scp[1]}/{scp[2]}" if scp else url)
+    remote = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+        origin.path.rstrip("/").removesuffix(".git"),
+    )
+    host = origin.hostname
+    port = origin.port  # Invalid ports raise and defer conflict recovery.
+    if (
+        origin.scheme == "ssh"
+        and host == "ssh.github.com"
+        and origin.username == "git"
+        and origin.password is None
+        and port == 443
+    ):
+        host = "github.com"
+    if origin.scheme in {"https", "http", "ssh", "git"} and host and remote:
+        return host, remote[1].lower(), remote[2].lower()
+    return None
+
+
+def _require_missing_checkout_pr_repository(
+    cursor: sqlite3.Cursor, primary: Path, binding: tuple, pr_url: str,
+) -> None:
+    board_slug, _, link = binding
+    board_url = str(link[2] or "").strip() if link else _zf_board_git_url(cursor, board_slug)
+    if board_url and link is None:
+        _require_resolved_repository_url(primary, board_url)
+
+    pr = urlsplit(pr_url)
+    reference = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/[0-9]+",
+        pr.path.rstrip("/"),
+    )
+    origin_result = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=primary, env=git_subprocess_env(), capture_output=True, text=True, timeout=5,
+    )
+    origin_url = origin_result.stdout.strip() if origin_result.returncode == 0 else ""
+    board_remote = _remote_repository_identity(board_url)
+    if not (pr.scheme == "https" and pr.hostname and reference):
+        raise ValueError("cannot identify the saved PR repository")
+    saved = (pr.hostname, reference[1].lower(), reference[2].lower())
+    if _remote_repository_identity(origin_url) != saved or (
+        board_remote is not None and board_remote != saved
+    ):
+        raise ValueError("bound primary repository does not match the saved PR")
+
+
+def _journaled_conflict_repository(pending: dict) -> str:
+    phase = pending.get("phase")
+    if phase == "claimed":
+        destination = pending.get("destination")
+        repo = destination[0] if isinstance(destination, list) and len(destination) == 3 else None
+    else:
+        key = "plan" if phase == "preparing" else "intent"
+        record = pending.get(key)
+        repo = record.get("repo") if isinstance(record, dict) else None
+    if phase not in ("claimed", "preparing", "adding", "published") or not isinstance(repo, str):
+        raise ValueError("conflict checkout has no exact journaled repository")
+    return repo
+
+
 def _resume_checkout_add(
     dispatcher: Any,
     cursor: sqlite3.Cursor,
@@ -433,17 +557,29 @@ def _checkout_setup_snapshot(
     latest = cursor.execute(
         "SELECT * FROM tasks WHERE id = ?", (row["id"],)
     ).fetchone()
-    owner = _checkout_owner_snapshot(row)
-    owner[1], _ = _checkout_setup_assignee(assignee)
-    owner[-3:] = ["dir", workspace, f"task/{row['id']}"]
-    if latest is None or _checkout_owner_snapshot(latest) != owner:
+    normalized_assignee, fallback_assignee = _checkout_setup_assignee(assignee)
+    published = {
+        "assignee": normalized_assignee,
+        "workspace_kind": "dir",
+        "workspace_path": workspace,
+        "branch_name": f"task/{row['id']}",
+    }
+    if fallback_assignee:
+        published["skills"] = "[]"
+    if latest is None or any(
+        latest[key] != published.get(key, row[key])
+        for key in row.keys()
+        if key != "metadata"
+    ):
         return None
     try:
         latest_meta = json.loads(latest["metadata"] or "{}")
     except (TypeError, ValueError):
         return None
     if latest_meta != {
-        key: value for key, value in meta.items() if key != "pending_checkout_add"
+        key: value
+        for key, value in meta.items()
+        if key not in ("pending_checkout_add", _REVIEW_CAP_CHECKOUT)
     }:
         return None
     return latest, latest_meta
@@ -488,7 +624,7 @@ def _package_checkout_fence(cursor, row, db_path):
 
 def _recover_package_workspace(
     dispatcher, cursor, row, meta, db_path, repo, repo_alias
-) -> tuple[str | None, sqlite3.Row]:
+) -> tuple[str | None, sqlite3.Row, bool]:
     from .worktree import _validate_worktree_component, _validate_worktree_destination
 
     task_id = str(row["id"])
@@ -500,29 +636,53 @@ def _recover_package_workspace(
         if fd is None:
             raise ValueError("task checkout setup is in progress")
         owner, raw = _require_package_checkout_owner(cursor, row)
+        link = _checkout_repository_link(cursor, board_slug, repo_alias)
+        if link is not None:
+            _require_resolved_repository_url(repo.resolve(strict=True), link[2])
+        primary_common = None
 
         checked_out = dispatcher._find_checked_out_worktree(repo, f"task/{task_id}")
-        candidates = [task_root / target, task_root / repo.name, task_root]
+        # An unrecorded sibling is not evidence of a primary checkout, even
+        # when its name coincides with the primary repository's directory name.
+        primary_destination = task_root / target
+        candidates = [primary_destination, task_root]
+        if row["workspace_path"]:
+            candidates.append(Path(row["workspace_path"]))
         if checked_out:
-            candidates.insert(0, Path(checked_out))
-        if task_root.exists():
-            candidates.extend(sub for sub in task_root.iterdir() if sub.is_dir())
+            candidates.append(Path(checked_out))
         for candidate in candidates:
+            if not os.path.lexists(candidate):
+                continue
             try:
                 checkout = _validate_worktree_destination(candidate, task_root, worktree_base)
             except (OSError, ValueError):
+                if candidate == primary_destination:
+                    raise
                 continue
+            if candidate == primary_destination and checkout != candidate:
+                raise ValueError("primary workspace cannot be a symlink")
             git_entry = checkout / ".git"
             if not (git_entry.is_file() or git_entry.is_dir()):
                 continue
+            if primary_common is None:
+                primary_common = _git_common_dir(repo)
+            try:
+                belongs_to_primary = _git_common_dir(checkout) == primary_common
+            except (OSError, subprocess.SubprocessError, ValueError):
+                belongs_to_primary = False
+            if not belongs_to_primary:
+                raise ValueError("primary workspace belongs to a different Git repository")
             workspace = str(checkout)
             if meta.get("operator_pr_hold") is True:
-                return workspace, row
+                return workspace, row, False
 
             conn = cursor.connection
             if conn.in_transaction:
                 raise ValueError("workspace adoption requires an idle connection")
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if _checkout_repository_link(cursor, board_slug, repo_alias) != link:
+                    raise ValueError("board repository link changed during workspace adoption")
                 adopted = cursor.execute(
                     "UPDATE tasks SET workspace_path = ? WHERE id = ? "
                     f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ? RETURNING *",
@@ -530,8 +690,11 @@ def _recover_package_workspace(
                 ).fetchone()
                 if adopted is None:
                     raise ValueError("task checkout ownership changed during adoption")
-            return workspace, adopted
-    return None, row
+            return workspace, adopted, False
+        siblings_remain = task_root.is_dir() and any(
+            os.path.lexists(child / ".git") for child in task_root.iterdir()
+        )
+    return None, row, siblings_remain
 
 
 def _spawn_claim_matches(row, assignee, execution_id):
@@ -2149,10 +2312,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                     )
                     prs_opened += recovered_handoffs
 
-
                 # 1. Unblock tasks whose parent dependencies are all done
                 cursor.execute("""
-                    SELECT id, title, status, assignee, metadata, worker_pid FROM tasks
+                    SELECT id, status, assignee, metadata, worker_pid, started_at FROM tasks
                     WHERE status = 'blocked'
                     AND id IN (SELECT child_id FROM task_links WHERE link_type = 'blocks' OR link_type IS NULL)
                     AND NOT EXISTS (
@@ -2176,22 +2338,56 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                     if _waits_on_a_decision(
                         row_meta, status=row["status"], assignee=row["assignee"]
                     ):
-                        # A decision-wait park (review cap, human HOLD, approval
-                        # awaiting merge, stuck worker, open fix round) does not
-                        # wait on its parents. Unblocking it here dispatched a
-                        # builder with no verdict, voided the open request, lifted
-                        # human HOLDs and restarted stuck workers every cycle.
+                        # A decision-wait park does not wait on its parents.
                         continue
-                    transition_task(conn, row["id"], "todo", actor="dispatcher")
+                    # This caller-managed transition must never release live
+                    # evidence or hold a write lock across the scanner reap.
+                    if row["worker_pid"] is not None or any(
+                        key in row_meta
+                        for key in (
+                            "worker_pid",
+                            "worker_execution_id",
+                            "worker_process_identity",
+                        )
+                    ):
+                        continue
+                    owns_unblock_transaction = not conn.in_transaction
+                    if owns_unblock_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        transition_task(
+                            conn,
+                            row["id"],
+                            "todo",
+                            actor="dispatcher",
+                            worker_teardown_done=True,
+                            worker_teardown_snapshot=dict(row),
+                            caller_managed_transaction=True,
+                        )
+                    except Exception as exc:
+                        if _is_worker_teardown_unconfirmed(exc):
+                            if owns_unblock_transaction:
+                                conn.rollback()
+                            continue
+                        raise
                     cursor.execute(
                         "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'unblock', 'All parent dependencies satisfied; moved to todo', ?)",
                         (row["id"], now),
                     )
+                    if owns_unblock_transaction:
+                        conn.commit()
                     unblocked += 1
+
+                # The cycle owns any pending handoff/unblock writes. The
+                # reaper must be free to commit a new timeout intent before
+                # attempting worker teardown.
+                if conn.in_transaction:
+                    conn.commit()
 
                 # Hand off workers first unless the reaper owns their outcome.
                 # Unconfirmed superseded spawns remain excluded from reaping.
-                post_commit_callbacks = []
+                post_commit_callbacks: list[Callable[[], None]] = []
+
                 reaped = _reap_active_workers_excluding(
                     cursor,
                     now,
@@ -2451,13 +2647,22 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         proc = _active_workers.get(task_id)
                         if proc is not None and proc.poll() is None:
                             continue
-                        cand_meta = {}
                         try:
                             cand_meta = json.loads(row["metadata"] or "{}")
-                        except Exception:
-                            pass
-                        if cand_meta.get("operator_pr_hold") is True:
+                        except (TypeError, ValueError):
                             continue
+                        if (
+                            not isinstance(cand_meta, dict)
+                            or cand_meta.get("operator_pr_hold") is True
+                            or _has_pending_worker_outcome(cand_meta)
+                        ):
+                            continue
+                        pending_checkout = cand_meta.get("pending_checkout_add")
+                        if (
+                            isinstance(pending_checkout, dict)
+                            and pending_checkout.get("purpose") == "pr_conflict"
+                        ):
+                            continue  # Only the PR conflict handler owns this attempt.
                         assignee = normalize_assignee(row["assignee"] or "zf-builder")
                         if (
                             row["status"] == "todo"
@@ -2467,16 +2672,14 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 and cand_meta.get("triage_phase") == "recovery"
                             )
                         ):
-                            assignee = "zf-builder"
                             if "pending_checkout_add" in cand_meta:
-                                continue
+                                continue  # Do not change the assignee bound to the intent.
+                            assignee = "zf-builder"
+                            where, expected = _review_poll_snapshot(row)
                             repaired = cursor.execute(
-                                "UPDATE tasks SET assignee = ?, updated_at = ? WHERE id = ? "
-                                f"AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ? RETURNING *",
-                                (
-                                    assignee, now, task_id,
-                                    *_checkout_owner_snapshot(row), row["metadata"],
-                                ),
+                                "UPDATE tasks SET assignee = ?, updated_at = ? "
+                                f"WHERE {where} RETURNING *",
+                                (assignee, now, *expected),
                             ).fetchone()
                             conn.commit()
                             if repaired is None:
@@ -2548,7 +2751,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             )
                             continue
 
+                        needs_fresh_checkout = _REVIEW_CAP_CHECKOUT in cand_meta
                         if "pending_checkout_add" in cand_meta:
+                            conn.commit()
                             resumed = _resume_checkout_add(
                                 _disp,
                                 cursor,
@@ -2563,7 +2768,12 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             row, cand_meta = resumed
                             workspace_path = row["workspace_path"]
                             branch_name = row["branch_name"]
-                        elif not workspace_path or not Path(workspace_path).exists():
+                        elif (
+                            needs_fresh_checkout
+                            or not workspace_path
+                            or not Path(workspace_path).exists()
+                        ):
+                            conn.commit()
                             wt = _disp.setup_worktree(
                                 cursor,
                                 task_id,
@@ -2584,6 +2794,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     continue
                                 row, cand_meta = refreshed
                                 branch_name = row["branch_name"]
+                            elif needs_fresh_checkout:
+                                continue  # A retained checkout is never dispatchable.
                             else:
                                 # A failed add can still create the old path. Only
                                 # a successful setup can make that path usable.
@@ -2708,18 +2920,16 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 meta.pop("triage_phase", None)
                         elif assignee == "zf-goldfish":
                             meta["triage_phase"] = "goldfish_auditing"
-                        meta.pop("pending_worker_transition", None)
-                        meta.pop("pending_worker_timeout", None)
                         meta.pop("legacy_packaging_worker_detached", None)
                         execution_id = uuid.uuid4().hex
                         meta["worker_execution_id"] = execution_id
 
+                        where, expected = _review_poll_snapshot(row)
                         cursor.execute(
                             f"""
                             UPDATE tasks
                             SET status = ?, updated_at = ?, metadata = ?
-                            WHERE id = ?
-                            AND {_CHECKOUT_OWNER_MATCH} AND metadata IS ?
+                            WHERE {where}
                             AND NOT EXISTS (
                                 SELECT 1 FROM task_links tl
                                 JOIN tasks parent ON parent.id = tl.parent_id
@@ -2732,9 +2942,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 target_dispatch_status,
                                 now,
                                 json.dumps({**meta, "spawning_at": now}),
-                                task_id,
-                                *_checkout_owner_snapshot(row),
-                                row["metadata"],
+                                *expected,
                             ),
                         )
                         if cursor.rowcount == 0:
@@ -3265,7 +3473,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                         WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
                            OR (status = 'blocked' AND assignee NOT IN ('zf-reviewer', 'human', 'zf-orchestrator'))
                            OR (status = 'running' AND metadata LIKE '%"awaiting_pr": true%')
-                           OR (status = 'done' AND (workspace_path IS NOT NULL OR metadata LIKE '%"close_pr": true%'))
+                           OR (status = 'done' AND (workspace_path IS NOT NULL
+                               OR metadata LIKE '%"close_pr": true%'
+                               OR metadata LIKE '%"pending_checkout_add"%'))
                     """)
                     for row in cursor.fetchall():
                         # A preceding candidate may have recorded a local
@@ -3283,6 +3493,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 "deferred",
                                 "a superseded worker stop is still unconfirmed",
                             )
+                            continue
+                        conn.commit()
+                        if not _owns_committed_snapshot(conn, *_review_poll_snapshot(row)):
                             continue
 
                         title = row["title"]
@@ -3331,6 +3544,32 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             continue
 
                         if isinstance(meta, dict) and "pending_checkout_add" in meta:
+                            pending_checkout = meta["pending_checkout_add"]
+                            if (
+                                isinstance(pending_checkout, dict)
+                                and pending_checkout.get("purpose") == "pr_conflict"
+                            ):
+                                if meta.get("operator_pr_hold") is True:
+                                    continue
+                                try:
+                                    repo_path, binding = _resolve_conflict_repository(_disp, cursor, row)
+                                    if _journaled_conflict_repository(pending_checkout) != str(repo_path):
+                                        raise ValueError("journaled repository does not match the bound primary")
+                                except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+                                    log_step_state("pr_conflict", task_id, "deferred", str(exc))
+                                    continue
+                                validated_workspace = None
+                                if workspace_path and Path(workspace_path).exists():
+                                    validated_workspace = _safe_task_workspace_path(
+                                        workspace_path, board_slug, task_id,
+                                        repo_path, "package",
+                                    )
+                                _disp._handle_pr_conflict_from_github(
+                                    cursor, task_id, title, validated_workspace,
+                                    repo_path, tenant, db_path, board_slug, now,
+                                    expected_task=row, expected_repository=binding,
+                                )
+                                continue
                             if (
                                 assignee in ("zf-reviewer", "human", "zf-orchestrator")
                                 or status in ("done", "triage")
@@ -3343,6 +3582,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 or meta.get("reviewer_handoff_pending")
                                 or meta.get("permanently_blocked")
                                 or meta.get("last_worker_failure")
+                                or _has_unresolved_worker_evidence(row, meta, db_path)
                             ):
                                 log_step_state(
                                     "package",
@@ -3360,17 +3600,35 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             workspace_path = row["workspace_path"]
 
                         repo_for_task: Path | None = None
-                        if not workspace_path or not Path(workspace_path).exists():
+                        siblings_remain = False
+                        # A parked approval can retain its recorded checkout,
+                        # but must never discover one while polling that park.
+                        approval_park = (
+                            status == "blocked" and assignee == "human"
+                            and meta.get("blocked_reason_type") == "approved"
+                        )
+                        cap_checkout = _REVIEW_CAP_CHECKOUT in meta
+                        if status == "done" and cap_checkout and not meta.get("close_pr"):
+                            # A terminal poll retained an unverifiable checkout.
+                            # Generic Done cleanup cannot adopt its path.
+                            continue
+                        parked_without_checkout = (
+                            not workspace_path and status == "blocked" and assignee == "human"
+                            and meta.get("review_cap_reached")
+                        )
+                        if not approval_park and not cap_checkout and not parked_without_checkout and (
+                            not workspace_path or not Path(workspace_path).exists()
+                        ):
                             repo_for_task, failed = _resolve_task_repo(
                                 _disp, cursor, row, repo_alias, "package"
                             )
                             if failed:
                                 continue
                             try:
-                                workspace_path, row = _recover_package_workspace(
+                                workspace_path, row, siblings_remain = _recover_package_workspace(
                                     _disp, cursor, row, meta, db_path, repo_for_task, repo_alias
                                 )
-                            except (OSError, ValueError) as exc:
+                            except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
                                 log_step_state("package", task_id, "deferred", str(exc))
                                 continue
                         else:
@@ -3386,7 +3644,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 log_step_state("package", task_id, "deferred", str(exc))
                                 continue
 
-                        if workspace_path and Path(workspace_path).exists():
+                        if not (status == "done" and cap_checkout) and workspace_path and Path(workspace_path).exists():
                             if repo_for_task is None:
                                 repo_for_task, failed = _resolve_task_repo(
                                     _disp, cursor, row, repo_alias, "package"
@@ -3404,7 +3662,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 continue
 
                         repo_path = None
-                        if workspace_path and Path(workspace_path).exists():
+                        if not cap_checkout and workspace_path and Path(workspace_path).exists():
                             try:
                                 rev_res = _subprocess.run(
                                     [
@@ -3445,17 +3703,21 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             continue
 
                         if status == "done":
+                            conn.commit()
                             _finalize_terminal_done(
                                 cursor, row, meta, workspace_path, repo_path, db_path, now
                             )
                             continue
 
-                        if meta.get("operator_pr_hold") is True or (
+                        # Siblings cannot authorize routing or packaging for a missing primary.
+                        operator_hold = meta.get("operator_pr_hold") is True
+                        if siblings_remain or operator_hold or (
                             status == "blocked"
                             and assignee == "human"
                             and meta.get("reviewer_handoff_pending")
                         ):
-                            if row["pr_url"]:
+                            if row["pr_url"] and (operator_hold or status != "triage"):
+                                conn.commit()
                                 _poll_pr_and_route_review(
                                     conn,
                                     cursor,
@@ -3468,10 +3730,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     db_path,
                                     now,
                                     terminal_only=True,
+                                    siblings_remain=siblings_remain,
                                 )
                             continue
 
-                        if meta.get("reviewer_handoff_pending") and row["pr_url"]:
+                        if not cap_checkout and meta.get("reviewer_handoff_pending") and row["pr_url"]:
                             if _package_candidate_safely(
                                 conn,
                                 cursor,
@@ -3489,18 +3752,16 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
 
 
                         if row["pr_url"]:
-                            if (row["status"] in ("done", "triage")) and (
-                                assignee
-                                in (
-                                    "zf-reviewer",
-                                    "zf-orchestrator",
-                                    "human",
-                                )
+                            if status == "triage" and (
+                                assignee in ("zf-reviewer", "human", "zf-orchestrator")
                                 or not workspace_path
                                 or not Path(workspace_path).exists()
                             ):
                                 continue
 
+                            # GitHub may block or let another writer supersede
+                            # this snapshot. Do not hold an earlier write lock.
+                            conn.commit()
                             if _poll_pr_and_route_review(
                                 conn,
                                 cursor,
@@ -3514,6 +3775,17 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 now,
                             ):
                                 continue
+                            if conn.in_transaction:
+                                # A non-routing poll can publish bookkeeping for
+                                # this exact row. Carry that result, not the
+                                # pre-poll snapshot, into the packaging CAS.
+                                row = cursor.execute(
+                                    "SELECT * FROM tasks WHERE id = ?", (task_id,)
+                                ).fetchone()
+                                meta = json.loads(row["metadata"] or "{}")
+                                conn.commit()
+                        if cap_checkout:
+                            continue  # Packaging cannot adopt a retained checkout.
                         if (
                             assignee not in ("zf-reviewer", "human", "zf-orchestrator")
                             and status != "triage"
@@ -3541,6 +3813,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                         "missing workspace still belongs to an unresolved worker",
                                     )
                                     continue
+                                conn.commit()
                                 wt = _disp.setup_worktree(
                                     cursor,
                                     task_id,
@@ -3568,6 +3841,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                         "worktree missing and re-provisioning failed",
                                     )
                                     continue
+                            conn.commit()
                             if _package_candidate_safely(
                                 conn,
                                 cursor,
@@ -4064,6 +4338,157 @@ def _request_review_cap_arbitration(
     return state, body
 
 
+def _review_poll_snapshot(row: sqlite3.Row | dict[str, Any]) -> tuple[str, tuple]:
+    columns = (
+        "status assignee pr_url metadata workspace_kind workspace_path worker_pid started_at "
+        "created_at updated_at tags board_slug repo_alias tenant branch_name title description "
+        "priority blocked_reason"
+    ).split()
+    keys = row.keys()
+    columns = [column for column in columns if column in keys]
+    where = "id = ?" + "".join(f" AND {column} IS ?" for column in columns)
+    return where, (row["id"], *(row[column] for column in columns))
+
+
+def _owns_committed_snapshot(
+    conn: sqlite3.Connection, where: str, expected: tuple
+) -> bool:
+    return (
+        not conn.in_transaction
+        and conn.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone()
+        is not None
+    )
+
+
+def _has_registered_worker_for_db(task_id: str, db_path: Path | None) -> bool:
+    proc = _active_workers.get(task_id)
+    return proc is not None and _active_worker_db_identity(proc) == db_path
+
+
+def _stop_polled_review_worker(
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row | dict[str, Any],
+    phase: str,
+    *,
+    require_target: bool = False,
+) -> bool:
+    snapshot = {
+        key: row[key]
+        for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        if key in row.keys()
+    }
+    task_id = row["id"]
+    # An unpublished handle does not authorize a signal, but prevents
+    # treating this task as workerless for the polled write.
+    require_target |= _has_registered_worker_for_db(
+        task_id, database_path_for_connection(cursor.connection)
+    )
+    return _stop_worker_for_cleanup(
+        task_id,
+        cursor,
+        phase,
+        worker_teardown_snapshot=snapshot,
+        require_target=require_target,
+    )
+
+
+def _persist_review_park(
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row | dict[str, Any],
+    task_meta: dict[str, Any],
+    now: int,
+    *,
+    replace_workspace: bool = False,
+    status: str = "blocked",
+    assignee: str | None = None,
+    metadata_only: bool = False,
+    record_followup: Callable[[bool], None] | None = None,
+) -> bool | None:
+    """Persist a review park, transition, or bookkeeping with its follow-up.
+
+    Return whether block history changed, or None if the task was superseded
+    or teardown was deferred. Leave successful writes pending for the caller.
+    """
+    where, expected = _review_poll_snapshot(row)
+    conn = cursor.connection
+    started_transaction = not conn.in_transaction
+    if started_transaction:
+        # Releasing an outermost savepoint commits. Keep successful parks
+        # pending for the caller, just as with an implicit UPDATE transaction.
+        conn.execute("BEGIN IMMEDIATE")
+    savepoint_open = keep_transaction = False
+    try:
+        _check_package_snapshot(cursor, row)
+        previous = cursor.execute(
+            f"SELECT blocked_reason FROM tasks WHERE {where}", expected
+        ).fetchone()
+        if previous is None:
+            return None
+        previous_reason = previous[0]
+        cursor.execute("SAVEPOINT zf_review_park")
+        savepoint_open = True
+
+        if metadata_only:
+            cursor.execute(
+                "UPDATE tasks SET metadata = ?, updated_at = ?, "
+                "workspace_path = CASE WHEN ? THEN NULL ELSE workspace_path END "
+                f"WHERE {where}",
+                (json.dumps(task_meta), now, replace_workspace, *expected),
+            )
+        else:
+            if assignee is None:
+                assignee = "human" if status == "blocked" else row["assignee"]
+            reason = resolve_block_reason(
+                row["status"], previous_reason, status, task_meta.get("blocked_reason")
+            )
+            if reason is not None:
+                task_meta["blocked_reason"] = reason
+            cursor.execute(
+                "UPDATE tasks SET assignee = ?, status = ?, blocked_reason = ?, "
+                "metadata = ?, workspace_path = CASE WHEN ? THEN NULL ELSE workspace_path END, "
+                f"updated_at = ? WHERE {where}",
+                (
+                    assignee,
+                    status,
+                    reason,
+                    json.dumps(task_meta),
+                    replace_workspace,
+                    now,
+                    *expected,
+                ),
+            )
+        changed = None
+        if cursor.rowcount == 1:
+            changed = False
+            if not metadata_only:
+                changed = record_block_reason_change(
+                    cursor,
+                    row["id"],
+                    actor="dispatcher",
+                    now=now,
+                    previous_status=row["status"],
+                    previous_reason=previous_reason,
+                    next_status=status,
+                    next_reason=reason,
+                )
+            if record_followup is not None:
+                record_followup(changed)
+        else:
+            cursor.execute("ROLLBACK TO zf_review_park")
+        cursor.execute("RELEASE zf_review_park")
+        keep_transaction = changed is not None
+        return changed
+    except BaseException:
+        # ABORT only undoes the failed statement, not the preceding UPDATE.
+        if not started_transaction and savepoint_open and conn.in_transaction:
+            cursor.execute("ROLLBACK TO zf_review_park")
+            cursor.execute("RELEASE zf_review_park")
+        raise
+    finally:
+        if started_transaction and not keep_transaction:
+            conn.rollback()
+
+
 def _apply_review_cap_arbitration_decision(
     *,
     cursor,
@@ -4073,9 +4498,9 @@ def _apply_review_cap_arbitration_decision(
     decision,
     builder_author,
     now,
-    workspace_path,
-    repo_path,
-    prepare_builder_checkout,
+    remove_builder_worktree: Callable[[], bool],
+    setup_builder_worktree: Callable[[str, sqlite3.Row], None],
+    record_staged: Callable[[bool], None],
 ):
     """Record an arbiter verdict on a task parked at the review cap.
 
@@ -4085,18 +4510,12 @@ def _apply_review_cap_arbitration_decision(
     is the verdict body, with a fresh review budget; ESCALATE leaves it parked
     for the human.
     """
-    import dispatcher as _disp
-
     task_id = row["id"]
     arbiter = str(state.get("arbiter") or _cap_arb.DEFAULT_ARBITER)
     verdict = decision["verdict"]
     attempts, max_attempts = _cap_arb.attempt_counts(state)
     short = " ".join(str(decision.get("rationale") or "").split())[:200]
     verdict_body = str(decision.get("body") or "").strip()[:4000]
-    if verdict == _cap_arb.VERDICT_FIX and not _stop_worker_for_cleanup(
-        task_id, cursor, "review_cap"
-    ):
-        return True
 
     state.update(
         status={
@@ -4119,40 +4538,72 @@ def _apply_review_cap_arbitration_decision(
         # One bounded fix round: same reset a human "recover" performs.
         for key in (
             "review_cap_reached",
+            _REVIEW_CAP_CHECKOUT,
             "review_round",
             "commit_review_count",
             "blocked_reason",
             "blocked_reason_type",
         ):
             task_meta.pop(key, None)
-        _disp._remove_worktree(workspace_path, repo_path)
-        cursor.execute(
-            "UPDATE tasks SET assignee = ?, status = 'todo', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-            (builder_author, json.dumps(task_meta), now, task_id),
-        )
-        cursor.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-dispatcher', ?, ?)",
-            (
-                task_id,
-                "[AI:zf-dispatcher] Arbitration fix round "
-                f"({attempts}/{max_attempts}): the arbiter's verdict below defines the "
-                "scope of this round. Fix exactly the blocking defects it lists, with a "
-                "test or repro for each, and change nothing else. A reviewer will "
-                "check the new commit once more.\n\n"
-                "=== ARBITRATION VERDICT: FIX ===\n"
-                f"{verdict_body}",
-                now,
-            ),
-        )
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration', ?, ?)",
-            (
-                task_id,
-                f"Arbiter verdict FIX (attempt {attempts}/{max_attempts}); one bounded fix round routed to {builder_author}: {short}",
-                now,
-            ),
-        )
-        prepare_builder_checkout(builder_author)
+
+        def _record_fix(history_changed: bool) -> None:
+            record_staged(history_changed)
+            cursor.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-dispatcher', ?, ?)",
+                (
+                    task_id,
+                    "[AI:zf-dispatcher] Arbitration fix round "
+                    f"({attempts}/{max_attempts}): the arbiter's verdict below defines the "
+                    "scope of this round. Fix exactly the blocking defects it lists, with a "
+                    "test or repro for each, and change nothing else. A reviewer will "
+                    "check the new commit once more.\n\n"
+                    "=== ARBITRATION VERDICT: FIX ===\n"
+                    f"{verdict_body}",
+                    now,
+                ),
+            )
+            cursor.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration', ?, ?)",
+                (
+                    task_id,
+                    f"Arbiter verdict FIX (attempt {attempts}/{max_attempts}); one bounded fix round routed to {builder_author}: {short}",
+                    now,
+                ),
+            )
+
+        def _route_fix() -> bool:
+            return _persist_review_park(
+                cursor, row, task_meta, now, replace_workspace=True,
+                status="todo", assignee=builder_author, record_followup=_record_fix,
+            ) is not None
+
+        conn = cursor.connection
+        if conn.in_transaction:
+            return True
+        # Test the exact publish, including its audit, before touching the
+        # checkout. Release the writer lock; failure leaves FIX unconsumed.
+        try:
+            can_route = _route_fix()
+        finally:
+            conn.rollback()
+        where, expected = _review_poll_snapshot(row)
+        if not (
+            can_route
+            and _owns_committed_snapshot(conn, where, expected)
+            and _stop_polled_review_worker(cursor, row, "review_cap")
+            and not _has_registered_worker_for_db(task_id, database_path_for_connection(conn))
+            and _owns_committed_snapshot(conn, where, expected)
+            and remove_builder_worktree()
+        ):
+            return True
+        with conn:
+            routed = (
+                cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if _route_fix()
+                else None
+            )
+        if routed is not None:
+            setup_builder_worktree(builder_author, routed)
         return True
 
     if verdict == _cap_arb.VERDICT_MERGE:
@@ -4164,13 +4615,20 @@ def _apply_review_cap_arbitration_decision(
             f"Review cap reached; arbiter escalated to human: {short}"
         )
     task_meta["blocked_reason_type"] = "human-gate"
-    cursor.execute(
-        "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-        (json.dumps(task_meta), now, task_id),
-    )
-    cursor.execute(
-        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration', ?, ?)",
-        (task_id, f"Arbiter verdict {verdict}: {short}", now),
+
+    def _record_verdict(history_changed: bool) -> None:
+        record_staged(history_changed)
+        cursor.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration', ?, ?)",
+            (task_id, f"Arbiter verdict {verdict}: {short}", now),
+        )
+
+    _persist_review_park(
+        cursor,
+        row,
+        task_meta,
+        now,
+        record_followup=_record_verdict,
     )
     return True
 
@@ -4220,14 +4678,13 @@ def _poll_arbitration_park(
     state,
     pr_data,
     current_pr_url,
-    new_pr_comments,
-    processed_cmt_ids,
     builder_author,
     now,
-    workspace_path,
     repo_path,
-    begin_routing,
-    prepare_builder_checkout,
+    board_slug,
+    fence_result: Callable[[], None],
+    remove_builder_worktree: Callable[[], bool],
+    setup_builder_worktree: Callable[[str, sqlite3.Row], None],
 ) -> bool:
     """Hold a task parked on an arbitration request; consume only a bound verdict.
 
@@ -4241,7 +4698,84 @@ def _poll_arbitration_park(
     import dispatcher as _disp
 
     task_id = str(row["id"])
-    dirty = False
+    processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
+    # Gather comments and audit events without holding a write lock during
+    # GitHub reads. Publish them only if the polled park still owns the row.
+    staged_comments: list[dict] = []
+    staged_activity: list[tuple[str, str]] = []
+
+    def _activity(action: str, details: str) -> None:
+        cursor.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', ?, ?, ?)",
+            (task_id, action, details, now),
+        )
+
+    def _stage_comment(comment: dict) -> None:
+        comment_id = comment["comment_id"]
+        if comment_id not in processed_cmt_ids:
+            staged_comments.append(comment)
+            processed_cmt_ids.add(comment_id)
+
+    def _record_staged(_history_changed: bool) -> None:
+        for comment in staged_comments:
+            cursor.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    task_id,
+                    comment.get("author") or "",
+                    _disp.format_task_comment_body(comment),
+                    now,
+                ),
+            )
+            _activity(
+                "review_comment",
+                f"PR review comment on {comment.get('path') or 'PR'}: {str(comment.get('body') or '')[:80]}",
+            )
+        for action, details in staged_activity:
+            _activity(action, details)
+
+    def _hold(
+        activity: tuple[str, str] | None = None,
+        *,
+        replacement_reason: str | None = None,
+    ) -> bool:
+        if replacement_reason is not None:
+            task_meta["blocked_reason"] = replacement_reason
+            task_meta["blocked_reason_type"] = "human-gate"
+        if activity is not None:
+            staged_activity.append(activity)
+        if replacement_reason is not None or staged_comments or staged_activity:
+            task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
+
+            _persist_review_park(
+                cursor,
+                row,
+                task_meta,
+                now,
+                metadata_only=replacement_reason is None,
+                record_followup=_record_staged,
+            )
+        return True
+
+    # Comments while parked are recorded for visibility only - except the
+    # dispatcher's own requests, which the cap branch already put on the task
+    # (an earlier attempt's request included: it asks for a decision, it is
+    # not feedback).
+    own_request_id = state.get("comment_id")
+    for comment in _disp.fetch_pr_review_comments(
+        repo_path=repo_path,
+        pr_url=current_pr_url,
+        task_id=task_id,
+        pr_data=pr_data,
+        additional_reviewer_usernames=_board_additional_reviewers(cursor, row, board_slug),
+    ):
+        if comment.get("comment_id") == own_request_id:
+            continue
+        first_line = str(comment.get("body") or "").strip().splitlines()[:1]
+        if first_line and first_line[0].strip() == _cap_arb.REQUEST_PREFIX:
+            continue
+        _stage_comment(comment)
+
     cfg = _cap_arb.arbitration_settings()
     requested = state.get("status") == _cap_arb.STATUS_REQUESTED
     disabled = not cfg["enabled"]
@@ -4264,53 +4798,7 @@ def _poll_arbitration_park(
             )
             if conversation is not None:
                 allowed_logins = _cap_arb.arbiter_github_logins(current_pr_url, repo_path)
-    begin_routing()
-
-    def _activity(action: str, details: str) -> None:
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', ?, ?, ?)",
-            (task_id, action, details, now),
-        )
-
-    def _record(comment: dict) -> None:
-        cursor.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (
-                task_id,
-                comment.get("author") or "",
-                _disp.format_task_comment_body(comment),
-                now,
-            ),
-        )
-        _activity(
-            "review_comment",
-            f"PR review comment on {comment.get('path') or 'PR'}: {str(comment.get('body') or '')[:80]}",
-        )
-        processed_cmt_ids.add(comment["comment_id"])
-
-    def _hold() -> bool:
-        task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
-        if dirty:
-            # Parked stays parked: never let a stray status/assignee move it on.
-            cursor.execute(
-                "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(task_meta), now, task_id),
-            )
-        return True
-
-    # Comments while parked are recorded for visibility only - except the
-    # dispatcher's own requests, which the cap branch already put on the task
-    # (an earlier attempt's request included: it asks for a decision, it is
-    # not feedback).
-    own_request_id = state.get("comment_id")
-    for comment in new_pr_comments:
-        if comment.get("comment_id") == own_request_id:
-            continue
-        first_line = str(comment.get("body") or "").strip().splitlines()[:1]
-        if first_line and first_line[0].strip() == _cap_arb.REQUEST_PREFIX:
-            continue
-        _record(comment)
-        dirty = True
+    fence_result()
 
     if not requested:
         # MERGE / ESCALATE / expired / void: parked until the PR is merged or
@@ -4320,22 +4808,19 @@ def _poll_arbitration_park(
     if disabled or reserved:
         # Consumption-time guard: the request was opened under settings that
         # changed since. Void it and leave a plain park for the human.
-        reason = (
-            "arbitration disabled" if disabled else "task reserved for human review"
-        )
+        reason = "arbitration disabled" if disabled else "task reserved for human review"
         task_meta[_cap_arb.STATE_KEY] = _cap_arb.voided(state, reason, now)
-        task_meta["blocked_reason"] = (
-            "Review cap reached; arbitration request voided "
-            f"({reason}); human review and merge decision required."
-        )
-        task_meta["blocked_reason_type"] = "human-gate"
-        _activity(
-            "review_cap_arbitration_void",
-            f"Arbitration request voided ({reason}); task stays parked for human review",
-        )
         _log.info("Task %s: arbitration request voided (%s)", task_id, reason)
-        dirty = True
-        return _hold()
+        return _hold(
+            (
+                "review_cap_arbitration_void",
+                f"Arbitration request voided ({reason}); task stays parked for human review",
+            ),
+            replacement_reason=(
+                "Review cap reached; arbitration request voided "
+                f"({reason}); human review and merge decision required."
+            ),
+        )
 
     if state.get("timestamp_pending"):
         # The request was posted without a readable thread, so its comment time
@@ -4352,14 +4837,13 @@ def _poll_arbitration_park(
         state["timestamp_verified_at"] = int(now)
         state.pop("timestamp_pending", None)
         task_meta[_cap_arb.STATE_KEY] = state
-        _activity(
-            "review_cap_arbitration_timestamp_verified",
+        staged_activity.append(
             (
+                "review_cap_arbitration_timestamp_verified",
                 f"Arbitration request {state.get('request_key')} timestamp verified "
-                f"from GitHub comment {state.get('comment_id')}"
-            ),
+                f"from GitHub comment {state.get('comment_id')}",
+            )
         )
-        dirty = True
 
     if conversation is None:
         # Unknown thread: no verdict can be read, and "unanswered" cannot be
@@ -4389,14 +4873,13 @@ def _poll_arbitration_park(
             rejected.get("author"),
             rejected.get("reason"),
         )
-        _activity(
-            "review_cap_arbitration_ignored",
+        staged_activity.append(
             (
+                "review_cap_arbitration_ignored",
                 f"Arbitration verdict comment {rejected.get('comment_id')} by "
-                f"{rejected.get('author')} ignored: {rejected.get('reason')}"
-            ),
+                f"{rejected.get('author')} ignored: {rejected.get('reason')}",
+            )
         )
-        dirty = True
     task_meta[_cap_arb.STATE_KEY] = state
 
     decision = poll["decision"]
@@ -4409,13 +4892,8 @@ def _poll_arbitration_park(
             "path": None,
             "line": None,
         }
-        if (
-            decision.get("comment_id")
-            and decision.get("comment_id") not in processed_cmt_ids
-        ):
-            _record(verdict_comment)
-        # The FIX branch below persists the whole task_meta; carry the recorded
-        # comment ids into it either way.
+        if verdict_comment["comment_id"]:
+            _stage_comment(verdict_comment)
         task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
         return _apply_review_cap_arbitration_decision(
             cursor=cursor,
@@ -4425,33 +4903,81 @@ def _poll_arbitration_park(
             decision=decision,
             builder_author=builder_author,
             now=now,
-            workspace_path=workspace_path,
-            repo_path=repo_path,
-            prepare_builder_checkout=prepare_builder_checkout,
+            remove_builder_worktree=remove_builder_worktree,
+            setup_builder_worktree=setup_builder_worktree,
+            record_staged=_record_staged,
         )
 
     if _cap_arb.arbitration_is_stale(state, now, cfg["timeout_hours"]):
         state["status"] = _cap_arb.STATUS_EXPIRED
         state["expired_at"] = int(now)
-        task_meta[_cap_arb.STATE_KEY] = state
-        task_meta["blocked_reason"] = (
-            f"{(task_meta.get('blocked_reason') or 'Review cap reached').rstrip('. ')}; "
-            f"arbiter did not answer within {cfg['timeout_hours']}h; "
-            "human decision required."
+        return _hold(
+            (
+                "review_cap_arbitration_expired",
+                "Arbitration request unanswered; task stays parked for human review",
+            ),
+            replacement_reason=(
+                f"Review cap reached; arbiter did not answer within {cfg['timeout_hours']}h; "
+                "human decision required."
+            ),
         )
-        task_meta["blocked_reason_type"] = "human-gate"
-        _activity(
-            "review_cap_arbitration_expired",
-            "Arbitration request unanswered; task stays parked for human review",
-        )
-        dirty = True
     return _hold()
+
+
+_REVIEW_CAP_CHECKOUT = "review_cap_checkout"
+
+
+def _checkout_revision(workspace_path: str | None) -> tuple[int, int, int] | None:
+    if not workspace_path:
+        return None
+    try:
+        entry = Path(workspace_path).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return entry.st_dev, entry.st_ino, entry.st_ctime_ns
+
+
+def _remove_observed_pr_checkout(
+    workspace_path: str, repo_path: Path, original: tuple[int, int, int],
+) -> tuple[bool | None, tuple[int, int, int] | None]:
+    """Return the cleanup result and the revision, if any, still observed."""
+    import dispatcher as _disp
+
+    fd = None
+    try:
+        if hasattr(os, "O_PATH"):
+            # Keep the inode allocated through this removal attempt so a
+            # replacement cannot look like partial cleanup through inode reuse.
+            fd = os.open(workspace_path, os.O_PATH | os.O_NOFOLLOW)
+            entry = os.fstat(fd)
+            observed = (entry.st_dev, entry.st_ino, entry.st_ctime_ns)
+            if observed != original:
+                return False, observed if observed[:2] != original[:2] else None
+        try:
+            _disp._remove_worktree(workspace_path, repo_path)
+        except Exception as exc:
+            remaining = _checkout_revision(workspace_path)
+            if remaining is not None and remaining[:2] != original[:2]:
+                return False, remaining
+            _log.warning("Checkout cleanup failed for %s: %s", workspace_path, exc)
+            # Only a pinned inode permits carrying a changed ctime forward
+            # after partial cleanup. Otherwise retain the prior proof.
+            return None, remaining if fd is not None else None
+        remaining = _checkout_revision(workspace_path)
+        # The baseline remover is best effort: a normal return is final for
+        # this poll even when the original remains. Do not authorize a retry.
+        if remaining is None or remaining[:2] == original[:2]:
+            return True, remaining
+        return False, remaining
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _poll_pr_and_route_review(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     meta: dict[str, Any],
     workspace_path: str | None,
     repo_path: Path,
@@ -4460,6 +4986,8 @@ def _poll_pr_and_route_review(
     db_path: Path,
     now: int,
     terminal_only: bool = False,
+    *,
+    siblings_remain: bool = False,
 ) -> bool:
     """Poll the task's PR and route on its state and review verdicts.
 
@@ -4470,6 +4998,9 @@ def _poll_pr_and_route_review(
     """
     import dispatcher as _disp
 
+    if "pending_checkout_add" in meta:
+        return True  # Only the owning provisioning lane may consume this row.
+
     task_id = str(row["id"])
     title = row["title"]
     assignee = row["assignee"]
@@ -4479,69 +5010,209 @@ def _poll_pr_and_route_review(
         and assignee == "zf-reviewer"
     )
     operator_hold = meta.get("operator_pr_hold") is True
+    pr_state = None
+    where, expected = _review_poll_snapshot(row)
+    owner_db = database_path_for_connection(conn)
+    approval_park = (
+        row["status"] == "blocked" and assignee == "human"
+        and meta.get("blocked_reason_type") == "approved"
+    )
+    cap_checkout = _REVIEW_CAP_CHECKOUT in meta and bool(row["workspace_path"])
     fence = ExitStack()
     fenced = False
-    routing = False
-    delete_remote_branch = False
-    memory_callbacks: list[Callable[[], None]] = []
-    builder_checkout: Callable[[], None] | None = None
-    left_arbitration_park = False
-    closed_fix_round = False
 
     def _fence_result() -> None:
         nonlocal fenced
-        if not fenced:
-            try:
-                fence.enter_context(_package_checkout_fence(cursor, row, db_path))
-            except (OSError, ValueError) as exc:
-                raise _PackageCheckoutChanged(str(exc)) from exc
-            fenced = True
+        if fenced:
+            _check_package_snapshot(cursor, row)
+            return
+        try:
+            fence.enter_context(_package_checkout_fence(cursor, row, db_path))
+        except (OSError, ValueError) as exc:
+            raise _PackageCheckoutChanged(str(exc)) from exc
+        fenced = True
 
-    def _begin_routing() -> sqlite3.Row:
-        nonlocal routing
+    def _record_poll_memory(record: Callable[[], None]) -> None:
+        # Memory recording interleaves its inserts with remote calls.
+        fence.close()
+        isolation_level = conn.isolation_level
+        conn.isolation_level = None
+        try:
+            record()
+        finally:
+            conn.isolation_level = isolation_level
+
+    def _cap_checkout_fact(revision: tuple[int, ...] | None) -> dict[str, Any]:
+        return {"path": row["workspace_path"], "pr_url": row["pr_url"], "revision": revision}
+
+    def _cap_checkout_matches(revision: tuple[int, ...] | None) -> bool | None:
+        """True for owned/absent, False for a known replacement, None if uncertain."""
+        from .worktree import _matches_validated_checkout
+
+        if not cap_checkout:
+            return True
+        fact = meta[_REVIEW_CAP_CHECKOUT]
+        if not (
+            isinstance(fact, dict)
+            and fact.get("recovery") is not True
+            and fact.get("path") == row["workspace_path"]
+            and fact.get("pr_url") == row["pr_url"]
+            and _matches_validated_checkout(row["workspace_path"], workspace_path)
+            and revision != ()
+        ):
+            return None
+        original = fact.get("revision")
+        if revision is None:
+            return True
+        if isinstance(original, list) and len(original) == 3 and all(type(part) is int for part in original):
+            if tuple(original) == revision:
+                return True
+            if original[:2] == list(revision[:2]):
+                return None
+        elif original is not None or "revision" not in fact:
+            return None
+        # A rerouted task may now own this path. Never clear its pointer
+        # based on an earlier park proof.
+        return False if row["status"] == "blocked" and assignee == "human" else None
+
+    def _owns_polled_task() -> bool:
+        if conn.in_transaction or _has_registered_worker_for_db(task_id, owner_db):
+            return False
+        _check_package_snapshot(cursor, row)
+        return True
+
+    def _checkout_matches_poll() -> bool:
+        from .worktree import _matches_validated_checkout
+
+        try:
+            return (
+                _matches_validated_checkout(row["workspace_path"], workspace_path)
+                and _cap_checkout_matches(polled_checkout) is True
+                and _checkout_revision(workspace_path) == polled_checkout
+            )
+        except OSError:
+            return False
+
+    def _remove_polled_checkout() -> tuple[bool | None, tuple[int, int, int] | None]:
+        if polled_checkout == ():
+            return None, None
+        if branch_conflict or not _checkout_matches_poll():
+            return False, None
+        if workspace_path and polled_checkout:
+            return _remove_observed_pr_checkout(workspace_path, repo_path, polled_checkout)
+        return True, None
+
+    def _checkout_unchanged_after_cleanup(revision: tuple[int, int, int] | None) -> bool:
+        try:
+            return _checkout_revision(workspace_path) == revision
+        except OSError:
+            return False
+
+    def _complete_polled_pr(
+        task_meta: dict[str, Any], record_followup: Callable[[bool], None]
+    ) -> bool:
+        if not _stop_owned_review_worker():
+            return False
+        with conn:
+            # Manual holds serialize their terminal cleanup with edits to
+            # the held row. Other polls use the checkout fence during Git
+            # cleanup and reserve the writer only to publish the result.
+            if terminal_only or operator_hold:
+                conn.execute("BEGIN IMMEDIATE")
+            _check_package_snapshot(cursor, row)
+            matches_cap = _cap_checkout_matches(polled_checkout)
+            replace_workspace = True
+            if siblings_remain:
+                # The primary is absent. A sibling cannot authorize Git cleanup.
+                removed, remaining = False, None
+            elif matches_cap is not True:
+                removed, remaining = False, None
+                replace_workspace = matches_cap is False
+            else:
+                removed, remaining = _remove_polled_checkout()
+                # A thrown cleanup error leaves the PR eligible for retry.
+                if removed is None:
+                    if cap_checkout and remaining is not None:
+                        updated_meta = dict(meta)
+                        updated_meta[_REVIEW_CAP_CHECKOUT] = _cap_checkout_fact(remaining)
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                        _check_package_snapshot(cursor, row)
+                        cursor.execute(
+                            f"UPDATE tasks SET metadata = ? WHERE {where}",
+                            (json.dumps(updated_meta), *expected),
+                        )
+                    return False
+                if cap_checkout and not removed:
+                    replace_workspace = (
+                        remaining is not None and _cap_checkout_matches(remaining) is False
+                    )
+            if replace_workspace:
+                task_meta.pop(_REVIEW_CAP_CHECKOUT, None)
+            if removed and polled_checkout is None and workspace_path is None:
+                _disp._remove_worktree(None, repo_path)
+            if _has_registered_worker_for_db(task_id, owner_db):
+                return False
+            if _persist_review_park(
+                cursor, row, task_meta, now, replace_workspace=replace_workspace,
+                status="done", record_followup=record_followup,
+            ) is None:
+                return False
+            latest = (
+                cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if removed and branch_pr and not operator_hold else None
+            )
+        if (
+            latest is not None and _owns_committed_snapshot(conn, *_review_poll_snapshot(latest))
+            and not _has_registered_worker_for_db(task_id, owner_db)
+            and _checkout_unchanged_after_cleanup(remaining)
+        ):
+            _check_package_snapshot(cursor, latest)
+            _disp._delete_remote_branch(task_id, repo_path)
+        return True
+
+    def _stop_owned_review_worker() -> bool:
         _fence_result()
-        conn.execute("BEGIN IMMEDIATE")
-        routing = True
-        latest = _check_package_snapshot(cursor, row)
-        if left_arbitration_park or closed_fix_round:
-            cursor.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-        if left_arbitration_park:
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_void', ?, ?)",
-                (task_id, "Arbitration request voided (task-left-park)", now),
-            )
-        return latest
+        return (
+            _stop_polled_review_worker(cursor, row, "pr_poll")
+            and _owns_polled_task()
+        )
 
-    def _prepare_builder_checkout(builder: str) -> None:
-        nonlocal builder_checkout
-        # Setup takes this same fence. Give it the exact post-route owner
-        # after publishing the transition, not whatever is there when it runs.
-        expected = cursor.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        repo_alias = (row["repo_alias"] or "").strip() or None
+    def _setup_builder_worktree(builder_author: str, routed: sqlite3.Row) -> None:
+        fence.close()  # Durable setup acquires the same task fence.
+        repo_alias = (
+            str(row["repo_alias"]).strip()
+            if "repo_alias" in row.keys() and row["repo_alias"]
+            else None
+        )
+        _disp.setup_worktree(
+            cursor,
+            task_id,
+            title,
+            builder_author,
+            tenant,
+            db_path,
+            board_slug=board_slug,
+            repo_alias=repo_alias,
+            expected_task=routed,
+        )
 
-        def provision() -> None:
-            _disp.setup_worktree(
-                cursor, task_id, title, builder, tenant, db_path,
-                board_slug=board_slug, repo_alias=repo_alias, expected_task=expected,
-            )
+    def _remove_builder_worktree() -> bool:
+        _fence_result()
+        if not _checkout_matches_poll():
+            return False
+        _disp._remove_worktree(workspace_path, repo_path)
+        if _checkout_revision(workspace_path) is not None:
+            raise OSError(f"Arbitration FIX could not remove checkout {workspace_path}")
+        return True
 
-        builder_checkout = provision
-
-    stop_snapshot_kwargs = {}
-    try:
-        if conn.in_transaction:
-            raise _PackageCheckoutChanged("PR polling requires an idle connection")
-        res = subprocess.run(
+    def _view_pr(ref: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             [
                 "gh",
                 "pr",
                 "view",
-                row["pr_url"] if operator_hold else f"task/{task_id}",
+                ref,
                 "--json",
                 "reviewDecision,state,url,mergeable,headRefOid,reviews",
             ],
@@ -4550,38 +5221,73 @@ def _poll_pr_and_route_review(
             cwd=str(repo_path),
             timeout=10,
         )
-        if res.returncode != 0 and row["pr_url"] and not operator_hold:
-            res = subprocess.run(
-                [
-                    "gh",
-                    "pr",
-                    "view",
-                    row["pr_url"],
-                    "--json",
-                    "reviewDecision,state,url,mergeable,headRefOid,reviews",
-                ],
-                capture_output=True,
-                text=True,
-                cwd=str(repo_path),
-                timeout=10,
-            )
+
+    saved_pr_url = row["pr_url"]
+    saved_pr_identity = saved_pr_url.rstrip("/") if saved_pr_url else None
+
+    def _matches_saved_pr(data: object) -> bool:
+        url = data.get("url") if isinstance(data, dict) else None
+        return isinstance(url, str) and bool(url) and url.rstrip("/") == saved_pr_identity
+
+    branch_conflict = False
+
+    if conn.in_transaction:
+        log_step_state("pr_poll", task_id, "skip", "PR polling requires an idle connection")
+        return True
+    try:
+        try:
+            polled_checkout = _checkout_revision(workspace_path)
+            if workspace_path is None and row["workspace_path"]:
+                # Discovery may return no candidate after an earlier cleanup
+                # removed the recorded path but its audit did not commit.
+                # Prove absence at that exact path; never adopt a new occupant.
+                recorded = _safe_task_workspace_path(
+                    row["workspace_path"], board_slug, task_id, repo_path, "pr_poll"
+                )
+                if recorded and _checkout_revision(recorded) is None:
+                    workspace_path = recorded
+        except OSError:
+            # An uninspectable checkout cannot authorize removal, but does not
+            # change the state of the PR.
+            polled_checkout = ()
+        # A terminal-only poll restricts outcomes, not PR discovery.
+        res = _view_pr(saved_pr_url if operator_hold else f"task/{task_id}")
+        pr_data = json.loads(res.stdout) if res.returncode == 0 else None
+        branch_pr = not operator_hold and _matches_saved_pr(pr_data)
+        branch_conflict = not operator_hold and res.returncode == 0 and not branch_pr
+        if not operator_hold and not branch_pr and saved_pr_url:
+            # Branch discovery is not authority for a different PR. Ask for
+            # the exact saved ref, then verify that response independently.
+            res = _view_pr(saved_pr_url)
+            pr_data = json.loads(res.stdout) if res.returncode == 0 else None
         if res.returncode != 0:
             log_step_state(
                 "pr_poll",
                 task_id,
                 "skip",
-                f"gh pr view failed (rc={res.returncode}); falling through to packaging",
+                f"gh pr view failed (rc={res.returncode})",
             )
             _fence_result()
-            return False
-        pr_data = json.loads(res.stdout)
+            return branch_conflict
+        if not _matches_saved_pr(pr_data):
+            log_step_state("pr_poll", task_id, "skip", "PR does not match the task's saved URL")
+            return True
         pr_state = pr_data.get("state")
         decision = pr_data.get("reviewDecision")
         mergeable = pr_data.get("mergeable")
-        current_pr_url = pr_data.get("url") or row["pr_url"] or ""
-        if pr_state in ("MERGED", "CLOSED"):
-            latest = _begin_routing()
+        current_pr_url = pr_data.get("url")
+
         if operator_hold and pr_state in ("MERGED", "CLOSED"):
+            # The GitHub result belongs to the hold we polled, not to a task
+            # the operator has since released, reassigned, or paired to another PR.
+            latest = cursor.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if latest is None or any(latest[key] != row[key] for key in row.keys()):
+                log_step_state(
+                    "pr_poll", task_id, "skip", "operator hold changed during PR poll"
+                )
+                return True
             if (
                 latest["worker_pid"] is not None
                 or latest["started_at"] is not None
@@ -4592,112 +5298,80 @@ def _poll_pr_and_route_review(
                     "pr_poll", task_id, "skip", "operator hold has new worker evidence"
                 )
                 return True
-            stop_snapshot_kwargs["worker_teardown_snapshot"] = {
-                key: row[key]
-                for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
-            }
-        if pr_state == "MERGED":
+        if pr_state in ("MERGED", "CLOSED"):
+            merged = pr_state == "MERGED"
+            action = "merged" if merged else "closed"
             log_step_state(
-                "pr_poll", task_id, "merged", f"{current_pr_url} merged; completing"
-            )
-            if not _stop_worker_for_cleanup(
-                task_id, cursor, "pr_poll", **stop_snapshot_kwargs
-            ):
-                return True
-            _disp._remove_worktree(workspace_path, repo_path)
-            if operator_hold:
-                # Do not defer remote branch deletion to the next done pass.
-                meta.pop("close_pr", None)
-            else:
-                delete_remote_branch = True
-            _merged_arb = _cap_arb.state_of(meta)
-            if _merged_arb.get("status") == _cap_arb.STATUS_REQUESTED:
-                # Merged before the arbiter answered (or by them after MERGE):
-                # nothing is left to arbitrate.
-                meta[_cap_arb.STATE_KEY] = _cap_arb.voided(
-                    _merged_arb, "pr-merged", now
-                )
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_void', ?, ?)",
-                    (task_id, "Arbitration request voided (pr-merged)", now),
-                )
-            meta.pop("blocked_reason", None)
-            meta.pop("blocked_reason_type", None)
-            meta.pop("operator_pr_hold", None)
-            cursor.execute(
-                "UPDATE tasks SET status = 'done', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
+                "pr_poll",
+                task_id,
+                action,
                 (
-                    json.dumps(meta),
-                    now,
-                    task_id,
+                    f"{current_pr_url} merged; completing"
+                    if merged
+                    else f"{current_pr_url} closed; archiving"
                 ),
             )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'merged', 'PR merged by human, task completed', ?)",
-                (task_id, now),
-            )
-            if board_slug:
+            terminal_meta = dict(meta)
+            # This PR is already terminal. Do not defer a close or branch
+            # deletion to an unfenced done pass.
+            terminal_meta.pop("close_pr", None)
+            arb_state = _cap_arb.state_of(meta)
+            voided = arb_state.get("status") == _cap_arb.STATUS_REQUESTED
+            if voided:
+                terminal_meta[_cap_arb.STATE_KEY] = _cap_arb.voided(arb_state, f"pr-{action}", now)
+            terminal_meta.pop("blocked_reason", None)
+            terminal_meta.pop("blocked_reason_type", None)
+            terminal_meta.pop("operator_pr_hold", None)
 
-                def _record_merge_memory():
-                    try:
-                        desc_text = (row["description"] or "") if "description" in row.keys() else ""
-                        task_text = f"{title or ''}\n{desc_text}".strip()
-                        if task_text:
-                            try:
-                                from ..dashboard.plugin_api import extract_and_record_memory
-                            except (ImportError, ValueError):
-                                from dashboard.plugin_api import extract_and_record_memory
-                            extract_and_record_memory(
-                                conn, board_slug=board_slug, text=task_text,
-                                task_id=task_id, author="task-done",
-                            )
-                    except Exception as e:
-                        _log.debug("Auto-record memory on PR merge failed for task %s: %s", task_id, e)
-
-                memory_callbacks.append(_record_merge_memory)
-            return True
-        elif pr_state == "CLOSED":
-            log_step_state(
-                "pr_poll", task_id, "closed", f"{current_pr_url} closed; archiving"
-            )
-            if not _stop_worker_for_cleanup(
-                task_id, cursor, "pr_poll", **stop_snapshot_kwargs
-            ):
-                return True
-            _disp._remove_worktree(workspace_path, repo_path)
-            if operator_hold:
-                # A replacement PR may still use the branch. Drop any stale
-                # close intent so the next done pass will not delete it.
-                meta.pop("close_pr", None)
-            else:
-                delete_remote_branch = True
-            _closed_arb = _cap_arb.state_of(meta)
-            if _closed_arb.get("status") == _cap_arb.STATUS_REQUESTED:
-                # A closed PR has nothing left to arbitrate.
-                meta[_cap_arb.STATE_KEY] = _cap_arb.voided(
-                    _closed_arb, "pr-closed", now
-                )
+            def _record_terminal_poll(_history_changed: bool) -> None:
+                if voided:
+                    cursor.execute(
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_void', ?, ?)",
+                        (task_id, f"Arbitration request voided (pr-{action})", now),
+                    )
                 cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_void', ?, ?)",
-                    (task_id, "Arbitration request voided (pr-closed)", now),
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', ?, ?, ?)",
+                    (
+                        task_id,
+                        action,
+                        (
+                            "PR merged by human, task completed"
+                            if merged
+                            else "PR closed on GitHub, task archived"
+                        ),
+                        now,
+                    ),
                 )
-            meta.pop("blocked_reason", None)
-            meta.pop("blocked_reason_type", None)
-            meta.pop("operator_pr_hold", None)
-            cursor.execute(
-                "UPDATE tasks SET status = 'done', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-                (
-                    json.dumps(meta),
-                    now,
-                    task_id,
-                ),
-            )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'closed', 'PR closed on GitHub, task archived', ?)",
-                (task_id, now),
-            )
-            return True
-        if terminal_only or operator_hold:
+
+            if not _complete_polled_pr(terminal_meta, _record_terminal_poll):
+                return True
+
+            def _record_merge_memory() -> None:
+                description = row["description"] if "description" in row.keys() else ""
+                task_text = f"{title or ''}\n{description or ''}".strip()
+                if not task_text:
+                    return
+                try:
+                    from ..dashboard.plugin_api import extract_and_record_memory
+                except (ImportError, ValueError):
+                    from dashboard.plugin_api import extract_and_record_memory
+                extract_and_record_memory(
+                    conn,
+                    board_slug=board_slug,
+                    text=task_text,
+                    task_id=task_id,
+                    author="task-done",
+                )
+
+            if merged and board_slug:
+                try:
+                    _record_poll_memory(_record_merge_memory)
+                except Exception as exc:
+                    _log.debug(
+                        "Auto-record memory on PR merge failed for task %s: %s",
+                        task_id,
+                        exc,
+                    )
             return True
 
         # Review-cap arbitration park. While a request is open - and after any
@@ -4709,24 +5383,37 @@ def _poll_pr_and_route_review(
         _arb_parked = _cap_arb.is_arbitration_park(
             meta, status=row["status"], assignee=assignee
         )
-        if not _arb_parked and _arb_state.get("status") == _cap_arb.STATUS_REQUESTED:
-            # The task left its park without a verdict (operator recover,
-            # dashboard move): the open request no longer applies to anything.
-            meta[_cap_arb.STATE_KEY] = _cap_arb.voided(
-                _arb_state, "task-left-park", now
-            )
-            left_arbitration_park = True
+        if terminal_only or operator_hold or branch_conflict:
+            return True
+        voided_request = (
+            not _arb_parked
+            and _arb_state.get("status") == _cap_arb.STATUS_REQUESTED
+        )
+        if voided_request:
+            # The old request no longer applies. Stage this change until the
+            # routing outcome is known, without writing across GitHub calls.
+            meta = dict(meta)
+            meta[_cap_arb.STATE_KEY] = _cap_arb.voided(_arb_state, "task-left-park", now)
+
+        def _record_voided_request() -> None:
+            if voided_request:
+                cursor.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_void', ?, ?)",
+                    (task_id, "Arbitration request voided (task-left-park)", now),
+                )
+
+        fix_round_closed = False
+
+        def _persist_poll_metadata() -> bool:
+            _fence_result()
+            if not (voided_request or fix_round_closed):
+                return True
+            return _persist_review_park(
+                cursor, row, meta, now, metadata_only=True,
+                record_followup=lambda _changed: _record_voided_request(),
+            ) is not None
+
         if _arb_parked:
-            _park_processed = set(meta.get("processed_review_comment_ids", []))
-            _park_all_comments = _disp.fetch_pr_review_comments(
-                repo_path=repo_path,
-                pr_url=current_pr_url,
-                task_id=task_id,
-                pr_data=pr_data,
-                additional_reviewer_usernames=_board_additional_reviewers(
-                    cursor, row, board_slug
-                ),
-            )
             return _poll_arbitration_park(
                 cursor=cursor,
                 row=row,
@@ -4734,29 +5421,26 @@ def _poll_pr_and_route_review(
                 state=_arb_state,
                 pr_data=pr_data,
                 current_pr_url=current_pr_url,
-                new_pr_comments=[
-                    c
-                    for c in _park_all_comments
-                    if c["comment_id"] not in _park_processed
-                ],
-                processed_cmt_ids=_park_processed,
                 builder_author=normalize_assignee(
                     meta.get("packaged_by") or "zf-builder"
                 ),
                 now=now,
-                workspace_path=workspace_path,
                 repo_path=repo_path,
-                begin_routing=_begin_routing,
-                prepare_builder_checkout=_prepare_builder_checkout,
+                board_slug=board_slug,
+                fence_result=_fence_result,
+                remove_builder_worktree=_remove_builder_worktree,
+                setup_builder_worktree=_setup_builder_worktree,
             )
 
-        if meta.get("permanently_blocked") or (
-            row["status"] in ("running", "todo")
-            and not meta.get("awaiting_pr")
-            and not reviewer_orphan_recovered
+        if (
+            meta.get("permanently_blocked")
+            or (
+                row["status"] in ("running", "todo")
+                and not meta.get("awaiting_pr")
+                and not reviewer_orphan_recovered
+            )
         ):
-            if left_arbitration_park:
-                _begin_routing()
+            _persist_poll_metadata()
             log_step_state(
                 "pr_poll",
                 task_id,
@@ -4764,32 +5448,23 @@ def _poll_pr_and_route_review(
                 f"worker in flight (status={row['status']}, awaiting_pr={bool(meta.get('awaiting_pr'))}, permanently_blocked={bool(meta.get('permanently_blocked'))})",
             )
             return True
-
-        # A reviewer's approval answers the commit an arbitration FIX round
-        # produced, whatever the PR's merge state: close the round before any
-        # routing, or conflict routing requeues a builder and the open brief
-        # comes back as its mandatory work - a second fix round after approval.
-        # While the round is open, only an approval of the current head is
-        # that answer, once the builder has packaged the fix: until then
-        # (awaiting_pr) - and after the push, until GitHub dismisses the stale
-        # review - reviewDecision keeps reporting the approval the pre-fix head
-        # earned, which would retire a fix no reviewer has seen.
+        # While an arbitration FIX brief is open, only approval of the
+        # packaged head answers it. GitHub may retain a pre-fix approval.
+        head = (pr_data.get("headRefOid") or "").strip()
         _approved_park = (
-            row["status"] == "blocked"
-            and str(meta.get("blocked_reason_type") or "") == "approved"
+            row["status"] == "blocked" and meta.get("blocked_reason_type") == "approved"
         )
         _pr_approval = decision == "APPROVED" and (
             _cap_arb.fix_round_brief(meta) is None
             or (
                 not meta.get("awaiting_pr")
-                and _cap_arb.approval_on_head(
-                    pr_data.get("reviews"), pr_data.get("headRefOid")
-                )
+                and _cap_arb.approval_on_head(pr_data.get("reviews"), head)
             )
         )
-        closed_fix_round = (_pr_approval or _approved_park) and _cap_arb.close_fix_round(
-            meta, now, by="approval"
-        )
+        if _pr_approval or _approved_park:
+            if not voided_request:
+                meta = dict(meta)
+            fix_round_closed = _cap_arb.close_fix_round(meta, now, by="approval")
 
         feedback: list[dict] | None = None
 
@@ -4829,8 +5504,7 @@ def _poll_pr_and_route_review(
             or _park_type == "stuck"
         ):
             if not _unprocessed_feedback():
-                if left_arbitration_park or closed_fix_round:
-                    _begin_routing()
+                _persist_poll_metadata()
                 log_step_state(
                     "pr_poll",
                     task_id,
@@ -4844,49 +5518,58 @@ def _poll_pr_and_route_review(
         _approval_answered = (_pr_approval or _approved_park) and (
             _cap_arb.fix_round_closed_by(meta) == "approval"
         )
+
         if (
             mergeable == "CONFLICTING"
             and row["status"] in ("blocked", "done")
             and not _approval_answered
         ):
-            # PR is conflicted on GitHub: route to
-            # the builder's conflict flow (bounded
-            # by ZEROFACTORY_MAX_CONFLICT_RETRIES).
-            _begin_routing()
-            max_conflict_retries = int(
-                os.environ.get(
-                    "ZEROFACTORY_MAX_CONFLICT_RETRIES",
-                    "3",
-                )
-            )
-            if int(meta.get("conflict_retries", 0)) > max_conflict_retries:
-                _log.debug(
-                    "Task %s is blocked and already exceeded conflict retries (%d > %d); skipping PR conflict handling",
-                    task_id,
-                    int(meta.get("conflict_retries", 0)),
-                    max_conflict_retries,
-                )
-            else:
+            if cap_checkout and not _checkout_matches_poll():
+                return True
+            limit = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
+            if int(meta.get("conflict_retries", 0)) > limit:
+                return True
+            try:
+                primary, binding = _resolve_conflict_repository(_disp, cursor, row)
+                if primary != repo_path.resolve(strict=True):
+                    raise ValueError("PR was polled against a different repository than the bound primary")
+                if polled_checkout == ():
+                    raise ValueError("cannot establish the observed primary checkout")
+                if not (polled_checkout and workspace_path and Path(workspace_path).exists()):
+                    _require_missing_checkout_pr_repository(cursor, primary, binding, saved_pr_url)
+                elif binding[2] is not None:
+                    if _git_common_dir(Path(workspace_path)) != _git_common_dir(primary):
+                        raise ValueError("task workspace belongs to a different Git repository")
+            except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+                log_step_state("pr_conflict", task_id, "deferred", str(exc))
+                return True
+            if _persist_poll_metadata():
+                conflict_task = row
+                if voided_request or fix_round_closed:
+                    conflict_task = cursor.execute(
+                        "SELECT * FROM tasks WHERE id = ?", (task_id,)
+                    ).fetchone()
+                    conn.commit()  # Conflict orchestration owns its transaction.
+                if conflict_task is None:
+                    return True
+                if cap_checkout and not _checkout_matches_poll():
+                    return True
+                fence.close()  # The conflict provisioner owns its own fence/transaction.
                 _disp._handle_pr_conflict_from_github(
-                    cursor,
-                    task_id,
-                    title,
-                    workspace_path,
-                    repo_path,
-                    tenant,
-                    db_path,
-                    board_slug,
-                    now,
+                    cursor, task_id, title, workspace_path, primary, tenant, db_path, board_slug, now,
+                    expected_task=conflict_task, expected_repository=binding,
+                    **(
+                        {"expected_checkout": polled_checkout}
+                        if cap_checkout or binding[2] is not None else {}
+                    ),
                 )
             return True
 
         if assignee not in ("zf-reviewer", "human") and (
             row["status"] in ("done", "blocked") or meta.get("awaiting_pr")
         ):
-            if left_arbitration_park or closed_fix_round:
-                _begin_routing()
-            else:
-                _fence_result()
+            if not _persist_poll_metadata():
+                return True
             log_step_state(
                 "pr_poll",
                 task_id,
@@ -4895,10 +5578,12 @@ def _poll_pr_and_route_review(
             )
             return False
 
-        task_meta = dict(meta)
-
-        processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
+        _check_package_snapshot(cursor, row)
         new_pr_comments = _unprocessed_feedback()
+        # Recheck after comments, before any verdict can trigger external work.
+        _fence_result()
+        task_meta = dict(meta)
+        processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
 
         # PR author lives in metadata (set at
         # packaging); titles carry no state.
@@ -4931,65 +5616,16 @@ def _poll_pr_and_route_review(
             or blocked_type == "changes-requested"
             or bool(actionable_comments)
         )
-        is_approved = (
-            _pr_approval or blocked_type == "approved"
-        ) and not has_actionable_feedback
+        is_approved = (_pr_approval or approval_parked) and not has_actionable_feedback
 
-        if has_actionable_feedback and (
-            row["status"] in ("blocked", "todo")
-            or (
-                row["status"] == "running"
-                and assignee == "zf-reviewer"
-                and reviewer_orphan_recovered
-            )
-        ):
-            head_commit_sha = (pr_data.get("headRefOid") or "").strip()
-            if not head_commit_sha:
-                try:
-                    rev_res = subprocess.run(
-                        ["git", "rev-parse", f"origin/task/{task_id}"],
-                        cwd=str(repo_path), capture_output=True, text=True, timeout=5,
-                    )
-                    if rev_res.returncode == 0:
-                        head_commit_sha = rev_res.stdout.strip()
-                except Exception:
-                    pass
-            review_round = int(
-                task_meta.get("review_round", task_meta.get("commit_review_count", 0))
-            ) + 1
-            max_review_rounds = int(os.environ.get("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2"))
-            at_review_cap = review_round >= max_review_rounds
-            _arb_request = None
-            if at_review_cap:
-                # Keep the task fence for the external post, but don't
-                # reserve SQLite's writer until it returns.
-                _fence_result()
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    _check_package_snapshot(cursor, row)
-                    if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
-                        return True
-                _arb_request = _request_review_cap_arbitration(
-                    row=row,
-                    task_meta=task_meta,
-                    head_sha=head_commit_sha,
-                    rounds=max_review_rounds,
-                    now=now,
-                    pr_url=current_pr_url,
-                    repo_path=repo_path,
-                )
-            _begin_routing()
+        def _record_comments(*, record_activity: bool = True) -> None:
             for c in new_pr_comments:
-                cmt_body = _disp.format_task_comment_body(c)
                 cursor.execute(
                     "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                    (
-                        task_id,
-                        c["author"],
-                        cmt_body,
-                        now,
-                    ),
+                    (task_id, c["author"], _disp.format_task_comment_body(c), now),
                 )
+                if not record_activity:
+                    continue
                 cursor.execute(
                     "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, ?, 'review_comment', ?, ?)",
                     (
@@ -4999,172 +5635,297 @@ def _poll_pr_and_route_review(
                         now,
                     ),
                 )
-                processed_cmt_ids.add(c["comment_id"])
 
-                if board_slug and c.get("body"):
-
-                    def _record_comment_memory(c=c):
+        if has_actionable_feedback and (
+            row["status"] in ("blocked", "todo")
+            or (
+                row["status"] == "running"
+                and assignee == "zf-reviewer"
+                and reviewer_orphan_recovered
+            )
+        ):
+            def _record_feedback_memory() -> None:
+                for c in new_pr_comments:
+                    if not c.get("body"):
+                        continue
+                    try:
                         try:
-                            try:
-                                from ..dashboard.plugin_api import (
-                                    extract_and_record_memory,
-                                    record_rejection_memory,
-                                )
-                            except (ImportError, ValueError):
-                                from dashboard.plugin_api import (
-                                    extract_and_record_memory,
-                                    record_rejection_memory,
-                                )
-                            body = str(c["body"]).strip()
-                            human_rejection = (
-                                str(c.get("state") or "").upper() == "CHANGES_REQUESTED"
-                                and not body.startswith("[AI:")
+                            from ..dashboard.plugin_api import (
+                                extract_and_record_memory,
+                                record_rejection_memory,
                             )
-                            if human_rejection:
-                                record_rejection_memory(
-                                    conn, board_slug=board_slug, feedback=body,
-                                    task_id=task_id, task_title=title,
-                                    author=c.get("author") or "human",
-                                )
-                            else:
-                                extract_and_record_memory(
-                                    conn, board_slug=board_slug, text=body,
-                                    task_id=task_id, author=c.get("author") or "zf-reviewer",
-                                )
-                        except Exception as e:
-                            _log.debug("Auto-record memory from review comment failed: %s", e)
+                        except (ImportError, ValueError):
+                            from dashboard.plugin_api import (
+                                extract_and_record_memory,
+                                record_rejection_memory,
+                            )
+                        body = str(c["body"]).strip()
+                        human_rejection = (
+                            str(c.get("state") or "").upper() == "CHANGES_REQUESTED"
+                            and not body.startswith("[AI:")
+                        )
+                        if human_rejection:
+                            record_rejection_memory(
+                                conn, board_slug=board_slug, feedback=body,
+                                task_id=task_id, task_title=title,
+                                author=c.get("author") or "human",
+                            )
+                        else:
+                            extract_and_record_memory(
+                                conn, board_slug=board_slug, text=body,
+                                task_id=task_id, author=c.get("author") or "zf-reviewer",
+                            )
+                    except Exception as exc:
+                        _log.debug("Auto-record memory from review comment failed: %s", exc)
 
-                    memory_callbacks.append(_record_comment_memory)
+            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
-            task_meta.pop("reviewer_orphan_recovered", None)
 
+            head_commit_sha = head
+            if not head_commit_sha and repo_path:
+                try:
+                    rev_res = subprocess.run(
+                        [
+                            "git",
+                            "rev-parse",
+                            f"origin/task/{task_id}",
+                        ],
+                        cwd=str(repo_path),
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if rev_res.returncode == 0:
+                        head_commit_sha = rev_res.stdout.strip()
+                except Exception:
+                    pass
+
+            review_round = int(
+                task_meta.get("review_round", task_meta.get("commit_review_count", 0))
+            ) + 1
+            task_meta.pop("reviewer_orphan_recovered", None)
             if head_commit_sha:
                 task_meta["last_reviewed_commit"] = head_commit_sha
-
-            task_meta["review_round"] = review_round
-            task_meta["commit_review_count"] = review_round
-            # A reviewer round on the commit an arbitration FIX round produced
-            # ends that round: its verdict is no longer the builder's brief.
+            task_meta["review_round"] = task_meta["commit_review_count"] = review_round
             _cap_arb.close_fix_round(task_meta, now)
+            max_review_rounds = int(
+                os.environ.get("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
+            )
+            if review_round >= max_review_rounds:
+                # Teardown and publication run without a writer lock. The
+                # park write rechecks this snapshot before applying the result.
+                if not _checkout_matches_poll() or not _stop_owned_review_worker():
+                    return True
 
-
-            if not at_review_cap and not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
-                return True
-            _disp._remove_worktree(workspace_path, repo_path)
-
-            if at_review_cap:
+                request = _request_review_cap_arbitration(
+                    row=row,
+                    task_meta=task_meta,
+                    head_sha=head_commit_sha,
+                    rounds=max_review_rounds,
+                    now=now,
+                    pr_url=current_pr_url,
+                    repo_path=repo_path,
+                )
                 commit_tag = (
                     f" on commit {head_commit_sha[:7]}" if head_commit_sha else ""
                 )
-                _arb_state: dict[str, Any] = {}
-                _arb_body = ""
-                if _arb_request is None:
-                    task_meta["blocked_reason"] = (
-                        f"Review cap reached ({max_review_rounds} rounds{commit_tag}); escalating to human review."
-                    )
-                    _arb_detail = (
-                        "Review cap reached "
-                        f"({max_review_rounds} review rounds on PR); escalating to human review and merge decision"
-                    )
-                else:
-                    _arb_state, _arb_body = _arb_request
-                    task_meta[_cap_arb.STATE_KEY] = _arb_state
-                    task_meta["blocked_reason"] = (
-                        f"Review cap reached ({max_review_rounds} rounds{commit_tag}); "
-                        f"merge decision delegated to {_arb_state['arbiter']} "
-                        f"(arbitration attempt {_arb_state['attempts']}/"
-                        f"{_arb_state['max_arbitrations']})."
-                    )
-                    _arb_detail = (
-                        f"Review cap reached ({max_review_rounds} review rounds on PR); "
-                        f"merge decision delegated to {_arb_state['arbiter']} "
-                        f"(arbitration attempt {_arb_state['attempts']}/"
-                        f"{_arb_state['max_arbitrations']})"
-                    )
+                cap_reason = (
+                    f"Review cap reached ({max_review_rounds} rounds{commit_tag})"
+                )
+                cap_detail = (
+                    f"Review cap reached ({max_review_rounds} review rounds on PR)"
+                )
                 task_meta["blocked_reason_type"] = "human-gate"
                 task_meta["review_cap_reached"] = True
-                cursor.execute(
-                    "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-                    (
-                        json.dumps(task_meta),
-                        now,
-                        task_id,
-                    ),
-                )
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_reached', ?, ?)",
-                    (task_id, _arb_detail, now),
-                )
-                if _arb_request is not None:
-                    cursor.execute(
-                        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-dispatcher', ?, ?)",
-                        (task_id, _arb_body, now),
+                if request is None:
+                    task_meta["blocked_reason"] = (
+                        f"{cap_reason}; escalating to human review."
                     )
+                    cap_detail += "; escalating to human review and merge decision"
+                else:
+                    state, body = request
+                    task_meta[_cap_arb.STATE_KEY] = state
+                    delegation = (
+                        f"merge decision delegated to {state['arbiter']} "
+                        f"(arbitration attempt {state['attempts']}/{state['max_arbitrations']})"
+                    )
+                    task_meta["blocked_reason"] = f"{cap_reason}; {delegation}."
+                    cap_detail += f"; {delegation}"
+
+                def _record_cap_followup(_history_changed: bool) -> None:
+                    _record_voided_request()
                     cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_requested', ?, ?)",
-                        (
-                            task_id,
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_reached', ?, ?)",
+                        (task_id, cap_detail, now),
+                    )
+                    _record_comments()
+                    if request is not None:
+                        cursor.execute(
+                            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-dispatcher', ?, ?)",
+                            (task_id, body, now),
+                        )
+                        cursor.execute(
+                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'review_cap_arbitration_requested', ?, ?)",
                             (
-                                f"Arbitration requested from {_arb_state['arbiter']} on PR {current_pr_url} "
-                                f"(request {_arb_state['request_key']}, comment {_arb_state.get('comment_id')}"
-                                f"{', adopted existing comment' if _arb_state.get('adopted') else ''})"
+                                task_id,
+                                f"Arbitration requested from {state['arbiter']} on PR {current_pr_url} "
+                                f"(request {state['request_key']}, comment {state['comment_id']}"
+                                f"{', adopted existing comment' if state.get('adopted') else ''})",
+                                now,
                             ),
-                            now,
-                        ),
+                        )
+
+                if not _owns_polled_task() or not _checkout_matches_poll():
+                    return True
+                # Publish the park and audit atomically, keeping the checkout
+                # pointer until cleanup succeeds. Terminal PR polls can still
+                # handle that recorded checkout after a crash or an error.
+                if row["workspace_path"]:
+                    task_meta[_REVIEW_CAP_CHECKOUT] = _cap_checkout_fact(polled_checkout)
+                with conn:
+                    if _persist_review_park(
+                        cursor, row, task_meta, now,
+                        record_followup=_record_cap_followup,
+                    ) is None:
+                        return True
+                    parked = (
+                        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                        if row["workspace_path"] else None
                     )
+                if parked is not None and parked["workspace_path"] == row["workspace_path"]:
+                    parked_where, parked_expected = _review_poll_snapshot(parked)
+                    if (
+                        _owns_committed_snapshot(conn, parked_where, parked_expected)
+                        and not _has_registered_worker_for_db(task_id, owner_db)
+                    ):
+                        _check_package_snapshot(cursor, parked)
+                        removed, remaining = _remove_polled_checkout()
+                        replaced = (
+                            removed is False and remaining is not None
+                            and polled_checkout and remaining[:2] != polled_checkout[:2]
+                        )
+                        if (removed or replaced or remaining is not None) and (
+                            _owns_committed_snapshot(conn, parked_where, parked_expected)
+                            and not _has_registered_worker_for_db(task_id, owner_db)
+                        ):
+                            if removed or replaced:
+                                task_meta.pop(_REVIEW_CAP_CHECKOUT, None)
+                            else:
+                                task_meta[_REVIEW_CAP_CHECKOUT] = _cap_checkout_fact(remaining)
+                            with conn:
+                                conn.execute("BEGIN IMMEDIATE")
+                                _check_package_snapshot(cursor, parked)
+                                cursor.execute(
+                                    "UPDATE tasks SET metadata = ?, "
+                                    "workspace_path = CASE WHEN ? THEN NULL ELSE workspace_path END "
+                                    f"WHERE {parked_where}",
+                                    (json.dumps(task_meta), bool(removed or replaced), *parked_expected),
+                                )
+                if new_pr_comments and board_slug:
+                    _record_poll_memory(_record_feedback_memory)
                 return True
 
-            task_meta.pop("blocked_reason", None)
-            task_meta.pop("blocked_reason_type", None)
-            cursor.execute(
-                "UPDATE tasks SET assignee = ?, status = 'todo', metadata = ?, updated_at = ? WHERE id = ?",
-                (
-                    builder_author,
-                    json.dumps(task_meta),
-                    now,
-                    task_id,
-                ),
+            builder_author = (
+                builder_author if builder_author in _disp.VALID_PROFILES else "zf-builder"
             )
-            reason_text = (
+            detail = (
                 f"Review feedback received (Round {review_round}/{max_review_rounds}, {len(actionable_comments)} actionable comment(s)), routed back to {builder_author}"
                 if actionable_comments
                 else f"Changes requested by reviewer (Round {review_round}/{max_review_rounds}), routed back to {builder_author}"
             )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'changes_requested', ?, ?)",
-                (task_id, reason_text, now),
-            )
-            _prepare_builder_checkout(builder_author)
+            task_meta.pop("blocked_reason", None)
+            task_meta.pop("blocked_reason_type", None)
+
+            def _record_builder_route(_history_changed: bool) -> None:
+                _record_voided_request()
+                _record_comments()
+                cursor.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'changes_requested', ?, ?)",
+                    (task_id, detail, now),
+                )
+
+            if not _checkout_matches_poll() or not _stop_owned_review_worker():
+                return True
+            task_meta.pop(_REVIEW_CAP_CHECKOUT, None)
+            with conn:
+                # The baseline only has a write transaction during removal
+                # when accepting comments. Preserve that distinction, and
+                # validate all feedback audit writes before touching Git.
+                if not new_pr_comments:
+                    _disp._remove_worktree(workspace_path, repo_path)
+                changed = _persist_review_park(
+                    cursor,
+                    row,
+                    task_meta,
+                    now,
+                    status="todo",
+                    assignee=builder_author,
+                    record_followup=_record_builder_route,
+                )
+                if changed is None:
+                    return True
+                if new_pr_comments:
+                    _disp._remove_worktree(workspace_path, repo_path)
+                routed = cursor.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+            if routed is not None:
+                _setup_builder_worktree(builder_author, routed)
+            if new_pr_comments and board_slug:
+                _record_poll_memory(_record_feedback_memory)
             return True
         elif not is_approved and new_pr_comments:
-            _begin_routing()
-            for c in new_pr_comments:
-                cmt_body = _disp.format_task_comment_body(c)
-                cursor.execute(
-                    "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                    (
-                        task_id,
-                        c["author"],
-                        cmt_body,
-                        now,
-                    ),
-                )
-                processed_cmt_ids.add(c["comment_id"])
+            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
-            cursor.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-                (
-                    json.dumps(task_meta),
-                    now,
-                    task_id,
-                ),
+
+            def _record_late_comments(_history_changed: bool) -> None:
+                _record_voided_request()
+                _record_comments(record_activity=False)
+
+            _persist_review_park(
+                cursor, row, task_meta, now,
+                metadata_only=True, record_followup=_record_late_comments,
             )
         elif is_approved and row["status"] in (
             "blocked",
             "todo",
             "running",
         ):
+            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+
+            task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
+            task_meta.pop("reviewer_orphan_recovered", None)
+
+            def _park_approval(
+                reason: str, detail: str, *, changed_only: bool = False
+            ) -> bool:
+                task_meta["blocked_reason"] = reason
+                task_meta["blocked_reason_type"] = "approved"
+
+                def _record_approval(history_changed: bool) -> None:
+                    _record_voided_request()
+                    _record_comments()
+                    if history_changed or not changed_only:
+                        cursor.execute(
+                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'approved', ?, ?)",
+                            (task_id, detail, now),
+                        )
+
+                if not _stop_owned_review_worker():
+                    return False
+                retire_checkout = not approval_park and not cap_checkout
+                if retire_checkout:
+                    removed, _ = _remove_polled_checkout()
+                    if removed is None:
+                        return False
+                if not _owns_polled_task():
+                    return False
+                with conn:
+                    return _persist_review_park(
+                        cursor, row, task_meta, now, replace_workspace=retire_checkout,
+                        record_followup=_record_approval,
+                    ) is not None
 
             # Check if Auto-Merge is enabled for this task
             board_dict = {}
@@ -5206,60 +5967,47 @@ def _poll_pr_and_route_review(
                 and decision != "CHANGES_REQUESTED"
                 and mergeable != "CONFLICTING"
             )
-            if should_automerge and current_pr_url != row["pr_url"]:
-                log_step_state("pr_poll", task_id, "skip", "approval was for a different PR")
-                return True
-            _begin_routing()
-            for c in new_pr_comments:
-                cursor.execute(
-                    "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                    (task_id, c["author"], _disp.format_task_comment_body(c), now),
-                )
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, ?, 'review_comment', ?, ?)",
-                    (
-                        task_id,
-                        c["author"],
-                        f"PR review comment on {c.get('path') or 'PR'}: {c['body'][:80]}",
-                        now,
-                    ),
-                )
-                processed_cmt_ids.add(c["comment_id"])
-            task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
-            task_meta.pop("reviewer_orphan_recovered", None)
             if should_automerge:
-                # PR replacement writes don't take the checkout fence. Keep
-                # the writer from the binding check through the irreversible merge.
-                merged, merge_msg = _disp.attempt_pr_automerge(current_pr_url, repo_path)
+                if current_pr_url != saved_pr_url or not _owns_polled_task():
+                    return True
+                # A confirmed approval on the saved PR can merge an existing
+                # park without adopting its checkout. Teardown is fenced separately.
+                if not (approval_park and _pr_approval) and not _checkout_matches_poll():
+                    return True
+                # PR replacement writes do not take the checkout fence.
+                # Keep the writer from the exact recheck through the merge.
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    _check_package_snapshot(cursor, row)
+                    if _has_registered_worker_for_db(task_id, owner_db):
+                        return True
+                    merged, merge_msg = _disp.attempt_pr_automerge(current_pr_url, repo_path)
                 if merged:
+                    # Even if the local audit fails, do not package a merged PR.
+                    pr_state = "MERGED"
                     log_step_state(
                         "pr_poll",
                         task_id,
                         "automerged",
                         f"{current_pr_url} auto-merged ({merge_msg})",
                     )
-                    if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
-                        return True
-                    _disp._remove_worktree(workspace_path, repo_path)
-                    delete_remote_branch = True
                     task_meta.pop("blocked_reason", None)
                     task_meta.pop("blocked_reason_type", None)
-                    cursor.execute(
-                        "UPDATE tasks SET status = 'done', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-                        (
-                            json.dumps(task_meta),
-                            now,
-                            task_id,
-                        ),
-                    )
-                    cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'automerged', ?, ?)",
-                        (
-                            task_id,
-                            f"PR automatically merged via Auto-Merge mode ({merge_msg})",
-                            now,
-                        ),
-                    )
+                    task_meta.pop("close_pr", None)
+
+                    def _record_automerge(_history_changed: bool) -> None:
+                        _record_voided_request()
+                        _record_comments()
+                        cursor.execute(
+                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'automerged', ?, ?)",
+                            (
+                                task_id,
+                                f"PR automatically merged via Auto-Merge mode ({merge_msg})",
+                                now,
+                            ),
+                        )
+
+                    _complete_polled_pr(task_meta, _record_automerge)
                     return True
                 else:
                     log_step_state(
@@ -5268,48 +6016,30 @@ def _poll_pr_and_route_review(
                         "automerge_failed",
                         f"Auto-merge failed: {merge_msg}; parking for human",
                     )
-                    task_meta["blocked_reason"] = (
-                        f"Reviewer approved; auto-merge failed ({merge_msg[:80]}); awaiting human merge"
-                    )
-                    task_meta["blocked_reason_type"] = "approved"
-
-                    if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
-                        return True
-                    _disp._remove_worktree(workspace_path, repo_path)
-                    cursor.execute(
-                        "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-                        (
-                            json.dumps(task_meta),
-                            now,
-                            task_id,
-                        ),
-                    )
-                    cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'approved', ?, ?)",
-                        (
-                            task_id,
-                            f"Reviewer approved PR; auto-merge failed ({merge_msg[:100]}); task assigned to human awaiting merge",
-                            now,
-                        ),
+                    _park_approval(
+                        f"Reviewer approved; auto-merge failed ({merge_msg[:80]}); awaiting human merge",
+                        f"Reviewer approved PR; auto-merge failed ({merge_msg[:100]}); task assigned to human awaiting merge",
+                        changed_only=True,
                     )
                     return True
 
-            already_parked = (
-                row["status"] == "blocked"
-                and assignee == "human"
-                and str(task_meta.get("blocked_reason_type") or "") == "approved"
-            )
-            if already_parked:
-                # Idempotent park gate: the task already sits at the
-                # approved-for-human-merge gate. Re-running the park side effects
-                # every cycle stamped one `approved` activity row per pass (450x
-                # on zf-hdz-4dc03cee) and re-ran worker/worktree teardown every
-                # 30s. Only newly-arrived comments are worth persisting here.
-                if new_pr_comments:
-                    cursor.execute(
-                        "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-                        (json.dumps(task_meta), now, task_id),
-                    )
+            if approval_park:
+                # Late feedback is bookkeeping, not a new park or reason change.
+                if new_pr_comments or voided_request or fix_round_closed:
+
+                    def _record_approved_poll(_history_changed: bool) -> None:
+                        _record_voided_request()
+                        _record_comments()
+
+                    with conn:
+                        _persist_review_park(
+                            cursor,
+                            row,
+                            task_meta,
+                            now,
+                            metadata_only=True,
+                            record_followup=_record_approved_poll,
+                        )
                 log_step_state(
                     "pr_poll",
                     task_id,
@@ -5318,27 +6048,11 @@ def _poll_pr_and_route_review(
                 )
                 return True
 
-            task_meta["blocked_reason"] = "Reviewer approved; awaiting human merge"
-            task_meta["blocked_reason_type"] = "approved"
-
-            if not _stop_worker_for_cleanup(task_id, cursor, "pr_poll"):
+            if not _park_approval(
+                "Reviewer approved; awaiting human merge",
+                "Reviewer approved PR; task assigned to human awaiting merge",
+            ):
                 return True
-            _disp._remove_worktree(workspace_path, repo_path)
-            # Awaiting-human-merge state lives in
-            # assignee/status only (assignee=human
-            # + blocked); titles carry no state.
-            cursor.execute(
-                "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, workspace_path = NULL, updated_at = ? WHERE id = ?",
-                (
-                    json.dumps(task_meta),
-                    now,
-                    task_id,
-                ),
-            )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'approved', 'Reviewer approved PR; task assigned to human awaiting merge', ?)",
-                (task_id, now),
-            )
             log_step_state(
                 "pr_poll",
                 task_id,
@@ -5346,10 +6060,8 @@ def _poll_pr_and_route_review(
                 f"verdict=APPROVED blocked_type={blocked_type}; parked for human merge",
             )
             return True
-        if not routing and (left_arbitration_park or closed_fix_round):
-            _begin_routing()
-        elif not routing:
-            _fence_result()
+        elif not _persist_poll_metadata():
+            return True
         log_step_state(
             "pr_poll",
             task_id,
@@ -5357,75 +6069,86 @@ def _poll_pr_and_route_review(
             f"state={pr_state} decision={decision or '-'} blocked_type={blocked_type} new_comments={len(new_pr_comments)}; no routing action",
         )
         return False
-    except _PackageCheckoutChanged as e:
-        if routing:
-            conn.rollback()
-        memory_callbacks.clear()
-        builder_checkout = None
-        log_step_state("pr_poll", task_id, "skip", str(e))
+    except _PackageCheckoutChanged as exc:
+        conn.rollback()
+        log_step_state("pr_poll", task_id, "skip", str(exc))
         return True
-    except Exception as e:
-        if routing:
-            conn.rollback()
-        memory_callbacks.clear()
-        builder_checkout = None
-        log_step_state("pr_poll", task_id, "error", str(e))
-        _log.info("Reviewer PR check skipped for task %s: %s", task_id, e)
-        if not fenced and not routing:
-            try:
-                _fence_result()
-            except _PackageCheckoutChanged:
-                return True
-            return False
-        return True
-    finally:
+    except Exception as exc:
+        conn.rollback()
+        log_step_state("pr_poll", task_id, "error", str(exc))
+        _log.info("Reviewer PR check skipped for task %s: %s", task_id, exc)
+        if fenced and not (pr_state == "OPEN" and assignee in ("zf-reviewer", "human")):
+            return True
         try:
-            if routing and conn.in_transaction:
-                conn.commit()
-                # This branch is shared by successive checkouts, so deletion
-                # still needs the file fence, but not the SQLite writer.
-                if delete_remote_branch:
-                    _disp._delete_remote_branch(task_id, repo_path)
-        finally:
-            fence.close()
-        if memory_callbacks:
-            # Memory recording interleaves its own SQL and Mem0 calls. Keep
-            # those inserts in autocommit so the next call has no writer.
-            isolation_level = conn.isolation_level
-            conn.isolation_level = None
-            try:
-                for record in memory_callbacks:
-                    record()
-            finally:
-                conn.isolation_level = isolation_level
-        if builder_checkout is not None:
-            builder_checkout()
+            _fence_result()
+        except _PackageCheckoutChanged:
+            return True
+        return branch_conflict or pr_state in ("MERGED", "CLOSED")
+    finally:
+        fence.close()
+
+
+def _lock_packaging_snapshot(
+    cursor: sqlite3.Cursor, row: sqlite3.Row | dict[str, Any]
+) -> sqlite3.Row | tuple | None:
+    """Read the original packaging snapshot under the caller's write lock."""
+    started_transaction = not cursor.connection.in_transaction
+    if started_transaction:
+        cursor.execute("BEGIN IMMEDIATE")
+    where, expected = _review_poll_snapshot(row)
+    previous = cursor.execute(
+        f"SELECT status, blocked_reason FROM tasks WHERE {where}", expected
+    ).fetchone()
+    if previous is None and started_transaction:
+        cursor.connection.rollback()
+    return previous
+
+
+def _park_packaging_task(
+    cursor: sqlite3.Cursor,
+    task_id: str,
+    now: int,
+    meta: dict[str, Any],
+    previous: sqlite3.Row | tuple,
+) -> bool:
+    return park_task_with_reason(
+        cursor,
+        task_id,
+        actor="dispatcher",
+        now=now,
+        previous_status=previous[0],
+        previous_reason=previous[1],
+        reason=meta["blocked_reason"],
+        metadata_json=json.dumps(meta),
+    )
 
 
 def _handle_packaging_failure(
     cursor: sqlite3.Cursor,
-    conn: sqlite3.Connection,
-    task_id: str,
+    row: sqlite3.Row | dict[str, Any],
     err_msg: str,
     now: int,
     meta: dict[str, Any],
 ) -> None:
+    previous = _lock_packaging_snapshot(cursor, row)
+    if previous is None:
+        return
+    task_id = str(row["id"])
+    next_meta = dict(meta)
     max_retries = 3
-    retries = int(meta.get("packaging_retries", 0)) + 1
-    meta["packaging_retries"] = retries
-    meta["last_packaging_error"] = err_msg[:2500]
+    retries = int(next_meta.get("packaging_retries", 0)) + 1
+    next_meta["packaging_retries"] = retries
+    next_meta["last_packaging_error"] = err_msg[:2500]
 
     if retries >= max_retries:
-        meta["blocked_reason"] = (
+        next_meta["blocked_reason"] = (
             f"PR packaging failed after {retries} attempts: {err_msg[:300]}"
         )
-        meta["blocked_reason_type"] = "stuck"
-        meta["permanently_blocked"] = True
-        meta.pop("awaiting_pr", None)
-        cursor.execute(
-            "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta), now, task_id),
-        )
+        next_meta["blocked_reason_type"] = "stuck"
+        next_meta["permanently_blocked"] = True
+        next_meta.pop("awaiting_pr", None)
+        if not _park_packaging_task(cursor, task_id, now, next_meta, previous):
+            return
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'dispatcher', ?, ?)",
             (
@@ -5445,12 +6168,10 @@ def _handle_packaging_failure(
     else:
         cursor.execute(
             "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta), now, task_id),
+            (json.dumps(next_meta), now, task_id),
         )
-    try:
-        conn.commit()
-    except Exception:
-        pass
+    meta.clear()
+    meta.update(next_meta)
 
 
 _REVIEWER_HANDOFF_SNAPSHOT_COLUMNS = (
@@ -6040,7 +6761,7 @@ def _route_pr_to_reviewer(
 
     cursor.execute(
         "UPDATE tasks SET assignee = 'zf-reviewer', pr_url = ?, metadata = ?, "
-        "worker_pid = NULL, started_at = NULL, status = 'todo', updated_at = ? "
+        "worker_pid = NULL, started_at = NULL, status = 'todo', blocked_reason = NULL, updated_at = ? "
         "WHERE id = ? AND status = ? AND assignee = ? "
         "AND metadata IS ? AND worker_pid IS ? AND started_at IS ? AND pr_url IS ?",
         (
@@ -6075,16 +6796,6 @@ def _route_pr_to_reviewer(
         if ("repo_alias" in row.keys() and row["repo_alias"])
         else None
     )
-    _disp.setup_worktree(
-        cursor,
-        task_id,
-        row["title"],
-        "zf-reviewer",
-        tenant,
-        db_path,
-        board_slug=board_slug,
-        repo_alias=repo_alias,
-    )
     if had_conflict:
         cursor.execute(
             "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_resolved', ?, ?)",
@@ -6102,6 +6813,20 @@ def _route_pr_to_reviewer(
             now,
         ),
     )
+    routed = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    conn.commit()
+    if routed is not None:
+        _disp.setup_worktree(
+            cursor,
+            task_id,
+            row["title"],
+            "zf-reviewer",
+            tenant,
+            db_path,
+            board_slug=board_slug,
+            repo_alias=repo_alias,
+            expected_task=routed,
+        )
     steps.end("ok", f"routed to reviewer: {pr_url}")
     return True
 
@@ -6109,7 +6834,7 @@ def _route_pr_to_reviewer(
 def _package_and_open_pr(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     meta: dict[str, Any],
     workspace_path: str | None,
     repo_path: Path,
@@ -6132,9 +6857,31 @@ def _package_and_open_pr(
     had_conflict = False
     steps = StepTracker(task_id)
     pr_url = str(row["pr_url"] or "")
+    if "pending_checkout_add" in meta:
+        steps.end("skip", "checkout provisioning is still pending")
+        return False
+    if _REVIEW_CAP_CHECKOUT in meta:
+        steps.end("skip", "retained review-cap checkout cannot be packaged")
+        return False
     if _has_pending_worker_outcome(meta):
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
+
+    def _park_unverifiable_conflicts(reason: str, details: str) -> None:
+        try:
+            with conn:
+                previous = _lock_packaging_snapshot(cursor, row)
+                if previous is None:
+                    return
+                next_meta = dict(meta, blocked_reason=reason, blocked_reason_type="stuck")
+                if _park_packaging_task(cursor, task_id, now, next_meta, previous):
+                    cursor.execute(
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_unverifiable', ?, ?)",
+                        (task_id, details, now),
+                    )
+        except sqlite3.Error as exc:
+            _log.warning("Task %s could not record conflict park: %s", task_id, exc)
+
     try:
         if meta.get("reviewer_handoff_pending") and pr_url:
             return _route_pr_to_reviewer(
@@ -6176,10 +6923,7 @@ def _package_and_open_pr(
                 )
                 steps.end("fail", f"unresolved conflict markers: {markers}")
                 _disp._handle_local_merge_conflict(
-                    cursor,
-                    task_id,
-                    markers,
-                    now,
+                    cursor, task_id, markers, now, expected_row=row, db_path=db_path
                 )
                 return False
             try:
@@ -6205,23 +6949,10 @@ def _package_and_open_pr(
                 _initial_err,
             )
             steps.end("fail", f"conflict state unverifiable: {_initial_err}")
-            meta["blocked_reason"] = (
-                f"Worktree conflict state unverifiable; manual resolution required: {_initial_err}"
+            _park_unverifiable_conflicts(
+                f"Worktree conflict state unverifiable; manual resolution required: {_initial_err}",
+                f"Worktree conflict state could not be verified; left in blocked state (fail-closed): {_initial_err}",
             )
-            meta["blocked_reason_type"] = "stuck"
-            cursor.execute(
-                "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_unverifiable', ?, ?)",
-                (
-                    task_id,
-                    f"Worktree conflict state could not be verified; left in blocked state (fail-closed): {_initial_err}",
-                    now,
-                ),
-            )
-            conn.commit()
             return False
         if initial_conflicts:
             _log.warning(
@@ -6231,10 +6962,7 @@ def _package_and_open_pr(
             )
             steps.end("fail", f"unresolved conflicts: {initial_conflicts}")
             _disp._handle_local_merge_conflict(
-                cursor,
-                task_id,
-                initial_conflicts,
-                now,
+                cursor, task_id, initial_conflicts, now, expected_row=row, db_path=db_path
             )
             return False
 
@@ -6258,8 +6986,9 @@ def _package_and_open_pr(
                 precommit_out,
                 now,
                 code=precommit_code,
+                expected_row=row,
+                db_path=db_path,
             )
-            conn.commit()
             return False
 
         target_branch = ""
@@ -6320,18 +7049,28 @@ def _package_and_open_pr(
                 slop_out,
                 now,
                 code=slop_code,
+                expected_row=row,
+                db_path=db_path,
             )
-            conn.commit()
             return False
 
         if meta and ("precommit_retries" in meta or "last_precommit_error" in meta):
-            meta.pop("precommit_retries", None)
-            meta.pop("last_precommit_error", None)
-            cursor.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            conn.commit()
+            next_meta = dict(meta)
+            next_meta.pop("precommit_retries", None)
+            next_meta.pop("last_precommit_error", None)
+            metadata_json = json.dumps(next_meta)
+            where, expected = _review_poll_snapshot(row)
+            with conn:
+                cursor.execute(
+                    f"UPDATE tasks SET metadata = ?, updated_at = ? WHERE {where}",
+                    (metadata_json, now, *expected),
+                )
+                if cursor.rowcount != 1:
+                    steps.end("skip", "task changed during packaging")
+                    return False
+            meta = next_meta
+            # Advance only the fields that this packaging attempt just changed.
+            row = dict(row, metadata=metadata_json, updated_at=now)
 
         steps.start("package.commit")
         subject, commit_body = _disp.format_conventional_message(title, task_id)
@@ -6384,10 +7123,7 @@ def _package_and_open_pr(
             )
             steps.end("fail", merge_err)
             _disp._handle_local_merge_conflict(
-                cursor,
-                task_id,
-                conflict_files,
-                now,
+                cursor, task_id, conflict_files, now, expected_row=row, db_path=db_path
             )
             return False
 
@@ -6400,34 +7136,16 @@ def _package_and_open_pr(
                 task_id,
                 _leftover_err,
             )
-            steps.end(
-                "fail", f"post-merge conflict state unverifiable: {_leftover_err}"
+            steps.end("fail", f"post-merge conflict state unverifiable: {_leftover_err}")
+            _park_unverifiable_conflicts(
+                f"Post-merge conflict state unverifiable; manual resolution required: {_leftover_err}",
+                f"Post-merge conflict state could not be verified; not pushing (fail-closed): {_leftover_err}",
             )
-            meta["blocked_reason"] = (
-                f"Post-merge conflict state unverifiable; manual resolution required: {_leftover_err}"
-            )
-            meta["blocked_reason_type"] = "stuck"
-            cursor.execute(
-                "UPDATE tasks SET assignee = 'human', status = 'blocked', metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_unverifiable', ?, ?)",
-                (
-                    task_id,
-                    f"Post-merge conflict state could not be verified; not pushing (fail-closed): {_leftover_err}",
-                    now,
-                ),
-            )
-            conn.commit()
             return False
         if leftover_conflicts:
             steps.end("fail", f"leftover conflict markers: {leftover_conflicts}")
             _disp._handle_local_merge_conflict(
-                cursor,
-                task_id,
-                leftover_conflicts,
-                now,
+                cursor, task_id, leftover_conflicts, now, expected_row=row, db_path=db_path
             )
             return False
 
@@ -6756,11 +7474,9 @@ def _package_and_open_pr(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'completed_no_diff', 'No commits between branch and main; task marked done', ?)",
                 (task_id, now),
             )
-        else:
-            steps.end("fail", f"git command failed: {err_msg[:200]}")
-            _log.warning("Task %s commit/PR command failed: %s", task_id, err_msg)
-            _handle_packaging_failure(cursor, conn, task_id, err_msg, now, meta)
-        return False
+            return False
+        steps.end("fail", f"git command failed: {err_msg[:200]}")
+        _log.warning("Task %s commit/PR command failed: %s", task_id, err_msg)
     except subprocess.TimeoutExpired as e:
         steps.end("error", f"timeout after {e.timeout}s: {e.cmd}")
         err_msg = f"Timed out after {e.timeout}s executing: {e.cmd}"
@@ -6770,8 +7486,6 @@ def _package_and_open_pr(
             e.timeout,
             e.cmd,
         )
-        _handle_packaging_failure(cursor, conn, task_id, err_msg, now, meta)
-        return False
     except Exception as e:
         if _is_stop_marker_error(e) or _is_worker_teardown_unconfirmed(e):
             steps.end("skip", f"reviewer handoff deferred: {e}")
@@ -6795,14 +7509,21 @@ def _package_and_open_pr(
             return False
         steps.end("error", f"{type(e).__name__}: {e}")
         _log.warning("Task %s commit/PR failed: %s", task_id, e)
-        _handle_packaging_failure(cursor, conn, task_id, str(e), now, meta)
-        return False
+        err_msg = str(e)
+
+    # Commit the retry and its audit before another connection needs them.
+    try:
+        with conn:
+            _handle_packaging_failure(cursor, row, err_msg, now, meta)
+    except sqlite3.Error as exc:
+        _log.warning("Task %s could not record packaging failure: %s", task_id, exc)
+    return False
 
 
 def _package_candidate_safely(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     meta: dict[str, Any],
     workspace_path: str | None,
     repo_path: Path,
@@ -6812,6 +7533,10 @@ def _package_candidate_safely(
     now: int,
 ) -> bool:
     """Keep a stop-marker storage failure local to its packaging candidate."""
+    conn.commit()
+    if not _owns_committed_snapshot(conn, *_review_poll_snapshot(row)):
+        return False
+
     try:
         return _package_and_open_pr(
             conn,
@@ -6853,7 +7578,7 @@ def _package_candidate_safely(
 
 def _finalize_terminal_done(
     cursor: sqlite3.Cursor,
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     meta: dict[str, Any],
     workspace_path: str | None,
     repo_path: Path,
@@ -6868,67 +7593,94 @@ def _finalize_terminal_done(
     """
     import dispatcher as _disp
 
+    if "pending_checkout_add" in meta:
+        return
+
     task_id = str(row["id"])
     steps = StepTracker(task_id)
     steps.start("done.cleanup", f"pr={row['pr_url'] or '-'}")
+    conn = cursor.connection
+    preserve_workspace = _REVIEW_CAP_CHECKOUT in meta
+    close_pr = meta.get("close_pr")
+    if preserve_workspace and close_pr and not row["pr_url"]:
+        steps.end("skip", "retained checkout has no saved PR to close")
+        return
     try:
         with _package_checkout_fence(cursor, row, db_path):
-            conn = cursor.connection
+            has_worktree = bool(
+                not preserve_workspace and workspace_path and Path(workspace_path).exists()
+            )
+            if (has_worktree or close_pr) and not _stop_polled_review_worker(
+                cursor, row, "done.cleanup"
+            ):
+                steps.end("skip", "worker termination unconfirmed; preserving task/worktree")
+                return
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 _check_package_snapshot(cursor, row)
-                if workspace_path and Path(workspace_path).exists():
-                    if not _stop_worker_for_cleanup(task_id, cursor, "done.cleanup"):
-                        steps.end("skip", "worker termination unconfirmed; preserving task/worktree")
-                        return
+                if _has_registered_worker_for_db(task_id, database_path_for_connection(conn)):
+                    steps.end("skip", "terminal cleanup has new worker evidence")
+                    return
+                if has_worktree:
                     try:
                         _disp._remove_worktree(workspace_path, repo_path)
                     except Exception as cleanup_err:
                         _log.debug(
                             "Terminal-done cleanup failed for task %s: %s", task_id, cleanup_err
                         )
-                cursor.execute(
-                    "UPDATE tasks SET workspace_path = NULL, updated_at = ? WHERE id = ?",
-                    (now, task_id),
+                if not preserve_workspace:
+                    cursor.execute(
+                        "UPDATE tasks SET workspace_path = NULL, updated_at = ? WHERE id = ?",
+                        (now, task_id),
+                    )
+                archived = (
+                    cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                    if close_pr else None
                 )
-                if meta.get("close_pr"):
-                    archived = cursor.execute(
-                        "SELECT * FROM tasks WHERE id = ?", (task_id,)
-                    ).fetchone()
-            if meta.get("close_pr"):
+            if archived is not None:
                 # Keep the branch fenced, but leave SQLite idle for GitHub.
+                _check_package_snapshot(cursor, archived)
                 try:
-                    subprocess.run(
+                    result = subprocess.run(
                         [
-                            "gh",
-                            "pr",
-                            "close",
-                            row["pr_url"] or f"task/{task_id}",
-                            "--comment",
-                            "Task manually closed in Zero Factory; archiving this PR.",
+                            "gh", "pr", "close", row["pr_url"] or f"task/{task_id}",
+                            "--comment", "Task manually closed in Zero Factory; archiving this PR.",
                         ],
                         cwd=str(repo_path),
                         capture_output=True,
                         text=True,
                         timeout=30,
                     )
+                    closed = result.returncode == 0
                 except Exception as close_err:
                     _log.debug("PR archive for manually-done task %s failed: %s", task_id, close_err)
-                try:
-                    _disp._delete_remote_branch(task_id, repo_path)
-                except Exception:
-                    pass
+                    closed = False
+                if preserve_workspace and not closed:
+                    steps.end("skip", "explicit PR close failed")
+                    return
+                _check_package_snapshot(cursor, archived)
+                if not preserve_workspace:
+                    try:
+                        _disp._delete_remote_branch(task_id, repo_path)
+                    except Exception:
+                        pass
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     _check_package_snapshot(cursor, archived)
-                    meta.pop("close_pr")
+                    archived_meta = dict(meta)
+                    archived_meta.pop("close_pr")
                     cursor.execute(
                         "UPDATE tasks SET metadata = ? WHERE id = ?",
-                        (json.dumps(meta), task_id),
+                        (json.dumps(archived_meta), task_id),
                     )
                     cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'manual_done', 'Task manually closed by human; PR closed and remote branch deleted', ?)",
-                        (task_id, now),
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'manual_done', ?, ?)",
+                        (
+                            task_id,
+                            "Task manually closed by human; PR closed" if preserve_workspace
+                            else "Task manually closed by human; PR closed and remote branch deleted",
+                            now,
+                        ),
                     )
     except (OSError, ValueError) as exc:
         steps.end("skip", str(exc))

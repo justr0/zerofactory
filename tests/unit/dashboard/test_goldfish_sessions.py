@@ -116,10 +116,10 @@ def test_goldfish_task_without_worker_session_stop_updates_state_db(
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         conn.execute(
-            "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT, metadata TEXT, updated_at INTEGER)"
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT, metadata TEXT, updated_at INTEGER, blocked_reason TEXT)"
         )
         conn.execute(
-            "INSERT INTO tasks VALUES ('task-1', 'running', 'zf-goldfish', ?, 1)",
+            "INSERT INTO tasks VALUES ('task-1', 'running', 'zf-goldfish', ?, 1, 'old gate')",
             (json.dumps({"session_id": "gold-session"}),),
         )
         conn.execute(
@@ -132,6 +132,22 @@ def test_goldfish_task_without_worker_session_stop_updates_state_db(
         conn.commit()
         try:
             yield conn
+            row = conn.execute(
+                "SELECT status, blocked_reason, metadata, updated_at FROM tasks WHERE id = 'task-1'"
+            ).fetchone()
+            assert row["status"] == "blocked"
+            reason = "AI session stopped by user"
+            assert row["blocked_reason"] == reason
+            assert json.loads(row["metadata"])["blocked_reason"] == reason
+            assert [
+                tuple(event)
+                for event in conn.execute(
+                    "SELECT actor, action, details, created_at FROM task_activity WHERE task_id = 'task-1' ORDER BY rowid"
+                )
+            ] == [
+                ("user", "blocked", reason, row["updated_at"]),
+                ("user", "session_aborted", reason, row["updated_at"]),
+            ]
         finally:
             conn.close()
 
@@ -194,7 +210,7 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
         conn.execute(
             "CREATE TABLE tasks ("
             "id TEXT PRIMARY KEY, status TEXT, assignee TEXT, metadata TEXT, "
-            "updated_at INTEGER, worker_pid INTEGER, started_at INTEGER)"
+            "updated_at INTEGER, worker_pid INTEGER, started_at INTEGER, blocked_reason TEXT)"
         )
         metadata = {
             "session_id": "gold-session",
@@ -203,7 +219,7 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
             "worker_execution_id": "execution-task-cleanup",
         }
         conn.execute(
-            "INSERT INTO tasks VALUES (?, 'running', 'zf-goldfish', ?, 1, 4242, 100)",
+            "INSERT INTO tasks VALUES (?, 'running', 'zf-goldfish', ?, 1, 4242, 100, 'old gate')",
             ("task-cleanup", json.dumps(metadata)),
         )
         conn.execute(
@@ -217,6 +233,9 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
         conn.commit()
         try:
             yield conn
+            assert conn.execute(
+                "SELECT status, blocked_reason FROM tasks WHERE id = 'task-cleanup'"
+            ).fetchone()[:] == ("todo", None)
         finally:
             conn.close()
 

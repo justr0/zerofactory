@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -74,6 +74,39 @@ def _persist_worker_identity(
     conn.commit()
     return metadata
 
+
+@contextmanager
+def _tracked_reaper_task(db_path, now, assignee, returncode, metadata, blocked_reason=None):
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        proc = MagicMock(pid=6402, _zerofactory_worker_execution_id="exec-reaper")
+        proc.poll.return_value = returncode
+        _, identity = _register_test_worker(conn, "t-reaper", proc)
+        try:
+            started_at = now - 100
+            session = dict(
+                session_id="session-reaper", agent=assignee, status="ongoing", started_at=started_at
+            )
+            meta = dict(
+                metadata, worker_pid=proc.pid, worker_execution_id="exec-reaper",
+                worker_process_identity=identity, session_id=session["session_id"],
+                started_at=started_at, sessions=[session],
+            )
+            with conn:
+                conn.execute(
+                    "INSERT INTO boards (slug, created_at, updated_at) VALUES ('reaper', ?, ?)",
+                    (started_at, started_at),
+                )
+                conn.execute(
+                    "INSERT INTO tasks (id, board_slug, title, status, assignee, worker_pid, "
+                    "started_at, blocked_reason, metadata, created_at, updated_at) "
+                    "VALUES ('t-reaper', 'reaper', 'Reap worker', 'running', ?, 6402, ?, ?, ?, ?, ?)",
+                    (assignee, started_at, blocked_reason, json.dumps(meta), started_at, started_at),
+                )
+            with patch("dispatcher.terminate_worker_process", return_value=True):
+                yield conn, proc
+        finally:
+            _active_workers.pop("t-reaper", None)
 
 
 def test_parse_task_metadata_empty_or_malformed():
@@ -180,44 +213,7 @@ def test_mark_task_session_ended():
 def test_reap_active_workers_transitions_stuck_task(tmp_path: Path):
     """Stuck running task is stopped and queued for retry (claimable 'todo')
     while its failure budget lasts."""
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            status TEXT,
-            assignee TEXT,
-            metadata TEXT,
-            updated_at INTEGER,
-            created_at INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_activity (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            actor TEXT,
-            action TEXT,
-            details TEXT,
-            created_at INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            author TEXT,
-            body TEXT,
-            created_at INTEGER
-        )
-        """
-    )
+    conn = _running_task_conn(worker_columns=True)
 
     now = 5000
     started_at = now - 4000  # Exceeded default timeout (3600s)
@@ -226,18 +222,18 @@ def test_reap_active_workers_transitions_stuck_task(tmp_path: Path):
             "started_at": started_at,
             "worker_pid": 1111,
             "worker_execution_id": "exec-t-stuck",
+            "blocked_reason": "Old reason",
             "sessions": [
                 {"session_id": "s1", "status": "ongoing", "started_at": started_at}
             ],
         }
     )
     conn.execute(
-        "INSERT INTO tasks VALUES ('t-stuck', 'Stuck Task', 'running', 'zf-builder', ?, ?, ?)",
-        (meta, started_at, started_at),
+        "INSERT INTO tasks VALUES ('t-stuck', 'Stuck Task', 'running', 'zf-builder', "
+        "?, ?, ?, 1111, ?, 'Old reason')",
+        (meta, started_at, started_at, started_at),
     )
     conn.commit()
-
-    from dispatcher.config import _active_workers
 
     mock_proc = MagicMock()
     mock_proc.pid = 1111
@@ -270,11 +266,12 @@ def test_reap_active_workers_transitions_stuck_task(tmp_path: Path):
     )
 
     row = conn.execute(
-        "SELECT status, metadata FROM tasks WHERE id = 't-stuck'"
+        "SELECT status, blocked_reason, metadata FROM tasks WHERE id = 't-stuck'"
     ).fetchone()
     assert row["status"] == "todo"
     saved_meta = json.loads(row["metadata"])
-    assert "blocked_reason" in saved_meta
+    assert row["blocked_reason"] is None
+    assert "blocked_reason" not in saved_meta
     assert saved_meta["worker_failure_retries"] == 1
     assert not saved_meta.get("permanently_blocked")
 
@@ -287,44 +284,7 @@ def test_reap_active_workers_transitions_stuck_task(tmp_path: Path):
 def test_reap_active_workers_parks_exhausted_stuck_task(tmp_path: Path):
     """Once the failure budget is exhausted, the stuck task is parked in
     'blocked' for a human (permanently_blocked)."""
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            status TEXT,
-            assignee TEXT,
-            metadata TEXT,
-            updated_at INTEGER,
-            created_at INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_activity (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            actor TEXT,
-            action TEXT,
-            details TEXT,
-            created_at INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            author TEXT,
-            body TEXT,
-            created_at INTEGER
-        )
-        """
-    )
+    conn = _running_task_conn()
 
     now = 5000
     started_at = now - 4000  # Exceeded default timeout (3600s)
@@ -345,37 +305,31 @@ def test_reap_active_workers_parks_exhausted_stuck_task(tmp_path: Path):
     )
     conn.commit()
 
-    from dispatcher.config import _active_workers
-
-    mock_proc = MagicMock()
-    mock_proc.pid = 2222
-    mock_proc.poll.return_value = None
     marker_db = Path(os.environ["ZEROFACTORY_DB"]).resolve()
-    _, identity = _register_test_worker(conn, "t-stuck2", mock_proc, db_path=marker_db)
 
-    import dispatcher
-
-    post_commit_cleanup = []
-    with patch.object(
-        dispatcher, "terminate_worker_process", return_value=True
-    ) as mock_term:
-        reaped = reap_active_workers(
-            conn.cursor(), now=now, post_commit_callbacks=post_commit_cleanup
+    def reap(pid, execution_id):
+        proc = MagicMock(pid=pid)
+        proc.poll.return_value = None
+        _, identity = _register_test_worker(conn, "t-stuck2", proc, db_path=marker_db)
+        callbacks = []
+        with patch("dispatcher.terminate_worker_process", return_value=True) as stop:
+            assert reap_active_workers(
+                conn.cursor(), now=now, post_commit_callbacks=callbacks
+            ) == 1
+            conn.commit()
+        for callback in callbacks:
+            callback()
+        stop.assert_called_once_with(
+            proc,
+            pid,
+            task_id="t-stuck2",
+            db_path=marker_db,
+            identity=identity,
+            execution_id=execution_id,
+            defer_cleanup=True,
         )
-        conn.commit()
-    for cleanup in post_commit_cleanup:
-        cleanup()
 
-    assert reaped == 1
-    mock_term.assert_called_once_with(
-        mock_proc,
-        2222,
-        task_id="t-stuck2",
-        db_path=marker_db,
-        identity=identity,
-        execution_id="exec-t-stuck2",
-        defer_cleanup=True,
-    )
+    reap(2222, "exec-t-stuck2")
 
     row = conn.execute(
         "SELECT status, assignee, metadata FROM tasks WHERE id = 't-stuck2'"
@@ -402,30 +356,7 @@ def test_reap_active_workers_parks_exhausted_stuck_task(tmp_path: Path):
         (json.dumps(saved_meta),),
     )
     conn.commit()
-    mock_proc2 = MagicMock()
-    mock_proc2.pid = 3333
-    mock_proc2.poll.return_value = None
-    _, identity2 = _register_test_worker(conn, "t-stuck2", mock_proc2, db_path=marker_db)
-    post_commit_cleanup = []
-    with patch.object(
-        dispatcher, "terminate_worker_process", return_value=True
-    ) as mock_term2:
-        reaped2 = reap_active_workers(
-            conn.cursor(), now=now, post_commit_callbacks=post_commit_cleanup
-        )
-        conn.commit()
-    for cleanup in post_commit_cleanup:
-        cleanup()
-    assert reaped2 == 1
-    mock_term2.assert_called_once_with(
-        mock_proc2,
-        3333,
-        task_id="t-stuck2",
-        db_path=marker_db,
-        identity=identity2,
-        execution_id="exec-t-stuck2-retry",
-        defer_cleanup=True,
-    )
+    reap(3333, "exec-t-stuck2-retry")
     row2 = conn.execute(
         "SELECT status, assignee, metadata FROM tasks WHERE id = 't-stuck2'"
     ).fetchone()
@@ -1332,7 +1263,8 @@ def _reaper_db_file(tmp_path: Path) -> Path:
             created_at INTEGER,
             updated_at INTEGER,
             board_slug TEXT,
-            repo_alias TEXT
+            repo_alias TEXT,
+            blocked_reason TEXT
         )
         """
     )
@@ -1820,7 +1752,8 @@ def test_batch_timeout_wins_over_later_worker_transition(
         }
         with conn:
             conn.execute(
-                "UPDATE tasks SET assignee = 'zf-orchestrator', metadata = ? WHERE id = ?",
+                "UPDATE tasks SET assignee = 'zf-orchestrator', blocked_reason = 'Old reason', "
+                "metadata = ? WHERE id = ?",
                 (json.dumps(metadata | handoff), task_id),
             )
 
@@ -1910,13 +1843,15 @@ def test_batch_timeout_wins_over_later_worker_transition(
                 for callback in callbacks:
                     callback()
             assert not marker.exists()
-            row = conn.execute("SELECT status, assignee, metadata FROM tasks").fetchone()
+            row = conn.execute(
+                "SELECT status, assignee, blocked_reason, metadata FROM tasks"
+            ).fetchone()
             assert (row["status"], row["assignee"]) == ("blocked", "human")
             saved = json.loads(row["metadata"])
             assert handoff.keys().isdisjoint(saved)
             if replay:
                 assert saved["operator_note"] == "patched during teardown"
-            assert saved["blocked_reason"] == reason
+            assert row["blocked_reason"] == saved["blocked_reason"] == reason
             assert saved["blocked_reason_type"] == "stuck"
             assert saved["sessions"][0]["status"] == "timed_out"
             assert "pending_worker_timeout" not in saved
@@ -1929,6 +1864,132 @@ def test_batch_timeout_wins_over_later_worker_transition(
             ] == [("worker_timeout", reason)]
         finally:
             _active_workers.pop(task_id, None)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "assignee", "action", "summary"),
+    [
+        ("retry", "zf-reviewer", "worker_timeout", None),
+        ("recovery", "zf-orchestrator", "worker_timeout_permanently", None),
+        ("park", "human", "worker_timeout_permanently", None),
+        ("batch", "human", "worker_timeout", None),
+        ("manual-batch", "human", "worker_timeout", None),
+        ("done", "human", "worker_done", None),
+        ("done", "human", "worker_done", "Current merge conflict"),
+        ("done-legacy", "human", "worker_done", "Current precommit failure: lint"),
+    ],
+)
+def test_reaped_worker_outcome_rolls_back_when_final_audit_fails(
+    initialized_db: Path, monkeypatch, outcome, assignee, action, summary
+):
+    now = int(time.time())
+    done = action == "worker_done"
+    manual = outcome == "manual-batch"
+    batch = manual or outcome == "batch"
+    reason = "Worker idle for 100s\nNo further progress" if manual else "timed out"
+    worker = "zf-builder" if manual else "zf-orchestrator" if done else "zf-reviewer"
+    monkeypatch.setattr("dispatcher.get_max_worker_retries", lambda: 2)
+    if done:
+        meta = {"triage_phase": "recovery"}
+        if outcome == "done-legacy":
+            meta.update(blocked_reason=summary, failure_summary="Previous merge conflict")
+        elif summary:
+            meta["failure_summary"] = summary
+    elif manual:
+        meta = {"blocked_reason": "Previous reason"}
+        monkeypatch.setattr("time.time", lambda: float(now))
+        monkeypatch.setattr("dispatcher._compute_stuck_state", lambda **_: (True, reason, 0))
+        monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    else:
+        meta = {
+            "pending_worker_timeout": dict(
+                pid=6402, worker_execution_id="exec-reaper", reason=reason, timed_out_at=now
+            ),
+            "worker_failure_retries": int(outcome != "retry"),
+            "orchestrator_recovery_count": int(outcome == "park"),
+        }
+        if outcome == "batch":
+            meta["pending_worker_timeout"]["policy"] = "block"
+    with (
+        _tracked_reaper_task(
+            initialized_db, now, worker,
+            None if manual else 0 if done else -9, meta, "Previous reason",
+        ) as (conn, proc),
+        closing(sqlite3.connect(initialized_db)) as observer,
+    ):
+        def reap():
+            if manual:
+                return reap_stuck_tasks(db_path=initialized_db)["reaped_count"]
+            return reap_active_workers(conn.cursor(), now, post_commit_callbacks=callbacks)
+
+        observer.row_factory = sqlite3.Row
+        conn.execute(f"""
+            CREATE TRIGGER fail_outcome BEFORE INSERT ON task_activity WHEN NEW.action = '{action}'
+            BEGIN SELECT RAISE(ABORT, 'outcome audit failed'); END
+        """)
+        original = observer.execute("SELECT * FROM tasks").fetchone()
+        callbacks = []
+        with pytest.raises(sqlite3.IntegrityError, match="outcome audit failed"):
+            reap()
+        rolled_back = observer.execute("SELECT * FROM tasks").fetchone()
+        if manual:
+            assert (rolled_back["status"], rolled_back["assignee"]) == ("running", worker)
+            saved = json.loads(rolled_back["metadata"])
+            assert rolled_back["blocked_reason"] == saved["blocked_reason"] == "Previous reason"
+        else:
+            assert rolled_back == original
+            if batch:
+                assert conn.execute("SELECT * FROM tasks").fetchone() == original
+        assert observer.execute("SELECT 1 FROM task_activity").fetchone() is None
+        assert not callbacks
+        assert _active_workers["t-reaper"] is proc
+
+        conn.execute("DROP TRIGGER fail_outcome")
+        with conn:
+            assert reap() == 1
+        for callback in callbacks:
+            callback()
+        status = "blocked" if assignee == "human" else "todo"
+        row = observer.execute(
+            "SELECT status, assignee, blocked_reason, worker_pid, started_at, metadata FROM tasks"
+        ).fetchone()
+        assert row[:2] == (status, assignee)
+        if batch:
+            assert row[2:4] == (reason, None)
+            assert json.loads(row[5])["blocked_reason"] == reason
+        if manual:
+            from dashboard.models import TaskRecoverRequest
+            from dashboard.routes.tasks import recover_task
+
+            monkeypatch.setattr("time.time", lambda: float(now + 1))
+            assert recover_task("t-reaper", TaskRecoverRequest(actor="human"))["status"] == "todo"
+            blocked_reason, metadata = observer.execute("SELECT blocked_reason, metadata FROM tasks").fetchone()
+            assert blocked_reason is None and "blocked_reason" not in json.loads(metadata)
+        history = [tuple(entry) for entry in observer.execute(
+            "SELECT action, actor, details, created_at FROM task_activity "
+            "WHERE action IN (?, 'blocked', ?) ORDER BY id",
+            ("worker_timeout" if manual else "status_change", action),
+        )]
+        if batch:
+            assert history == [("worker_timeout", "dispatcher", reason, now)]
+        else:
+            actions = ["status_change", "blocked"] if status == "blocked" else ["status_change"]
+            assert [entry[0] for entry in history] == [*actions, action]
+        if done:
+            reason = (
+                "Orchestrator exited without recording a recovery verdict; "
+                "awaiting human intervention"
+            )
+            assert row[2:5] == (reason, None, None)
+            assert history[1][:3] == ("blocked", "dispatcher", reason)
+            saved = json.loads(row[5])
+            assert saved["blocked_reason"] == reason
+            assert saved.get("failure_summary") == summary
+            assert saved["blocked_reason_type"] == "stuck"
+            assert saved["permanently_blocked"] is True
+            assert saved["orchestrator_recovery_count"] == 1
+            assert {"triage_phase", "worker_execution_id"}.isdisjoint(saved)
+            assert saved["sessions"][0]["status"] == "finished"
 
 
 @pytest.mark.parametrize("timeout_kind", ["automatic", "wrong_pid", "wrong_execution"])
@@ -2303,47 +2364,7 @@ def test_reap_active_workers_reviewer_exit0_without_verdict_parks_blocked(
     tmp_path: Path, monkeypatch
 ):
     """A successful reviewer exit parks the task after its group is torn down."""
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT,
-            status TEXT,
-            assignee TEXT,
-            metadata TEXT,
-            updated_at INTEGER,
-            created_at INTEGER,
-            worker_pid INTEGER,
-            started_at INTEGER,
-            blocked_reason TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_activity (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            actor TEXT,
-            action TEXT,
-            details TEXT,
-            created_at INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE task_comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT,
-            author TEXT,
-            body TEXT,
-            created_at INTEGER
-        )
-        """
-    )
+    conn = _running_task_conn(worker_columns=True)
 
     now = 6000
     metadata = json.dumps(
@@ -2409,16 +2430,20 @@ def test_reap_active_workers_reviewer_exit0_without_verdict_parks_blocked(
 
     assert reaped == 1
     row = conn.execute(
-        "SELECT status, assignee, metadata FROM tasks WHERE id = 't-rev-exit0'"
+        "SELECT status, assignee, blocked_reason, metadata FROM tasks WHERE id = 't-rev-exit0'"
     ).fetchone()
     assert row["status"] == "blocked"
     assert row["assignee"] == "human"
     saved_meta = json.loads(row["metadata"])
     assert not saved_meta.get("awaiting_pr")
     assert saved_meta.get("blocked_reason_type") == "human-gate"
+    assert row["blocked_reason"] == saved_meta["blocked_reason"] == (
+        "Reviewer exited without recording a verdict; awaiting human review"
+    )
     assert "worker_pid" not in saved_meta
     assert saved_meta["sessions"][0]["status"] == "finished"
     assert not marker.exists()
+
 
 def test_reap_active_workers_exit0_clears_stale_failure_state(monkeypatch):
     """A clean exit 0 must delete stale failure keys from stored metadata via
@@ -2482,7 +2507,9 @@ def test_reap_active_workers_exit0_clears_stale_failure_state(monkeypatch):
     conn.close()
 
 
-def _running_task_conn(db_path: str | Path = ":memory:"):
+def _running_task_conn(
+    db_path: str | Path = ":memory:", *, worker_columns: bool = False
+):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute(
@@ -2521,6 +2548,10 @@ def _running_task_conn(db_path: str | Path = ":memory:"):
         )
         """
     )
+    if worker_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT")
     return conn
 
 
@@ -5419,10 +5450,12 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
         assert session["status"] == "finished"
         assert session["ended_at"] >= now
         activity = conn.execute(
-            "SELECT actor, action FROM task_activity WHERE task_id = ?",
-            (task_id,),
-        ).fetchall()
-        assert [tuple(item) for item in activity] == [("zf-builder", "status_change")]
+            "SELECT actor, action FROM task_activity WHERE task_id = ? ORDER BY id", (task_id,)
+        )
+        assert [tuple(item) for item in activity] == [
+            ("zf-builder", "status_change"),
+            ("zf-builder", "blocked"),
+        ]
         comment = conn.execute(
             "SELECT author, body FROM task_comments WHERE task_id = ?",
             (task_id,),

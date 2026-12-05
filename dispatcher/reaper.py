@@ -8,6 +8,8 @@ import time
 from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator
+
+from .block_reason import record_block_reason_change, resolve_block_reason
 from .config import (
     _active_workers,
     _d,
@@ -566,6 +568,7 @@ def _persist_worker_timeout(
 
 def _write_reaped_task(
     cursor: sqlite3.Cursor,
+    task_id: str,
     meta: dict[str, Any],
     now: int,
     reason: str,
@@ -573,13 +576,17 @@ def _write_reaped_task(
     where: str,
     values: tuple[Any, ...],
     *,
+    previous_status: str,
     block: bool,
     batch_timeout: bool,
     has_worker_pid_column: bool,
 ) -> bool:
     """Record a non-retrying reap against the exact worker snapshot."""
+    # A running or triage task has no active reason, even if it has a stale value.
+    next_reason = None
     if block:
-        meta["blocked_reason"] = reason
+        next_reason = resolve_block_reason(previous_status, None, "blocked", reason)
+        meta["blocked_reason"] = next_reason
         meta["blocked_reason_type"] = "stuck"
         if batch_timeout:
             meta.pop("reviewer_handoff_pending", None)
@@ -596,23 +603,39 @@ def _write_reaped_task(
     ):
         meta.pop(key, None)
     updates = "metadata = ?, updated_at = ?"
+    params: tuple[Any, ...] = (json.dumps(meta), now)
     if block:
-        updates += ", assignee = 'human', status = 'blocked'"
+        updates += ", assignee = 'human', status = 'blocked', blocked_reason = ?"
+        params += (next_reason,)
     if has_worker_pid_column:
         updates += ", worker_pid = NULL"
-    return cursor.execute(
+    if cursor.execute(
         "UPDATE tasks SET " + updates + " WHERE " + where,
-        (json.dumps(meta), now, *values),
-    ).rowcount == 1
+        (*params, *values),
+    ).rowcount != 1:
+        return False
+    if block:
+        record_block_reason_change(
+            cursor,
+            task_id,
+            actor="dispatcher",
+            now=now,
+            previous_status=previous_status,
+            previous_reason=None,
+            next_status="blocked",
+            next_reason=next_reason,
+            action="worker_timeout",
+        )
+    return True
 
 
-def _record_blocked_timeout(
-    cursor: sqlite3.Cursor, task_id: str, reason: str, now: int
+def _record_reaper_activity(
+    db: sqlite3.Connection | sqlite3.Cursor, task_id: str, action: str, details: str, now: int
 ) -> None:
-    cursor.execute(
+    db.execute(
         "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
-        "VALUES (?, 'dispatcher', 'worker_timeout', ?, ?)",
-        (task_id, reason, now),
+        "VALUES (?, 'dispatcher', ?, ?, ?)",
+        (task_id, action, details, now),
     )
 
 
@@ -642,23 +665,37 @@ def _apply_timeout_failure(
     """Apply timeout retry/accounting after worker termination is confirmed."""
     if batch_timeout_cas is not None:
         where, values, has_worker_pid_column = batch_timeout_cas
-        if not _write_reaped_task(
-            cursor,
-            meta,
-            now,
-            stuck_reason,
-            "timed_out",
-            where,
-            values,
-            block=True,
-            batch_timeout=True,
-            has_worker_pid_column=has_worker_pid_column,
-        ):
-            return False
-        _record_blocked_timeout(cursor, task_id, stuck_reason, now)
-        return True
+        conn = cursor.connection
+        caller_transaction = conn.in_transaction
+        # Leave a successful replay for the caller to commit.
+        conn.execute("SAVEPOINT reaper_timeout_block" if caller_transaction else "BEGIN")
+        try:
+            updated = _write_reaped_task(
+                cursor,
+                task_id,
+                meta,
+                now,
+                stuck_reason,
+                "timed_out",
+                where,
+                values,
+                previous_status=row_status,
+                block=True,
+                batch_timeout=True,
+                has_worker_pid_column=has_worker_pid_column,
+            )
+            if caller_transaction:
+                conn.execute("RELEASE reaper_timeout_block")
+        except BaseException:
+            if caller_transaction:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK TO reaper_timeout_block")
+                    conn.execute("RELEASE reaper_timeout_block")
+            else:
+                conn.rollback()
+            raise
+        return updated
 
-    conn = cursor.connection
     meta = _d()._mark_task_session_ended(meta, now, "timed_out")
     meta["worker_process_identity"] = None
     # transition_task merges patches into current metadata; None removes keys.
@@ -673,55 +710,25 @@ def _apply_timeout_failure(
     max_worker_retries = _d().get_max_worker_retries()
     if fail_retries >= max_worker_retries:
         reason = f"Worker timeout/inactivity {fail_retries} times (limit {max_worker_retries}): {stuck_reason}"
-        meta["blocked_reason"] = reason
         if (
             curr_asgn != "zf-orchestrator"
             and int(meta.get("orchestrator_recovery_count", 0)) < 1
         ):
             meta.pop("awaiting_pr", None)
             meta["triage_phase"] = "recovery"
-            if not _transition_after_worker_loss(
-                conn,
-                task_id,
-                "todo",
-                target_assignee="zf-orchestrator",
-                blocked_reason=reason,
-                metadata_patch=meta,
-                actor="dispatcher",
-                worker_teardown_done=True,
-                worker_teardown_snapshot=worker_teardown_snapshot,
-                worker_execution_id=worker_execution_id,
-            ):
-                return False
+            target_status, target_assignee, comment = "todo", "zf-orchestrator", None
         else:
             meta["permanently_blocked"] = True
             meta["blocked_reason_type"] = "stuck"
-            if not _transition_after_worker_loss(
-                conn,
-                task_id,
-                "blocked",
-                target_assignee="human",
-                blocked_reason=reason,
-                metadata_patch=meta,
-                actor="dispatcher",
-                worker_teardown_done=True,
-                worker_teardown_snapshot=worker_teardown_snapshot,
-                worker_execution_id=worker_execution_id,
-                comment=f"Blocked: {reason}",
-            ):
-                return False
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_timeout_permanently', ?, ?)",
-            (
-                task_id,
-                f"Task exceeded timeout/inactivity limit ({fail_retries}/{max_worker_retries}): {stuck_reason}; task permanently blocked",
-                now,
-            ),
-        )
+            target_status, target_assignee = "blocked", "human"
+            comment = f"Blocked: {reason}"
+        action = "worker_timeout_permanently"
+        details = f"Task exceeded timeout/inactivity limit ({fail_retries}/{max_worker_retries}): {stuck_reason}; task permanently blocked"
     else:
         reason = f"{stuck_reason} (attempt {fail_retries}/{max_worker_retries})"
-        meta["blocked_reason"] = reason
-        retry_status = (
+        target_assignee = None
+        comment = f"Retrying: {reason}"
+        target_status = (
             "triage"
             if (
                 row_status == "running"
@@ -730,27 +737,23 @@ def _apply_timeout_failure(
             )
             else ("todo" if row_status == "running" else "blocked")
         )
-        if not _transition_after_worker_loss(
-            conn,
-            task_id,
-            retry_status,
-            blocked_reason=reason,
-            metadata_patch=meta,
-            actor="dispatcher",
-            worker_teardown_done=True,
-            worker_teardown_snapshot=worker_teardown_snapshot,
-            worker_execution_id=worker_execution_id,
-            comment=f"Retrying: {reason}",
-        ):
-            return False
-        cursor.execute(
-            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_timeout', ?, ?)",
-            (
-                task_id,
-                f"{stuck_reason} (attempt {fail_retries}/{max_worker_retries}); queued for retry",
-                now,
-            ),
-        )
+        action = "worker_timeout"
+        details = f"{reason}; queued for retry"
+    if not _transition_after_worker_loss(
+        cursor.connection,
+        task_id,
+        target_status,
+        target_assignee=target_assignee,
+        blocked_reason=reason,
+        metadata_patch=meta,
+        actor="dispatcher",
+        worker_teardown_done=True,
+        worker_teardown_snapshot=worker_teardown_snapshot,
+        worker_execution_id=worker_execution_id,
+        comment=comment,
+        activity=(action, details, now),
+    ):
+        return False
     _log.warning(
         "Task %s reaped due to timeout/inactivity: %s; moved to blocked",
         task_id,
@@ -763,15 +766,26 @@ def _transition_after_worker_loss(
     conn: sqlite3.Connection,
     task_id: str,
     target_status: str,
+    *,
+    activity: tuple[str, str, int] | None = None,
     **kwargs: Any,
 ) -> bool:
-    """Run a worker-lost transition only after teardown can be recorded safely."""
+    """Transition after teardown, including the outcome audit when supplied."""
+    if activity is not None:
+        conn.execute("SAVEPOINT reaper_worker_outcome")
+        kwargs["caller_managed_transaction"] = True
     try:
         transition_task(conn, task_id, target_status, **kwargs)
-    except Exception as exc:
-        if not (
-            _is_worker_teardown_unconfirmed(exc)
-            or isinstance(exc, (OSError, ValueError))
+        if activity is not None:
+            _record_reaper_activity(conn, task_id, *activity)
+            conn.execute("RELEASE reaper_worker_outcome")
+    except BaseException as exc:
+        if activity is not None:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK TO reaper_worker_outcome")
+                conn.execute("RELEASE reaper_worker_outcome")
+        if not isinstance(exc, Exception) or not (
+            _is_worker_teardown_unconfirmed(exc) or isinstance(exc, (OSError, ValueError))
         ):
             raise
         _log.warning(
@@ -1512,9 +1526,19 @@ def reap_active_workers(
                 )
                 blocked_reason = str(meta.get("blocked_reason") or "").lower()
                 target_asgn = curr_asgn
+                recovery_park_reason = None
 
                 if meta.get("triage_phase") == "recovery":
                     if curr_stat == "running":
+                        # Older recovery rows carry their current diagnosis
+                        # in blocked_reason, which takes priority over a saved summary.
+                        legacy_reason = meta.get("blocked_reason")
+                        if isinstance(legacy_reason, str) and legacy_reason:
+                            meta["failure_summary"] = legacy_reason
+                        recovery_park_reason = (
+                            "Orchestrator exited without recording a recovery verdict; "
+                            "awaiting human intervention"
+                        )
                         meta["orchestrator_recovery_count"] = max(
                             1, int(meta.get("orchestrator_recovery_count", 0))
                         )
@@ -1579,24 +1603,22 @@ def reap_active_workers(
                     task_id,
                     target_status,
                     target_assignee=target_asgn,
+                    blocked_reason=recovery_park_reason,
                     metadata_patch=meta,
                     actor="dispatcher",
                     worker_teardown_done=True,
                     worker_teardown_snapshot=teardown_snapshot,
                     worker_execution_id=worker_execution_id,
+                    activity=(
+                        "worker_done",
+                        f"Worker process completed successfully (exit 0); status set to {target_status} ({target_asgn})",
+                        now,
+                    ),
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
                     conn, post_commit_callbacks, task_id, pid, worker_identity,
                     marker_db_path, execution_id=worker_execution_id
-                )
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_done', ?, ?)",
-                    (
-                        task_id,
-                        f"Worker process completed successfully (exit 0); status set to {target_status} ({target_asgn})",
-                        now,
-                    ),
                 )
                 _log.info(
                     "Worker for task %s finished successfully (exit 0); moved to %s (%s)",
@@ -2620,9 +2642,6 @@ def reap_stuck_tasks(
                             original_metadata = item.get(
                                 "snapshot_metadata", _row["metadata"]
                             )
-                            original_assignee = item.get(
-                                "snapshot_assignee", _row["assignee"]
-                            )
                             _meta = _parse_task_metadata(original_metadata)
                             metadata_pid = _meta.get("worker_pid")
                             column_pid = item.get(
@@ -3098,6 +3117,7 @@ def reap_stuck_tasks(
                             cursor.execute("BEGIN")
                             if not _write_reaped_task(
                                 cursor,
+                                t_id,
                                 _meta,
                                 now,
                                 reason,
@@ -3108,6 +3128,7 @@ def reap_stuck_tasks(
                                 ),
                                 cas_where,
                                 cas_values,
+                                previous_status=row_status,
                                 block=row_status == "running",
                                 batch_timeout=batch_timeout,
                                 has_worker_pid_column=has_worker_pid_column,
@@ -3158,8 +3179,6 @@ def reap_stuck_tasks(
                                     break
                             if quarantine_evidence_changed:
                                 continue
-                            if row_status == "running":
-                                _record_blocked_timeout(cursor, t_id, reason, now)
                             conn.commit()
                             reaped_ids.add(t_id)
                             post_commit_cleanup: list[Callable[[], None]] = []
