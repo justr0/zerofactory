@@ -70,11 +70,12 @@ def test_materialize_rejects_copied_stamp_on_empty_stage(
     assert all(os.getxattr(stage, name) == data for name, data in stamps.items())
 
 
-@pytest.mark.parametrize("name", ["line\u2028separator", os.fsdecode(b"raw-\xff")])
+@pytest.mark.parametrize("name", ["line\u2028separator", b"raw-\xff"])
 def test_checkout_proof_round_trips_git_path_bytes(
-    git_repo: Path, tmp_path: Path, name: str
+    git_repo: Path, tmp_path: Path, name: str | bytes
 ):
-    checkout = tmp_path / name
+    # Decode only after the platform skip; Windows cannot decode the raw bytes.
+    checkout = tmp_path / os.fsdecode(name)
     intent = provision.prepare_checkout_add(
         git_repo, checkout, _REF, _NONCE, new_branch_from="HEAD"
     )
@@ -125,8 +126,15 @@ def test_partial_locked_git_registration_recovery(
     pointer = gitfile.read_bytes()
     unrelated = tmp_path / "unrelated"
     _git(
-        git_repo, "worktree", "add", "--detach", "--lock", "--reason",
-        "unrelated owner", str(unrelated), "HEAD",
+        git_repo,
+        "worktree",
+        "add",
+        "--detach",
+        "--lock",
+        "--reason",
+        "unrelated owner",
+        str(unrelated),
+        "HEAD",
     )
     foreign_gitfile = (unrelated / ".git").read_bytes()
     foreign_path = os.fsdecode(foreign_gitfile.removeprefix(b"gitdir: ").rstrip(b"\n"))
@@ -185,9 +193,9 @@ def test_partial_locked_git_registration_recovery(
         assert tracked.read_bytes().startswith(b"# Test Repo")
         assert (admin / "index").is_file()
         assert head.read_bytes() == original_head
-        assert (admin / os.fsdecode(common.read_bytes().removesuffix(b"\n"))).resolve() == (
-            git_repo / ".git"
-        ).resolve()
+        assert (
+            admin / os.fsdecode(common.read_bytes().removesuffix(b"\n"))
+        ).resolve() == (git_repo / ".git").resolve()
     else:
         with pytest.raises((OSError, ValueError)):
             provision.add_locked_checkout(intent, args, run_git=record_recovery)

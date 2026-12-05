@@ -44,6 +44,7 @@ TASK_ID = "zf-jz-stop0001"
 MALFORMED_MARKER_TASK_ID = "zf-jz-stop0002"
 EXECUTION_ID = "exec-current"
 
+
 def _termination_that_signaled(*args, **kwargs):
     kwargs["_signal_started"][0] = True
     return True
@@ -64,9 +65,7 @@ def _worker_identity(pid: int, db_path=None) -> dict[str, object]:
 
 
 def _set_task_identity(conn: sqlite3.Connection, db_path=None):
-    row = conn.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)
-    ).fetchone()
+    row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()
     metadata = json.loads(row["metadata"])
     identity = _worker_identity(int(metadata["worker_pid"]), db_path)
     metadata["worker_process_identity"] = identity
@@ -83,8 +82,6 @@ def _attach_worker_handle(proc, db_path=None, identity=None):
     return identity
 
 
-
-
 @pytest.fixture(autouse=True)
 def _clean_registries(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
@@ -92,6 +89,8 @@ def _clean_registries(tmp_path, monkeypatch):
     yield
     _active_workers.pop(TASK_ID, None)
     _active_workers.pop(MALFORMED_MARKER_TASK_ID, None)
+
+
 @pytest.fixture
 def _synthetic_pid_namespace(monkeypatch):
     """Make fake worker PIDs testable as absent in the current procfs view."""
@@ -101,6 +100,7 @@ def _synthetic_pid_namespace(monkeypatch):
     )
 
     import dispatcher
+
     monkeypatch.setattr(
         dispatcher, "terminate_worker_process", lambda *_args, **_kwargs: True
     )
@@ -186,20 +186,14 @@ def _activity(conn: sqlite3.Connection) -> list[tuple[str, str]]:
 
 def test_mark_and_consume_deliberate_stop_matches_pid_and_execution():
     mark_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID)
-    assert (
-        consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is True
-    )
+    assert consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is True
     # Consumed: a second look must not exempt anything else.
-    assert (
-        consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
-    )
+    assert consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
 
 
 def test_stale_marker_does_not_mask_a_later_workers_crash():
     mark_deliberate_stop(TASK_ID, 4242, execution_id="exec-old")
-    assert (
-        consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
-    )
+    assert consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
     # A different execution using the same PID cannot inherit old stop evidence.
     assert consume_deliberate_stop(TASK_ID, 4242, execution_id="exec-old") is True
 
@@ -210,15 +204,11 @@ def test_stale_marker_does_not_mask_a_later_workers_crash():
 def test_mark_deliberate_stop_ignores_unusable_input(task_id, pid):
     mark_deliberate_stop(task_id, pid, execution_id=EXECUTION_ID)
     assert _stop_marker_path(TASK_ID).exists() is False
-    assert (
-        consume_deliberate_stop(TASK_ID, 10, execution_id=EXECUTION_ID) is False
-    )
+    assert consume_deliberate_stop(TASK_ID, 10, execution_id=EXECUTION_ID) is False
 
 
 def test_marker_survives_the_process_that_wrote_it():
     """The dashboard or a CLI child stops the worker; the gateway's reaper reads it."""
-    import sys
-
     marker = _stop_marker_path(TASK_ID)
     code = (
         "from dispatcher.process_manager import mark_deliberate_stop;"
@@ -237,35 +227,23 @@ def test_marker_survives_the_process_that_wrote_it():
 
 
 def test_forget_deliberate_stop_removes_only_the_matching_marker():
-    attempt_id = mark_deliberate_stop(
-        TASK_ID, 4242, execution_id=EXECUTION_ID
-    )
+    attempt_id = mark_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID)
     forget_deliberate_stop(
         TASK_ID, 9999, execution_id=EXECUTION_ID, attempt_id=attempt_id
     )
-    assert (
-        consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is True
-    )
-    attempt_id = mark_deliberate_stop(
-        TASK_ID, 4242, execution_id=EXECUTION_ID
-    )
+    assert consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is True
+    attempt_id = mark_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID)
     forget_deliberate_stop(
         TASK_ID, 4242, execution_id=EXECUTION_ID, attempt_id=attempt_id
     )
-    assert (
-        consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
-    )
+    assert consume_deliberate_stop(TASK_ID, 4242, execution_id=EXECUTION_ID) is False
 
 
-def test_same_database_markers_are_shared_across_hermes_profiles(
-    tmp_path, monkeypatch
-):
+def test_same_database_markers_are_shared_across_hermes_profiles(tmp_path, monkeypatch):
     database = tmp_path / "board.db"
     shared_home = tmp_path / "hermes"
     monkeypatch.setenv("HERMES_HOME", str(shared_home / "profiles" / "zf-reviewer"))
-    mark_deliberate_stop(
-        TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID)
     reviewer_marker = _stop_marker_path(TASK_ID, db_path=database)
 
     monkeypatch.setenv("HERMES_HOME", str(shared_home / "profiles" / "zf-goldfish"))
@@ -281,13 +259,12 @@ def test_same_database_markers_are_shared_across_hermes_profiles(
 def test_distinct_databases_have_isolated_stop_markers(tmp_path):
     first_db = tmp_path / "first.db"
     second_db = tmp_path / "second.db"
-    mark_deliberate_stop(
-        TASK_ID, 4242, db_path=first_db, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 4242, db_path=first_db, execution_id=EXECUTION_ID)
 
-    assert _stop_marker_path(TASK_ID, first_db).parent != _stop_marker_path(
-        TASK_ID, second_db
-    ).parent
+    assert (
+        _stop_marker_path(TASK_ID, first_db).parent
+        != _stop_marker_path(TASK_ID, second_db).parent
+    )
     assert (
         consume_deliberate_stop(
             TASK_ID, 4242, db_path=second_db, execution_id=EXECUTION_ID
@@ -302,9 +279,7 @@ def test_distinct_databases_have_isolated_stop_markers(tmp_path):
     )
 
 
-def test_explicit_lock_override_does_not_change_marker_namespace(
-    tmp_path, monkeypatch
-):
+def test_explicit_lock_override_does_not_change_marker_namespace(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "HERMES_HOME", str(tmp_path / "hermes" / "profiles" / "zf-reviewer")
     )
@@ -328,9 +303,7 @@ def test_explicit_database_path_is_used_for_stop_and_reaping(
     identity = _set_task_identity(conn, explicit_db)
     _attach_worker_handle(mock_proc, explicit_db, identity)
 
-    mark_deliberate_stop(
-        TASK_ID, 7171, db_path=explicit_db, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 7171, db_path=explicit_db, execution_id=EXECUTION_ID)
     assert _stop_marker_path(TASK_ID, explicit_db).exists()
     assert not _stop_marker_path(TASK_ID, env_db).exists()
 
@@ -343,7 +316,10 @@ def test_explicit_database_path_is_used_for_stop_and_reaping(
     assert _stop_marker_path(TASK_ID, explicit_db).exists()
     conn.close()
 
-def test_stop_evidence_cleanup_waits_for_owner_commit(tmp_path, _synthetic_pid_namespace):
+
+def test_stop_evidence_cleanup_waits_for_owner_commit(
+    tmp_path, _synthetic_pid_namespace
+):
     explicit_db = tmp_path / "explicit.sqlite"
     conn = _board_db()
     proc = MagicMock()
@@ -358,22 +334,21 @@ def test_stop_evidence_cleanup_waits_for_owner_commit(tmp_path, _synthetic_pid_n
     ).fetchone()["metadata"]
     marker = _stop_marker_path(TASK_ID, explicit_db)
     marker.parent.mkdir(parents=True, exist_ok=True)
-    mark_deliberate_stop(
-        TASK_ID, 7171, db_path=explicit_db, execution_id=EXECUTION_ID
-    )
-    exit_file = get_exit_file_path(
-        TASK_ID, identity=identity, db_path=explicit_db
-    )
+    mark_deliberate_stop(TASK_ID, 7171, db_path=explicit_db, execution_id=EXECUTION_ID)
+    exit_file = get_exit_file_path(TASK_ID, identity=identity, db_path=explicit_db)
     exit_file.parent.mkdir(parents=True, exist_ok=True)
     exit_file.write_text("130\n", encoding="utf-8")
 
     rollback_callbacks = []
-    assert reap_active_workers(
-        conn.cursor(),
-        now=9000,
-        db_path=explicit_db,
-        post_commit_callbacks=rollback_callbacks,
-    ) == 1
+    assert (
+        reap_active_workers(
+            conn.cursor(),
+            now=9000,
+            db_path=explicit_db,
+            post_commit_callbacks=rollback_callbacks,
+        )
+        == 1
+    )
     assert rollback_callbacks
     assert marker.exists()
     assert exit_file.exists()
@@ -382,17 +357,23 @@ def test_stop_evidence_cleanup_waits_for_owner_commit(tmp_path, _synthetic_pid_n
     assert marker.exists()
     assert exit_file.exists()
     assert _active_workers[TASK_ID] is proc
-    assert conn.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)
-    ).fetchone()["metadata"] == original_metadata
+    assert (
+        conn.execute("SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()[
+            "metadata"
+        ]
+        == original_metadata
+    )
 
     commit_callbacks = []
-    assert reap_active_workers(
-        conn.cursor(),
-        now=9000,
-        db_path=explicit_db,
-        post_commit_callbacks=commit_callbacks,
-    ) == 1
+    assert (
+        reap_active_workers(
+            conn.cursor(),
+            now=9000,
+            db_path=explicit_db,
+            post_commit_callbacks=commit_callbacks,
+        )
+        == 1
+    )
     assert marker.exists()
     assert exit_file.exists()
     assert _active_workers[TASK_ID] is proc
@@ -408,9 +389,7 @@ def test_stop_evidence_cleanup_waits_for_owner_commit(tmp_path, _synthetic_pid_n
 
 def test_stale_marker_cleanup_preserves_unrelated_and_malformed_files(tmp_path):
     database = tmp_path / "board.db"
-    mark_deliberate_stop(
-        TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID)
     marker = _stop_marker_path(TASK_ID, database)
     unrelated = marker.parent / "unrelated.stop"
     unrelated.write_text("keep")
@@ -444,15 +423,11 @@ def test_obstructed_marker_root_prevents_signal_and_state_transition(
     with (
         patch("dispatcher.process_manager.is_pid_alive") as is_alive,
         patch("dispatcher.process_manager.inspect_process_identity") as inspect,
-        patch(
-            "dispatcher.process_manager._worker_process_group_gone"
-        ) as group_probe,
+        patch("dispatcher.process_manager._worker_process_group_gone") as group_probe,
         patch("dispatcher.process_manager.terminate_process_group") as terminate,
         patch("dispatcher.process_manager.cleanup_process_artifacts"),
     ):
-        with pytest.raises(
-            process_manager.WorkerTeardownUnconfirmed
-        ) as exc_info:
+        with pytest.raises(process_manager.WorkerTeardownUnconfirmed) as exc_info:
             transition_task(conn, TASK_ID, "todo", actor="zf-reviewer")
         assert exc_info.value.is_worker_teardown_unconfirmed
         assert exc_info.value.is_stop_marker_error
@@ -463,13 +438,14 @@ def test_obstructed_marker_root_prevents_signal_and_state_transition(
     inspect.assert_not_called()
     group_probe.assert_not_called()
     terminate.assert_not_called()
-    assert conn.execute("SELECT status FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()[0] == "running"
+    assert (
+        conn.execute("SELECT status FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()[0]
+        == "running"
+    )
     conn.close()
 
 
-def test_database_path_inside_reserved_marker_root_is_rejected(
-    tmp_path, monkeypatch
-):
+def test_database_path_inside_reserved_marker_root_is_rejected(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     reserved_database = hermes_home / "zerofactory-stop-markers" / "board.db"
@@ -498,9 +474,7 @@ def test_marker_store_rejects_windows_junctions_at_both_levels(
         namespace.mkdir(parents=True)
         junction = namespace
 
-    monkeypatch.setattr(
-        process_manager, "_is_junction", lambda path: path == junction
-    )
+    monkeypatch.setattr(process_manager, "_is_junction", lambda path: path == junction)
     with pytest.raises(NotADirectoryError):
         _ensure_stop_marker_dir(database)
 
@@ -539,18 +513,14 @@ def _write_marker_in_child(database, producer_home, lock_attempt, done):
         return original_flock(fd, operation)
 
     process_manager._marker_flock = tracked_flock
-    mark_deliberate_stop(
-        TASK_ID, 5252, db_path=database, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 5252, db_path=database, execution_id=EXECUTION_ID)
     done.set()
 
 
 @pytest.mark.skipif(
     os.name == "nt", reason="cross-process flock regression is POSIX-only"
 )
-def test_cross_profile_sweep_and_write_locking_is_process_shared(
-    tmp_path, monkeypatch
-):
+def test_cross_profile_sweep_and_write_locking_is_process_shared(tmp_path, monkeypatch):
     # The reviewer specialist and default gateway share this marker root. A distinct
     # process must not replace a marker while the sweeper holds the root lock.
     if "fork" not in multiprocessing.get_all_start_methods():
@@ -566,9 +536,7 @@ def test_cross_profile_sweep_and_write_locking_is_process_shared(
         home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(profile_homes["stale-marker-sweeper"]))
     database = tmp_path / "board.db"
-    mark_deliberate_stop(
-        TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID
-    )
+    mark_deliberate_stop(TASK_ID, 4242, db_path=database, execution_id=EXECUTION_ID)
     marker = _stop_marker_path(TASK_ID, database)
     os.utime(marker, (0, 0))
 
@@ -617,6 +585,7 @@ def test_cross_profile_sweep_and_write_locking_is_process_shared(
         )
         is True
     )
+
 
 def test_tilde_database_override_matches_the_reaper_connection_identity(
     tmp_path, monkeypatch, _synthetic_pid_namespace
@@ -677,12 +646,8 @@ def test_terminate_task_worker_marks_the_stop_when_it_signals():
         terminate_task_worker(
             TASK_ID, 9876, identity=identity, execution_id=EXECUTION_ID
         )
-    term.assert_called_once_with(
-        None, 9876, identity=identity, _signal_started=[True]
-    )
-    assert (
-        consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
-    )
+    term.assert_called_once_with(None, 9876, identity=identity, _signal_started=[True])
+    assert consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
 
 
 def test_terminate_worker_process_marks_only_after_a_signal_was_sent():
@@ -704,12 +669,8 @@ def test_terminate_worker_process_marks_only_after_a_signal_was_sent():
             identity=identity,
             execution_id=EXECUTION_ID,
         )
-    term.assert_called_once_with(
-        None, 9876, identity=identity, _signal_started=[True]
-    )
-    assert (
-        consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
-    )
+    term.assert_called_once_with(None, 9876, identity=identity, _signal_started=[True])
+    assert consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
 
     with (
         patch(
@@ -728,11 +689,8 @@ def test_terminate_worker_process_marks_only_after_a_signal_was_sent():
             identity=identity,
             execution_id=EXECUTION_ID,
         )
-    term.assert_called_once_with(
-        None, 9876, identity=identity, _signal_started=[False]
-    )
+    term.assert_called_once_with(None, 9876, identity=identity, _signal_started=[False])
     assert _stop_marker_path(TASK_ID).exists() is False
-
 
 
 def test_partial_signal_keeps_deliberate_stop_marker():
@@ -754,9 +712,9 @@ def test_partial_signal_keeps_deliberate_stop_marker():
             identity=identity,
             execution_id=EXECUTION_ID,
         )
-    assert (
-        consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
-    )
+    assert consume_deliberate_stop(TASK_ID, 9876, execution_id=EXECUTION_ID) is True
+
+
 def test_final_poll_signal_preserves_deliberate_stop_marker():
     identity = _worker_identity(9876)
     member = [(9876, identity["start_time"])]
@@ -798,7 +756,6 @@ def test_final_poll_signal_preserves_deliberate_stop_marker():
     assert process_manager._read_stop_marker(TASK_ID) == 9876
 
 
-
 def test_terminate_worker_process_skips_mismatched_identity():
     identity = _worker_identity(9876, "/tmp/other-database.db")
     with patch("dispatcher.process_manager.terminate_process_group") as mock_term:
@@ -838,9 +795,10 @@ def test_terminate_process_group_reports_a_real_signal(tmp_path):
     )
     try:
         assert identity is not None
-        assert terminate_process_group(
-            proc, proc.pid, grace=1.0, identity=identity
-        ) is True
+        assert (
+            terminate_process_group(proc, proc.pid, grace=1.0, identity=identity)
+            is True
+        )
         assert proc.poll() is not None
     finally:
         if proc.poll() is None:
@@ -850,6 +808,7 @@ def test_terminate_process_group_reports_a_real_signal(tmp_path):
             if not stopped:
                 proc.kill()
             proc.wait(timeout=10)
+
 
 # --- reaper: deliberate stop is not a crash ------------------------------
 
@@ -927,9 +886,7 @@ def test_reaper_still_books_a_genuine_crash_as_a_failure(_synthetic_pid_namespac
     mock_proc.pid = 7171
     mock_proc.poll.return_value = 130
     _active_workers[TASK_ID] = mock_proc
-    row = conn.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)
-    ).fetchone()
+    row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()
     persisted_identity = json.loads(row["metadata"])["worker_process_identity"]
     _attach_worker_handle(mock_proc, identity=persisted_identity)
     mark_deliberate_stop(
@@ -959,9 +916,7 @@ def test_legacy_marker_without_execution_id_does_not_mask_a_crash(
     mock_proc.pid = 7171
     mock_proc.poll.return_value = 130
     _active_workers[TASK_ID] = mock_proc
-    row = conn.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)
-    ).fetchone()
+    row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()
     persisted_identity = json.loads(row["metadata"])["worker_process_identity"]
     _attach_worker_handle(mock_proc, identity=persisted_identity)
     marker = _stop_marker_path(TASK_ID)
@@ -1033,12 +988,8 @@ def test_malformed_marker_defers_only_its_task_and_preserves_cycle_state(
                 (task_id, task_id, metadata),
             )
 
-    mark_deliberate_stop(
-        TASK_ID, 7171, db_path=db_file, execution_id=EXECUTION_ID
-    )
-    malformed_marker = _stop_marker_path(
-        MALFORMED_MARKER_TASK_ID, db_path=db_file
-    )
+    mark_deliberate_stop(TASK_ID, 7171, db_path=db_file, execution_id=EXECUTION_ID)
+    malformed_marker = _stop_marker_path(MALFORMED_MARKER_TASK_ID, db_path=db_file)
     malformed_marker.write_text(malformed_record, encoding="utf-8")
     os.utime(malformed_marker, (0, 0))
     _sweep_stale_stop_markers(db_file)
@@ -1131,9 +1082,7 @@ def test_terminate_process_group_refuses_to_signal_its_own_worker():
     identity = _worker_identity(4242)
     with (
         patch("dispatcher.process_manager._pid_is_ancestor", return_value=True),
-        patch(
-            "dispatcher.process_manager._signal_owned_group"
-        ) as signal_members,
+        patch("dispatcher.process_manager._signal_owned_group") as signal_members,
         patch("dispatcher.process_manager.os.killpg", create=True) as killpg,
     ):
         assert terminate_process_group(None, 4242, identity=identity) is False
@@ -1143,8 +1092,6 @@ def test_terminate_process_group_refuses_to_signal_its_own_worker():
 
 def test_grandparent_worker_is_recognised_from_a_real_subprocess():
     """A tool command sits two levels below the worker (shell -> command)."""
-    import os
-    import sys
     import textwrap
 
     code = textwrap.dedent(
