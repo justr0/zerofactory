@@ -155,9 +155,15 @@ def publish_pr_observation(
             now = int(time.time())
             payload = dict(fact, version=1, park=park)
             payload.setdefault("observed", now)
-            conn.execute(
+            published = conn.execute(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pipeline_pr_observed', ?, ?)",
                 (task_id, json.dumps(payload, separators=(",", ":")), now),
+            )
+            # Keep a fresh activity ID visible to fences captured before this poll.
+            conn.execute(
+                "DELETE FROM task_activity WHERE task_id = ? AND actor = 'dispatcher' "
+                "AND action = 'pipeline_pr_observed' AND id < ?",
+                (task_id, published.lastrowid),
             )
     except (sqlite3.Error, OSError, ValueError):
         pass
