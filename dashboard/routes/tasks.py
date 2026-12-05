@@ -3093,10 +3093,31 @@ def get_comments(
         return {"ok": True, **_read_comment_page(conn, task_id, limit, before)}
 
 
-_INTERVIEW_REPLY_MARKER_SQL = """(
-    instr(body, '[Grill-with-Docs Human Response]') > 0
-    OR instr(body, 'Grill-with-Docs Response') > 0
-)"""
+_INTERVIEW_REPLY_MARKER = "[Grill-with-Docs Human Response]"
+_LEGACY_INTERVIEW_REPLY_MARKER = "Grill-with-Docs Response"
+_INTERVIEW_REPLY_PREFIX = f"🎯 **{_INTERVIEW_REPLY_MARKER}**\n**Selection:** "
+# Match the endpoint format and historical leading headers, not quotes in discussion.
+# Check the payload on the same line as its label; notes alone are not a selection.
+_INTERVIEW_REPLY_PAYLOAD_SQL = (
+    "CASE "
+    + " ".join(
+        f"WHEN instr(body, '{prefix}') = 1 THEN substr(body, {len(prefix) + 1})"
+        for prefix in (
+            _INTERVIEW_REPLY_PREFIX,
+            f"{_INTERVIEW_REPLY_MARKER} Selection:",
+            f"{_INTERVIEW_REPLY_MARKER}: Selection:",
+            f"{_INTERVIEW_REPLY_MARKER} ",
+            f"{_LEGACY_INTERVIEW_REPLY_MARKER}: Selection:",
+            f"{_LEGACY_INTERVIEW_REPLY_MARKER}:",
+        )
+    )
+    + " ELSE '' END"
+)
+_INTERVIEW_MARKED_REPLY_SQL = (
+    f"(ltrim({_INTERVIEW_REPLY_PAYLOAD_SQL}, char(9, 32)) "
+    "GLOB ('[^' || char(10, 11, 12, 13) || ']*'))"
+)
+_INTERVIEW_QUESTION_START_SQL = "ltrim(body, ' #*🎯')"
 
 
 @router.get("/tasks/{task_id}/interview")
@@ -3113,10 +3134,11 @@ def get_interview(task_id: str):
 
         question = conn.execute(
             f"""SELECT * FROM task_comments WHERE task_id = ?
-                AND NOT {_INTERVIEW_REPLY_MARKER_SQL}
+                AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
+                AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
+                AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
                 AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
-                     OR (instr(body, 'Grill-with-Docs') > 0
-                         AND (instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)))
+                     OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
                 ORDER BY created_at DESC, id DESC LIMIT 1""",
             (task_id,),
         ).fetchone()
@@ -3128,15 +3150,17 @@ def get_interview(task_id: str):
                 "AND (created_at, id) > (?, ?)"
             )
             reply = conn.execute(
-                f"{after_question} AND {_INTERVIEW_REPLY_MARKER_SQL} "
+                f"{after_question} AND {_INTERVIEW_MARKED_REPLY_SQL} "
                 "ORDER BY created_at, id LIMIT 1",
                 params,
             ).fetchone()
             # Only historical interviews may have an unmarked reply.
             if reply is None and row_to_dict(task)["stage"] != "interview":
                 reply = conn.execute(
-                    f"{after_question} AND author IN ('human', 'user') "
-                    "ORDER BY created_at, id LIMIT 1",
+                    f"""{after_question} AND author IN ('human', 'user')
+                        AND instr(body, '{_INTERVIEW_REPLY_MARKER}') = 0
+                        AND instr(body, '{_LEGACY_INTERVIEW_REPLY_MARKER}') = 0
+                        ORDER BY created_at, id LIMIT 1""",
                     params,
                 ).fetchone()
         return {
@@ -3586,9 +3610,10 @@ def reply_interview(task_id: str, req: InterviewReply):
             )
         _require_checkout_provisioned(meta, "resuming triage for this task")
 
-        reply_lines = [
-            f"🎯 **[Grill-with-Docs Human Response]**\n**Selection:** {req.selection.strip()}"
-        ]
+        selection = req.selection.strip()
+        if not selection:
+            raise HTTPException(status_code=422, detail="Selection must not be blank")
+        reply_lines = [f"{_INTERVIEW_REPLY_PREFIX}{selection}"]
         if req.notes and req.notes.strip():
             reply_lines.append(
                 f"**Additional Notes / Constraints:**\n{req.notes.strip()}"
@@ -3602,7 +3627,7 @@ def reply_interview(task_id: str, req: InterviewReply):
         )
         comment_id = cursor.lastrowid
         meta["last_interview_reply"] = {
-            "selection": req.selection.strip(),
+            "selection": selection,
             "notes": (req.notes or "").strip(),
             "replied_at": now,
         }

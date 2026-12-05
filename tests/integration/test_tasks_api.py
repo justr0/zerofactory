@@ -547,15 +547,28 @@ def test_interview_reads_old_question_and_reply_outside_discussion(
     assert pending["question"]["id"] == 106
     assert pending["reply"] is None
     with get_db_conn() as conn:
-        conn.execute(insert_sql, (task_id, "user", "Legacy unmarked answer", 2))
+        conn.executemany(
+            insert_sql,
+            [
+                (task_id, "human", "Quoted [Grill-with-Docs Human Response] marker", 2),
+                (task_id, "user", "Legacy unmarked answer", 2),
+            ],
+        )
         conn.commit()
-    assert api_client.get(url).json()["reply"]["id"] == 107
+    assert api_client.get(url).json()["reply"]["body"] == "Legacy unmarked answer"
 
 
 @pytest.mark.parametrize(
-    "marker", ["[Grill-with-Docs Human Response]", "Grill-with-Docs Response"]
+    "body",
+    [
+        "[Grill-with-Docs Human Response] Option A: Stable keys",
+        "[Grill-with-Docs Human Response] Selection: Option A",
+        "[Grill-with-Docs Human Response]: Selection: Option A",
+        "Grill-with-Docs Response: Option A confirmed",
+        "Grill-with-Docs Response: Selection: Option A",
+    ],
 )
-def test_pending_interview_reads_only_marked_replies(api_client, create_task, marker):
+def test_pending_interview_reads_only_marked_replies(api_client, create_task, body):
     _, detail = create_task(
         "Pending interview",
         status="triage",
@@ -568,18 +581,30 @@ def test_pending_interview_reads_only_marked_replies(api_client, create_task, ma
         api_client,
         comments,
         author="zf-orchestrator",
-        body="Grill-with-Docs: Decision Required",
+        body=(
+            "Grill-with-Docs: Decision Required\n"
+            "**Question:** Should docs quote [Grill-with-Docs Human Response]?"
+        ),
     )
-    for author in ("user", "human"):
-        _post(api_client, comments, author=author, body="An ordinary discussion comment")
+    for author, discussion in [
+        ("user", "The [Grill-with-Docs Human Response] marker does not imply Option A."),
+        ("operator", "Docs example: Grill-with-Docs Response: Option A"),
+        ("operator", "[Grill-with-Docs Human Response] Selection:"),
+        ("human", "Grill-with-Docs Response:"),
+        (
+            "human",
+            "🎯 **[Grill-with-Docs Human Response]**\n"
+            "**Selection:** \n\n**Additional Notes / Constraints:**\nOption A?",
+        ),
+        ("human", "[Grill-with-Docs Human Response]"),
+    ]:
+        _post(api_client, comments, author=author, body=discussion)
 
     pair = api_client.get(interview).raise_for_status().json()
     assert pair["question"]["id"] == question["id"]
     assert pair["reply"] is None
 
-    marked = _post(
-        api_client, comments, author="operator", body=f"{marker}: Selection: Option A"
-    )
+    marked = _post(api_client, comments, author="operator", body=body)
     pair = api_client.get(interview).raise_for_status().json()
     assert pair["question"]["id"] == question["id"]
     assert pair["reply"]["id"] == marked["id"]
@@ -1505,6 +1530,15 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     )
     _post(api_client, f"{url}/comments", author="zf-orchestrator", body=question_body)
     _set_human_gate(task_id, "stale", awaiting_interview=True)
+    _post(
+        api_client, f"{url}/comments", author="human", body="An earlier discussion note"
+    )
+    rejected = api_client.post(
+        f"{url}/interview-reply",
+        json={"selection": " \t\n", "notes": "Not a selection", "advance": False},
+    )
+    assert rejected.status_code == 422
+    assert api_client.get(f"{url}/interview").json()["reply"] is None
 
     reply = _post(
         api_client,
@@ -1522,6 +1556,7 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     assert any("consistent hashing" in c["body"] for c in comments)
     pair = api_client.get(f"{url}/interview").json()
     assert pair["question"]["body"] == question_body
+    assert pair["reply"]["id"] == reply["comment_id"]
     assert "consistent hashing" in pair["reply"]["body"]
     assert "awaiting_interview" not in task_after["metadata"]
     _assert_no_block_reason(task_after)
