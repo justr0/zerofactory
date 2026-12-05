@@ -20,6 +20,7 @@ import time
 import uuid
 from pathlib import Path
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Tuple
 
 _WORKER_IDENTITY_ATTR = "_zerofactory_worker_process_identity"
@@ -1231,8 +1232,49 @@ def _windows_process_has_exited(pid: int) -> bool | None:
     except Exception:
         return None
 
+
+class _WindowsPinnedProcessState(enum.Enum):
+    MISMATCH = enum.auto()
+    EXITED = enum.auto()
+    LIVE = enum.auto()
+
+
+def observe_windows_worker(pid: int, identity: Mapping[str, Any]) -> bool:
+    """Observe the attached leader without opening a signal-capable handle."""
+    if not IS_WINDOWS:
+        return False
+
+    import ctypes
+    from ctypes import wintypes
+
+    fields = _windows_identity_fields(identity)
+    boot = _windows_identity_boot_id(identity)
+    if (
+        not fields
+        or fields[0] != pid
+        or not boot
+        or boot != _windows_boot_identity()
+        or not _windows_job_membership_confirmed(identity)
+    ):
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    if not handle:
+        return False
+    try:
+        return (
+            _windows_pinned_process_state(kernel, handle, fields[1])
+            is _WindowsPinnedProcessState.LIVE
+        )
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _windows_pinned_process_has_exited(
-    proc: subprocess.Popen, expected_creation_time: int
+    proc: subprocess.Popen | SimpleNamespace, expected_creation_time: int
 ) -> bool | None:
     """Check exit status on this Popen's pinned handle and verify its identity."""
     if (
@@ -1247,10 +1289,27 @@ def _windows_pinned_process_has_exited(
         return None
     try:
         import ctypes
+
+        state = _windows_pinned_process_state(
+            ctypes.WinDLL("kernel32", use_last_error=True),
+            int(raw_handle),
+            expected_creation_time,
+        )
+    except Exception:
+        return None
+    if state is None:
+        return None
+    return state is _WindowsPinnedProcessState.EXITED
+
+
+def _windows_pinned_process_state(
+    kernel32: Any, handle: int, expected_creation_time: int
+) -> _WindowsPinnedProcessState | None:
+    """Query identity and wait status on the same open process handle."""
+    try:
+        import ctypes
         from ctypes import wintypes
 
-        handle = int(raw_handle)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetProcessTimes.argtypes = [
             wintypes.HANDLE,
             ctypes.POINTER(wintypes.FILETIME),
@@ -1273,20 +1332,17 @@ def _windows_pinned_process_has_exited(
             ctypes.byref(user),
         ):
             return None
-        actual_creation_time = (
-            created.dwHighDateTime << 32
-        ) | created.dwLowDateTime
+        actual_creation_time = (created.dwHighDateTime << 32) | created.dwLowDateTime
         if actual_creation_time != expected_creation_time:
-            return False
+            return _WindowsPinnedProcessState.MISMATCH
         wait_result = kernel32.WaitForSingleObject(handle, 0)
-        if wait_result == 0:
-            return True
+        if wait_result == 0:  # WAIT_OBJECT_0
+            return _WindowsPinnedProcessState.EXITED
         if wait_result == 0x00000102:  # WAIT_TIMEOUT
-            return False
+            return _WindowsPinnedProcessState.LIVE
         return None
     except Exception:
         return None
-
 
 
 def _worker_identity_for_process(

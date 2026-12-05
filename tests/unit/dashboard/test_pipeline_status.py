@@ -1,0 +1,331 @@
+import json
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from multiprocessing import get_context
+
+import pytest
+
+from dispatcher import pipeline_observation as observation
+
+
+def _packaging_child(row, db, channel):
+    with sqlite3.connect(db) as conn:
+        finish = observation.begin_packaging(row, db, conn)
+        channel.send(finish is not None)
+        if channel.recv() and finish is not None:
+            finish()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize("crash", [False, True])
+def test_packaging_attempt_across_processes(initialized_db, crash):
+    context = get_context("spawn")
+    parent, child = context.Pipe()
+    row = dict(id="test-packaging", status="running", metadata={"awaiting_pr": True})
+    process = context.Process(
+        target=_packaging_child, args=(row, initialized_db, child)
+    )
+    process.start()
+    child.close()
+    try:
+        assert parent.poll(10) and parent.recv()
+        with ThreadPoolExecutor(4) as executor:
+            assert all(
+                executor.map(
+                    lambda _: observation.packaging_active(
+                        row, initialized_db, [], None
+                    ),
+                    range(8),
+                )
+            )
+        assert not observation.packaging_active(
+            dict(row, status="todo"), initialized_db, [], None
+        )
+        assert not observation.packaging_active(
+            row, initialized_db.with_name("other.db"), [], None
+        )
+        assert not observation.packaging_active(
+            row, initialized_db, [{"id": 500}], None
+        )
+        if crash:
+            process.terminate()
+        else:
+            parent.send(True)
+        process.join(10)
+        assert not process.is_alive()
+        assert not observation.packaging_active(row, initialized_db, [], None)
+        if not crash:
+            assert not observation._attempt_dir(row["id"], initialized_db).exists()
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(10)
+        parent.close()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_finish_preserves_replacement_published_during_teardown(
+    initialized_db, monkeypatch
+):
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+    open_leaf = observation._open_leaf
+    replacement_finish = replacement_payload = None
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+
+        def open_first_leaf(path, *, publish):
+            release = open_leaf(path, publish=publish)
+            if not publish:
+                return release
+
+            def release_and_replace():
+                nonlocal replacement_finish, replacement_payload
+                release()
+                replacement_finish = observation.begin_packaging(
+                    row, initialized_db, conn
+                )
+                replacement_payload = pointer.read_bytes()
+
+            return release_and_replace
+
+        with monkeypatch.context() as patch:
+            patch.setattr(observation, "_open_leaf", open_first_leaf)
+            finish = observation.begin_packaging(row, initialized_db, conn)
+        assert finish is not None
+        old_payload = pointer.read_bytes()
+        try:
+            finish()
+            assert replacement_finish is not None
+            assert pointer.read_bytes() == replacement_payload != old_payload
+            assert observation.packaging_active(row, initialized_db, [], None)
+        finally:
+            if replacement_finish is not None:
+                replacement_finish()
+        assert not folder.exists()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize("with_replacement", [False, True])
+def test_packaging_marker_operations_skip_contended_store_lock(
+    initialized_db, with_replacement
+):
+    from dispatcher.process_manager import _stop_marker_lock
+
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+
+    def try_publish():
+        with closing(sqlite3.connect(initialized_db)) as conn:
+            new_finish = observation.begin_packaging(row, initialized_db, conn)
+        if new_finish is not None:
+            new_finish()
+        return new_finish is not None
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        finish = observation.begin_packaging(row, initialized_db, conn)
+        assert finish is not None
+        replacement_finish = None
+        try:
+            if with_replacement:
+                replacement_finish = observation.begin_packaging(
+                    row, initialized_db, conn
+                )
+                assert replacement_finish is not None
+            payload = pointer.read_bytes()
+            assert observation.packaging_active(row, initialized_db, [], None)
+
+            # Release the lock before joining the executor if a regression blocks.
+            with ThreadPoolExecutor(1) as executor, _stop_marker_lock(folder.parent):
+                assert executor.submit(try_publish).result(timeout=3) is False
+                executor.submit(finish).result(timeout=3)
+
+                assert pointer.read_bytes() == payload
+                assert (
+                    observation.packaging_active(row, initialized_db, [], None)
+                    is with_replacement
+                )
+        finally:
+            finish()
+            if replacement_finish is not None:
+                replacement_finish()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_finish_does_not_unlink_unrecognized_pointer(initialized_db):
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        finish = observation.begin_packaging(row, initialized_db, conn)
+    assert finish is not None
+    leaf = folder / json.loads(pointer.read_bytes())["nonce"]
+    try:
+        pointer.write_bytes(b"not a packaging pointer")
+    finally:
+        finish()
+    assert pointer.read_bytes() == b"not a packaging pointer"
+    assert not leaf.exists()
+
+
+def test_pr_observations_preserve_audit_and_reject_stale_polls(
+    initialized_db, api_client
+):
+    task_id = "approved-pr"
+    now = int(time.time())
+    api = "/api/plugins/zerofactory"
+
+    def audit_view():
+        task_response = api_client.get(f"{api}/tasks/{task_id}")
+        stats_response = api_client.get(
+            f"{api}/activities", params={"actor": "dispatcher"}
+        )
+        task_response.raise_for_status()
+        stats_response.raise_for_status()
+        feed = task_response.json()["task"]["activity"]
+        stats = stats_response.json()
+        dispatcher = next(
+            agent for agent in stats["agents"] if agent["id"] == "dispatcher"
+        )
+        return (
+            feed,
+            stats["activities"],
+            dispatcher["last_activity"],
+            dispatcher["actions_today"],
+        )
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            conn.execute(
+                "INSERT INTO boards (slug, created_at, updated_at) VALUES ('test', ?, ?)",
+                (now - 51, now - 51),
+            )
+            conn.execute(
+                "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, 'test', 'Approved PR', 'running', 'zf-builder', "
+                "'{\"awaiting_pr\":true}', ?, ?)",
+                (task_id, now - 51, now - 51),
+            )
+            retry_row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            retry_meta = {"awaiting_pr": True, "packaging_retries": 1}
+            conn.execute(
+                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(retry_meta), now - 50, task_id),
+            )
+            observation.record_packaging_retry(
+                conn.cursor(), retry_row, retry_meta, now - 50
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human', pr_url = ?, "
+                'metadata = \'{"blocked_reason_type":"approved"}\', updated_at = ? WHERE id = ?',
+                ("https://github.com/example/repo/pull/1", now - 49, task_id),
+            )
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'dispatcher', 'approved', 'Approval parked', ?)",
+                (task_id, now - 49),
+            )
+            conn.executemany(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'user', 'comment', ?, ?)",
+                [(task_id, f"Added comment #{i}", now - 49 + i) for i in range(1, 49)],
+            )
+
+        original = audit_view()
+        feed, _, last_action, actions_today = original
+        assert len(feed) == 50
+        assert feed[-1]["action"] == "pipeline_packaging_retry"
+        assert feed[-2] == last_action
+        assert last_action["action"] == "approved"
+        assert actions_today == 2
+        watermark = feed[0]["id"]
+        parked = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+        def begin_poll():
+            fence = observation.begin_pr_observation(parked, initialized_db)
+            assert fence is not None
+            return fence
+
+        def publish(fence, fact):
+            observation.publish_pr_observation(task_id, initialized_db, fence, fact)
+
+        def evidence():
+            result = conn.execute(
+                "SELECT revision, audit_watermark, details "
+                "FROM task_pr_observations WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return (
+                result["revision"],
+                result["audit_watermark"],
+                json.loads(result["details"]),
+            )
+
+        manual = {
+            "result": "manual",
+            "reason": "clean",
+            "pr": ["example", "repo", 1],
+            "node": "PR_example",
+            "head": "a" * 40,
+        }
+
+        # Even the first unknown publication supersedes a concurrent known probe.
+        stale_revision = begin_poll()
+        publish(begin_poll(), {"result": "unknown"})
+        first_unknown = evidence()
+        assert first_unknown[:2] == (1, watermark)
+        assert first_unknown[2]["result"] == "unknown"
+        publish(stale_revision, manual)
+        assert evidence() == first_unknown
+
+        for _ in range(55):
+            publish(begin_poll(), manual)
+        revision, after, details = evidence()
+        assert (revision, after) == (56, watermark)
+        assert {key: details[key] for key in manual} == manual
+
+        changed = dict(manual, result="blocked", reason="github_hold", head="b" * 40)
+        publish(begin_poll(), changed)
+        revision, after, details = evidence()
+        assert (revision, after) == (57, watermark)
+        assert {key: details[key] for key in changed} == changed
+
+        stale_revision = begin_poll()
+        publish(begin_poll(), {"result": "unknown"})
+        unknown = evidence()
+        assert unknown[:2] == (58, watermark)
+        assert unknown[2]["result"] == "unknown"
+        publish(stale_revision, changed)
+        assert evidence() == unknown
+        assert audit_view() == original
+        assert [
+            dict(event)
+            for event in conn.execute(
+                "SELECT * FROM task_activity WHERE task_id = ? ORDER BY id DESC",
+                (task_id,),
+            )
+        ] == feed
+
+        stale_audit = begin_poll()
+        with conn:
+            new_audit = conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'user', 'comment', 'Added comment #49', ?)",
+                (task_id, now),
+            ).lastrowid
+        publish(stale_audit, manual)
+        assert evidence() == unknown
+
+        publish(begin_poll(), manual)
+        revision, after, details = evidence()
+        assert (revision, after) == (59, new_audit)
+        assert {key: details[key] for key in manual} == manual

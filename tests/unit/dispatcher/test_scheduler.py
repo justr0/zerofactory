@@ -4600,6 +4600,291 @@ def test_same_head_rereview_cannot_revive_ready_builder_route(
         setup.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("park", "probe", "expected"),
+    [
+        ("quiet", "entry", "queue"),
+        ("quiet", "auto", "queue"),
+        ("legacy", "entry", "queue"),
+        ("queued", "entry", "queue"),
+        ("quiet", "absent", "manual"),
+        ("canceled", "absent", "manual"),
+        ("quiet", "missing-entry", "unknown"),
+        ("quiet", "missing-auto", "unknown"),
+        ("quiet", "wrong-node", "unknown"),
+        ("quiet", "wrong-url", "unknown"),
+        ("quiet", "wrong-head", "unknown"),
+        ("quiet", "closed", "unknown"),
+        ("stale-queued", "entry", "unknown"),
+        ("wrong-queued-url", "entry", "unknown"),
+        ("blocked", "absent", "blocked"),
+    ],
+)
+def test_approved_park_display_requires_bound_merge_probe(
+    tmp_path,
+    monkeypatch,
+    park,
+    probe,
+    expected,
+):
+    import dispatcher
+    from dispatcher import pipeline_observation, scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-approved-display"
+    head, pr_id = "a" * 40, "PR_approved"
+    pr_url = "https://github.com/foo/bar/pull/52"
+    other_url = "https://github.com/foo/bar/pull/53"
+    meta = {"blocked_reason_type": "approved"}
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Approved PR",
+        status="blocked",
+        assignee="human",
+        workspace_path=None,
+        pr_url=pr_url,
+        metadata=json.dumps(meta),
+        created_at=1,
+        updated_at=1,
+    )
+    if park == "legacy":
+        meta["review_park_cleanup"] = dict(
+            pr_id=pr_id,
+            pr_url=pr_url,
+            automerge_queued=True,
+            repo_path=str(tmp_path.resolve()),
+            checkout_anchor=str(tmp_path / "retired-checkout"),
+            owner=dict(
+                scheduler._terminal_checkout_owner(_read_task(db_path, task_id)),
+                worker={"worker_pid": None, "started_at": None},
+                worker_execution_id=None,
+                worker_process_identity=None,
+                worker_metadata_pid=None,
+            ),
+        )
+    elif park in ("queued", "stale-queued", "wrong-queued-url", "canceled"):
+        meta["review_queued_approval"] = dict(
+            pr_id=pr_id,
+            pr_url=other_url if park == "wrong-queued-url" else pr_url,
+            head="b" * 40 if park == "stale-queued" else head,
+            canceled=park == "canceled",
+        )
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(meta), task_id)
+        )
+    before = _read_task(db_path, task_id)
+
+    pr = dict(
+        id=pr_id,
+        url=pr_url,
+        state="OPEN",
+        headRefOid=head,
+        autoMergeRequest=None,
+        mergeStateStatus="BLOCKED" if park == "blocked" else "CLEAN",
+        isDraft=False,
+        mergeable="MERGEABLE",
+        reviewDecision="APPROVED",
+        reviews=[{"id": "R_approval", "state": "APPROVED", "commit": {"oid": head}}],
+    )
+    node = dict(
+        id=pr_id,
+        url=pr_url,
+        state="OPEN",
+        headRefOid=head,
+        autoMergeRequest=None,
+        mergeQueueEntry=None,
+    )
+    if probe in ("entry", "missing-auto"):
+        node["mergeQueueEntry"] = {"id": "MQE_active"}
+    if probe == "auto":
+        node["autoMergeRequest"] = {"enabledAt": "2026-01-01T00:00:00Z"}
+    if probe == "missing-entry":
+        del node["mergeQueueEntry"]
+    elif probe == "missing-auto":
+        del node["autoMergeRequest"]
+    elif probe == "wrong-node":
+        node["id"] = "PR_other"
+    elif probe == "wrong-url":
+        node["url"] = other_url
+    elif probe == "wrong-head":
+        node["headRefOid"] = "b" * 40
+    elif probe == "closed":
+        node["state"] = "CLOSED"
+
+    probes = []
+
+    def run(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            payload = pr
+        elif cmd[:3] == ["gh", "api", "graphql"]:
+            fields = dict(arg.split("=", 1) for arg in cmd if "=" in arg)
+            assert fields["id"] == pr_id
+            probes.append(fields["id"])
+            payload = {"data": {"node": node}}
+        else:
+            pytest.fail(f"Unexpected command: {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    published = []
+    monkeypatch.setattr(scheduler.subprocess, "run", run)
+    monkeypatch.setattr(dispatcher, "fetch_pr_review_comments", lambda **_: [])
+    monkeypatch.setattr(
+        pipeline_observation, "begin_pr_observation", lambda *_: ("park", 0)
+    )
+    monkeypatch.setattr(
+        pipeline_observation,
+        "publish_pr_observation",
+        lambda *args: published.append(args[-1]),
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert scheduler._poll_pr_and_route_review(
+            conn,
+            cursor,
+            row,
+            meta,
+            None,
+            tmp_path,
+            "b1",
+            None,
+            db_path,
+            2,
+        )
+
+    assert [fact["result"] for fact in published] == [expected]
+    assert probes == ([] if park in ("blocked", "wrong-queued-url") else [pr_id])
+    assert _read_task(db_path, task_id) == before
+
+
+def test_dispatch_cycle_bounds_optional_approved_park_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import dispatcher
+    from dispatcher import scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE task_pr_observations (task_id TEXT PRIMARY KEY, "
+            "revision INTEGER, audit_watermark INTEGER, details TEXT)"
+        )
+
+    quiet_ids = {f"PR_{n}" for n in range(1, 7)}
+    queued_id = "PR_queued"
+    prs_by_ref = {}
+    prs_by_id = {}
+    for number, pr_id in enumerate([*sorted(quiet_ids), queued_id], 1):
+        pr_url = f"https://github.com/foo/bar/pull/{number}"
+        head = f"{number:040x}"
+        pr = dict(
+            id=pr_id,
+            url=pr_url,
+            state="OPEN",
+            headRefOid=head,
+            mergeStateStatus="CLEAN",
+            isDraft=False,
+            mergeable="MERGEABLE",
+            reviewDecision="APPROVED",
+            reviews=[
+                {"id": f"R_{number}", "state": "APPROVED", "commit": {"oid": head}}
+            ],
+        )
+        prs_by_ref[f"task/{pr_id}"] = prs_by_ref[pr_url] = prs_by_id[pr_id] = pr
+        meta = {"blocked_reason_type": "approved"}
+        if pr_id == queued_id:
+            meta["review_queued_approval"] = dict(pr_id=pr_id, pr_url=pr_url, head=head)
+        _insert_task(
+            db_path,
+            id=pr_id,
+            title="Approved PR",
+            status="blocked",
+            assignee="human",
+            pr_url=pr_url,
+            metadata=json.dumps(meta),
+            created_at=1,
+            updated_at=1,
+        )
+
+    probes = []
+    pr_views = []
+    queue_active = True
+
+    def run(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            payload = prs_by_ref[cmd[3]]
+            pr_views.append(payload["id"])
+        elif cmd[:3] == ["gh", "api", "graphql"]:
+            pr_id = next(
+                arg.removeprefix("id=") for arg in cmd if arg.startswith("id=")
+            )
+            probes.append(pr_id)
+            node = dict(prs_by_id[pr_id], autoMergeRequest=None, mergeQueueEntry=None)
+            if pr_id == queued_id and queue_active:
+                node["mergeQueueEntry"] = {"id": "MQE_active"}
+            payload = {"data": {"node": node}}
+        else:
+            pytest.fail(f"Unexpected command: {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(scheduler.subprocess, "run", run)
+    monkeypatch.setattr(dispatcher, "resolve_task_repo_path", lambda *_, **__: tmp_path)
+    monkeypatch.setattr(dispatcher, "fetch_pr_review_comments", lambda **_: [])
+    monkeypatch.setattr(dispatcher, "is_task_automerge_enabled", lambda *_: False)
+    before = {pr_id: _read_task(db_path, pr_id) for pr_id in prs_by_id}
+    covered = set()
+    routing_order = None
+    with _dispatch_context(
+        db_path,
+        tmp_path,
+        MagicMock(),
+        ZEROFACTORY_SKIP_GIT="",
+        ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+    ):
+        for cycle in range(4):
+            # Keep three rounds identical, then exercise routing cancellation
+            # with the optional budget still in use.
+            queue_active = cycle < 3
+            probes.clear()
+            pr_views.clear()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            if routing_order is None:
+                routing_order = pr_views.copy()
+            assert pr_views == routing_order
+            assert set(pr_views) == set(prs_by_id)
+            assert probes.count(queued_id) == 1
+            optional_probes = {probe for probe in probes if probe != queued_id}
+            assert len(probes) == 3
+            assert len(optional_probes) == 2
+            if queue_active:
+                assert optional_probes.isdisjoint(covered)
+                covered.update(optional_probes)
+                assert _read_task(db_path, queued_id) == before[queued_id]
+            with closing(sqlite3.connect(db_path)) as conn:
+                observations = dict(
+                    conn.execute("SELECT task_id, details FROM task_pr_observations")
+                )
+            assert {
+                pr_id: json.loads(observations[pr_id])["result"] for pr_id in quiet_ids
+            } == {
+                pr_id: "manual" if pr_id in optional_probes else "unknown"
+                for pr_id in quiet_ids
+            }
+
+    assert covered == quiet_ids
+    queued = _read_task(db_path, queued_id)
+    assert json.loads(queued["metadata"])["review_queued_approval"]["canceled"] is True
+    assert {pr_id: _read_task(db_path, pr_id) for pr_id in quiet_ids} == {
+        pr_id: before[pr_id] for pr_id in quiet_ids
+    }
+
+
 def test_run_dispatch_cycle_reclaims_stalled_packaging_slot(tmp_path: Path):
     """Expired workerless packaging is reaped before another task is dispatched."""
     import dispatcher
