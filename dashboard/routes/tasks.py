@@ -39,17 +39,27 @@ except (ImportError, ValueError):
 
 try:
     from ...dispatcher.block_reason import (
+        _legacy_review_checkout_retired,
+        _take_legacy_review_cap_checkout,
         keeps_block_reason,
         park_task_with_reason,
         record_block_reason_change,
+        record_terminal_checkout_cleanup_retirement,
         resolve_block_reason,
+        retire_review_park,
+        take_terminal_checkout_cleanup,
     )
 except (ImportError, ValueError):
     from dispatcher.block_reason import (  # type: ignore
+        _legacy_review_checkout_retired,
+        _take_legacy_review_cap_checkout,
         keeps_block_reason,
         park_task_with_reason,
         record_block_reason_change,
+        record_terminal_checkout_cleanup_retirement,
         resolve_block_reason,
+        retire_review_park,
+        take_terminal_checkout_cleanup,
     )
 
 try:
@@ -165,17 +175,42 @@ _log = logging.getLogger(__name__)
 
 router = APIRouter()
 
-_REVIEW_CAP_CHECKOUT = "review_cap_checkout"
+_TASK_INTENT_METADATA = frozenset(
+    {
+        "close_pr",
+        "conflict_review_feedback",
+        "legacy_review_park_pr",
+        "manual_close_renewal_pr",
+        "operator_pr_hold",
+        "pending_review_builder_route",
+        "pending_review_park_cleanup",
+        "pr_conflict_checkout_journal",
+        "review_approval_requires_head",
+        "review_cap_arbitration",
+        "review_cap_checkout",
+        "review_checkout_journal_retired_at",
+        "review_fix_checkout_journal",
+        "review_park_cleanup",
+        "terminal_pr_cleanup",
+        "worker_execution_id",
+        "worker_pid",
+        "worker_process_identity",
+    }
+)
 
 
-def _reject_reserved_checkout_metadata(metadata: dict[str, Any]) -> None:
-    if "pending_checkout_add" in metadata:
+def _validate_task_intent_metadata(metadata: dict[str, Any] | None) -> None:
+    # Generic create/update (including CLI callers) never grant or revoke
+    # dispatcher authority. Only lifecycle code writes these snapshots.
+    if metadata is not None and "pending_checkout_add" in metadata:
         raise HTTPException(
             status_code=400, detail="Checkout provisioning metadata is reserved."
         )
-    if _REVIEW_CAP_CHECKOUT in metadata:
+    protected = _TASK_INTENT_METADATA.intersection(metadata or {})
+    if protected:
         raise HTTPException(
-            status_code=400, detail="Review-cap checkout proof is managed by dispatch."
+            status_code=400,
+            detail=f"Task transitions manage metadata: {', '.join(sorted(protected))}.",
         )
 
 
@@ -587,6 +622,7 @@ def list_tasks(
 @router.post("/tasks")
 def create_task(req: TaskCreate):
     """Create a new task."""
+    _validate_task_intent_metadata(req.metadata)
     init_db()
     now = int(time.time())
     status_val = req.status if req.status in VALID_STATUSES else "triage"
@@ -704,11 +740,6 @@ def create_task(req: TaskCreate):
 
         meta: dict[str, Any] = {}
         if req.metadata:
-            if "operator_pr_hold" in req.metadata:
-                raise HTTPException(
-                    status_code=400, detail="PR holds are managed by task transitions."
-                )
-            _reject_reserved_checkout_metadata(req.metadata)
             meta.update(req.metadata)
         requested_reason = meta.get("blocked_reason")
         blocked_reason = resolve_block_reason(
@@ -1376,6 +1407,25 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             )
         else:
             previous_reason = task.get("blocked_reason")
+            if (
+                target_status != "blocked"
+                or assignee != "human"
+                or blocked_reason != previous_reason
+            ):
+                retire_review_park(
+                    cursor,
+                    task_id,
+                    meta,
+                    actor="user",
+                    now=now,
+                    hold_pr=target_status == "blocked" and assignee == "human",
+                )
+            if task["status"] == "done" and target_status != "done":
+                meta.pop("manual_close_renewal_pr", None)
+            if task["status"] == "done" and take_terminal_checkout_cleanup(meta):
+                record_terminal_checkout_cleanup_retirement(
+                    cursor, task_id, actor="user", now=now
+                )
             where = (
                 "id = ? AND status IS ? AND metadata IS ? AND assignee IS ? "
                 "AND blocked_reason IS ?"
@@ -1489,6 +1539,7 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, req: TaskUpdate):
     """Update task fields."""
+    _validate_task_intent_metadata(req.metadata)
     init_db()
     now = int(time.time())
     updates: list[str] = []
@@ -1598,12 +1649,6 @@ def update_task(task_id: str, req: TaskUpdate):
                 cursor, effective_board, req.target_repos
             )
         cleaned_metadata = dict(req.metadata) if req.metadata is not None else None
-        if cleaned_metadata and "operator_pr_hold" in cleaned_metadata:
-            raise HTTPException(
-                status_code=400, detail="PR holds are managed by task transitions."
-            )
-        if cleaned_metadata is not None:
-            _reject_reserved_checkout_metadata(cleaned_metadata)
         if cleaned_metadata and {"blocked_reason", "blocked_reason_type"}.intersection(
             cleaned_metadata
         ):
@@ -1662,6 +1707,10 @@ def update_task(task_id: str, req: TaskUpdate):
             _require_checkout_provisioned(existing_meta, "changing task ownership")
 
         meta_changes = False
+        was_review_cap = (
+            existing_meta.get("blocked_reason_type") != "approved"
+            and bool(existing_meta.get("review_cap_reached"))
+        )
         if assignee_changed:
             _clear_spawn_failure_state(existing_meta)
             meta_changes = True
@@ -1681,6 +1730,97 @@ def update_task(task_id: str, req: TaskUpdate):
             existing_meta.update(cleaned_metadata)
             changes.append("metadata updated")
             meta_changes = True
+        pr_url_changed = req.pr_url is not None and req.pr_url != m_row["pr_url"]
+        checkout_owner_changed = (
+            pr_url_changed
+            or board_changed
+            or assignee_changed
+            or (
+                req.repo_alias is not None
+                and (cleaned_repo_alias or None) != m_row["repo_alias"]
+            )
+            or any(
+                value is not None and value != m_row[column]
+                for column, value in (
+                    ("workspace_path", req.workspace_path),
+                    ("workspace_kind", req.workspace_kind),
+                    ("branch_name", req.branch_name),
+                    ("tenant", req.tenant),
+                )
+            )
+        )
+        if checkout_owner_changed:
+            changes.append("checkout ownership changed")
+            meta_changes |= _take_legacy_review_cap_checkout(existing_meta, now=now)
+        elif changes and all(change in ("title updated", "description updated") for change in changes):
+            # A legacy title audit could also include an unlogged workspace
+            # change. Record that this edit preserved the checkout owner.
+            changes.append("checkout ownership unchanged")
+        builder_route_retired = (
+            checkout_owner_changed and "pending_review_builder_route" in existing_meta
+        )
+        if builder_route_retired:
+            del existing_meta["pending_review_builder_route"]
+            # Standing feedback cannot claim the replacement checkout. The
+            # operator can explicitly release the hold with Move or Recover.
+            existing_meta["operator_pr_hold"] = True
+            log_activity(
+                conn,
+                task_id,
+                "user",
+                "review_builder_route_retired",
+                "Checkout ownership changed; deferred review handoff retired",
+            )
+            meta_changes = True
+        pending_cleanup = existing_meta.get("terminal_pr_cleanup")
+        manual_close_retired = pr_url_changed and (
+            bool(existing_meta.get("close_pr"))
+            or (
+                isinstance(pending_cleanup, dict)
+                and pending_cleanup.get("manual") is True
+            )
+        )
+        if checkout_owner_changed and (
+            manual_close_retired
+            or builder_route_retired
+            or "terminal_pr_cleanup" in existing_meta
+        ):
+            terminal_retired = take_terminal_checkout_cleanup(existing_meta)
+            if terminal_retired or builder_route_retired:
+                existing_meta["terminal_pr_cleanup"] = False
+                record_terminal_checkout_cleanup_retirement(
+                    cursor, task_id, actor="user", now=now
+                )
+                meta_changes = True
+        if manual_close_retired:
+            log_activity(
+                conn,
+                task_id,
+                "user",
+                "manual_close_retired",
+                "PR changed before manual close completed",
+            )
+        if pr_url_changed:
+            changes.append("PR URL changed")
+            if "manual_close_renewal_pr" in existing_meta:
+                del existing_meta["manual_close_renewal_pr"]
+                meta_changes = True
+        if (
+            checkout_owner_changed
+            or (was_review_cap and not existing_meta.get("review_cap_reached"))
+        ):
+            meta_changes = (
+                retire_review_park(
+                    cursor,
+                    task_id,
+                    existing_meta,
+                    actor="user",
+                    now=now,
+                    hold_pr=m_row["status"] == "blocked"
+                    and (asgn if req.assignee is not None else m_row["assignee"]) == "human",
+                )
+                or meta_changes
+            )
 
         if meta_changes:
             updates.append("metadata = ?")
@@ -1709,6 +1849,21 @@ def update_task(task_id: str, req: TaskUpdate):
         conn.commit()
 
     return {"ok": True, "id": task_id}
+
+
+def _legacy_manual_close_renewal_event(cursor: sqlite3.Cursor, task_id: str) -> int | None:
+    """Recover pre-marker evidence only if no intervening move or edit can have rebound it."""
+    latest = cursor.execute(
+        "SELECT id, action, actor FROM task_activity WHERE task_id = ? "
+        "AND action IN ('move', 'update', 'merged', 'closed', 'manual_done', "
+        "'manual_close_retired', 'manual_close_unverified', 'terminal_checkout_cleanup_retired', "
+        "'triage_dispatched', 'approve_spec', 'reject_spec', 'blocked') "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if latest is not None and latest[1] == "manual_close_unverified" and latest[2] == "dispatcher":
+        return latest[0]
+    return None
 
 
 @router.post("/tasks/{task_id}/move")
@@ -1749,13 +1904,72 @@ def move_task(
 
     with get_db_conn() as conn:
         cursor = conn.cursor()
+        close_authorization = None
+        done_snapshot = None
+        legacy_renewal_event = None
+        move_query = (
+            "SELECT status, assignee, metadata, board_slug, title, pr_url, "
+            "worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?"
+        )
+        if operator_move and req.status == "done":
+            # Treat the read and the locked move as one optimistic operation.
+            # A task relinked during the GitHub lookup needs a new Done action.
+            move_query = "SELECT * FROM tasks WHERE id = ?"
+            done_snapshot = cursor.execute(move_query, (task_id,)).fetchone()
+            if done_snapshot is None:
+                raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+            try:
+                done_meta = json.loads(done_snapshot["metadata"] or "{}")
+            except (TypeError, ValueError):
+                done_meta = {}
+            if not isinstance(done_meta, dict):
+                done_meta = {}
+            _require_checkout_provisioned(done_meta, "moving this task")
+            renew_close = False
+            if done_snapshot["status"] == "done" and done_snapshot["pr_url"]:
+                close_request = done_meta.get("close_pr")
+                pending = done_meta.get("terminal_pr_cleanup")
+                authorization = (
+                    pending if isinstance(pending, dict) and pending.get("manual") is True
+                    else close_request
+                )
+                pin = authorization.get("manual_pr_id") if isinstance(authorization, dict) else None
+                renew_close = bool(close_request) and not (isinstance(pin, str) and pin.strip())
+                if not close_request and pending is False:
+                    if "manual_close_renewal_pr" in done_meta:
+                        renew_close = done_meta["manual_close_renewal_pr"] == done_snapshot["pr_url"]
+                    else:
+                        legacy_renewal_event = _legacy_manual_close_renewal_event(cursor, task_id)
+                        renew_close = legacy_renewal_event is not None
+            if done_snapshot["pr_url"] and (done_snapshot["status"] != "done" or renew_close):
+                try:
+                    from ...dispatcher.scheduler import _authorize_manual_pr_close
+                except (ImportError, ValueError):
+                    from dispatcher.scheduler import _authorize_manual_pr_close
+
+                close_authorization = _authorize_manual_pr_close(task_id, done_snapshot["pr_url"])
+                if close_authorization is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Could not verify the linked GitHub pull request. "
+                        "Check the PR link and GitHub access, then move to Done again.",
+                    )
         # Serialize the ownership check with checkout provisioning and the move.
         conn.execute("BEGIN IMMEDIATE")
-        cursor.execute(
-            "SELECT status, assignee, metadata, board_slug, title, pr_url, worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?",
-            (task_id,),
-        )
+        cursor.execute(move_query, (task_id,))
         curr = cursor.fetchone()
+        if done_snapshot is not None and (
+            curr is None
+            or tuple(curr) != tuple(done_snapshot)
+            or (
+                legacy_renewal_event is not None
+                and _legacy_manual_close_renewal_event(cursor, task_id) != legacy_renewal_event
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The task changed during Done authorization. Review the task and move to Done again.",
+            )
         if not curr:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
@@ -1774,6 +1988,12 @@ def move_task(
             logger=_log,
         )
 
+        previous_reason_type = meta.get("blocked_reason_type")
+        original_terminal_metadata = (
+            {key: meta[key] for key in ("close_pr", "terminal_pr_cleanup") if key in meta}
+            if prev_status == "done" and transition_task is None
+            else None
+        )
         original_worker_identity = meta.get("worker_process_identity")
         original_worker_execution_id = meta.get("worker_execution_id")
         metadata_worker_pid = meta.get("worker_pid")
@@ -1870,9 +2090,8 @@ def move_task(
         # 'done' is strictly terminal. An agent reporting completion (builder/
         # reviewer) means "work finished — package it": the task stays 'running'
         # and the dispatcher runs precommit -> commit -> push -> PR -> reviewer,
-        # marked via 'awaiting_pr'. Humans (and the orchestrator closing tickets)
-        # close tasks terminally; any open PR/remote branch is archived via
-        # 'close_pr' so GitHub matches the board.
+        # marked via 'awaiting_pr'. Only an operator's verified Done action
+        # authorizes the dispatcher to archive the linked PR.
         wants_packaging = is_agent_actor and not is_orchestrator_actor
         # A worker from an earlier stage of this task (never terminated, or still
         # finishing after a re-route) must not pull the task back: a builder's
@@ -2109,8 +2328,8 @@ def move_task(
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
                     meta_updated = True
-# Keep the dispatch token while the worker PID remains attached. The reaper
-# clears both only after confirming that the worker has detached.
+                # Keep the dispatch token while the worker PID remains attached.
+                # The reaper clears both after confirming the worker has detached.
                 if "close_pr" in meta:
                     meta.pop("close_pr", None)
                     meta_updated = True
@@ -2118,9 +2337,12 @@ def move_task(
                 if "awaiting_pr" in meta:
                     meta.pop("awaiting_pr", None)
                     meta_updated = True
-                existing_pr = curr["pr_url"] if "pr_url" in curr.keys() else None
-                if prev_status != "done" and existing_pr:
-                    meta["close_pr"] = True
+                if close_authorization is not None:
+                    meta["close_pr"] = close_authorization
+                    meta.pop("manual_close_renewal_pr", None)
+                    if prev_status == "done":
+                        # A renewed PR authorization cannot adopt the old checkout.
+                        meta["terminal_pr_cleanup"] = False
                     meta_updated = True
         elif "awaiting_pr" in meta or "close_pr" in meta:
             meta.pop("awaiting_pr", None)
@@ -2144,9 +2366,17 @@ def move_task(
             # routing (agents emit one of BLOCKED_REASON_TYPES verbatim via
             # `block --reason <code>`; other prose classifies as human-gate).
             meta["blocked_reason"] = requested_block_reason
-            meta["blocked_reason_type"] = normalize_blocked_reason_type(
-                requested_block_reason
-            )
+            # An approval is a recorded verdict, not a classification of its
+            # display text. Repeating the same reason neither grants nor revokes it.
+            if not (
+                prev_status == "blocked"
+                and curr["assignee"] == "human"
+                and previous_reason_type == "approved"
+                and requested_block_reason == curr["blocked_reason"]
+            ):
+                meta["blocked_reason_type"] = normalize_blocked_reason_type(
+                    requested_block_reason
+                )
             meta_updated = True
 
         stop_handoff_for_human = (
@@ -2499,6 +2729,10 @@ def move_task(
         transition_result: dict[str, Any] | None = None
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
+                if close_authorization is not None:
+                    transition_metadata_patch = {
+                        **transition_metadata_patch, "manual_close_renewal_pr": None,
+                    }
                 if clear_failure_summary:
                     transition_metadata_patch = {
                         **transition_metadata_patch,
@@ -2538,15 +2772,47 @@ def move_task(
                 blocked_reason = resolve_block_reason(
                     prev_status, previous_reason, new_status, requested_block_reason
                 )
-                if not keeps_block_reason(
+                keep_block_reason = keeps_block_reason(
                     prev_status, new_status, requested_block_reason
-                ):
+                )
+                if not keep_block_reason:
                     if new_status != "blocked":
                         meta.pop("blocked_reason_type", None)
                     if blocked_reason is None:
                         meta.pop("blocked_reason", None)
                     else:
                         meta["blocked_reason"] = blocked_reason
+                if (
+                    prev_status != "blocked"
+                    or new_status != "blocked"
+                    or blocked_reason != previous_reason
+                    or worker_teardown_done
+                    or curr["assignee"] != "human"
+                    or resolved_assignee != "human"
+                    or meta.get("blocked_reason_type") != previous_reason_type
+                ):
+                    retire_review_park(
+                        cursor,
+                        task_id,
+                        meta,
+                        actor=req.actor or "user",
+                        now=now,
+                        hold_pr=new_status == "blocked" and resolved_assignee == "human",
+                    )
+                legacy_checkout_retired = (
+                    operator_move and prev_status != new_status
+                    and (prev_status == "done" or new_status == "todo")
+                    and _take_legacy_review_cap_checkout(meta, now=now)
+                )
+                if prev_status == "done" and new_status != "done":
+                    meta.pop("manual_close_renewal_pr", None)
+                    legacy_checkout_retired |= take_terminal_checkout_cleanup(
+                        meta, previous_metadata=original_terminal_metadata,
+                    )
+                if legacy_checkout_retired:
+                    record_terminal_checkout_cleanup_retirement(
+                        cursor, task_id, actor=req.actor or "user", now=now
+                    )
                 where = (
                     "id = ? AND status IS ? AND metadata IS ? AND assignee IS ? "
                     "AND blocked_reason IS ?"
@@ -2624,6 +2890,11 @@ def move_task(
                     move_actor,
                     "move",
                     move_detail,
+                )
+            elif close_authorization is not None:
+                log_activity(
+                    conn, task_id, req.actor or "user", "move",
+                    "Renewed Done authorization for the verified linked GitHub PR",
                 )
         else:
             actual_status = new_status
@@ -2913,8 +3184,11 @@ def triage_task(
 
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
+        retire_review_park(cursor, task_id, meta, actor=actor, now=now)
         target_status = "triage"
         assignee = "zf-orchestrator"
+        if task["status"] == "done":
+            meta.pop("manual_close_renewal_pr", None)
 
         if effective_mode == "egm":
             meta["egm"] = True
@@ -3064,6 +3338,7 @@ def _split_task(conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, n
                 "session_id",
                 "started_at",
                 "last_worker_failure",
+                "manual_close_renewal_pr",
                 "sessions",
                 "target_repos",
                 "decomposed_into",
@@ -3132,6 +3407,7 @@ def _split_task(conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, n
         meta["target_repos"] = target_repos
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
+        retire_review_park(cursor, task_id, meta, actor=actor, now=now)
 
         cursor.execute(
             "UPDATE tasks SET status = 'done', assignee = 'zf-orchestrator', blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
@@ -3365,10 +3641,60 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
         meta.pop("review_cap_reached", None)
-        checkout_proof = meta.get(_REVIEW_CAP_CHECKOUT)
-        if isinstance(checkout_proof, dict):
-            # Retain the park proof, but it cannot authorize cleanup after requeue.
-            checkout_proof["recovery"] = True
+        journals = ("pr_conflict_checkout_journal", "review_fix_checkout_journal")
+        had_checkout_journal = any(key in meta for key in journals)
+        retire_review_park(cursor, task_id, meta, actor=actor, now=now)
+        if task["status"] == "done":
+            meta.pop("manual_close_renewal_pr", None)
+        if "pending_review_builder_route" in meta:
+            pending_route = meta.pop("pending_review_builder_route")
+            verdict = pending_route.get("verdict") if isinstance(pending_route, dict) else None
+            verdict_pr_url = verdict.get("pr_url") if isinstance(verdict, dict) else None
+            try:
+                from ...dispatcher.scheduler import _github_pr_identity
+            except (ImportError, ValueError):
+                from dispatcher.scheduler import _github_pr_identity
+
+            verdict_pr_identity = _github_pr_identity(verdict_pr_url)
+            if verdict_pr_identity is not None and verdict_pr_identity == _github_pr_identity(
+                task.get("pr_url")
+            ):
+                # Supersede checkout authority without reviving the standing approval.
+                block_floor = cursor.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM task_activity "
+                    "WHERE task_id = ? AND action = 'blocked'",
+                    (task_id,),
+                ).fetchone()[0]
+                meta["review_approval_requires_head"] = {
+                    "pr_url": verdict_pr_url, "block_id": block_floor,
+                }
+            meta["terminal_pr_cleanup"] = False
+            log_activity(
+                conn,
+                task_id,
+                actor,
+                "review_builder_route_retired",
+                "Task recovered; deferred review handoff retired",
+            )
+            retire_terminal_checkout = True
+        else:
+            retire_terminal_checkout = task["status"] == "done"
+        if had_checkout_journal:
+            for key in journals:
+                meta.pop(key, None)
+            if not _legacy_review_checkout_retired(meta):
+                meta["review_checkout_journal_retired_at"] = now
+            meta["terminal_pr_cleanup"] = False
+            retire_terminal_checkout = True
+        if (
+            not is_agent and actor not in ("system", "dispatcher")
+            and _take_legacy_review_cap_checkout(meta, now=now)
+        ):
+            retire_terminal_checkout = True
+        if retire_terminal_checkout and take_terminal_checkout_cleanup(meta):
+            record_terminal_checkout_cleanup_retirement(
+                cursor, task_id, actor=actor, now=now
+            )
         if not resume_reviewer_pr:
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
@@ -3771,6 +4097,18 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
         recovery_count = _bug_report_recovery_count(meta, outcome=f" {not_recorded}")
         now = int(time.time())
         meta.pop("triage_phase", None)
+        cursor = conn.cursor()
+        if current["status"] == "done":
+            meta.pop("manual_close_renewal_pr", None)
+            if actor not in ("system", "dispatcher") and not actor.startswith("zf-"):
+                _take_legacy_review_cap_checkout(meta, now=now)
+            if take_terminal_checkout_cleanup(meta):
+                record_terminal_checkout_cleanup_retirement(
+                    cursor, task_id, actor=actor, now=now
+                )
+        retire_review_park(
+            cursor, task_id, meta, actor=actor, now=now, hold_pr=True
+        )
         meta["orchestrator_recovery_count"] = recovery_count
         meta["zf_bug_report"] = {**report, "reported_at": now}
         tracked_url = issue_url or existing_url
@@ -3785,7 +4123,7 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             (task_id, actor, comment_body, now),
         )
         park_task_with_reason(
-            conn.cursor(),
+            cursor,
             task_id,
             actor=actor,
             now=now,
@@ -3856,8 +4194,11 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         else:
             target_status = "todo"
             assignee = "zf-builder"
+            if task["status"] == "done":
+                meta.pop("manual_close_renewal_pr", None)
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
+            retire_review_park(cursor, task_id, meta, actor=actor, now=now)
             cursor.execute(
                 "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                 (target_status, assignee, json.dumps(meta), now, task_id),
@@ -3914,6 +4255,9 @@ def reject_task(task_id: str, req: TaskRejectRequest):
         _require_checkout_provisioned(meta, "requesting a revision of this task")
 
         meta.pop("awaiting_approval", None)
+        if task["status"] == "done":
+            meta.pop("manual_close_renewal_pr", None)
+        retire_review_park(cursor, task_id, meta, actor=actor, now=now)
         revision_count = int(meta.get("revision_count", 0)) + 1
         meta["revision_count"] = revision_count
 

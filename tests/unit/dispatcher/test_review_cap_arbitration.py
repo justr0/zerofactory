@@ -24,7 +24,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dispatcher import review_cap_arbitration as arb
+from dispatcher import worktree_provision
 from dispatcher.github_pr import (
     fetch_pr_conversation_comments,
     fetch_pr_review_comments,
@@ -41,14 +42,12 @@ from dispatcher.scheduler import run_dispatch_cycle
 from tests.unit.dispatcher.test_egm_triage import reap_mock_worker
 from tests.unit.dispatcher.test_review_cap import _init_test_db as _init_db
 from tests.unit.dispatcher.test_review_cap import (
+    _git,
     _managed_workspace,
     _mock_review_checkout,
     _seed_blocked_pr,
 )
-from tests.unit.dispatcher.test_reviewer_prompt import (
-    mock_native_worker,
-    prompt_from_native_worker,
-)
+from tests.unit.dispatcher.test_reviewer_prompt import mock_native_worker
 
 PR = "https://github.com/acme/repo/pull/9"
 HEAD = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
@@ -139,6 +138,17 @@ def db_path(tmp_path):
     return db_path
 
 
+@pytest.fixture
+def fix_db(git_repo):
+    """A poll fixture whose successful FIX can publish a real checkout receipt."""
+    if not worktree_provision.supports_durable_checkout_add(git_repo):
+        pytest.skip("needs durable Git checkout provisioning")
+    _git(git_repo, "remote", "add", "origin", str(git_repo))
+    db_path = git_repo / "test.db"
+    _init_db(db_path)
+    return db_path, _git(git_repo, "rev-parse", "HEAD")
+
+
 @contextmanager
 def _reject_activity(db_path: Path, action: str):
     with sqlite3.connect(db_path) as conn:
@@ -169,7 +179,7 @@ def _row(db_path: Path, task_id: str):
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         return conn.execute(
-            "SELECT status, assignee, metadata, workspace_path, blocked_reason, title FROM tasks WHERE id = ?",
+            "SELECT status, assignee, metadata, workspace_path, blocked_reason, title, pr_url FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
 
@@ -443,7 +453,7 @@ class TestWireFormat:
         )
 
 
-def _builder_exits(db_path: Path, task_id: str) -> None:
+def _builder_exits(db_path: Path, task_id: str, *, workspace: Path | None = None) -> None:
     """The builder has committed its fix and its worker exited cleanly: the
     reaper stamps awaiting_pr, so the next cycle packages the fix commit."""
     now = int(time.time())
@@ -461,7 +471,7 @@ def _builder_exits(db_path: Path, task_id: str) -> None:
         status="running",
         assignee="zf-builder",
         meta=meta,
-        workspace=str(_managed_workspace(db_path.parent, task_id)),
+        workspace=str(workspace if workspace is not None else _managed_workspace(db_path.parent, task_id)),
     )
     reap_mock_worker(db_path, task_id, now)
     assert _meta(db_path, task_id)["awaiting_pr"] is True
@@ -1107,6 +1117,8 @@ def _parked_state(task_id: str, **overrides) -> dict:
         "max_arbitrations": 2,
         "requested_at": now - 600,
         "request_head": HEAD,
+        "request_pr_url": PR,
+        "request_row_pr_url": PR,
         "request_key": _key(task_id),
         "rounds": 2,
         "comment_id": "issue_1",
@@ -1130,12 +1142,14 @@ class TestArbitrationCycle:
         *,
         conversation=None,
         pr_state="OPEN",
+        pr_url=PR,
         cycles=1,
         post=_POST_DEFAULT,
         real_post=False,
         login=ALLOWED,
         comment_rc=0,
         git_head=None,
+        real_git=False,
         head=HEAD,
         mergeable="MERGEABLE",
         env=None,
@@ -1143,12 +1157,18 @@ class TestArbitrationCycle:
         package=None,
         stop_worker=None,
         remove_worktree=None,
+        setup_worktree=None,
+        real_checkout=False,
         arbiter_available=True,
         review_decision="CHANGES_REQUESTED",
         reviews=None,
         thread_unknown=False,
         issue_comment_api: list | None = None,
         thread_calls: list | None = None,
+        before_view=None,
+        before_conversation=None,
+        rename_proof: subprocess.CompletedProcess | None = None,
+        branch_lookup_fails=False,
     ) -> SimpleNamespace:
         """Drive ``run_dispatch_cycle`` with gh, the GitHub comment fetch and the
         worktree helpers stubbed. ``conversation`` is what the paginated
@@ -1163,12 +1183,14 @@ class TestArbitrationCycle:
         ``reviews`` is the PR's review list as ``gh pr view`` reports it (default:
         one approving review on ``head`` when the decision reads APPROVED, none
         otherwise); ``package`` replaces ``_package_and_open_pr`` (the
-        commit/push/reviewer handoff boundary)."""
+        commit/push/reviewer handoff boundary). ``real_checkout`` preserves
+        real Git in checkout helpers and defaults setup to the durable add."""
         lock_file = db_path.parent / "dispatcher.lock"
         fake_pr_data = {
+            "id": "PR_original",
             "state": pr_state,
             "reviewDecision": review_decision,
-            "url": PR,
+            "url": pr_url,
             "mergeable": mergeable,
             "reviews": reviews
             if reviews is not None
@@ -1184,10 +1206,23 @@ class TestArbitrationCycle:
         def arb_thread(*_args, **_kwargs):
             return arb_reads[0] if len(arb_reads) < 2 else arb_reads.pop(0)
 
+        git_run = subprocess.run
+
         def fake_subprocess_run(cmd, *args, **kwargs):
+            if real_git and cmd[0] == "git":
+                return git_run(cmd, *args, **kwargs)
             if "view" in cmd:
+                if branch_lookup_fails and cmd[3].startswith("task/"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "no pull requests found")
+                if before_view is not None:
+                    before_view(cmd[3], fake_pr_data)
                 return MagicMock(returncode=0, stdout=json.dumps(fake_pr_data))
             gh_calls.append(list(cmd))
+            if cmd[:3] == ["gh", "api", "graphql"] and rename_proof is not None:
+                return rename_proof
+            if cmd[:3] == ["gh", "pr", "merge"] and "--auto" not in cmd:
+                fake_pr_data["state"] = "MERGED"
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             if any("issues/comments/" in str(part) for part in cmd):
                 rc, out = issue_api.pop(0) if issue_api else (1, "")
                 return MagicMock(returncode=rc, stdout=out)
@@ -1242,31 +1277,61 @@ class TestArbitrationCycle:
             if workspace_path and Path(workspace_path).parent == managed_root:
                 with suppress(FileNotFoundError):
                     Path(workspace_path).rmdir()
+                return True
 
         thread = None if thread_unknown else list(conversation)
+
+        def read_conversation(**kwargs):
+            if before_conversation is not None:
+                before_conversation(**kwargs)
+            return thread
+
         post_patch = nullcontext() if real_post else patch.object(arb, "post_arbitration_request", mock_post)
         package_patch = nullcontext() if package is None else patch(
             "dispatcher.scheduler._package_and_open_pr", side_effect=package
         )
+        # Synthetic checkouts stub setup and cannot be probed for a Git ref
+        # backend. Real checkouts must run the durable engine's binary probes.
+        if (db_path.parent / ".git").is_dir():
+            scheduler_capability = worktree_capability = nullcontext()
+            provision_git = patch.object(
+                worktree_provision, "subprocess", SimpleNamespace(**vars(subprocess)),
+            )
+        else:
+            scheduler_capability = patch("dispatcher.scheduler.supports_durable_checkout_add", return_value=True)
+            worktree_capability = patch("dispatcher.worktree.supports_durable_checkout_add", return_value=True)
+            provision_git = nullcontext()
+        checkout_git = merge_git = nullcontext()
+        if real_checkout:
+            from dispatcher import git_ops, worktree
+
+            real_subprocess = SimpleNamespace(**vars(subprocess))
+            checkout_git = patch.object(worktree, "subprocess", real_subprocess)
+            merge_git = patch.object(git_ops, "subprocess", real_subprocess)
+            if setup_worktree is None:
+                setup_worktree = worktree.setup_worktree
         with (
             patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
             patch.dict(os.environ, environ),
             patch.object(dispatcher, "resolve_task_repo_path", return_value=db_path.parent),
+            ExitStack() as checkout_patches,
             patch("dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run),
             patch.object(dispatcher, "fetch_pr_review_comments", return_value=list(comments)),
-            patch.object(dispatcher, "fetch_pr_conversation_comments", return_value=thread),
+            patch.object(dispatcher, "fetch_pr_conversation_comments", side_effect=read_conversation),
             patch.object(arb, "fetch_pr_conversation_comments", return_value=thread,
                          side_effect=arb_thread if arb_reads else None),
             patch.object(arb, "gh_authenticated_login", return_value=login if real_post else None),
             patch.object(dispatcher, "stop_task_worker", return_value=True, side_effect=stop_worker),
             patch.object(dispatcher, "_remove_worktree", side_effect=remove_worktree or fake_remove) as mock_remove,
             patch.object(dispatcher, "spawn_agent_worker", return_value=(4242, "sess")) as mock_spawn,
-            _mock_review_checkout(db_path.parent) as mock_setup,
+            _mock_review_checkout(db_path.parent, setup_worktree=setup_worktree) as mock_setup,
             patch.object(dispatcher, "_handle_pr_conflict_from_github") as mock_conflict,
             patch.object(arb, "arbiter_profile_available", return_value=arbiter_available),
             post_patch,
             package_patch as pkg,
         ):
+            for context in (scheduler_capability, worktree_capability, provision_git, checkout_git, merge_git):
+                checkout_patches.enter_context(context)
             for name in unset:
                 os.environ.pop(name, None)
             results = [run_dispatch_cycle(db_path) for _ in range(cycles)]
@@ -1500,53 +1565,918 @@ class TestArbitrationCycle:
 
     # -- verdict routing (findings 1, 2, 6) -------------------------------------------
 
-    def test_fix_verdict_reopens_one_bounded_round_then_re_review(self, db_path):
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            "fix", "stale-head", "empty-thread",
+            "unreadable-thread", "not-found", "auth-failure", "row-changed",
+        ],
+    )
+    def test_bound_arbitration_checks_renamed_pr_identity(self, db_path, outcome, request):
+        db_path, head = request.getfixturevalue("fix_db") if outcome == "fix" else (db_path, HEAD)
+        task_id = "t-arb-renamed"
+        renamed_pr = "https://github.com/acme/renamed/pull/9"
+        requested_at = int(time.time()) - 30 * 3600
+        state = _parked_state(
+            task_id, requested_at=requested_at, request_head=head, request_key=_key(task_id, head),
+        )
+        self._seed_parked_with_request(db_path, task_id, state)
+        if outcome == "row-changed":
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE tasks SET pr_url = ? WHERE id = ?", (renamed_pr, task_id))
+
+        def include_node_id(_ref, pr_data):
+            pr_data["id"] = "PR_original"
+
+        pr = {"id": "PR_original", "url": renamed_pr}
+        repo = {"pullRequest": pr} if outcome != "not-found" else None
+        proof = subprocess.CompletedProcess(
+            [], int(outcome == "auth-failure"),
+            json.dumps({"data": {"repository": repo}}), "",
+        )
+        verdict = _convo(
+            561, _verdict_body("FIX", task_id, head=head), created_at=_iso(requested_at + 60),
+        )
+        reads = []
+        result = self._run(
+            db_path, [], pr_url=renamed_pr,
+            head=HEAD_2 if outcome == "stale-head" else head,
+            conversation=[] if outcome == "empty-thread" else [verdict],
+            thread_unknown=outcome == "unreadable-thread",
+            before_view=include_node_id,
+            before_conversation=lambda **kwargs: reads.append(kwargs["pr_url"]),
+            rename_proof=proof,
+            real_checkout=outcome == "fix",
+        )
+        queries = [cmd for cmd in result.gh_calls if cmd[:3] == ["gh", "api", "graphql"]]
+        if outcome == "row-changed":
+            assert not queries
+        else:
+            (query,) = queries
+            assert "followRenames: true" in query[6]
+            assert query[7:] == ["-f", "owner=acme", "-f", "repo=repo", "-F", "number=9"]
+
+        if outcome == "fix":
+            assert reads == [renamed_pr]
+            result.setup.assert_called_once()
+            row = _row(db_path, task_id)
+            assert (row["status"], row["assignee"], row["pr_url"]) == ("todo", "zf-builder", PR)
+            routed = json.loads(row["metadata"])[arb.STATE_KEY]
+            assert (routed["request_pr_url"], routed["request_row_pr_url"]) == (renamed_pr, PR)
+            assert routed["decision_comment_id"] == "issue_561"
+            return
+
+        result.setup.assert_not_called()
+        assert not _activities(db_path, task_id, "review_cap_arbitration")
+        if outcome in {"stale-head", "empty-thread"}:
+            assert reads == [renamed_pr]
+            expired = self._assert_still_parked(db_path, task_id, arb.STATUS_EXPIRED)[arb.STATE_KEY]
+            assert "decision" not in expired
+            assert len(_activities(db_path, task_id, "review_cap_arbitration_expired")) == 1
+            if outcome == "stale-head":
+                (ignored,) = _activities(db_path, task_id, "review_cap_arbitration_ignored")
+                assert "live-head-changed" in ignored[0]
+        else:
+            assert reads == ([renamed_pr] if outcome == "unreadable-thread" else [])
+            assert self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)[arb.STATE_KEY] == state
+            assert not _activities(db_path, task_id, "review_cap_arbitration_expired")
+
+    @pytest.mark.parametrize("terminal_state", [None, "CLOSED", "MERGED"], ids=["resume", "closed", "merged"])
+    def test_discovered_pr_fix_binds_request_head_and_saved_row_independently(self, db_path, terminal_state, request):
+        db_path, head = request.getfixturevalue("fix_db") if terminal_state is None else (db_path, HEAD)
+        task_id = "t-arb-discovered"
+        discovered_pr = PR + "2"
+        replacement_row_pr = PR + "3"
+        self._seed_reviewer_at_round_1(db_path, task_id, last_reviewed_commit=head)
+        def change_saved_row(pr_url):
+            with sqlite3.connect(db_path, timeout=0) as conn:
+                conn.execute("UPDATE tasks SET pr_url = ? WHERE id = ?", (pr_url, task_id))
+
+        change_saved_row(discovered_pr)
+        posted_at = int(time.time()) - 120
+        requested = self._run(
+            db_path, [_ROUND_2], pr_url=discovered_pr, head=head,
+            post={**self.POSTED, "created_at": posted_at},
+        )
+        requested.post.assert_called_once()
+        assert requested.post.call_args.kwargs["pr_url"] == discovered_pr
+        parked = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+        state = parked[arb.STATE_KEY]
+        assert (state["request_pr_url"], state["request_row_pr_url"], state["request_head"]) == (
+            discovered_pr, discovered_pr, head,
+        )
+        # Model an exact request and park already accepted before the branch
+        # selector required the discovered PR to match the saved row URL.
+        state["request_row_pr_url"] = PR
+        parked["review_park_cleanup"]["owner"]["pr_url"] = PR
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET pr_url = ?, metadata = ? WHERE id = ?",
+                (PR, json.dumps(parked), task_id),
+            )
+
+        verdict = _std(561, _verdict_body("FIX", task_id, head=head))
+        wrong_thread = self._run(db_path, [verdict], pr_url=PR, head=head)
+        wrong_thread.setup.assert_not_called()
+        self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+
+        def replace_row_during_thread_read(**kwargs):
+            assert kwargs["pr_url"] == discovered_pr
+            change_saved_row(replacement_row_pr)
+
+        stale_row = self._run(
+            db_path, [verdict], pr_url=discovered_pr, head=head,
+            before_conversation=replace_row_during_thread_read,
+        )
+        stale_row.setup.assert_not_called()
+        self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+        assert not _activities(db_path, task_id, "review_cap_arbitration")
+        change_saved_row(PR)
+
+        viewed = []
+
+        def advance_head_after_poll(ref, pr_data):
+            viewed.append(ref)
+            if len(viewed) > 1:
+                pr_data["headRefOid"] = HEAD_2
+
+        stale_head = self._run(
+            db_path, [verdict], pr_url=discovered_pr, head=head, before_view=advance_head_after_poll,
+        )
+        assert viewed == [discovered_pr, discovered_pr]
+        stale_head.remove.assert_not_called()
+        stale_head.setup.assert_not_called()
+        state = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)[arb.STATE_KEY]
+        assert (state["decision_pr_url"], state["decision_head"]) == (discovered_pr, head)
+        assert state["decision_pr_id"] == "PR_original"
+
+        viewed.clear()
+
+        def poll_discovered_pr(ref, pr_data):
+            viewed.append(ref)
+            # The saved row's PR is closed, but the accepted FIX belongs to
+            # the discovered PR, whose advanced head still prevents handoff.
+            if ref == discovered_pr:
+                pr_data.update(url=discovered_pr, state="OPEN", headRefOid=HEAD_2)
+
+        pending = dict(_row(db_path, task_id))
+        unreachable_branch = self._run(
+            db_path, [], pr_state="CLOSED", head=head, branch_lookup_fails=True,
+            before_view=poll_discovered_pr,
+        )
+        assert viewed == [discovered_pr]
+        unreachable_branch.remove.assert_not_called()
+        unreachable_branch.setup.assert_not_called()
+        assert dict(_row(db_path, task_id)) == pending
+        assert not _activities(db_path, task_id, "closed")
+
+        change_saved_row(replacement_row_pr)
+        replaced = self._run(db_path, [], pr_url=discovered_pr, head=head)
+        replaced.setup.assert_not_called()
+        self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        if terminal_state is not None:
+            # The owner now points the row at the accepted PR itself. Neither
+            # that edit nor a terminal poll grants ownership of the checkout.
+            change_saved_row(discovered_pr)
+            workspace = _managed_workspace(db_path.parent, task_id)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(workspace), task_id),
+                )
+            before = dict(_row(db_path, task_id))
+            for state, node_id in (("OPEN", "PR_original"), (terminal_state, "PR_replacement")):
+                rejected = self._run(
+                    db_path, [], pr_state=state, pr_url=discovered_pr, head=head,
+                    before_view=lambda _ref, data: data.update(id=node_id),
+                )
+                rejected.setup.assert_not_called()
+                rejected.remove.assert_not_called()
+                assert dict(_row(db_path, task_id)) == before
+
+            with (
+                patch("dispatcher.worktree._remove_terminal_task_checkout") as remove,
+                patch("dispatcher.worktree._provisioned_terminal_inventory") as provisioned_inventory,
+                patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
+            ):
+                terminal = self._run(
+                    db_path, [], pr_state=terminal_state, pr_url=discovered_pr, head=head, cycles=2,
+                    before_view=lambda _ref, data: data.update(
+                        headRefName=f"task/{task_id}", isCrossRepository=False,
+                    ),
+                )
+            terminal.setup.assert_not_called()
+            terminal.remove.assert_not_called()
+            remove.assert_not_called()
+            provisioned_inventory.assert_not_called()
+            delete_branch.assert_not_called()
+            row = _row(db_path, task_id)
+            assert (row["status"], row["pr_url"], row["workspace_path"], row["blocked_reason"]) == (
+                "done", discovered_pr, str(workspace), None,
+            )
+            assert workspace.is_dir()
+            meta = json.loads(row["metadata"])
+            assert meta["terminal_pr_cleanup"] is False
+            assert "blocked_reason" not in meta
+            assert arb.fix_round_brief(meta) is None
+            state = meta[arb.STATE_KEY]
+            assert state["decision_comment_id"] == "issue_561"
+            assert "decision_pr_url" not in state
+            assert len(_activities(db_path, task_id, terminal_state.lower())) == 1
+            assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+            return
+
+        change_saved_row(PR)
+
+        routed = self._run(db_path, [], pr_url=discovered_pr, head=head, real_checkout=True)
+        routed.setup.assert_called_once()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT pr_url FROM tasks WHERE id = ?", (task_id,)).fetchone() == (PR,)
+
+    def test_accepted_fix_checkpoint_resumes_after_verified_rename(self, fix_db):
+        db_path, head = fix_db
+        task_id = "t-arb-fix-renamed"
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state)
+        verdict = _std(561, _verdict_body("FIX", task_id, head=head))
+
+        def advance_on_recheck(_ref, data):
+            if _meta(db_path, task_id)[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED:
+                data["headRefOid"] = HEAD_2
+
+        failed = self._run(db_path, [verdict], head=head, before_view=advance_on_recheck)
+        failed.remove.assert_not_called()
+        failed.setup.assert_not_called()
+        checkpoint = dict(_row(db_path, task_id))
+        accepted = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        assert accepted[arb.STATE_KEY]["decision_pr_url"] == PR
+        assert accepted[arb.STATE_KEY]["decision_pr_id"] == "PR_original"
+
+        for misidentified_state in ("OPEN", "CLOSED"):
+            replaced = self._run(
+                db_path, [], pr_state=misidentified_state, head=head,
+                before_view=lambda _ref, data: data.update(id="PR_replacement"),
+            )
+            replaced.remove.assert_not_called()
+            replaced.setup.assert_not_called()
+            assert dict(_row(db_path, task_id)) == checkpoint
+
+        renamed_pr = "https://github.com/acme/renamed/pull/9"
+        original_node = {"id": "PR_original", "url": renamed_pr}
+        proof = subprocess.CompletedProcess(
+            [], 0, json.dumps({"data": {"repository": {"pullRequest": original_node}}}), "",
+        )
+
+        views = []
+
+        def wrong_node_on_recheck(ref, data):
+            views.append(ref)
+            if len(views) > 1:
+                data["id"] = "PR_replacement"
+
+        mismatched = self._run(
+            db_path, [], pr_url=renamed_pr, head=head, before_view=wrong_node_on_recheck,
+            rename_proof=proof, thread_unknown=True,
+        )
+        assert views == [PR, PR]
+        mismatched.remove.assert_not_called()
+        mismatched.setup.assert_not_called()
+        assert dict(_row(db_path, task_id)) == checkpoint
+
+        resumed = self._run(
+            db_path, [], pr_url=renamed_pr, head=head, real_checkout=True,
+            before_view=lambda _ref, data: data.update(id="PR_original"),
+            rename_proof=proof, thread_unknown=True,
+        )
+        resumed.setup.assert_called_once()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"], row["pr_url"]) == ("todo", "zf-builder", PR)
+        state = json.loads(row["metadata"])[arb.STATE_KEY]
+        assert (state["request_pr_url"], state["request_row_pr_url"]) == (PR, PR)
+        assert state["decision_comment_id"] == "issue_561"
+        assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+
+    @pytest.mark.parametrize("old_request_binding", [False, True])
+    def test_legacy_fix_checkpoint_rebinds_only_from_the_accepted_comment(self, fix_db, old_request_binding):
+        db_path, head = fix_db
+        task_id = "t-arb-legacy-fix"
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state)
+        timestamp = _iso(int(time.time()) - 60)
+        body = _verdict_body("FIX", task_id, head=head)
+
+        def stale_on_recheck(_ref, pr_data):
+            if _meta(db_path, task_id)[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED:
+                pr_data["headRefOid"] = HEAD_2
+
+        self._run(
+            db_path, [], head=head, conversation=[_convo(561, body, created_at=timestamp)],
+            before_view=stale_on_recheck,
+        )
+        meta = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        state = meta[arb.STATE_KEY]
+        del state["decision_pr_id"]
+        if old_request_binding:
+            del state["request_pr_url"], state["request_row_pr_url"]
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(meta), task_id))
+        checkpoint = dict(_row(db_path, task_id))
+        audit = _activities(db_path, task_id, "review_cap_arbitration")
+
+        copied = self._run(db_path, [], head=head, conversation=[_convo(562, body, created_at=timestamp)])
+        copied.remove.assert_not_called()
+        copied.setup.assert_not_called()
+        assert dict(_row(db_path, task_id)) == checkpoint
+
+        original = self._run(
+            db_path, [], head=head, real_checkout=True, conversation=[_convo(561, body, created_at=timestamp)],
+        )
+        original.setup.assert_called_once()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"], row["pr_url"]) == ("todo", "zf-builder", PR)
+        assert json.loads(row["metadata"])[arb.STATE_KEY]["decision_pr_id"] == "PR_original"
+        assert _activities(db_path, task_id, "review_cap_arbitration") == audit
+
+    def test_legacy_cleanup_retirement_keeps_live_arbitration_thread(self, db_path):
+        task_id = "t-arb-legacy-cleanup"
+        live_pr = PR + "2"
+        state = _parked_state(task_id, request_pr_url=live_pr)
+        self._seed_parked_with_request(db_path, task_id, state)
+        meta = _meta(db_path, task_id)
+        meta["pending_review_park_cleanup"] = {"owner": {"pr_url": live_pr, "task": {"pr_url": PR}}}
+        _update_task(db_path, task_id, status="blocked", assignee="human", meta=meta)
+        viewed = []
+
+        def poll_pr(ref, data):
+            viewed.append(ref)
+            if ref == PR:
+                data.update(url=PR, id="PR_stale", state="CLOSED")
+
+        self._run(db_path, [], pr_url=live_pr, cycles=2, before_view=poll_pr)
+        assert viewed == [live_pr, live_pr]
+        parked = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+        assert parked[arb.STATE_KEY] == state
+        assert parked["terminal_pr_cleanup"] is False
+        assert "pending_review_park_cleanup" not in parked
+        assert not _activities(db_path, task_id, "review_cap_arbitration_void")
+
+    @pytest.mark.parametrize("outcome", ["expiry", "closed"])
+    def test_bound_request_settles_even_when_branch_lookup_would_find_a_new_pr(self, db_path, outcome):
+        task_id = "t-arb-reused-branch"
+        live_pr = PR + "2"
+        state = _parked_state(
+            task_id, request_pr_url=live_pr, requested_at=int(time.time()) - 30 * 3600,
+        )
+        self._seed_parked_with_request(db_path, task_id, state)
+        assert "review_park_cleanup" not in _meta(db_path, task_id)
+        views = []
+
+        def poll(ref, data):
+            views.append(ref)
+            if ref == f"task/{task_id}":
+                data.update(url=PR + "3", id="PR_new", state="OPEN")
+
+        result = self._run(
+            db_path, [], pr_url=live_pr, pr_state="CLOSED" if outcome == "closed" else "OPEN",
+            before_view=poll,
+        )
+        assert views == [live_pr]
+        result.setup.assert_not_called()
+        result.remove.assert_not_called()
+        if outcome == "expiry":
+            self._assert_still_parked(db_path, task_id, arb.STATUS_EXPIRED)
+            assert len(_activities(db_path, task_id, "review_cap_arbitration_expired")) == 1
+        else:
+            assert _row(db_path, task_id)["status"] == "done"
+            assert len(_activities(db_path, task_id, "closed")) == 1
+            assert _meta(db_path, task_id)[arb.STATE_KEY]["void_reason"] == "pr-closed"
+
+    @pytest.mark.parametrize("terminal_state", ["CLOSED", "MERGED"])
+    def test_terminal_pending_fix_retires_checkpoint_atomically(self, db_path, terminal_state):
+        task_id = "t-terminal-pending-fix"
+        self._seed_parked_with_request(db_path, task_id)
+
+        def advance_after_acceptance(_ref, data):
+            if _meta(db_path, task_id)[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED:
+                data["headRefOid"] = HEAD_2
+
+        self._run(
+            db_path, [_std(561, _verdict_body("FIX", task_id))],
+            before_view=advance_after_acceptance,
+        )
+        self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        checkpoint = dict(_row(db_path, task_id))
+        action = terminal_state.lower()
+        with _reject_activity(db_path, action):
+            self._run(db_path, [], pr_state=terminal_state)
+        assert dict(_row(db_path, task_id)) == checkpoint
+
+        self._run(db_path, [], pr_state=terminal_state)
+        assert _row(db_path, task_id)["status"] == "done"
+        meta = _meta(db_path, task_id)
+        state = meta[arb.STATE_KEY]
+        assert state["fix_round_closed_by"] == f"pr-{action}"
+        assert not {"decision_pr_url", "decision_builder", "decision_checkout_source"}.intersection(state)
+        assert arb.fix_round_brief(meta) is None
+        assert len(_activities(db_path, task_id, action)) == 1
+
+        replacement_pr = PR + "2"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', pr_url = ? WHERE id = ?",
+                (replacement_pr, task_id),
+            )
+        viewed = []
+        self._run(
+            db_path, [], pr_url=replacement_pr, branch_lookup_fails=True,
+            before_view=lambda ref, _data: viewed.append(ref),
+        )
+        assert viewed == [replacement_pr]
+        assert _row(db_path, task_id)["status"] == "blocked"
+
+    @pytest.mark.parametrize("outcome", ["MERGE", "ESCALATE", "FIX", "expiry"])
+    def test_arbitration_poll_continues_while_park_cleanup_is_deferred(self, db_path, outcome, monkeypatch):
+        task_id = "t-arb-park-cleanup-deferred"
+        self._seed_reviewer_at_round_1(db_path, task_id)
+        head = HEAD
+        remove_worktree = None
+        if outcome == "FIX":
+            from dispatcher import worktree
+
+            repo = db_path.parent
+            root = _managed_workspace(repo, task_id)
+            workspace, sibling = root / "primary", root / "sibling"
+            head = self._make_linked_checkout(repo, workspace, task_id)
+            _git(repo, "remote", "add", "origin", str(repo))
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "sibling", str(sibling)],
+                cwd=repo, check=True, capture_output=True,
+            )
+            meta = dict(_meta(db_path, task_id), last_reviewed_commit=head)
+            _update_task(
+                db_path, task_id, status="blocked", assignee="zf-reviewer", meta=meta, workspace=str(workspace),
+            )
+            monkeypatch.setattr(worktree, "subprocess", SimpleNamespace(**vars(subprocess)))
+            remove_worktree = worktree._remove_worktree
+        posted_at = int(time.time()) - (30 * 3600 if outcome == "expiry" else 120)
+
+        def busy(_workspace, _repo, *, park_fence_fd):
+            os.fstat(park_fence_fd)
+            return False
+
+        parked = self._run(
+            db_path, [_ROUND_2], remove_worktree=busy, head=head,
+            post={**self.POSTED, "created_at": posted_at},
+        )
+        parked.remove.assert_called_once()
+        initial = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+        assert "review_park_cleanup" in initial
+
+        comments = [] if outcome == "expiry" else [
+            _std(561, _verdict_body(outcome, task_id, head=head)),
+        ]
+        result = self._run(db_path, comments, remove_worktree=busy, head=head)
+        result.remove.assert_called_once()
+        result.setup.assert_not_called()
+        status = {
+            "MERGE": arb.STATUS_MERGE_APPROVED,
+            "ESCALATE": arb.STATUS_ESCALATED,
+            "FIX": arb.STATUS_FIX_REQUESTED,
+            "expiry": arb.STATUS_EXPIRED,
+        }[outcome]
+        meta = self._assert_still_parked(db_path, task_id, status)
+        assert meta["review_park_cleanup"] == initial["review_park_cleanup"]
+        event = "review_cap_arbitration_expired" if outcome == "expiry" else "review_cap_arbitration"
+        assert len(_activities(db_path, task_id, event)) == 1
+
+        if outcome == "FIX":
+            resumed = self._run(
+                db_path, [], thread_unknown=True, head=head, remove_worktree=remove_worktree,
+                real_checkout=True,
+            )
+            resumed.remove.assert_called_once()
+            resumed.setup.assert_called_once()
+            row = _row(db_path, task_id)
+            assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+            assert "review_park_cleanup" not in json.loads(row["metadata"])
+            assert not workspace.exists() and not sibling.exists()
+            assert len(_activities(db_path, task_id, event)) == 1
+
+    def test_fix_uses_new_source_without_reviving_lost_forced_park_cleanup(self, db_path, monkeypatch):
+        from dispatcher import worktree
+
+        task_id = "t-arb-lost-park-source"
+        repo = db_path.parent
+        workspace = _managed_workspace(repo, task_id)
+        workspace.rmdir()
+        head = self._make_linked_checkout(repo, workspace, task_id)
+        _git(repo, "remote", "add", "origin", str(repo))
+        dirty = workspace / "unpublished"
+        dirty.write_text("keep until the checkout is clean")
+        self._seed_reviewer_at_round_1(db_path, task_id, last_reviewed_commit=head)
+        monkeypatch.setattr(worktree, "subprocess", SimpleNamespace(**vars(subprocess)))
+        original = worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id)
+        with patch.object(
+            worktree, "_terminal_worktree_inventory",
+            side_effect=worktree._TerminalInventoryInconclusive(str(workspace), OSError("Git unavailable"), None),
+        ):
+            parked = self._run(
+                db_path, [_ROUND_2], head=head,
+                post={**self.POSTED, "created_at": int(time.time()) - 120},
+            )
+        parked.remove.assert_not_called()
+        park = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)["review_park_cleanup"]
+        assert park["worktree_capture_lost"] is True
+
+        accepted = self._run(db_path, [_std(561, _verdict_body("FIX", task_id, head=head))], head=head)
+        accepted.remove.assert_not_called()
+        accepted.setup.assert_not_called()
+        assert dirty.read_text() == "keep until the checkout is clean"
+        checkpoint = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        assert checkpoint["review_park_cleanup"] == park
+        assert checkpoint[arb.STATE_KEY]["decision_checkout_source"] == {
+            "workspace": str(workspace), "inventory": original,
+        }
+        dirty.unlink()
+
+        def setup(*args, **kwargs):
+            assert not workspace.exists()
+            return worktree.setup_worktree(*args, **kwargs)
+
+        resumed = self._run(
+            db_path, [], thread_unknown=True, head=head, setup_worktree=setup, real_checkout=True,
+        )
+        resumed.remove.assert_not_called()
+        resumed.setup.assert_called_once()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert "review_park_cleanup" not in json.loads(row["metadata"])
+        assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+
+    @pytest.mark.parametrize("renamed", [False, True])
+    def test_legacy_request_requires_exact_posted_comment_to_bind_discovered_pr(self, fix_db, renamed):
+        db_path, head = fix_db
+        task_id = "t-arb-legacy-request"
+        discovered_pr = PR.replace("/repo/", "/renamed/") + "2" if renamed else PR + "2"
+        state = _parked_state(
+            task_id, posted_by=ALLOWED, request_head=head, request_key=_key(task_id, head),
+        )
+        del state["request_pr_url"], state["request_row_pr_url"]
+        self._seed_parked_with_request(db_path, task_id, state)
+        request = _request_body(_key(task_id, head), head)
+        posted_at = _iso(state["requested_at"])
+        verdict = _convo(
+            561, _verdict_body("FIX", task_id, head=head), created_at=_iso(int(time.time()) - 60),
+        )
+        poll_args = {}
+        if renamed:
+            original_node = {"id": "PR_original", "url": discovered_pr}
+            poll_args = {
+                "before_view": lambda _ref, data: data.update(id="PR_original"),
+                "rename_proof": subprocess.CompletedProcess(
+                    [], 0, json.dumps({"data": {"repository": {"pullRequest": original_node}}}), "",
+                ),
+            }
+            unverified = self._run(
+                db_path, [], pr_url=discovered_pr, head=head, before_view=poll_args["before_view"],
+                conversation=[_convo(1, request, created_at=posted_at), verdict],
+            )
+            unverified.setup.assert_not_called()
+            unverified.post.assert_not_called()
+            assert self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)[arb.STATE_KEY] == state
+
+        copied = self._run(
+            db_path, [], pr_url=discovered_pr, head=head,
+            conversation=[_convo(2, request, created_at=posted_at), verdict],
+            **poll_args,
+        )
+        copied.setup.assert_not_called()
+        copied.post.assert_not_called()
+        initial = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)[arb.STATE_KEY]
+        assert initial == state
+
+        original = self._run(
+            db_path, [], pr_url=discovered_pr, head=head, real_checkout=True,
+            conversation=[_convo(1, request, created_at=posted_at), verdict],
+            **poll_args,
+        )
+        if renamed:
+            (query,) = [cmd for cmd in original.gh_calls if cmd[:3] == ["gh", "api", "graphql"]]
+            assert query[7:] == ["-f", "owner=acme", "-f", "repo=repo", "-F", "number=92"]
+        original.setup.assert_called_once()
+        original.post.assert_not_called()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        decision = json.loads(row["metadata"])[arb.STATE_KEY]
+        assert (decision["request_pr_url"], decision["request_row_pr_url"]) == (discovered_pr, PR)
+        assert decision["decision_comment_id"] == "issue_561"
+
+    @pytest.mark.parametrize("past_deadline", [False, True])
+    def test_legacy_request_on_advanced_head_binds_before_rejecting_verdict(
+        self, db_path, past_deadline,
+    ):
+        task_id = "t-arb-legacy-stale-head"
+        discovered_pr = PR + "2"
+        requested_at = int(time.time()) - (30 * 3600 if past_deadline else 600)
+        state = _parked_state(task_id, posted_by=ALLOWED, requested_at=requested_at)
+        del state["request_pr_url"], state["request_row_pr_url"]
+        self._seed_parked_with_request(db_path, task_id, state)
+        request = _request_body(_key(task_id))
+        verdict = _convo(
+            561, _verdict_body("FIX", task_id), created_at=_iso(requested_at + 60),
+        )
+
+        copied = self._run(
+            db_path, [], pr_url=discovered_pr, head=HEAD_2,
+            conversation=[_convo(2, request, created_at=_iso(requested_at)), verdict],
+        )
+        copied.setup.assert_not_called()
+        copied.post.assert_not_called()
+        assert self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)[arb.STATE_KEY] == state
+        assert not _activities(db_path, task_id, "review_cap_arbitration_ignored")
+        assert not _activities(db_path, task_id, "review_cap_arbitration_expired")
+
+        original = self._run(
+            db_path, [], pr_url=discovered_pr, head=HEAD_2,
+            conversation=[_convo(1, request, created_at=_iso(requested_at)), verdict],
+        )
+        original.setup.assert_not_called()
+        original.post.assert_not_called()
+        expected = arb.STATUS_EXPIRED if past_deadline else arb.STATUS_REQUESTED
+        bound = self._assert_still_parked(db_path, task_id, expected)[arb.STATE_KEY]
+        assert (bound["request_pr_url"], bound["request_row_pr_url"]) == (discovered_pr, PR)
+        assert "decision" not in bound
+        (ignored,) = _activities(db_path, task_id, "review_cap_arbitration_ignored")
+        assert "live-head-changed" in ignored[0]
+        assert len(_activities(db_path, task_id, "review_cap_arbitration_expired")) == int(past_deadline)
+
+    @pytest.mark.parametrize(
+        "interruption", [None, "head-advanced-after-setup", "checkout-replaced-during-read", "final-write-rejected"],
+        ids=["committed", "head-advanced-after-setup", "checkout-replaced-during-read", "final-write-rejected"],
+    )
+    def test_fix_handoff_only_records_provision_after_head_recheck(
+        self, db_path, interruption, monkeypatch,
+    ):
+        from dispatcher import git_ops, worktree
+
+        task_id = "t-arb-fix-proof"
+        repo = db_path.parent
+        old_workspace = _managed_workspace(repo, task_id)
+        old_workspace.rmdir()
+        branch = f"task/{task_id}"
+        workspace = str(old_workspace / repo.name)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        head = self._make_linked_checkout(repo, old_workspace, task_id)
+        git("remote", "add", "origin", str(repo))
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state, workspace=str(old_workspace))
+        meta = dict(_meta(db_path, task_id), last_reviewed_commit=head, terminal_pr_cleanup=False)
+        _update_task(
+            db_path, task_id, status="blocked", assignee="human", meta=meta, workspace=str(old_workspace),
+        )
+        verdict = _std(501, _verdict_body("FIX", task_id, head=head))
+
+        # _run stubs GitHub/scheduler subprocesses; checkout removal and setup use real Git.
+        real_subprocess = SimpleNamespace(**vars(subprocess))
+        monkeypatch.setattr(worktree, "subprocess", real_subprocess)
+        monkeypatch.setattr(git_ops, "subprocess", real_subprocess)
+        inventory = {}
+        checkpoint = None
+        moved_checkout = Path(workspace).with_name("moved-original")
+
+        def setup(*args, **kwargs):
+            checkout = worktree.setup_worktree(*args, **kwargs)
+            assert checkout == workspace
+            identity = worktree._terminal_worktree_identity(checkout)
+            assert identity is not None and identity["branch"] == f"refs/heads/{branch}"
+            inventory[checkout] = identity
+            return checkout
+
+        def before_view(ref, data):
+            nonlocal checkpoint
+            if inventory and ref == PR and checkpoint is None:
+                row = _row(db_path, task_id)
+                assert (row["status"], row["workspace_path"]) == ("blocked", str(old_workspace))
+                assert not _activities(db_path, task_id, "worktree_provisioned")
+                checkpoint = dict(row)
+                if interruption == "head-advanced-after-setup":
+                    data["headRefOid"] = HEAD_2
+                if interruption == "checkout-replaced-during-read":
+                    for args in (
+                        ("worktree", "move", workspace, str(moved_checkout)),
+                        ("-C", str(moved_checkout), "checkout", "--detach"),
+                        ("worktree", "add", workspace, branch),
+                    ):
+                        real_subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+                    (Path(workspace) / "new-work").write_text("replacement checkout's unpublished work")
+
+        reject_final_write = interruption == "final-write-rejected"
+        with _reject_activity(db_path, "worktree_provisioned") if reject_final_write else nullcontext():
+            result = self._run(
+                db_path, [verdict], head=head, setup_worktree=setup, before_view=before_view,
+            )
+        result.setup.assert_called_once()
+        assert checkpoint is not None
+
+        if interruption is not None:
+            state = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)[arb.STATE_KEY]
+            assert state["decision_pr_url"] == PR
+            assert dict(_row(db_path, task_id)) == checkpoint
+            assert not _activities(db_path, task_id, "worktree_provisioned")
+            result.spawn.assert_not_called()
+            if interruption == "checkout-replaced-during-read":
+                assert moved_checkout.is_dir()
+                assert worktree._terminal_worktree_identity(workspace) != inventory[workspace]
+                assert (Path(workspace) / "new-work").read_text() == "replacement checkout's unpublished work"
+            if not reject_final_write:
+                return
+
+            accepted_comments = _task_comments(db_path, task_id)
+            accepted_audit = _activities(db_path, task_id, "review_cap_arbitration")
+            assert accepted_comments and len(accepted_audit) == 1
+            first_inventory = dict(inventory)
+            with patch.object(worktree, "_remove_terminal_task_checkout") as remove:
+                resumed = self._run(
+                    db_path, [], head=head, thread_unknown=True, setup_worktree=setup,
+                )
+            remove.assert_not_called()
+            resumed.setup.assert_called_once()
+            assert inventory == first_inventory
+            assert _task_comments(db_path, task_id) == accepted_comments
+            assert _activities(db_path, task_id, "review_cap_arbitration") == accepted_audit
+
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"], row["workspace_path"]) == (
+            "todo", "zf-builder", workspace,
+        )
+        assert row["blocked_reason"] is None
+        assert "decision_checkout_source" not in json.loads(row["metadata"])[arb.STATE_KEY]
+        proof = _activities(db_path, task_id, "worktree_provisioned")
+        assert [json.loads(details) for (details,) in proof] == [inventory]
+
+    @staticmethod
+    def _make_linked_checkout(repo: Path, workspace: Path, task_id: str) -> str:
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        git("init", "-b", "main")
+        if not worktree_provision.supports_durable_checkout_add(repo):
+            pytest.skip("needs durable Git checkout provisioning")
+        git(
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "--no-gpg-sign", "-m", "seed",
+        )
+        git("worktree", "add", "-b", f"task/{task_id}", str(workspace))
+        return git("rev-parse", f"task/{task_id}")
+
+    def test_fix_rejects_checkout_replaced_after_initial_preflight_fails(self, db_path, monkeypatch):
+        from dispatcher import worktree
+
+        task_id = "t-arb-fix-source-replaced"
+        repo = db_path.parent
+        workspace = _managed_workspace(repo, task_id)
+        workspace.rmdir()
+        head = self._make_linked_checkout(repo, workspace, task_id)
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state, workspace=str(workspace))
+        monkeypatch.setattr(worktree, "subprocess", SimpleNamespace(**vars(subprocess)))
+        original = worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id)
+        verdict = _std(561, _verdict_body("FIX", task_id, head=head))
+
+        def fail_preflight(_ref, data):
+            accepted = _meta(db_path, task_id)[arb.STATE_KEY]
+            if accepted["status"] == arb.STATUS_FIX_REQUESTED:
+                assert accepted["decision_checkout_source"] == {
+                    "workspace": str(workspace), "inventory": original,
+                }
+                data["headRefOid"] = HEAD_2
+
+        deferred = self._run(db_path, [verdict], head=head, before_view=fail_preflight)
+        deferred.setup.assert_not_called()
+        checkpoint = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        subprocess.run(["git", "worktree", "remove", str(workspace)], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "worktree", "add", str(workspace), f"task/{task_id}"], cwd=repo, check=True,
+        )
+        replacement = worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id)
+        assert replacement and replacement != original
+
+        refused = self._run(db_path, [], head=head, cycles=2, thread_unknown=True)
+        refused.setup.assert_not_called()
+        refused_meta = _meta(db_path, task_id)
+        assert refused_meta.pop("review_fix_checkout_journal")["id"] > 0
+        assert refused_meta == checkpoint
+        assert worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id) == replacement
+        assert len(_activities(db_path, task_id, "review_cap_arbitration")) == 1
+
+        self._run(db_path, [], head=head, pr_state="CLOSED", thread_unknown=True)
+        assert _row(db_path, task_id)["status"] == "done"
+        assert worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id) == replacement
+        assert "decision_checkout_source" not in _meta(db_path, task_id)[arb.STATE_KEY]
+
+    def test_fix_verdict_reopens_one_bounded_round_then_re_review(self, db_path, monkeypatch):
+        from dispatcher import git_ops, worktree
+
         task_id = "t-arb-fix"
-        workspace = _managed_workspace(db_path.parent, task_id)
+        repo = db_path.parent
+        workspace = _managed_workspace(repo, task_id) / repo.name
+        head = self._make_linked_checkout(repo, workspace, task_id)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        git("remote", "add", "origin", str(repo))
+        # Keep checkout and merge Git real while _run stubs scheduler and GitHub commands.
+        real_subprocess = SimpleNamespace(**vars(subprocess))
+        monkeypatch.setattr(worktree, "subprocess", real_subprocess)
+        monkeypatch.setattr(git_ops, "subprocess", real_subprocess)
+        inventory = worktree._terminal_worktree_inventory(str(workspace), repo, None, task_id)
+        assert inventory is not None and set(inventory) == {str(workspace)}
         dirty_file = workspace / "uncommitted.txt"
         dirty_file.write_text("uncommitted changes")
-        self._seed_parked_with_request(db_path, task_id, workspace=str(workspace))
-        verdict = _std(501, _verdict_body("FIX", task_id))
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state, workspace=str(workspace))
+        verdict = _std(501, _verdict_body("FIX", task_id, head=head))
         initial = dict(_row(db_path, task_id))
-        with _reject_activity(db_path, "review_cap_arbitration"):
-            rejected = self._run(db_path, [verdict])
+        with (
+            _reject_activity(db_path, "review_cap_arbitration"),
+            patch.object(worktree, "_remove_terminal_task_checkout") as remove,
+        ):
+            rejected = self._run(db_path, [verdict], head=head)
+        remove.assert_not_called()
         rejected.remove.assert_not_called()
         rejected.setup.assert_not_called()
+        rejected.spawn.assert_not_called()
+        assert dirty_file.read_text() == "uncommitted changes"
         assert dict(_row(db_path, task_id)) == initial
         assert not _task_comments(db_path, task_id)
         assert not _activities(db_path, task_id, "review_cap_arbitration")
 
-        # Mirror the verdict first so this attempt has no new feedback writes.
-        self._run(db_path, [verdict], thread_unknown=True)
-        initial = dict(_row(db_path, task_id))
-        comments = _task_comments(db_path, task_id)
-        assert "issue_501" in json.loads(initial["metadata"])["processed_review_comment_ids"]
+        real_remove = worktree._remove_terminal_task_checkout
 
-        def busy_checkout(_workspace_path, _repo_path):
-            with sqlite3.connect(db_path, timeout=0) as writer:
-                writer.execute(
-                    "INSERT INTO tasks (id, title, status, created_at, updated_at) "
-                    "VALUES ('unrelated', 'Competing write', 'triage', 0, 0)"
-                )
-            raise OSError("checkout busy")
+        def remove_exact_checkout(workspace_path, repo_path, board_slug, owned_task, lock_fd, *, expected_inventory):
+            assert (workspace_path, repo_path, owned_task) == (str(workspace), repo, task_id)
+            assert expected_inventory == inventory
+            os.fstat(lock_fd)
+            with sqlite3.connect(db_path) as conn:
+                assert conn.execute(
+                    "SELECT 1 FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
+                ).fetchone() == (1,)
+            if dirty_file.is_file():
+                # The checkout fence protects this task without blocking unrelated writers.
+                with sqlite3.connect(db_path, timeout=0) as writer:
+                    writer.execute(
+                        "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES "
+                        "('unrelated', 'Competing write', 'triage', 0, 0)"
+                    )
 
-        failed = self._run(db_path, [verdict], remove_worktree=busy_checkout)
+            return real_remove(
+                workspace_path, repo_path, board_slug, owned_task, lock_fd,
+                expected_inventory=expected_inventory,
+            )
+
+        with patch.object(worktree, "_remove_terminal_task_checkout", side_effect=remove_exact_checkout) as remove:
+            failed = self._run(db_path, [verdict], head=head)
+        remove.assert_called_once()
         assert _row(db_path, "unrelated")["title"] == "Competing write"
-        failed.remove.assert_called_once_with(str(workspace), db_path.parent)
+        failed.remove.assert_not_called()
         failed.setup.assert_not_called()
         failed.spawn.assert_not_called()
-        assert dirty_file.is_file()
-        assert dict(_row(db_path, task_id)) == initial
-        assert _task_comments(db_path, task_id) == comments
-        assert not _activities(db_path, task_id, "review_cap_arbitration")
+        assert dirty_file.read_text() == "uncommitted changes"
+        checkpoint = self._assert_still_parked(db_path, task_id, arb.STATUS_FIX_REQUESTED)
+        failed_row = dict(_row(db_path, task_id))
+        failed_row.pop("metadata")
+        assert failed_row == {key: value for key, value in initial.items() if key != "metadata"}
+        pending = checkpoint[arb.STATE_KEY]
+        assert (pending["decision_pr_url"], pending["decision_builder"]) == (PR, "zf-builder")
+        assert (pending["decision_head"], pending["decision_comment_id"]) == (head, "issue_501")
+        assert pending["decision_checkout_source"] == {
+            "workspace": str(workspace), "inventory": inventory,
+        }
+        accepted_comments = _task_comments(db_path, task_id)
+        accepted_audit = _activities(db_path, task_id, "review_cap_arbitration")
+        assert accepted_comments and len(accepted_audit) == 1
 
-        def remove_dirty_checkout(workspace_path, _repo_path):
-            dirty_file.unlink()
-            Path(workspace_path).rmdir()
-
-        result = self._run(db_path, [verdict], remove_worktree=remove_dirty_checkout)
-        result.remove.assert_called_once_with(str(workspace), db_path.parent)
+        # Resume the exact clean incarnation even when the verdict thread is unavailable.
+        dirty_file.unlink()
+        with patch.object(worktree, "_remove_terminal_task_checkout", side_effect=remove_exact_checkout) as remove:
+            result = self._run(
+                db_path, [], head=head, thread_unknown=True, setup_worktree=worktree.setup_worktree,
+            )
+        remove.assert_called_once()
+        result.remove.assert_not_called()
+        assert _task_comments(db_path, task_id) == accepted_comments
+        assert _activities(db_path, task_id, "review_cap_arbitration") == accepted_audit
         result.setup.assert_called_once()
+        setup_kwargs = result.setup.call_args.kwargs
+        assert setup_kwargs["persist"] is False
+        assert setup_kwargs["checkout_fence_fd"] == remove.call_args.args[4]
+        assert setup_kwargs["review_refresh_owner"]
         assert workspace.is_dir()
         assert not dirty_file.exists()
 
@@ -1567,9 +2497,10 @@ class TestArbitrationCycle:
             assert key not in meta, key
         state = meta[arb.STATE_KEY]
         assert state["status"] == arb.STATUS_FIX_REQUESTED
+        assert not {"decision_pr_url", "decision_builder", "decision_checkout_source"}.intersection(state)
         assert state["decision"] == "FIX"
         assert state["decision_comment_id"] == "issue_501"
-        assert state["decision_head"] == HEAD
+        assert state["decision_head"] == head
         assert "race in refresh()" in state["decision_body"]
         assert state["attempts"] == 1
         assert "issue_501" in meta["processed_review_comment_ids"]
@@ -1589,7 +2520,7 @@ class TestArbitrationCycle:
 
         # Next cycle: the builder is spawned for the one bounded fix round,
         # carrying the verdict (and only the verdict) as its brief.
-        spawned = self._run(db_path, [], conversation=[])
+        spawned = self._run(db_path, [], head=head, conversation=[])
 
         spawned.post.assert_not_called()
         (builder_call,) = spawned.spawn.call_args_list
@@ -1603,13 +2534,19 @@ class TestArbitrationCycle:
         # The builder commits the fix and its worker exits cleanly: the next
         # cycle packages the fix commit (push, PR sync, reviewer handoff) -
         # i.e. re-review is dispatched for the task.
-        _builder_exits(db_path, task_id)
+        git(
+            "-C", str(workspace), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fix arbitration finding",
+        )
+        fix_head = git("-C", str(workspace), "rev-parse", "HEAD")
+        assert fix_head != head
+        _builder_exits(db_path, task_id, workspace=workspace)
         assert (
             _meta(db_path, task_id)[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED
         )
 
         pkg_calls, package = _packaged_fix()
-        second = self._run(db_path, [], conversation=[], package=package)
+        second = self._run(db_path, [], head=head, conversation=[], package=package)
 
         assert pkg_calls == [task_id]
         second.post.assert_not_called()
@@ -1622,7 +2559,7 @@ class TestArbitrationCycle:
         assert "review_round" not in meta and "commit_review_count" not in meta
 
         # Next cycle: the reviewer is dispatched for the fix commit.
-        third = self._run(db_path, [], conversation=[])
+        third = self._run(db_path, [], head=fix_head, conversation=[])
 
         third.post.assert_not_called()
         (review_call,) = third.spawn.call_args_list
@@ -1649,12 +2586,13 @@ class TestArbitrationCycle:
             author="zf-reviewer",
         )
 
-        fourth = self._run(db_path, [nit])
+        fourth = self._run(db_path, [nit], head=fix_head, setup_worktree=worktree.setup_worktree)
 
         row = _row(db_path, task_id)
         assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
         assert row["workspace_path"] == str(workspace)
         fourth.setup.assert_called_once()
+        assert git("-C", str(workspace), "rev-parse", "HEAD") == fix_head
         meta = json.loads(row["metadata"])
         assert meta["review_round"] == 1
         assert meta[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED
@@ -2107,23 +3045,35 @@ class TestArbitrationCycle:
         (recorded,) = _activities(db_path, task_id, "review_cap_arbitration")
         assert "Arbiter verdict FIX (attempt 0/2)" in recorded[0]
 
-    def test_a_standing_approval_does_not_close_the_unreviewed_fix_round(self, db_path):
+    def test_a_standing_approval_does_not_close_the_unreviewed_fix_round(self, fix_db):
         """A real fix round, consumed from a verdict, with an approval standing
         on the pre-fix head: across the pre-push packaging poll, and on the fix
         commit itself once pushed, the round stays open - no reviewer has seen
         the fix - so the builder's brief survives and nothing is parked for
         merge on that approval."""
+        db_path, head = fix_db
         task_id = "t-arb-standing"
-        self._seed_parked_with_request(db_path, task_id)
-        self._run(db_path, [_std(501, _verdict_body("FIX", task_id))])
-        self._run(db_path, [], conversation=[])
-        _builder_exits(db_path, task_id)
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state)
+        self._run(
+            db_path, [_std(501, _verdict_body("FIX", task_id, head=head))],
+            head=head, real_checkout=True,
+        )
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        workspace = Path(row["workspace_path"])
+        spawned = self._run(db_path, [], head=head, conversation=[])
+        spawned.spawn.assert_called_once()
+        _git(workspace, "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fix arbitration finding")
+        fix_head = _git(workspace, "rev-parse", "HEAD")
+        assert fix_head != head
+        _builder_exits(db_path, task_id, workspace=workspace)
         pkg_calls, package = _packaged_fix()
 
         # Pre-push: the head GitHub reports is the head the approval is on; the
         # fix is still only in the worktree.
         self._run(
-            db_path, [], conversation=[], review_decision="APPROVED", package=package
+            db_path, [], conversation=[], head=head, review_decision="APPROVED", package=package,
         )
 
         assert pkg_calls == [task_id]
@@ -2140,14 +3090,14 @@ class TestArbitrationCycle:
             status="blocked",
             assignee="zf-reviewer",
             meta=meta,
-            workspace=str(_managed_workspace(db_path.parent, task_id)),
+            workspace=str(workspace),
         )
-        standing = [{"state": "APPROVED", "commit": {"oid": HEAD}}]
+        standing = [{"state": "APPROVED", "commit": {"oid": head}}]
         self._run(
             db_path,
             [],
             conversation=[],
-            head=HEAD_2,
+            head=fix_head,
             review_decision="APPROVED",
             reviews=standing,
         )
@@ -2162,9 +3112,9 @@ class TestArbitrationCycle:
             db_path,
             [],
             conversation=[],
-            head=HEAD_2,
+            head=fix_head,
             review_decision="APPROVED",
-            reviews=[{"state": "APPROVED", "commit": {"oid": HEAD_2}}],
+            reviews=[{"state": "APPROVED", "commit": {"oid": fix_head}}],
         )
         assert arb.fix_round_closed_by(_meta(db_path, task_id)) == "approval"
         assert arb.fix_round_brief(_meta(db_path, task_id)) is None
@@ -2385,9 +3335,16 @@ _POLLS = [
 ]
 
 
-def _builder_prompt(db_path: Path, task_id: str) -> str:
+def _builder_prompt(db_path: Path, task_id: str, workspace: str) -> str:
     """The real builder prompt for the task as it stands in ``db_path``."""
     import dispatcher
+
+    prompts = []
+
+    def capture_prompt(argv, *, stdin, **_kwargs):
+        assert argv[argv.index("--query-file") + 1] == "-"
+        prompts.append(stdin.read().decode())
+        return mock_popen.return_value
 
     with (
         patch.object(
@@ -2395,17 +3352,19 @@ def _builder_prompt(db_path: Path, task_id: str) -> str:
         ),
         mock_native_worker(db_path) as mock_popen,
     ):
+        mock_popen.side_effect = capture_prompt
         dispatcher.spawn_agent_worker(
             task_id=task_id,
             title="Fix Task",
             description="desc",
             priority="P1",
             assignee="zf-builder",
-            workspace_path=os.getcwd(),
+            workspace_path=workspace,
             branch_name=f"task/{task_id}",
             metadata=json.dumps({}),
         )
-    return prompt_from_native_worker(mock_popen)
+    mock_popen.assert_called_once()
+    return prompts[0]
 
 
 @pytest.mark.parametrize(
@@ -2423,6 +3382,25 @@ def test_a_park_holds_until_new_feedback_arrives(
     note, a bug report that merely opens with the verdict words - ends the hold."""
     _seed_park(db_path, _PARKED, kind)
     workspace = _row(db_path, _PARKED)["workspace_path"]
+    checkout_options = {}
+    if outcome == "builder":
+        from dispatcher import worktree
+
+        # Feedback can be recorded without Git, but publishing the queued
+        # builder requires proof of a real, refreshed managed worktree.
+        repo = db_path.parent
+        checkout = Path(workspace) / repo.name
+        head = _CYCLE._make_linked_checkout(repo, checkout, _PARKED)
+        subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+        workspace = str(checkout)
+        meta = dict(_meta(db_path, _PARKED), last_reviewed_commit=head)
+        _update_task(db_path, _PARKED, status="blocked", assignee=_SEEDS[kind][0], meta=meta, workspace=workspace)
+        checkout_options = {
+            "head": head,
+            "real_git": True,
+            "reviews": [{"state": "CHANGES_REQUESTED", "commit": {"oid": head}}],
+            "setup_worktree": worktree.setup_worktree,
+        }
     if automerge:
         _tag(db_path, _PARKED, '["automerge"]')
 
@@ -2435,6 +3413,7 @@ def test_a_park_holds_until_new_feedback_arrives(
         env=_ARB_OFF if outcome in ("held-off", "repark") else None,
         thread_unknown=comments is None,
         cycles=2 if outcome.startswith("held") else 1,
+        **checkout_options,
     )
 
     row = _row(db_path, _PARKED)
@@ -2459,7 +3438,7 @@ def test_a_park_holds_until_new_feedback_arrives(
         assert row["workspace_path"] == workspace
         result.setup.assert_called_once()
         assert meta["review_round"] == 1
-        prompt = _builder_prompt(db_path, _PARKED)
+        prompt = _builder_prompt(db_path, _PARKED, workspace)
         assert "PULL REQUEST REVIEW COMMENTS TO ADDRESS" in prompt
         assert comments[0]["body"] in prompt
         assert "ARBITRATION VERDICT" not in prompt
@@ -2467,10 +3446,8 @@ def test_a_park_holds_until_new_feedback_arrives(
         return
     if outcome == "merged":
         assert row["status"] == "done"
-        assert row["workspace_path"] is None
-        result.remove.assert_called_once()
-        assert result.remove.call_args.args[0] == workspace
-        assert not Path(workspace).exists()
+        result.remove.assert_not_called()
+        assert Path(workspace).is_dir()
         return
     if outcome == "arb":
         assert result.post.call_count == 1

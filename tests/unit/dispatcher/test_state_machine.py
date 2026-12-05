@@ -1577,6 +1577,98 @@ def test_blocked_bookkeeping_preserves_legacy_reasons(
     ).fetchone() is None
 
 
+@pytest.mark.parametrize("departure", ["reason", "reason-type", "review-cap"])
+def test_review_park_cleanup_survives_same_gate_but_not_departure(db_conn, departure):
+    reason = "Review cap reached"
+    pr_url = "https://github.com/example/repo/pull/1"
+    metadata = {
+        "blocked_reason": reason,
+        "blocked_reason_type": "human-gate",
+        "review_cap_reached": True,
+        "legacy_review_park_pr": {"row_pr_url": pr_url, "pr_url": f"{pr_url}1"},
+        "review_cap_arbitration": {
+            "status": "fix-requested",
+            "decision_pr_url": pr_url,
+        },
+        "review_park_cleanup": {"pr_url": pr_url, "checkout_revision": 1},
+    }
+    db_conn.execute(
+        "INSERT INTO tasks (id, title, status, assignee, pr_url, blocked_reason, "
+        "metadata, created_at, updated_at) "
+        "VALUES ('t4', 'Title 4', 'blocked', 'human', ?, ?, ?, 1000, 1000)",
+        (pr_url, reason, json.dumps(metadata)),
+    )
+    db_conn.commit()
+
+    def retirement_actors():
+        return [
+            row["actor"]
+            for row in db_conn.execute(
+                "SELECT actor FROM task_activity WHERE task_id = 't4' "
+                "AND action = 'review_park_cleanup_retired' ORDER BY id"
+            )
+        ]
+
+    for requested_reason in (None, reason):
+        transition_task(
+            db_conn, "t4", "blocked", blocked_reason=requested_reason, actor="user"
+        )
+        saved = db_conn.execute(
+            "SELECT metadata FROM tasks WHERE id = 't4'"
+        ).fetchone()[0]
+        assert json.loads(saved) == metadata
+        assert retirement_actors() == []
+
+    options = {
+        "reason": {"blocked_reason": "Different human gate"},
+        "reason-type": {"metadata_patch": {"blocked_reason_type": "approved"}},
+        "review-cap": {"metadata_patch": {"review_cap_reached": None}},
+    }
+    transition_task(db_conn, "t4", "blocked", actor="user", **options[departure])
+    saved = db_conn.execute("SELECT metadata FROM tasks WHERE id = 't4'").fetchone()[0]
+    retired = json.loads(saved)
+    assert "review_park_cleanup" not in retired
+    assert "legacy_review_park_pr" not in retired
+    assert "review_cap_reached" not in retired
+    assert retired["review_cap_arbitration"]["status"] == "void"
+    assert "decision_pr_url" not in retired["review_cap_arbitration"]
+    assert retired["operator_pr_hold"] is True
+    assert retired["terminal_pr_cleanup"] is False
+    assert retirement_actors() == ["user"]
+
+
+def test_done_reopen_retires_terminal_intent_even_if_patch_omits_it(db_conn):
+    meta = {
+        "terminal_pr_cleanup": {"owner": {"pr_url": "original"}},
+        "close_pr": {"pr_url": "original"},
+    }
+    db_conn.execute(
+        "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+        "VALUES ('t4', 'Deferred cleanup', 'done', 'zf-builder', ?, 1000, 1000)",
+        (json.dumps(meta),),
+    )
+    db_conn.commit()
+
+    transition_task(
+        db_conn,
+        "t4",
+        "todo",
+        actor="user",
+        metadata_patch={"terminal_pr_cleanup": None},
+    )
+    transition_task(db_conn, "t4", "done", actor="user")
+    row = db_conn.execute("SELECT status, metadata FROM tasks WHERE id = 't4'").fetchone()
+    assert row["status"] == "done"
+    assert json.loads(row["metadata"]) == {"terminal_pr_cleanup": False}
+    assert [
+        row["actor"]
+        for row in db_conn.execute(
+            "SELECT actor FROM task_activity WHERE task_id = 't4' "
+            "AND action = 'terminal_checkout_cleanup_retired'"
+        )
+    ] == ["user"]
+
+
 def test_new_and_replaced_block_reasons_have_history(db_conn, monkeypatch):
     from types import SimpleNamespace
 

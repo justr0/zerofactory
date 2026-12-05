@@ -185,7 +185,7 @@ def prune_old_activity(
     retention_days: int | None = None,
     vacuum: bool = True,
 ) -> int:
-    """Delete ``task_activity`` rows older than the retention window."""
+    """Delete expired activity except active recovery journals and checkout lineage cutoffs."""
     _close = False
     if conn is None:
         db_path = Path(get_db_path()).expanduser()
@@ -212,7 +212,27 @@ def prune_old_activity(
         if days <= 0:
             return 0  # retention disabled
         cutoff = int(time.time()) - days * 86400
-        cur = conn.execute("DELETE FROM task_activity WHERE created_at < ?", (cutoff,))
+        # Keep one retirement boundary per task, even before its replacement
+        # checkout is provisioned. Older boundaries remain ordinary history.
+        cur = conn.execute(
+            "DELETE FROM task_activity WHERE created_at < ? AND ("
+            "actor IS NOT 'dispatcher' OR NOT EXISTS (SELECT 1 FROM tasks "
+            "WHERE tasks.id = task_activity.task_id AND CASE action "
+            "WHEN 'review_refresh_checkout_captured' THEN task_activity.id IN ("
+            "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, "
+            "'$.pending_review_builder_route.checkout_journal_id'), "
+            "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, "
+            "'$.pr_conflict_checkout_journal.id')) "
+            "WHEN 'review_fix_checkout_captured' THEN task_activity.id = "
+            "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, "
+            "'$.review_fix_checkout_journal.id') END)) "
+            "AND id NOT IN (SELECT MAX(activity.id) FROM task_activity AS activity "
+            "JOIN tasks ON tasks.id = activity.task_id "
+            "WHERE activity.action IN ('review_park_cleanup_retired', 'terminal_checkout_cleanup_retired') "
+            "OR (activity.action = 'move' AND activity.details LIKE 'Moved from done to %') "
+            "GROUP BY activity.task_id)",
+            (cutoff,),
+        )
         deleted = cur.rowcount if cur.rowcount is not None else 0
     finally:
         if _close:

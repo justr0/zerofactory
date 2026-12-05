@@ -751,50 +751,12 @@ def spawn_agent_worker(
             else ""
         )
 
-        if has_conflict:
-            if conflict_check_verified and Path(workdir).exists():
-                conflicted_files = _files
-            elif not conflict_check_verified:
-                conflicted_files = []  # unverifiable -> fall back to marker scan / git status
-            else:
-                conflicted_files = []
-            file_list_str = (
-                "\n".join(f"- {f}" for f in conflicted_files)
-                if conflicted_files
-                else "- (Unverifiable or no unmerged files; check `git status` for unmerged files)"
-            )
-            prompt = (
-                f"Task ID: {task_id}\n"
-                f"Title: {title}\n"
-                f"Priority: {priority}\n"
-                f"Assigned Role: {assignee}\n"
-                f"{repo_header}"
-                f"\n"
-                f"Description:\n{description or 'No description provided.'}\n\n"
-                f"Workspace: {workdir}\n"
-                f"Git Branch: {branch_name or 'main'}\n\n"
-                f"{memories_block}"
-                f"{arch_block}"
-                f"{deps_block}"
-                f"{automerge_builder_block}"
-                f"🚨 CRITICAL: MERGE CONFLICT DETECTED WITH MAIN BRANCH\n"
-                f"The latest changes from the main branch conflict with this task branch.\n"
-                f"Conflicted files:\n{file_list_str}\n\n"
-                f"Your goal as Builder (Conflict Resolution):\n"
-                f"1. Inspect each conflicted file in {workdir}.\n"
-                f"2. Resolve all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), reconciling incoming changes with your task implementation.\n"
-                f"3. Ensure NO conflict markers remain in any files.\n"
-                f"4. Apply targeted edits (search/replace or localized chunk edits) rather than rewriting entire files to conserve tokens.\n"
-                f"5. Run the repository test suites and linters to verify everything compiles and passes cleanly.\n"
-                f"6. Hand off for re-review (marks work finished; the dispatcher re-commits, pushes, and syncs the PR):\n"
-                f"   hermes zerofactory move {task_id} done\n\n"
-                f"NOTE: Do NOT run git commands (git add/commit/push). The factory dispatcher automatically verifies clean conflict resolution and commits with 'fix(merge): resolve merge conflicts with main' upon handoff.\n"
-            )
-        else:
-            # Check if there are review comments for this task in task_comments
-            review_comments_prompt = ""
-            is_precommit_fail = False
-            _rev_rows: list = []
+        review_comments_prompt = ""
+        is_precommit_fail = False
+        _rev_rows: list = []
+        # The poll already imported the accepted feedback before routing the
+        # conflict. Read it from task_comments just as an ordinary builder does.
+        if not has_conflict or task_meta.get("conflict_review_feedback"):
             try:
                 _db = effective_db_path
                 if _db.exists():
@@ -851,6 +813,47 @@ def spawn_agent_worker(
             except Exception as e:
                 _log.debug("Could not inspect task_comments for worker prompt: %s", e)
 
+        if has_conflict:
+            if conflict_check_verified and Path(workdir).exists():
+                conflicted_files = _files
+            elif not conflict_check_verified:
+                conflicted_files = []  # unverifiable -> fall back to marker scan / git status
+            else:
+                conflicted_files = []
+            file_list_str = (
+                "\n".join(f"- {f}" for f in conflicted_files)
+                if conflicted_files
+                else "- (Unverifiable or no unmerged files; check `git status` for unmerged files)"
+            )
+            prompt = (
+                f"Task ID: {task_id}\n"
+                f"Title: {title}\n"
+                f"Priority: {priority}\n"
+                f"Assigned Role: {assignee}\n"
+                f"{repo_header}"
+                f"\n"
+                f"Description:\n{description or 'No description provided.'}\n\n"
+                f"Workspace: {workdir}\n"
+                f"Git Branch: {branch_name or 'main'}\n\n"
+                f"{memories_block}"
+                f"{arch_block}"
+                f"{deps_block}"
+                f"{automerge_builder_block}"
+                f"🚨 CRITICAL: MERGE CONFLICT DETECTED WITH MAIN BRANCH\n"
+                f"The latest changes from the main branch conflict with this task branch.\n"
+                f"Conflicted files:\n{file_list_str}\n\n"
+                f"{review_comments_prompt}"
+                f"Your goal as Builder (Conflict Resolution):\n"
+                f"1. Inspect each conflicted file in {workdir}.\n"
+                f"2. Resolve all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), reconciling incoming changes with your task implementation.\n"
+                f"3. Ensure NO conflict markers remain in any files.\n"
+                f"4. Apply targeted edits (search/replace or localized chunk edits) rather than rewriting entire files to conserve tokens.\n"
+                f"5. Run the repository test suites and linters to verify everything compiles and passes cleanly.\n"
+                f"6. Hand off for re-review (marks work finished; the dispatcher re-commits, pushes, and syncs the PR):\n"
+                f"   hermes zerofactory move {task_id} done\n\n"
+                f"NOTE: Do NOT run git commands (git add/commit/push). The factory dispatcher automatically verifies clean conflict resolution and commits with 'fix(merge): resolve merge conflicts with main' upon handoff.\n"
+            )
+        else:
             # Arbitration fix round: the accepted FIX verdict is the whole brief
             # for this one pass. Prior review comments the arbiter did not
             # repeat were deferred and must not be re-addressed here.

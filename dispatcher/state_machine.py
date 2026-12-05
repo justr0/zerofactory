@@ -8,9 +8,16 @@ import time
 from typing import Any, Dict, Mapping, Optional
 
 from .block_reason import (
+    _take_legacy_review_cap_checkout,
     keeps_block_reason,
     record_block_reason_change,
+    record_pending_review_park_fix_retirement,
+    record_review_park_cleanup_retirement,
+    record_terminal_checkout_cleanup_retirement,
     resolve_block_reason,
+    take_pending_review_park_fix,
+    take_review_park_cleanup,
+    take_terminal_checkout_cleanup,
 )
 from .config import resolve_status_assignee
 from .process_manager import (
@@ -658,6 +665,16 @@ def transition_task(
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
 
+    now = int(time.time())
+    retired_terminal_cleanup = (
+        is_operator and current_status != target_status
+        and (current_status == "done" or target_status == "todo")
+        and _take_legacy_review_cap_checkout(meta, now=now)
+    )
+    if current_status == "done" and target_status != "done":
+        meta.pop("manual_close_renewal_pr", None)
+        retired_terminal_cleanup |= take_terminal_checkout_cleanup(meta, previous_metadata=current_meta)
+
     if target_status == "todo":
         meta.pop("awaiting_pr", None)
         meta.pop("close_pr", None)
@@ -757,12 +774,20 @@ def transition_task(
         blocked_reason_type=meta.get("blocked_reason_type"),
         triage_phase=meta.get("triage_phase"),
     )
-    if (
-        current_assignee != "human"
+    leaving_review_park = (
+        current_status != "blocked"
+        or target_status != "blocked"
+        or new_blocked_reason != current_blocked_reason
+        or worker_evidence_replaced_or_removed
+        or current_assignee != "human"
         or new_assignee != "human"
-        or not keeps_block_reason(current_status, target_status, requested_reason)
-    ):
-        meta.pop("pending_review_park_cleanup", None)
+        or meta.get("blocked_reason_type") != current_meta.get("blocked_reason_type")
+        or (
+            current_meta.get("blocked_reason_type") != "approved"
+            and current_meta.get("review_cap_reached")
+            and not meta.get("review_cap_reached")
+        )
+    )
     spawn_route_changed = (
         new_assignee != current_assignee
         or previous_triage_phase != meta.get("triage_phase")
@@ -782,6 +807,13 @@ def transition_task(
         meta.pop("spawn_failure_origin", None)
     if target_status != "todo" or new_assignee != "zf-reviewer":
         meta.pop("reviewer_orphan_recovered", None)
+    if new_assignee == "zf-reviewer" and (
+        target_status == "running"
+        or (target_status == "todo" and (is_operator or current_assignee != "zf-reviewer"))
+    ):
+        # A new review supersedes a queued handoff to the builder, not the
+        # record of comments already accepted.
+        meta.pop("pending_review_builder_route", None)
     if target_status == "todo" and new_assignee == "zf-builder":
         meta.pop("awaiting_approval", None)
         if meta.get("triage_phase") in (
@@ -805,7 +837,6 @@ def transition_task(
             meta["orchestrator_recovery_count"] = max(
                 1, int(meta.get("orchestrator_recovery_count", 0))
             )
-    now = int(time.time())
     if finalize_worker_session:
         stopped_pid = _identity_pid(current_meta.get("worker_process_identity"))
         if is_operator and (not externally_confirmed_teardown or stopped_pid is None):
@@ -877,8 +908,15 @@ def transition_task(
                     if not session.get("ended_at"):
                         session["ended_at"] = now
 
+    park_cleanup_changed, retired_park_cleanup = (
+        take_review_park_cleanup(meta) if leaving_review_park else (False, False)
+    )
+    retired_park_fix = leaving_review_park and take_pending_review_park_fix(
+        meta, now=now, hold_pr=target_status == "blocked" and new_assignee == "human"
+    )
     final_guard = execution_guard
-    if expected_assignee is not None and final_guard is None:
+    guarded_cleanup = park_cleanup_changed or retired_terminal_cleanup or retired_park_fix
+    if final_guard is None and (expected_assignee is not None or guarded_cleanup):
         final_guard = (
             current_status,
             current_worker_pid,
@@ -912,7 +950,11 @@ def transition_task(
         else:
             where = "id = ? AND status IS ? AND metadata IS ?"
             where_params = [task_id, guarded_status, guarded_metadata]
-        if worker_teardown_snapshot is not None or expected_assignee is not None:
+        if (
+            worker_teardown_snapshot is not None
+            or expected_assignee is not None
+            or guarded_cleanup
+        ):
             where += " AND assignee IS ?"
             where_params.append(
                 expected_assignee
@@ -950,6 +992,12 @@ def transition_task(
                 db_path=database_path_for_connection(conn),
             )
         raise ValueError(f"Task '{task_id}' disappeared before its transition")
+    if retired_park_cleanup:
+        record_review_park_cleanup_retirement(cursor, task_id, actor=actor, now=now)
+    if retired_terminal_cleanup:
+        record_terminal_checkout_cleanup_retirement(cursor, task_id, actor=actor, now=now)
+    if retired_park_fix:
+        record_pending_review_park_fix_retirement(cursor, task_id, actor=actor, now=now)
 
     cursor.execute(
         """
