@@ -56,6 +56,10 @@ format_task_changes() (
   local base paths path
   local -a files=()
   base=$(git rev-parse --verify --end-of-options "${ZEROFACTORY_PRECOMMIT_BASE:?}^{commit}")
+  if [ "$base" != "$ZEROFACTORY_PRECOMMIT_BASE" ]; then
+    echo "  (error) Scoped formatting requires a verified commit ID" >&2
+    exit 1
+  fi
   paths=$(mktemp)
   trap 'rm -f -- "$paths"' EXIT
   git diff --name-only --diff-filter=ACMRT -z "$base" -- '*.py' '*.pyi' > "$paths"
@@ -73,6 +77,10 @@ format_task_changes() (
 
 run_format() {
   echo "▶ Zero Factory precommit: format & lint"
+  if [ "${ZEROFACTORY_PRECOMMIT:-}" = "1" ] && [ -z "${ZEROFACTORY_PRECOMMIT_BASE:-}" ]; then
+    echo "  (error) Cannot determine scoped formatting base: ${ZEROFACTORY_PRECOMMIT_BASE_ERROR:-no verified base provided}" >&2
+    return 1
+  fi
   install_log=""
   if ! command -v ruff >/dev/null 2>&1; then
     echo "  (info) ruff not found on PATH — attempting to install ruff==${RUFF_VERSION}..."

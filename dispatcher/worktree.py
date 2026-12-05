@@ -33,7 +33,6 @@ from .config import (
 )
 from .git_ops import git_subprocess_env
 from .process_manager import database_path_for_connection
-from .slop_gate import _resolve_merge_base
 from .state_machine import transition_task
 from .worktree_provision import (
     CheckoutAddIntent,
@@ -3375,12 +3374,88 @@ def _handle_pr_conflict_from_github(
         )
 
 
+def _resolve_precommit_base(workspace_path: Path, target_branch: str | None) -> str:
+    """Prove a comparison commit before the scoped formatter can mutate files."""
+    env = git_subprocess_env()
+
+    def git(
+        *args: str, absent: int | None = None, reject_warnings: bool = False
+    ) -> str | None:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=workspace_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == absent:
+            return None
+        if result.returncode or (reject_warnings and result.stderr.strip()):
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+        return result.stdout.strip()
+
+    def ref_exists(ref: str) -> bool:
+        # Git can warn and omit a malformed ref. Do not fall back on that.
+        refs = git("for-each-ref", "--format=%(refname)", "--", ref, reject_warnings=True)
+        return ref in (refs or "").splitlines()
+
+    remote_head = "refs/remotes/origin/HEAD"
+    remote_prefix = "refs/remotes/origin/"
+    branch = (target_branch or "").strip()
+    if not branch and ref_exists(remote_head):
+        default_ref = git("symbolic-ref", "--quiet", "--no-recurse", remote_head, absent=1)
+        if default_ref:
+            if not default_ref.startswith(remote_prefix):
+                raise RuntimeError(f"Unexpected default branch ref {default_ref}")
+            branch = default_ref.removeprefix(remote_prefix)
+
+    prefixes = (remote_prefix, "refs/heads/")
+    branches = (branch,) if branch else ("main", "master")
+    refs = (prefix + name for prefix in prefixes for name in branches)
+    target_ref = next((ref for ref in refs if ref_exists(ref)), None)
+    if target_ref is None:
+        raise RuntimeError(
+            f"Missing precommit target branch: {branch or 'main or master'}"
+        )
+
+    target = git("show-ref", "--verify", "--hash", target_ref)
+    if not target or git("rev-parse", "--verify", f"{target}^{{commit}}") != target:
+        raise RuntimeError(f"Precommit target is not a commit: {target_ref}")
+    base = git("merge-base", "HEAD", target, absent=1)
+    if not base:
+        raise RuntimeError(
+            f"Precommit target {target_ref} has no common ancestor with HEAD"
+        )
+
+    merge_path = git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
+    if not merge_path:
+        raise RuntimeError("Could not locate MERGE_HEAD")
+    merge_head = Path(merge_path)
+    try:
+        mode = merge_head.lstat().st_mode
+    except FileNotFoundError:
+        return base
+
+    # HEAD has not moved yet, but Git already applied the incoming side to
+    # the index. Diff the resolved worktree against that side, not the fork.
+    invalid_merge = f"MERGE_HEAD does not identify a single merge of {target_ref}"
+    if not stat.S_ISREG(mode):
+        raise RuntimeError(invalid_merge)
+    expected = target.encode("ascii") + b"\n"
+    with merge_head.open("rb") as marker:
+        if marker.read(len(expected) + 1) != expected:
+            raise RuntimeError(invalid_merge)
+    return target
+
+
 def run_deterministic_precommit(
     workspace_path: Path, *, target_branch: str | None = None
 ) -> tuple[bool, str, int]:
     """Execute .zerofactory/precommit.sh in the workspace if present.
 
-    Scoped formatters receive the same merge-base policy as the slop gate.
+    Supply a verified base or a diagnostic to opt-in scoped formatters.
 
     Returns:
         (passed, output_or_error, exit_code)
@@ -3409,10 +3484,16 @@ def run_deterministic_precommit(
         },
         "CI": "1",
         "ZEROFACTORY_PRECOMMIT": "1",
-        "ZEROFACTORY_PRECOMMIT_BASE": _resolve_merge_base(
-            workspace_path, target_branch=target_branch
-        ),
+        "ZEROFACTORY_PRECOMMIT_BASE": "",
+        "ZEROFACTORY_PRECOMMIT_BASE_ERROR": "",
     }
+    try:
+        env["ZEROFACTORY_PRECOMMIT_BASE"] = _resolve_precommit_base(
+            workspace_path, target_branch
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
+        # Custom scripts that don't use changed-path formatting still run.
+        env["ZEROFACTORY_PRECOMMIT_BASE_ERROR"] = str(exc)
 
     try:
         script_arg = str(script_path)
