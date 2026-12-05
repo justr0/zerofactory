@@ -494,8 +494,8 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
     ).raise_for_status()
     discussion_note = (
-        "Discussion only: the label [Grill-with-Docs Human Response] "
-        "does not mean Option A was selected."
+        "[Grill-with-Docs Human Response] is just the label; "
+        "it does not mean Option A was selected."
     )
     api_client.post(
         f"{task_path}/comments", json={"author": "user", "body": discussion_note}

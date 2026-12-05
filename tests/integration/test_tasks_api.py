@@ -562,6 +562,8 @@ def test_interview_reads_old_question_and_reply_outside_discussion(
     "body",
     [
         "[Grill-with-Docs Human Response] Option A: Stable keys",
+        "[Grill-with-Docs Human Response] Option B: Generated keys",
+        "[Grill-with-Docs Human Response] Option C: Composite keys",
         "[Grill-with-Docs Human Response] Selection: Option A",
         "[Grill-with-Docs Human Response]: Selection: Option A",
         "Grill-with-Docs Response: Option A confirmed",
@@ -588,6 +590,16 @@ def test_pending_interview_reads_only_marked_replies(api_client, create_task, bo
     )
     for author, discussion in [
         ("user", "The [Grill-with-Docs Human Response] marker does not imply Option A."),
+        ("user", "Docs example: [Grill-with-Docs Human Response] Option A: Stable keys"),
+        (
+            "user",
+            "[Grill-with-Docs Human Response] is just the label; "
+            "it does not mean Option A was selected.",
+        ),
+        ("human", "[Grill-with-Docs Human Response] Option A confirmed"),
+        ("human", "[Grill-with-Docs Human Response] Option D: Stable keys"),
+        ("human", "[Grill-with-Docs Human Response] Option A:"),
+        ("human", "[Grill-with-Docs Human Response] Option A: \t\nStable keys"),
         ("operator", "Docs example: Grill-with-Docs Response: Option A"),
         ("operator", "[Grill-with-Docs Human Response] Selection:"),
         ("human", "Grill-with-Docs Response:"),

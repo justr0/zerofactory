@@ -3106,7 +3106,8 @@ _INTERVIEW_REPLY_PAYLOAD_SQL = (
             _INTERVIEW_REPLY_PREFIX,
             f"{_INTERVIEW_REPLY_MARKER} Selection:",
             f"{_INTERVIEW_REPLY_MARKER}: Selection:",
-            f"{_INTERVIEW_REPLY_MARKER} ",
+            # The bare bracketed label must introduce a legacy A/B/C option title.
+            *(f"{_INTERVIEW_REPLY_MARKER} Option {letter}:" for letter in "ABC"),
             f"{_LEGACY_INTERVIEW_REPLY_MARKER}: Selection:",
             f"{_LEGACY_INTERVIEW_REPLY_MARKER}:",
         )
