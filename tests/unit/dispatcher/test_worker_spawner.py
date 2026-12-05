@@ -1496,6 +1496,30 @@ def _spawn_builder_with_comments(
         return _prompt_from_spawn(mock_popen)
 
 
+@pytest.mark.parametrize("accepted_feedback", [False, True])
+def test_spawn_conflict_builder_keeps_accepted_review_feedback(accepted_feedback):
+    comment = "**[GitHub PR Comment]**\nPlease fix the unchecked result in the loader."
+    metadata = {"conflict_retries": 1}
+    if accepted_feedback:
+        metadata["conflict_review_feedback"] = {
+            "pr_url": "https://github.com/example/repo/pull/123",
+            "decision": "REVIEW_REQUIRED",
+            "approval_id": None,
+            "approval_at": None,
+            "updated_at": "2026-12-04T12:00:00Z",
+        }
+
+    prompt = _spawn_builder_with_comments(
+        [("reviewer", comment)], "zf-conflict-builder", metadata
+    )
+
+    assert "Your goal as Builder (Conflict Resolution)" in prompt
+    assert "Resolve all conflict markers" in prompt
+    assert "Your goal as Builder (Fix Review Comments)" not in prompt
+    assert ("PULL REQUEST REVIEW COMMENTS TO ADDRESS" in prompt) is accepted_feedback
+    assert prompt.count(comment) == int(accepted_feedback)
+
+
 PRIOR_FINDINGS = [
     (
         "zf-reviewer",
@@ -1524,17 +1548,33 @@ def _fix_round_metadata(verdict_body: str) -> dict:
 
 
 def test_spawn_builder_arbitration_fix_round_prompt_is_the_verdict_only():
-    """A FIX verdict is the builder's whole brief: prior findings it did not
-    repeat are deferred and must not be presented as work to do."""
+    """Only a completed FIX handoff replaces ordinary review feedback."""
     from dispatcher import review_cap_arbitration as arb
 
     verdict = (
         "[AI:zf-gatekeeper] ARBITRATION VERDICT: FIX | REQUEST: arbitration|HEAD: x\n"
-        "1. Race in `refresh()` when two cycles overlap - repro: run two dispatch "
+        "1. Race in `refresh()` when two cycles overlap - repro: run two dispatch cycles."
     )
-    prompt = _spawn_builder_with_comments(
-        PRIOR_FINDINGS, "zf-arb-fix", _fix_round_metadata(verdict.rstrip() + " cycles.")
-    )
+    metadata = _fix_round_metadata(verdict)
+    state = metadata[arb.STATE_KEY]
+    state["decision_pr_url"] = "https://github.com/org/repo/pull/1"
+    state["decision_builder"] = "zf-builder"
+    comments = PRIOR_FINDINGS + [
+        ("zf-dispatcher", f"[AI:zf-dispatcher] Arbitration fix round (1/2)\n\n{verdict}")
+    ]
+
+    # Recover can requeue the builder without review counters while checkout
+    # refresh is still pending. The checkpoint and its audit note are not work.
+    pending = _spawn_builder_with_comments(comments, "zf-arb-pending", metadata)
+    assert "Your goal as Builder (Fix Review Comments)" in pending
+    assert "DEFERRED-FINDING-ONE" in pending
+    assert "DEFERRED-FINDING-TWO" in pending
+    assert "Arbitration Fix Round" not in pending
+    assert verdict not in pending
+
+    # A successful fenced handoff clears the checkpoint and opens the round.
+    del state["decision_pr_url"], state["decision_builder"]
+    prompt = _spawn_builder_with_comments(comments, "zf-arb-fix", metadata)
 
     assert "Your goal as Builder (Arbitration Fix Round)" in prompt
     assert "ARBITRATION FIX ROUND - THE VERDICT BELOW IS YOUR ENTIRE SCOPE" in prompt

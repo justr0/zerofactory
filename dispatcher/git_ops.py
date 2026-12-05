@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from .config import _d, _log
@@ -41,6 +43,61 @@ def git_subprocess_env() -> dict:
     ):
         return _wincompat.git_env()
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def _terminal_pr_push_url(
+    owner: str, repo: str, canonical: str, repo_path: Path, env: dict,
+) -> str:
+    """Select a single effective origin push URL, never the origin alias."""
+    try:
+        result = subprocess.run(
+            ["git", "remote", "get-url", "--push", "--all", "origin"],
+            cwd=repo_path, capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return canonical
+    if result.returncode != 0:
+        return canonical
+    github_url = re.compile(
+        r"(?:https://(?:[-a-z0-9._~:%]+@)?github\.com(?::443)?/"
+        r"|git@github\.com:|ssh://git@(?:github\.com(?::22)?|ssh\.github\.com:443)/)"
+        r"([a-z0-9-]+/[a-z0-9_.-]+)",
+        re.IGNORECASE | re.ASCII,
+    )
+    for url in result.stdout.splitlines():
+        match = github_url.fullmatch(url)
+        if match and match[1].lower().removesuffix(".git") == f"{owner}/{repo}":
+            return url
+    return canonical
+
+
+def _push_terminal_pr_branch_deletion(
+    remote: str, ref: str, head: str, repo_path: Path, fd: int, env: dict,
+) -> bool:
+    """Push the verified lease; any failure requires fresh evidence on retry."""
+    from .worktree import _run_fenced_checkout_git
+
+    # Git can rewrite literal URLs. Pin a fresh alias to the verified endpoint
+    # so neither a second rewrite nor origin fan-out applies.
+    target = f"zf-terminal-{uuid.uuid4().hex}"
+    try:
+        result = _run_fenced_checkout_git(
+            fd, [
+                "git", "-c", f"url.{remote}.insteadOf={target}",
+                "-c", f"url.{remote}.pushInsteadOf={target}",
+                "-c", "http.followRedirects=false",
+                "push", "--no-follow-tags", "--no-recurse-submodules",
+                f"--force-with-lease={ref}:{head}", target, f":{ref}",
+            ],
+            cwd=repo_path, capture_output=True, text=True, timeout=30, env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.debug("Leased branch deletion could not complete: %s", type(exc).__name__)
+        return False
+    if result.returncode != 0:
+        _log.debug("Leased branch deletion exited %d", result.returncode)
+        return False
+    return True
 
 
 def get_default_branch(repo_path: Path) -> str:
@@ -430,7 +487,8 @@ def clean_stale_git_locks(
 
 
 def pull_and_merge_main(
-    workspace_path: Path, repo_path: Path, default_branch: str | None = None
+    workspace_path: Path, repo_path: Path, default_branch: str | None = None,
+    *, run_checkout_git: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> tuple[bool, list[str], str]:
     """Pull and merge latest default branch (e.g. main) into the worktree branch.
 
@@ -439,6 +497,7 @@ def pull_and_merge_main(
     """
     if not workspace_path.exists():
         return False, [], f"Workspace path does not exist: {workspace_path}"
+    run_checkout_git = run_checkout_git or subprocess.run
 
     _d().clean_stale_git_locks(workspace_path)
 
@@ -462,7 +521,7 @@ def pull_and_merge_main(
                 f"Worktree has in-progress merge with unresolved conflicts: {', '.join(existing_conflicts)}",
             )
         # All conflicts resolved, conclude the merge before proceeding
-        commit_res = subprocess.run(
+        commit_res = run_checkout_git(
             ["git", "commit", "--no-edit", "--no-verify"],
             cwd=str(workspace_path),
             capture_output=True,
@@ -519,7 +578,7 @@ def pull_and_merge_main(
         "-m",
         f"Merge branch '{target_ref}' into task branch",
     ]
-    merge_res = subprocess.run(
+    merge_res = run_checkout_git(
         merge_cmd, cwd=str(workspace_path), capture_output=True, text=True, timeout=15
     )
 

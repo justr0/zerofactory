@@ -779,15 +779,19 @@ def fix_round_closed_by(task_meta: dict[str, Any] | None) -> str | None:
 def fix_round_brief(task_meta: dict[str, Any] | None) -> str | None:
     """The accepted FIX verdict body while the bounded fix pass it opened is live.
 
-    Live means the request is ``fix-requested``, no reviewer round has been
-    recorded since (``review_round`` / ``commit_review_count`` are absent - the
-    FIX reset them) and the round was not closed by ``close_fix_round``. Once
-    the reviewer answers the fix commit, ordinary review-comment routing owns
-    the prompt again.
+    A parked FIX checkpoint still has ``decision_pr_url``; only a successful
+    fenced handoff removes it and opens the round. The fix pass stays live
+    until ``close_fix_round`` or a new reviewer round (``review_round`` /
+    ``commit_review_count``), after which ordinary review-comment routing
+    owns the prompt again.
     """
     meta = task_meta or {}
     state = state_of(meta)
-    if state.get("status") != STATUS_FIX_REQUESTED or state.get("fix_round_closed_at"):
+    if (
+        state.get("status") != STATUS_FIX_REQUESTED
+        or "decision_pr_url" in state
+        or state.get("fix_round_closed_at")
+    ):
         return None
     if "review_round" in meta or "commit_review_count" in meta:
         return None

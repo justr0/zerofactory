@@ -18,6 +18,7 @@ def _init_test_db(db_path: Path) -> None:
                 title TEXT,
                 description TEXT,
                 status TEXT DEFAULT 'todo',
+                blocked_reason TEXT,
                 assignee TEXT,
                 priority TEXT DEFAULT 'P1',
                 metadata TEXT,

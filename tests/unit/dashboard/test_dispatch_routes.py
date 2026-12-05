@@ -447,6 +447,14 @@ def test_move_does_not_use_unrelated_quarantine_for_unconfirmed_stop(
     )
     monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", MagicMock())
     monkeypatch.setattr(tasks_routes, "transition_task", transition)
+    # Done now verifies the linked PR before reaching the worker stop guard.
+    # Keep that verification offline and successful to exercise the guard.
+    read_pr = MagicMock(return_value={
+        "url": "https://github.com/example/repo/pull/314",
+        "id": "PR_314",
+        "state": "OPEN",
+    })
+    monkeypatch.setattr("dispatcher.scheduler._read_pr_for_branch_cleanup", read_pr)
 
     response = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
@@ -454,6 +462,7 @@ def test_move_does_not_use_unrelated_quarantine_for_unconfirmed_stop(
     )
 
     assert response.status_code == 409, response.text
+    read_pr.assert_called_once_with("https://github.com/example/repo/pull/314", None)
     result = response.json()
     assert result["ok"] is False
     assert result["outcome"] == "unconfirmed"
@@ -1137,6 +1146,893 @@ def test_recover_serializes_with_current_worker_ownership(
             assert "precommit_retries" not in saved
             assert dispatches == ["task_recovered"]
             assert snapshot(conn)[1] == before[1]
+
+
+@pytest.mark.parametrize(
+    ("departure", "payload", "status"),
+    [
+        ("recover", {"actor": "user"}, "todo"),
+        ("move", {"status": "todo", "actor": "user"}, "todo"),
+        ("move", {"status": "done", "actor": "user"}, "done"),
+        ("move", {"status": "blocked", "reason": "Different human gate"}, "blocked"),
+        ("triage", {"actor": "user"}, "triage"),
+        ("approve", {"actor": "user"}, "todo"),
+        ("reject", {"feedback": "Revise", "actor": "user"}, "triage"),
+    ],
+)
+def test_review_park_departure_retires_checkout_intent(
+    api_client, default_board, tmp_path, departure, payload, status, monkeypatch,
+):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    task_id = "zf-reopen-review-park"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    pr_url = "https://github.com/example/repo/pull/1"
+    if status == "done":
+        monkeypatch.setattr("dispatcher.scheduler._read_pr_for_branch_cleanup", lambda url, _cwd: {
+            "url": url, "id": "PR_1", "state": "OPEN",
+        })
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracked_file = checkout / "tracked.txt"
+    tracked_file.write_text("before recovery")
+    checkout_revision = checkout.stat().st_ctime_ns
+    reason = "Review cap reached; escalating to human review."
+    intent = {"pr_url": pr_url, "checkout_revision": checkout_revision}
+    metadata = {
+        "blocked_reason": reason,
+        "blocked_reason_type": "human-gate",
+        "review_cap_reached": True,
+        "review_park_cleanup": intent,
+        "unrelated": {"keep": True},
+    }
+
+    def read_task():
+        with get_db_conn() as conn:
+            row = conn.execute(
+                "SELECT status, pr_url, workspace_path, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+        return (
+            row["status"],
+            row["pr_url"],
+            row["workspace_path"],
+            json.loads(row["metadata"]),
+        )
+
+    def retirement_events():
+        with get_db_conn() as conn:
+            return [
+                row["actor"]
+                for row in conn.execute(
+                    "SELECT actor FROM task_activity WHERE task_id = ? "
+                    "AND action = 'review_park_cleanup_retired' ORDER BY id",
+                    (task_id,),
+                )
+            ]
+
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url, "
+            "workspace_path, blocked_reason, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Review park', 'blocked', 'human', ?, ?, ?, ?, 1, 1)",
+            (task_id, default_board, pr_url, str(checkout), reason, json.dumps(metadata)),
+        )
+        conn.commit()
+
+    # Staying at the same human gate is not a departure.
+    response = api_client.post(
+        f"{task_url}/move", json={"status": "blocked", "reason": reason, "actor": "user"}
+    )
+    assert response.status_code == 200, response.text
+    assert read_task()[3] == metadata
+    assert retirement_events() == []
+
+    response = api_client.post(f"{task_url}/{departure}", json=payload)
+    assert response.status_code == 200, response.text
+    current_status, current_pr, current_path, saved = read_task()
+    assert (current_status, current_pr, current_path) == (status, pr_url, str(checkout))
+    if status == "blocked":
+        assert saved["blocked_reason"] == payload["reason"]
+    assert "review_park_cleanup" not in saved
+    assert saved["terminal_pr_cleanup"] is False
+    assert saved["unrelated"] == metadata["unrelated"]
+
+    tracked_file.write_text("edited after leaving the park")
+    assert checkout.stat().st_ctime_ns == checkout_revision
+    response = api_client.post(
+        f"{task_url}/move", json={"status": "blocked", "reason": reason, "actor": "user"}
+    )
+    assert response.status_code == 200, response.text
+    current_status, current_pr, current_path, saved = read_task()
+    assert (current_status, current_pr, current_path) == ("blocked", pr_url, str(checkout))
+    assert "review_park_cleanup" not in saved
+    assert saved["terminal_pr_cleanup"] is False
+    assert tracked_file.read_text() == "edited after leaving the park"
+    assert retirement_events() == ["user"]
+
+    stale = api_client.patch(task_url, json={"metadata": {"review_park_cleanup": intent}})
+    assert stale.status_code == 400, stale.text
+    assert read_task()[3] == saved
+    assert retirement_events() == ["user"]
+
+
+@pytest.mark.parametrize(
+    ("departure", "legacy_cutoff"),
+    [
+        ("reason", False), ("pr-url", False), ("report-bug", False),
+        ("move", False), ("move", True), ("recover", False), ("recover", True),
+    ],
+)
+def test_replacing_review_park_voids_accepted_fix(
+    api_client, default_board, departure, legacy_cutoff,
+):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    task_id = "zf-deferred-fix"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    pr_url = "https://github.com/example/repo/pull/1"
+    reason = "Review cap reached; arbitration accepted FIX."
+    fix = {
+        "status": "fix-requested",
+        "decision_pr_url": pr_url,
+        "decision_builder": "zf-builder",
+        "decision_checkout_source": {"workspace": "/checkout"},
+        "attempts": 1,
+    }
+    metadata = {
+        "blocked_reason": reason,
+        "blocked_reason_type": "human-gate",
+        "review_cap_reached": True,
+        "review_cap_arbitration": fix,
+        "review_fix_checkout_journal": {"id": 1},
+    }
+    legacy_retirement = {"legacy": True, "at": 1}
+    if legacy_cutoff:
+        metadata["review_checkout_journal_retired_at"] = legacy_retirement
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url, "
+            "blocked_reason, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Deferred FIX', 'blocked', 'human', ?, ?, ?, 1, 1)",
+            (task_id, default_board, pr_url, reason, json.dumps(metadata)),
+        )
+        conn.commit()
+
+    def snapshot():
+        with get_db_conn() as conn:
+            row = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        return row["status"], json.loads(row["metadata"])
+
+    replay = api_client.post(
+        f"{task_url}/move", json={"status": "blocked", "reason": reason}
+    )
+    assert replay.status_code == 200, replay.text
+    assert snapshot() == ("blocked", metadata)
+    if departure in ("move", "recover"):
+        payload = {"actor": "user"}
+        if departure == "move":
+            payload["status"] = "todo"
+        pending = {
+            **metadata,
+            "pending_checkout_add": {"purpose": "fresh_checkout", "phase": "published"},
+        }
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(pending), task_id)
+            )
+        refused = api_client.post(f"{task_url}/{departure}", json=payload)
+        assert refused.status_code == 409, refused.text
+        assert "pending checkout provisioning" in refused.json()["detail"]
+        assert snapshot() == ("blocked", pending)
+        with get_db_conn() as conn, conn:
+            # Provisioning has settled. Recover must also revoke any earlier
+            # authorization to close the PR, even when FIX owned its journal.
+            settled = dict(metadata, close_pr={"manual_pr_id": "PR_1"})
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(settled), task_id)
+            )
+    if departure == "reason":
+        response = api_client.post(
+            f"{task_url}/move", json={"status": "blocked", "reason": "Operator hold"}
+        )
+    elif departure == "pr-url":
+        response = api_client.patch(
+            task_url, json={"pr_url": "https://github.com/example/repo/pull/2"}
+        )
+    elif departure == "report-bug":
+        response = api_client.post(
+            f"{task_url}/report-bug",
+            json={"title": "Factory defect", "create_issue": False, "actor": "user"},
+        )
+    else:
+        response = api_client.post(f"{task_url}/{departure}", json=payload)
+    assert response.status_code == 200, response.text
+    status, saved = snapshot()
+    assert "review_cap_reached" not in saved
+    assert saved["terminal_pr_cleanup"] is False
+    state = saved["review_cap_arbitration"]
+    assert (state["status"], state["void_reason"], state["attempts"]) == (
+        "void",
+        "fix-park-replaced",
+        1,
+    )
+    assert "review_fix_checkout_journal" not in saved
+    assert saved["review_checkout_journal_retired_at"] == (
+        legacy_retirement if legacy_cutoff else state["voided_at"]
+    )
+    assert not {
+        "decision_pr_url", "decision_builder", "decision_checkout_source"
+    } & state.keys()
+    if departure in ("move", "recover"):
+        assert status == "todo"
+        assert "operator_pr_hold" not in saved
+        assert "close_pr" not in saved
+    else:
+        assert status == "blocked"
+        assert saved["operator_pr_hold"] is True
+    if departure == "report-bug":
+        assert saved["blocked_reason"] == "Internal Zero Factory defect: Factory defect"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "close_pr",
+        "conflict_review_feedback",
+        "legacy_review_park_pr",
+        "manual_close_renewal_pr",
+        "operator_pr_hold",
+        "pending_review_builder_route",
+        "pending_review_park_cleanup",
+        "pr_conflict_checkout_journal",
+        "review_approval_requires_head",
+        "review_cap_arbitration",
+        "review_cap_checkout",
+        "review_checkout_journal_retired_at",
+        "review_fix_checkout_journal",
+        "review_park_cleanup",
+        "terminal_pr_cleanup",
+        "worker_execution_id",
+        "worker_pid",
+        "worker_process_identity",
+    ],
+)
+def test_generic_task_writes_reject_intent_metadata(api_client, default_board, key):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    tasks_url = "/api/plugins/zerofactory/tasks"
+    task_id = "zf-server-intent"
+    create = {"title": "Server intent", "board_slug": default_board, "task_id": task_id}
+    for value in ({"owner": "stale snapshot"}, None):
+        rejected = api_client.post(tasks_url, json={**create, "metadata": {key: value}})
+        assert rejected.status_code == 400, rejected.text
+
+    created = api_client.post(tasks_url, json=create)
+    assert created.status_code == 200, created.text
+    with get_db_conn() as conn:
+        meta = {key: {"owner": "persisted snapshot"}}
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(meta), task_id)
+        )
+        conn.commit()
+    task_url = f"{tasks_url}/{task_id}"
+    for value in ({"owner": "stale snapshot"}, None):
+        rejected = api_client.patch(task_url, json={"metadata": {key: value}})
+        assert rejected.status_code == 400, rejected.text
+
+    updated = api_client.patch(task_url, json={"metadata": {"note": "ordinary edit"}})
+    assert updated.status_code == 200, updated.text
+    with get_db_conn() as conn:
+        row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assert json.loads(row["metadata"]) == {**meta, "note": "ordinary edit"}
+
+
+@pytest.mark.parametrize("change", ["pr-url", "workspace-path", "recover", "move"])
+@pytest.mark.parametrize("already_retained", [False, True])
+def test_dispatcher_done_cleanup_cannot_be_rearmed(
+    api_client, default_board, change, already_retained
+):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    task_id = "zf-deferred-done-cleanup"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    original_pr = "https://github.com/example/repo/pull/1"
+    workspace = "/original/checkout"
+    pr_url = original_pr if change in ("pr-url", "workspace-path") else None
+    intent = {"owner": {"pr_url": pr_url, "workspace_path": workspace}}
+    metadata = {
+        "terminal_pr_cleanup": False if already_retained else intent,
+        "unrelated": {"keep": True},
+    }
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url, "
+            "workspace_path, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Deferred Done', 'done', 'zf-builder', ?, ?, ?, 1, 1)",
+            (task_id, default_board, pr_url, workspace, json.dumps(metadata)),
+        )
+        conn.commit()
+
+    def saved_task():
+        with get_db_conn() as conn:
+            row = conn.execute(
+                "SELECT status, pr_url, workspace_path, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+        return row["status"], row["pr_url"], row["workspace_path"], json.loads(row["metadata"])
+
+    def retirement_actors():
+        with get_db_conn() as conn:
+            return [
+                row["actor"]
+                for row in conn.execute(
+                    "SELECT actor FROM task_activity WHERE task_id = ? "
+                    "AND action = 'terminal_checkout_cleanup_retired' ORDER BY id",
+                    (task_id,),
+                )
+            ]
+
+    ordinary = api_client.patch(task_url, json={"title": "Renamed", "pr_url": pr_url})
+    assert ordinary.status_code == 200, ordinary.text
+    assert saved_task() == ("done", pr_url, workspace, metadata)
+    assert retirement_actors() == []
+    retired = {**metadata, "terminal_pr_cleanup": False}
+
+    if change in ("recover", "move"):
+        payload = {"actor": "user"}
+        if change == "move":
+            payload["status"] = "todo"
+        reopened = api_client.post(f"{task_url}/{change}", json=payload)
+        assert reopened.status_code == 200, reopened.text
+        status, saved_pr, path, saved = saved_task()
+        assert (status, saved_pr, path) == ("todo", pr_url, workspace)
+        assert saved["terminal_pr_cleanup"] is False
+        assert retirement_actors() == ["user"]
+        finished = api_client.post(
+            f"{task_url}/move", json={"status": "done", "actor": "user"}
+        )
+        assert finished.status_code == 200, finished.text
+        status, saved_pr, path, saved = saved_task()
+        assert (status, saved_pr, path) == ("done", pr_url, workspace)
+        assert saved["terminal_pr_cleanup"] is False
+        assert saved["unrelated"] == metadata["unrelated"]
+    else:
+        field, replacement, original = (
+            ("pr_url", "https://github.com/example/repo/pull/2", original_pr)
+            if change == "pr-url"
+            else ("workspace_path", "/other/checkout", workspace)
+        )
+        replaced = api_client.patch(task_url, json={field: replacement})
+        assert replaced.status_code == 200, replaced.text
+        assert saved_task()[3] == retired
+        assert retirement_actors() == ["user"]
+        restored = api_client.patch(task_url, json={field: original})
+        assert restored.status_code == 200, restored.text
+        assert saved_task() == ("done", pr_url, workspace, retired)
+
+    stale = api_client.patch(task_url, json={"metadata": {"terminal_pr_cleanup": intent}})
+    assert stale.status_code == 400, stale.text
+    assert saved_task()[3]["terminal_pr_cleanup"] is False
+    assert retirement_actors() == (
+        ["user"] if change in ("recover", "move") else ["user", "user"]
+    )
+
+
+@pytest.mark.parametrize("pending", ["new", "legacy", "deferred"])
+def test_manual_done_does_not_follow_pr_url_edits(api_client, default_board, pending, monkeypatch):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    task_id = "zf-manual-done-close-target"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    original_pr = "https://github.com/example/repo/pull/1"
+    replacement_pr = "https://github.com/example/repo/pull/2"
+    metadata = {"unrelated": {"keep": True}}
+    authorization = {"pr_url": original_pr, "manual_pr_id": "PR_1", "branch_lease": None}
+    monkeypatch.setattr("dispatcher.scheduler._read_pr_for_branch_cleanup", lambda url, _cwd: {
+        "url": url, "id": "PR_1", "state": "OPEN",
+    })
+
+    def read_task():
+        with get_db_conn() as conn:
+            row = conn.execute(
+                "SELECT status, pr_url, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            return row["status"], row["pr_url"], json.loads(row["metadata"])
+
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url, "
+            "metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Manual close', 'todo', 'zf-builder', ?, ?, 1, 1)",
+            (task_id, default_board, original_pr, json.dumps(metadata)),
+        )
+        conn.commit()
+
+    done = {"status": "done", "actor": "user"}
+    response = api_client.post(f"{task_url}/move", json=done)
+    assert response.status_code == 200, response.text
+    status, pr_url, saved = read_task()
+    assert (status, pr_url) == ("done", original_pr)
+    assert saved["close_pr"] == authorization
+
+    if pending != "new":
+        if pending == "legacy":
+            saved["close_pr"] = True
+        else:
+            saved["terminal_pr_cleanup"] = {
+                "manual": True,
+                "owner": {"pr_url": original_pr},
+            }
+        with get_db_conn() as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(saved), task_id),
+            )
+            conn.commit()
+
+    response = api_client.patch(task_url, json={"pr_url": original_pr})
+    assert response.status_code == 200, response.text
+    assert read_task()[2] == saved
+
+    for pr_url in (replacement_pr, original_pr):
+        response = api_client.patch(task_url, json={"pr_url": pr_url})
+        assert response.status_code == 200, response.text
+        status, saved_url, saved = read_task()
+        assert (status, saved_url) == ("done", pr_url)
+        assert "close_pr" not in saved
+        assert saved["terminal_pr_cleanup"] is False
+        assert saved["unrelated"] == metadata["unrelated"]
+    with get_db_conn() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? "
+            "AND action = 'manual_close_retired'",
+            (task_id,),
+        ).fetchone()[0]
+    assert count == 1
+
+    response = api_client.patch(
+        task_url, json={"metadata": {"close_pr": {"pr_url": original_pr}}}
+    )
+    assert response.status_code == 400, response.text
+
+    response = api_client.post(f"{task_url}/move", json=done)
+    assert response.status_code == 200, response.text
+    assert "close_pr" not in read_task()[2]
+
+    response = api_client.post(
+        f"{task_url}/move", json={"status": "todo", "actor": "user"}
+    )
+    assert response.status_code == 200, response.text
+    response = api_client.post(f"{task_url}/move", json=done)
+    assert response.status_code == 200, response.text
+    assert read_task()[2]["close_pr"] == authorization
+
+
+@pytest.mark.parametrize("case", [
+    "unavailable", "relinked", "legacy", "retired", "retired-aged",
+    "retired-relinked", "retired-reopened", "old-audit-relinked", "automated",
+    "retired-system-done", "retired-triage-system-done",
+    "retired-defect-system-done",
+])
+def test_done_authorizes_the_pr_only_at_an_explicit_verified_move(api_client, default_board, monkeypatch, case):
+    import json
+    import time
+
+    from dashboard.db import get_db_conn, prune_old_activity
+
+    task_id = "zf-done-authorization"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    pr_url = "https://github.com/example/repo/pull/1"
+    replacement_url = "https://github.com/example/repo/pull/2"
+    reopened_before_system_done = {
+        "retired-system-done", "retired-triage-system-done", "retired-defect-system-done",
+    }
+    already_done = {
+        "legacy", "retired", "retired-aged", "retired-relinked", "retired-reopened", "old-audit-relinked",
+    } | reopened_before_system_done
+    initial_status = "done" if case in already_done else "running" if case == "automated" else "todo"
+    initial_metadata = {}
+    if case == "legacy":
+        initial_metadata = {
+            "close_pr": {"pr_url": pr_url},
+            "terminal_pr_cleanup": {"manual": True, "manual_pr_id": None},
+        }
+    elif case in already_done:
+        initial_metadata = {"terminal_pr_cleanup": False}
+        if case in {"retired-aged", "retired-relinked", "retired-reopened"} | reopened_before_system_done:
+            initial_metadata["manual_close_renewal_pr"] = pr_url
+
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Manual close', ?, 'human', ?, ?, 1, 1)",
+            (task_id, default_board, initial_status, pr_url, json.dumps(initial_metadata)),
+        )
+        if case in already_done - {"legacy"}:
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'dispatcher', 'manual_close_unverified', 'Renew authorization', ?)",
+                (task_id, 1 if case == "retired-aged" else int(time.time())),
+            )
+        conn.commit()
+        if case == "retired-aged":
+            assert prune_old_activity(conn, retention_days=1, vacuum=False) >= 1
+            assert not conn.execute(
+                "SELECT 1 FROM task_activity WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            conn.commit()
+
+    reads = []
+
+    def read_pr(url, cwd):
+        reads.append((url, cwd))
+        if case == "unavailable":
+            return {}
+        if case == "relinked":
+            with get_db_conn() as conn:
+                conn.execute("PRAGMA busy_timeout = 1")
+                conn.execute("BEGIN IMMEDIATE")  # The move must not hold the writer.
+                conn.execute("UPDATE tasks SET pr_url = ? WHERE id = ?", (replacement_url, task_id))
+                conn.commit()
+        return {
+            "url": url, "id": "PR_verified", "state": "OPEN", "headRefOid": "a" * 40,
+            "headRefName": f"task/{task_id}", "isCrossRepository": False,
+            "headRepository": {"id": "R_verified"},
+        }
+
+    monkeypatch.setattr("dispatcher.scheduler._read_pr_for_branch_cleanup", read_pr)
+    if case in already_done:
+        automated = api_client.post(f"{task_url}/move", json={"status": "done", "actor": "system"})
+        assert automated.status_code == 200, automated.text
+        assert reads == []
+    if case in {"retired-relinked", "old-audit-relinked"}:
+        for link in (replacement_url, pr_url):
+            relinked = api_client.patch(task_url, json={"pr_url": link})
+            assert relinked.status_code == 200, relinked.text
+    if case == "retired-aged":
+        edited = api_client.patch(task_url, json={"title": "Renamed while Done"})
+        assert edited.status_code == 200, edited.text
+    if case in reopened_before_system_done:
+        if case == "retired-defect-system-done":
+            reopened = api_client.post(
+                f"{task_url}/report-bug",
+                json={"title": "Report a defect", "actor": "user", "create_issue": False},
+            )
+            expected_status = "blocked"
+            assert reopened.status_code == 200, reopened.text
+            assert reopened.json()["issue_created"] is False
+        else:
+            endpoint = "triage" if case == "retired-triage-system-done" else "move"
+            reopened = api_client.post(f"{task_url}/{endpoint}", json={"status": "triage", "actor": "user"})
+            assert reopened.status_code == 200, reopened.text
+            expected_status = "triage"
+        with get_db_conn() as conn:
+            status, raw_metadata = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+        assert status == expected_status
+        assert "manual_close_renewal_pr" not in json.loads(raw_metadata)
+        completed = api_client.post(f"{task_url}/move", json={"status": "done", "actor": "system"})
+        assert completed.status_code == 200, completed.text
+        assert completed.json()["status"] == "done"
+    if case == "retired-reopened":
+        reopened = api_client.post(f"{task_url}/move", json={"status": "todo", "actor": "user"})
+        assert reopened.status_code == 200, reopened.text
+    actor = "system" if case == "automated" else "user"
+    response = api_client.post(f"{task_url}/move", json={"status": "done", "actor": actor})
+    with get_db_conn() as conn:
+        status, saved_pr, raw_metadata = conn.execute(
+            "SELECT status, pr_url, metadata FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    metadata = json.loads(raw_metadata)
+    no_renewal = case in {"automated", "retired-relinked", "old-audit-relinked"} | reopened_before_system_done
+    assert reads == ([] if no_renewal else [(pr_url, None)])
+    assert "manual_close_renewal_pr" not in metadata
+    if case in ("unavailable", "relinked"):
+        assert response.status_code == 409, response.text
+        assert "move to Done again" in response.json()["detail"]
+        assert status == "todo" and "close_pr" not in metadata
+        assert saved_pr == (replacement_url if case == "relinked" else pr_url)
+    else:
+        assert response.status_code == 200, response.text
+        assert status == "done" and saved_pr == pr_url
+        if no_renewal:
+            assert "close_pr" not in metadata
+        else:
+            assert metadata["terminal_pr_cleanup"] is False
+            assert metadata["close_pr"] == {
+                "pr_url": pr_url, "manual_pr_id": "PR_verified",
+                "branch_lease": {
+                    "remote": "https://github.com/example/repo.git", "head": "a" * 40, "repo_id": "R_verified",
+                },
+            }
+
+
+@pytest.mark.parametrize(
+    "intent_key", ["review_park_cleanup", "pending_review_park_cleanup", "review_cap_checkout"]
+)
+def test_review_park_recover_cuts_off_provisioning_before_retirement(
+    api_client, default_board, git_repo, tmp_path, intent_key
+):
+    import json
+    import subprocess
+
+    from dashboard.db import get_db_conn
+    from dispatcher.worktree import (
+        _provisioned_terminal_inventory,
+        _record_review_checkout_provision,
+        _terminal_worktree_identity,
+    )
+
+    task_id = "zf-provision-after-review-park"
+    checkout = str((tmp_path / "checkout").resolve())
+    pr_url = "https://github.com/example/repo/pull/1"
+    branch = f"task/{task_id}"
+    metadata = {
+        "review_cap_reached": True,
+        "blocked_reason_type": "human-gate",
+        intent_key: {"pr_url": "https://github.com/example/repo/pull/1"},
+    }
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=git_repo, check=True, capture_output=True)
+
+    def provision(conn, now):
+        identity = _terminal_worktree_identity(checkout)
+        assert identity is not None
+        inventory = {checkout: identity}
+        _record_review_checkout_provision(
+            conn.cursor(), {"id": task_id}, checkout, inventory, now
+        )
+        return inventory
+
+    git("worktree", "add", "-b", branch, checkout)
+    if intent_key == "review_cap_checkout":
+        from dispatcher.scheduler import _checkout_revision
+
+        metadata[intent_key] = {
+            "path": checkout, "pr_url": pr_url, "revision": list(_checkout_revision(checkout)),
+        }
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, "
+            "workspace_path, pr_url, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Review park', 'blocked', 'human', ?, ?, ?, 1, 1)",
+            (task_id, default_board, checkout, pr_url, json.dumps(metadata)),
+        )
+        old_inventory = provision(conn, 1)
+        conn.commit()
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "user"}
+    )
+    assert response.status_code == 200, response.text
+    with get_db_conn() as conn:
+        task = conn.execute(
+            "SELECT status, metadata, updated_at FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert task["status"] == "todo"
+        saved = json.loads(task["metadata"])
+        assert saved["terminal_pr_cleanup"] is False
+        assert intent_key not in saved
+        assert _provisioned_terminal_inventory(conn.cursor(), task_id, checkout) is None
+        assert _terminal_worktree_identity(checkout) == old_inventory[checkout]
+
+        git("worktree", "remove", checkout)
+        git("worktree", "add", checkout, branch)
+        # The event order, not second-resolution timestamps, defines the cutoff.
+        new_inventory = provision(conn, task["updated_at"])
+        assert new_inventory != old_inventory
+        assert (
+            _provisioned_terminal_inventory(conn.cursor(), task_id, checkout)
+            == new_inventory
+        )
+
+
+@pytest.mark.parametrize("action", ["relink", "reopen"])
+def test_operator_checkout_ownership_change_retires_legacy_cap_fact(
+    api_client, default_board, action,
+):
+    import json
+
+    from dashboard.db import get_db_conn
+
+    task_id = "zf-legacy-cap-ownership-change"
+    pr_url = "https://github.com/example/repo/pull/1"
+    task_url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    fact = {"path": "/legacy/checkout", "pr_url": pr_url, "revision": None}
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, workspace_path, "
+            "pr_url, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Cutover', 'done', 'human', ?, ?, ?, 1, 1)",
+            (task_id, default_board, fact["path"], pr_url, json.dumps({"review_cap_checkout": fact})),
+        )
+        conn.commit()
+
+    assert api_client.patch(task_url, json={"title": "No ownership change"}).status_code == 200
+    with get_db_conn() as conn:
+        saved = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert json.loads(saved["metadata"])["review_cap_checkout"] == fact
+    if action == "relink":
+        response = api_client.patch(task_url, json={"pr_url": "https://github.com/example/repo/pull/2"})
+    else:
+        response = api_client.post(f"{task_url}/move", json={"status": "todo", "actor": "user"})
+    assert response.status_code == 200, response.text
+    with get_db_conn() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        saved = json.loads(task["metadata"])
+        assert "review_cap_checkout" not in saved
+        assert saved["terminal_pr_cleanup"] is False
+        assert task["workspace_path"] == fact["path"]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = "
+            "'terminal_checkout_cleanup_retired'", (task_id,),
+        ).fetchone()[0] == 1
+
+
+def test_recovered_legacy_cap_packages_and_routes_fresh_review_without_replacing_checkout(
+    api_client, default_board, git_repo, tmp_path, monkeypatch,
+):
+    import json
+    import subprocess
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    import dispatcher
+    from dashboard.db import get_db_conn
+    from dispatcher import scheduler
+    from dispatcher.worktree import _terminal_worktree_identity
+
+    task_id = "zf-cutover-packaging"
+    pr_url = "https://github.com/example/repo/pull/1"
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "workspaces"))
+    _, task_root = scheduler._task_worktree_boundary(default_board, task_id, git_repo)
+    task_root.mkdir(parents=True)
+    checkout = task_root / git_repo.name
+    subprocess.run(
+        ["git", "worktree", "add", "-b", f"task/{task_id}", str(checkout)],
+        cwd=git_repo, check=True, capture_output=True,
+    )
+    original = _terminal_worktree_identity(str(checkout), strict=True)
+    assert original is not None
+    metadata = {"review_cap_checkout": {
+        "path": str(checkout), "pr_url": pr_url,
+        "revision": list(scheduler._checkout_revision(str(checkout))),
+    }}
+    with get_db_conn() as conn:
+        db_path = scheduler.database_path_for_connection(conn)
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, workspace_path, "
+            "pr_url, metadata, created_at, updated_at) "
+            "VALUES (?, ?, 'Cutover', 'blocked', 'human', ?, ?, ?, 1, 1)",
+            (task_id, default_board, str(checkout), pr_url, json.dumps(metadata)),
+        )
+        conn.commit()
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "user"},
+    )
+    assert response.status_code == 200, response.text
+    with get_db_conn() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert (task["status"], task["assignee"]) == ("todo", "zf-builder")
+        saved = json.loads(task["metadata"])
+        assert "review_cap_checkout" not in saved
+        assert saved["terminal_pr_cleanup"] is False
+        # Model an accepted Done report after this builder detached.
+        conn.execute(
+            "UPDATE tasks SET status = 'running', metadata = ? WHERE id = ?",
+            (json.dumps(dict(saved, awaiting_pr=True, legacy_packaging_worker_detached=True)), task_id),
+        )
+        conn.commit()
+
+    feedback = {
+        "comment_id": "fresh-review", "author": "trusted-reviewer",
+        "body": "Please handle missing configuration.", "state": "CHANGES_REQUESTED",
+        "created_at": datetime.fromtimestamp(
+            saved["review_checkout_journal_retired_at"]["at"] + 1, tz=timezone.utc,
+        ).isoformat(),
+    }
+    pending_feedback = []
+    real_run = subprocess.run
+
+    def observe(args, *rest, **kwargs):
+        if args[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({
+                "state": "OPEN", "url": pr_url, "id": "PR_cutover",
+                "headRefOid": "a" * 40, "mergeable": "MERGEABLE",
+                "reviewDecision": "CHANGES_REQUESTED" if pending_feedback else "",
+                "reviews": [], "comments": [],
+            }))
+        return real_run(args, *rest, **kwargs)
+
+    def deliver_packaged_pr(conn, cursor, row, _meta, workspace, repo, board, tenant, db, now):
+        return scheduler._route_pr_to_reviewer(
+            conn, cursor, row, workspace, repo, board, tenant, db, now, pr_url,
+            False, scheduler.StepTracker(task_id),
+        )
+
+    package = Mock(side_effect=deliver_packaged_pr)
+    remove = Mock()
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", "3")
+    monkeypatch.setattr(dispatcher, "get_dispatcher_lock_path", lambda: tmp_path / "cycle.lock")
+    monkeypatch.setattr(dispatcher, "reap_active_workers", lambda *a, **kw: 0)
+    monkeypatch.setattr(dispatcher, "reap_active_scanners", lambda *a, **kw: 0)
+    monkeypatch.setattr(dispatcher, "clean_stale_git_locks", lambda *a, **kw: None)
+    monkeypatch.setattr(dispatcher, "resolve_task_repo_path", lambda *a, **kw: git_repo)
+    monkeypatch.setattr(dispatcher, "_remove_worktree", remove)
+    monkeypatch.setattr(dispatcher, "setup_worktree", Mock(return_value=str(checkout)))
+    monkeypatch.setattr(dispatcher, "fetch_pr_review_comments", lambda **kw: pending_feedback)
+    monkeypatch.setattr(scheduler.subprocess, "run", observe)
+    monkeypatch.setattr(scheduler, "_package_candidate_safely", package)
+
+    assert scheduler.run_dispatch_cycle(db_path)["ok"] is True
+    package.assert_called_once()
+    assert package.call_args.args[2]["id"] == task_id
+    assert package.call_args.args[3]["awaiting_pr"] is True
+    assert package.call_args.args[4] == str(checkout)
+    with get_db_conn() as conn:
+        reviewer = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert (reviewer["status"], reviewer["assignee"]) == ("todo", "zf-reviewer")
+        assert reviewer["workspace_path"] == str(checkout)
+        # The review worker parks after review. Preserve work left unpublished.
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'changes-requested' WHERE id = ?",
+            (task_id,),
+        )
+        conn.commit()
+    unpublished = checkout / "unpublished.txt"
+    unpublished.write_text("local work to keep")
+    pending_feedback.append(feedback)
+    stopped = Mock(side_effect=[False, True])
+    monkeypatch.setattr(scheduler, "_stop_polled_review_worker", stopped)
+
+    assert scheduler.run_dispatch_cycle(db_path)["ok"] is True
+    with get_db_conn() as conn:
+        parked = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert parked["status"] == "blocked"
+        assert "processed_review_comment_ids" not in json.loads(parked["metadata"])
+        assert not conn.execute(
+            "SELECT 1 FROM task_comments WHERE task_id = ? AND body LIKE '%missing configuration%'", (task_id,),
+        ).fetchone()
+
+    assert scheduler.run_dispatch_cycle(db_path)["ok"] is True
+    assert stopped.call_count == 2
+    with get_db_conn() as conn:
+        rebuilt = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert (rebuilt["status"], rebuilt["assignee"]) == ("todo", "zf-builder")
+        assert rebuilt["blocked_reason"] is None
+        assert rebuilt["workspace_path"] == str(checkout)
+        routed_meta = json.loads(rebuilt["metadata"])
+        assert routed_meta["terminal_pr_cleanup"] is False
+        assert routed_meta["processed_review_comment_ids"] == [feedback["comment_id"]]
+        assert "pending_review_builder_route" not in routed_meta
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'changes_requested'", (task_id,),
+        ).fetchone()[0] == 1
+        assert not conn.execute(
+            "SELECT 1 FROM task_activity WHERE task_id = ? AND action = 'review_refresh_checkout_captured'",
+            (task_id,),
+        ).fetchone()
+    assert unpublished.read_text() == "local work to keep"
+    remove.assert_not_called()
+    assert _terminal_worktree_identity(str(checkout), strict=True) == original
 
 
 @pytest.mark.parametrize(

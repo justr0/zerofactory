@@ -212,7 +212,7 @@ def test_generic_task_writes_cannot_set_review_cap_checkout(
     assert (after["title"], after["metadata"]) == (before["title"], before["metadata"])
 
 
-def test_recover_retires_review_cap_checkout_authority_without_discarding_proof(
+def test_recover_retires_legacy_review_cap_checkout_and_terminal_authority(
     api_client, create_task, monkeypatch, tmp_path
 ):
     monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
@@ -242,9 +242,19 @@ def test_recover_retires_review_cap_checkout_authority_without_discarding_proof(
     assert _post(api_client, f"{url}/recover", actor="operator")["status"] == "todo"
     recovered = _persisted_task(task_id)
     metadata = json.loads(recovered["metadata"])
-    assert metadata[key] == {**proof, "recovery": True}
+    assert key not in metadata
     assert "review_cap_reached" not in metadata
+    assert metadata["review_checkout_journal_retired_at"] == {
+        "legacy": True,
+        "at": metadata["last_recovered_at"],
+    }
+    assert metadata["terminal_pr_cleanup"] is False
     assert (recovered["workspace_path"], recovered["pr_url"]) == (workspace_path, pr_url)
+    assert [
+        event["actor"]
+        for event in _persisted_activity(task_id)
+        if event["action"] == "terminal_checkout_cleanup_retired"
+    ] == ["operator"]
     _assert_no_block_reason({**recovered, "metadata": metadata})
 
 
@@ -699,6 +709,174 @@ def test_pending_purpose_bound_checkout_rejects_task_patch_writes(
     assert _task_row(task_id) == before
 
 
+@pytest.mark.parametrize("change", ["workspace", "repository", "board", "assignee"])
+def test_patch_retires_deferred_feedback_on_owner_change(
+    api_client, create_task, default_board, monkeypatch, change
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES ('other-board', 1, 1)"
+        )
+        conn.executemany(
+            "INSERT INTO board_repositories "
+            "(board_slug, repo_alias, git_url, created_at, updated_at) VALUES (?, ?, ?, 1, 1)",
+            [
+                (default_board, "frontend", "https://example.com/frontend.git"),
+                (default_board, "backend", "https://example.com/backend.git"),
+                ("other-board", "frontend", "https://example.com/frontend.git"),
+            ],
+        )
+        conn.commit()
+
+    workspace = "/original/checkout"
+    pr_url = "https://github.com/example/repo/pull/42"
+    task_id, url = create_task(
+        "Deferred review feedback",
+        status="todo",
+        assignee="zf-reviewer",
+        repo_alias="frontend",
+        workspace_path=workspace,
+        pr_url=pr_url,
+    )
+    pending = {
+        "source": ["todo", "zf-reviewer", pr_url, None],
+        "verdict": {"pr_url": pr_url, "decision": "CHANGES_REQUESTED"},
+    }
+    _set_block_reason(task_id, None, {"pending_review_builder_route": pending})
+    assert api_client.patch(
+        url, json={"title": "Renamed", "workspace_path": workspace}
+    ).status_code == 200
+    assert json.loads(_persisted_task(task_id)["metadata"]) == {
+        "pending_review_builder_route": pending
+    }
+    key, replacement, original = {
+        "workspace": ("workspace_path", "/replacement/checkout", workspace),
+        "repository": ("repo_alias", "backend", "frontend"),
+        "board": ("board_slug", "other-board", default_board),
+        "assignee": ("assignee", "zf-builder", "zf-reviewer"),
+    }[change]
+    for value in (replacement, original):
+        updated = api_client.patch(url, json={key: value})
+        assert updated.status_code == 200, updated.text
+        saved = _persisted_task(task_id)
+        assert saved[key] == value
+        assert json.loads(saved["metadata"]) == {
+            "operator_pr_hold": True,
+            "terminal_pr_cleanup": False,
+        }
+    assert [
+        event["actor"]
+        for event in _persisted_activity(task_id)
+        if event["action"] == "review_builder_route_retired"
+    ] == ["user"]
+    _post(api_client, f"{url}/recover", actor="operator")
+    recovered = json.loads(_persisted_task(task_id)["metadata"])
+    assert "operator_pr_hold" not in recovered
+    assert "pending_review_builder_route" not in recovered
+    assert recovered["terminal_pr_cleanup"] is False
+
+
+@pytest.mark.parametrize("saved_pr_suffix", ["", "/files"])
+def test_recover_retires_deferred_review_handoff_without_holding_task(
+    api_client, create_task, monkeypatch, saved_pr_suffix
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    from dispatcher.scheduler import _review_builder_route_source
+
+    pr_url = "https://github.com/example/repo/pull/42"
+    saved_pr_url = pr_url + saved_pr_suffix
+    task_id, url = create_task(
+        "Recover accepted review feedback",
+        status="blocked",
+        assignee="human",
+        pr_url=saved_pr_url,
+    )
+    reason = "changes-requested"
+    feedback = "Handle the empty input case."
+    comment_id = "PRRC_42"
+    _set_block_reason(task_id, reason, {"blocked_reason_type": reason})
+    pending = {
+        "source": _review_builder_route_source(_persisted_task(task_id)),
+        "verdict": {"pr_url": pr_url, "decision": "APPROVED", "approval_at": ""},
+    }
+    _set_block_reason(
+        task_id,
+        reason,
+        {
+            "blocked_reason_type": reason,
+            "pending_review_builder_route": pending,
+            "processed_review_comment_ids": [comment_id],
+        },
+    )
+    _post(api_client, f"{url}/comments", author="zf-reviewer", body=feedback)
+    with get_db_conn() as conn:
+        block_floor = conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'zf-reviewer', 'blocked', 'changes-requested', 1)",
+            (task_id,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'zf-reviewer', 'review_comment', ?, 1)",
+            (task_id, feedback),
+        )
+        conn.commit()
+
+    _post(api_client, f"{url}/recover", actor="operator")
+
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"], row["pr_url"]) == (
+        "todo", "zf-builder", saved_pr_url,
+    )
+    saved = json.loads(row["metadata"])
+    assert "pending_review_builder_route" not in saved
+    assert "operator_pr_hold" not in saved
+    assert saved["terminal_pr_cleanup"] is False
+    assert saved["processed_review_comment_ids"] == [comment_id]
+    assert saved["review_approval_requires_head"] == {"pr_url": pr_url, "block_id": block_floor}
+    task = api_client.get(url).json()["task"]
+    assert any(comment["body"] == feedback for comment in task["comments"])
+    history = [(event["action"], event["actor"]) for event in _persisted_activity(task_id)]
+    assert ("review_comment", "zf-reviewer") in history
+    assert ("review_builder_route_retired", "operator") in history
+
+
+@pytest.mark.parametrize(
+    "journals",
+    [
+        {"pr_conflict_checkout_journal": {"id": 1}},
+        {"review_fix_checkout_journal": {"id": 2}},
+        {"pr_conflict_checkout_journal": None, "review_fix_checkout_journal": {"id": 2}},
+    ],
+)
+def test_recover_retires_standalone_checkout_journals(
+    api_client, create_task, monkeypatch, journals
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    pr_url = "https://github.com/example/repo/pull/42"
+    task_id, url = create_task(
+        "Recover deferred checkout work", status="blocked", assignee="human", pr_url=pr_url
+    )
+    _set_human_gate(task_id, "Waiting for an operator", **journals)
+
+    _post(api_client, f"{url}/recover", actor="operator")
+
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"], row["pr_url"]) == ("todo", "zf-builder", pr_url)
+    saved = json.loads(row["metadata"])
+    assert not journals.keys() & saved.keys()
+    assert "operator_pr_hold" not in saved
+    assert saved["terminal_pr_cleanup"] is False
+    assert saved["review_checkout_journal_retired_at"] == saved["last_recovered_at"]
+    assert [
+        event["actor"] for event in _persisted_activity(task_id)
+        if event["action"] == "terminal_checkout_cleanup_retired"
+    ] == ["operator"]
+    response = api_client.patch(url, json={"metadata": {"review_checkout_journal_retired_at": None}})
+    assert response.status_code == 400, response.text
+
+
 @pytest.mark.parametrize(
     ("method", "route", "status", "payload"),
     [
@@ -1147,7 +1325,9 @@ def test_interview_reply_rejects_non_pending_task_without_mutation(
         assert after[field] == before[field]
 
 
-def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(api_client, create_task):
+def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
+    api_client, create_task, monkeypatch
+):
     """Human moves are terminal; builder completion queues PR packaging."""
     task_id, url = create_task("Done Semantics Task", status="todo", assignee="zf-builder")
     move_url = f"{url}/move"
@@ -1183,10 +1363,19 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(api_client, cre
     assert metadata().get("awaiting_pr") is None
 
     # A human close with an open PR marks it for archival until requeued.
-    api_client.patch(url, json={"pr_url": "https://github.com/example/repo/pull/42"})
+    pr_url = "https://github.com/example/repo/pull/42"
+    monkeypatch.setattr(
+        "dispatcher.scheduler._read_pr_for_branch_cleanup",
+        lambda url, _cwd: {"url": url, "id": "PR_42", "state": "OPEN"},
+    )
+    assert api_client.patch(url, json={"pr_url": pr_url}).status_code == 200
     _post(api_client, move_url, status="done", actor="user")
     meta = metadata()
-    assert meta.get("close_pr") is True
+    assert meta.get("close_pr") == {
+        "pr_url": pr_url,
+        "manual_pr_id": "PR_42",
+        "branch_lease": None,
+    }
     assert meta.get("awaiting_pr") is None
     _post(api_client, move_url, status="todo", actor="user")
     assert metadata().get("close_pr") is None
@@ -1235,12 +1424,27 @@ def test_blocked_assignment_and_same_status_reason(
     assert _activity(kept, "blocked") == history
 
 
+@pytest.mark.parametrize("change", ["recover", "replace-pr"])
 def test_approved_review_reason_survives_pr_edits_and_recovery_keeps_history(
-    api_client, create_task, monkeypatch, tmp_path
+    api_client, create_task, monkeypatch, tmp_path, change
 ):
     monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
     pr_url, workspace = "https://github.com/example/repo/pull/42", str(tmp_path)
-    reason = "Reviewer approved; awaiting human merge"
+    reason, key = "Reviewer approved; awaiting human merge", "review_park_cleanup"
+    entry = tmp_path.stat()
+    meta = {
+        "blocked_reason": reason, "blocked_reason_type": "approved",
+        "legacy_review_park_pr": {
+            "pr_url": "https://github.com/example/repo/pull/44",
+            "row_pr_url": pr_url,
+        },
+        key: {
+            "owner": {"pr_url": pr_url, "workspace_path": workspace, "assignee": "human"},
+            "pr_url": pr_url,
+            "repo_path": str(tmp_path.parent),
+            "checkout_revision": [entry.st_dev, entry.st_ino, entry.st_ctime_ns],
+        },
+    }
     task_id, url = create_task(
         "Approved review park",
         status="blocked",
@@ -1249,22 +1453,43 @@ def test_approved_review_reason_survives_pr_edits_and_recovery_keeps_history(
         workspace_path=workspace,
         metadata={"blocked_reason": reason, "blocked_reason_type": "approved"},
     )
-    history = _activity(api_client.get(url).json()["task"], "blocked")
-    for payload in (
-        {"title": "Parked", "pr_url": pr_url, "metadata": {"source": "operator"}},
-        {"pr_url": "https://github.com/example/repo/pull/43"},
-        {"pr_url": pr_url},
-    ):
-        response = api_client.patch(url, json=payload)
-        assert response.status_code == 200, response.text
-        saved = api_client.get(url).json()["task"]
-        assert (saved["pr_url"], saved["blocked_reason"]) == (payload["pr_url"], reason)
-        assert saved["metadata"]["source"] == "operator"
-        assert saved["metadata"]["blocked_reason_type"] == "approved"
-        assert _activity(saved, "blocked") == history
+    _set_block_reason(task_id, reason, meta)
+    _post(api_client, f"{url}/move", status="blocked", actor="operator", reason=reason)
+    assert api_client.get(url).json()["task"]["metadata"] == meta
+    if change == "replace-pr":
+        history = _activity(api_client.get(url).json()["task"], "blocked")
+        for payload in (
+            {"title": "Parked", "pr_url": pr_url, "metadata": {"source": "operator"}},
+            {"pr_url": "https://github.com/example/repo/pull/43"},
+            {"pr_url": pr_url},
+        ):
+            response = api_client.patch(url, json=payload)
+            assert response.status_code == 200, response.text
+            saved = api_client.get(url).json()["task"]
+            assert (saved["pr_url"], saved["blocked_reason"]) == (payload["pr_url"], reason)
+            if "title" in payload:
+                assert saved["metadata"][key] == meta[key]
+                assert saved["metadata"]["legacy_review_park_pr"] == meta["legacy_review_park_pr"]
+                assert "terminal_pr_cleanup" not in saved["metadata"]
+            else:
+                assert key not in saved["metadata"]
+                assert "legacy_review_park_pr" not in saved["metadata"]
+                assert saved["metadata"]["terminal_pr_cleanup"] is False
+            assert saved["metadata"]["source"] == "operator"
+            assert saved["metadata"]["blocked_reason_type"] == "approved"
+            assert _activity(saved, "blocked") == history
+        assert sum(
+            event["action"] == "review_park_cleanup_retired"
+            for event in _persisted_activity(task_id)
+        ) == 1
+        return
 
     assert _post(api_client, f"{url}/recover", actor="operator")["status"] == "todo"
     _assert_no_block_reason(api_client.get(url).json()["task"])
+    recovered_meta = json.loads(_persisted_task(task_id)["metadata"])
+    assert key not in recovered_meta
+    assert "legacy_review_park_pr" not in recovered_meta
+    assert recovered_meta["terminal_pr_cleanup"] is False
     manual_reason = "Paused for operator edits"
     _post(
         api_client, f"{url}/move", status="blocked", actor="operator", reason=manual_reason
@@ -1272,13 +1497,12 @@ def test_approved_review_reason_survives_pr_edits_and_recovery_keeps_history(
     reblocked = api_client.get(url).json()["task"]
     assert (reblocked["status"], reblocked["assignee"]) == ("blocked", "human")
     assert (reblocked["pr_url"], reblocked["workspace_path"]) == (pr_url, workspace)
-    assert reblocked["blocked_reason"] == manual_reason
-    assert reblocked["metadata"]["blocked_reason"] == manual_reason
+    assert reblocked["blocked_reason"] == reblocked["metadata"]["blocked_reason"] == manual_reason
+    assert key not in reblocked["metadata"]
+    assert reblocked["metadata"]["terminal_pr_cleanup"] is False
     assert [
-        e["details"]
-        for e in _persisted_activity(task_id)
-        if e["action"] == "blocked"
-    ] == [reason, manual_reason]
+        e["details"] for e in _persisted_activity(task_id) if e["action"] == "blocked"
+    ] == [reason, reason, manual_reason]
 
 
 def test_blocked_move_with_empty_reason_preserves_typed_park(api_client, create_task):
@@ -1482,12 +1706,12 @@ def test_agent_running_or_done_report_requires_current_worker_execution(
     assert any(item["action"] == "move_rejected" for item in task["activity"])
 
     # A replacement builder has the same role but a different dispatcher execution id.
-    _, url = create_task(
+    task_id, url = create_task(
         "Replaced worker completion report",
         status="running",
         assignee="zf-builder",
-        metadata={"worker_execution_id": "execution-new"},
     )
+    _set_block_reason(task_id, None, {"worker_execution_id": "execution-new"})
     response = api_client.post(
         f"{url}/move",
         json={

@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import count
 from pathlib import Path
@@ -19,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dispatcher import fcntl
-from dispatcher.scheduler import run_dispatch_cycle
+from dispatcher.scheduler import _review_poll_snapshot, run_dispatch_cycle
 
 
 _TASK_COLS = "(id, title, description, status, assignee, priority, metadata, skills, workspace_kind, workspace_path, branch_name, board_slug, tenant, pr_url, updated_at, created_at)"
@@ -341,19 +342,23 @@ def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
 
 
 @pytest.mark.parametrize("reject_unblock_activity", [False, True])
+@pytest.mark.parametrize("abandoned_fence", [False, True])
 def test_run_dispatch_cycle_unblocks_prerequisite_dependencies(
-    tmp_path: Path, reject_unblock_activity: bool
+    tmp_path: Path, reject_unblock_activity: bool, abandoned_fence: bool,
 ):
     """Task blocked on parent task is automatically unblocked when parent is done."""
+    from dispatcher.scheduler import _review_checkout_fence, _review_poll_snapshot
+
     db_path = tmp_path / "test.db"
     _init_test_db(db_path)
 
     common = {"assignee": "zf-builder", "updated_at": 1000, "created_at": 1000}
-    _insert_task(db_path, id="parent-1", title="Parent", status="done", **common)
+    _insert_task(db_path, id="parent-1", title="Parent", status="blocked", **common)
     _insert_task(
         db_path, id="child-1", title="Child", status="blocked",
         blocked_reason="Waiting for parent",
-        metadata=json.dumps({"blocked_reason": "Waiting for parent"}), **common,
+        metadata=json.dumps({"blocked_reason": "Waiting for parent"}),
+        pr_url="https://github.com/foo/bar/pull/17", **common,
     )
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -366,6 +371,13 @@ def test_run_dispatch_cycle_unblocks_prerequisite_dependencies(
                 "WHEN NEW.action = 'unblock' BEGIN SELECT RAISE(ABORT, 'unblock rejected'); END"
             )
         conn.commit()
+        if abandoned_fence:
+            with _review_checkout_fence(
+                conn, "child-1", db_path, _review_poll_snapshot(_read_task(db_path, "child-1")),
+            ) as fd:
+                assert fd is not None
+            conn.execute("INSERT INTO zf_checkout_fences VALUES ('child-1')")
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = 'parent-1'")
 
     lock_file = tmp_path / "dispatcher.lock"
     import dispatcher
@@ -384,6 +396,8 @@ def test_run_dispatch_cycle_unblocks_prerequisite_dependencies(
 
     child = _read_task(db_path, "child-1")
     with sqlite3.connect(db_path) as conn:
+        if abandoned_fence:
+            assert not conn.execute("SELECT 1 FROM zf_checkout_fences").fetchone()
         actions = [action for _, action, _, _ in _task_activity(conn, "child-1")]
     if reject_unblock_activity:
         assert child["status"] == "blocked"
@@ -860,6 +874,233 @@ def test_packaging_recovery_rejects_same_board_cross_task_symlink(
         assert conn.execute(
             "SELECT workspace_path FROM tasks WHERE id = 'persisted-task'"
         ).fetchone()[0] == str(persisted_task_root / "repo")
+
+
+@pytest.mark.parametrize("pr_state", ["MERGED", "CLOSED"])
+def test_terminal_poll_recovers_checkout_fence_before_workspace_repair(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, pr_state: str,
+):
+    import dispatcher
+    from dispatcher.scheduler import _review_checkout_fence, _review_poll_snapshot
+    from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id, pr_url = "fenced-checkout", "https://github.com/foo/bar/pull/51"
+    branch = f"task/{task_id}"
+    workspace_root = tmp_path / "workspaces"
+    task_root = workspace_root / "b1" / "worktrees" / task_id
+    task_root.mkdir(parents=True)
+    legacy = task_root / "legacy"
+    replacement = task_root / git_repo.name
+    git_run = subprocess.run
+    git_run(
+        ["git", "worktree", "add", "-b", branch, str(replacement)],
+        cwd=git_repo, check=True, capture_output=True,
+    )
+    _insert_task(
+        db_path, id=task_id, status="blocked", assignee="human", board_slug="b1",
+        workspace_path=str(legacy), branch_name=branch, pr_url=pr_url,
+    )
+    original = _read_task(db_path, task_id)
+    pr_view = MagicMock(return_value=MagicMock(
+        returncode=0, stdout=json.dumps({"state": pr_state, "url": pr_url}),
+    ))
+
+    def run_command(cmd, *args, **kwargs):
+        if cmd[0] == "gh":
+            return pr_view(cmd, *args, **kwargs)
+        return git_run(cmd, *args, **kwargs)
+
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "")
+    with (
+        closing(sqlite3.connect(db_path)) as owner,
+        patch.multiple(
+            dispatcher, get_dispatcher_lock_path=lambda: tmp_path / "dispatcher.lock",
+            resolve_task_repo_path=lambda *_, **__: git_repo,
+            _delete_remote_branch=MagicMock(),
+        ),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run_command),
+    ):
+        with _review_checkout_fence(owner, task_id, db_path, _review_poll_snapshot(original)) as fd:
+            assert fd is not None
+            # Normal provisioning and review share the lock for the connected DB,
+            # even when the caller supplies a different fallback spelling.
+            with _checkout_file_lock(
+                _task_checkout_lock_path(owner, tmp_path / "fallback.db", task_id)
+            ) as ordinary_fd:
+                assert ordinary_fd is None
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            assert _read_task(db_path, task_id) == original
+            assert replacement.is_dir()
+            pr_view.assert_not_called()
+
+        # The replacement was installed, but the process died before clearing
+        # the committed fence or publishing the replacement path.
+        with owner:
+            owner.execute("INSERT INTO zf_checkout_fences VALUES (?)", (task_id,))
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        assert not owner.execute("SELECT 1 FROM zf_checkout_fences").fetchone()
+        assert not replacement.exists()
+        final = _read_task(db_path, task_id)
+        assert final["status"] == "done"
+        assert final["workspace_path"] is None
+        assert owner.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = ?",
+            (task_id, pr_state.lower()),
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("accepted_feedback", [False, True])
+def test_conflict_refresh_recovers_after_cycle_repairs_legacy_workspace(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, accepted_feedback: bool,
+):
+    import dispatcher
+    from dispatcher.worktree import _terminal_worktree_identity
+    from dispatcher.worktree_provision import CheckoutAddIntent, load_checkout_add
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id, pr_url = "conflict-recovery", "https://github.com/foo/bar/pull/52"
+    branch = f"task/{task_id}"
+    workspace_root = tmp_path / "workspaces"
+    root = workspace_root / "b1" / "worktrees" / task_id
+    root.mkdir(parents=True)
+    legacy, canonical = root / "legacy", root / git_repo.name
+    git_run = subprocess.run
+
+    def git(cwd, *args):
+        return git_run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git(git_repo, "remote", "add", "origin", str(git_repo))
+    git(git_repo, "worktree", "add", "-b", branch, str(legacy))
+    (legacy / "README.md").write_text("task edit\n")
+    git(legacy, "commit", "-am", "Task edit")
+    head = git(legacy, "rev-parse", "HEAD")
+    original = _terminal_worktree_identity(str(legacy))
+    assert original is not None
+
+    def advance_base():
+        (git_repo / "README.md").write_text("base edit\n")
+        git(git_repo, "commit", "-am", "Base edit")
+
+    if not accepted_feedback:
+        advance_base()
+
+    _insert_task(
+        db_path, id=task_id, status="blocked", assignee="zf-reviewer", board_slug="b1",
+        workspace_path=str(legacy), branch_name=branch, pr_url=pr_url,
+    )
+
+    def run_command(cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            initial_feedback = accepted_feedback and not seen_paths
+            return MagicMock(returncode=0, stdout=json.dumps({
+                "state": "OPEN",
+                "url": pr_url,
+                "mergeable": "MERGEABLE" if initial_feedback else "CONFLICTING",
+                "reviewDecision": "CHANGES_REQUESTED" if initial_feedback else None,
+                "headRefOid": head,
+            }))
+        assert cmd[0] == "git", cmd
+        return git_run(cmd, *args, **kwargs)
+
+    real_setup = dispatcher.setup_worktree
+    seen_paths = []
+
+    def setup(*args, **kwargs):
+        seen_paths.append(_read_task(db_path, task_id)["workspace_path"])
+        if accepted_feedback and len(seen_paths) == 1:
+            # Main advances after the poll accepted feedback on a mergeable PR.
+            advance_base()
+        checkout = real_setup(*args, **kwargs)
+        assert checkout == str(canonical)
+        if len(seen_paths) == 1:
+            assert git(canonical, "diff", "--name-only", "--diff-filter=U") == "README.md"
+            raise KeyboardInterrupt
+        return checkout
+
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_GIT", raising=False)
+    monkeypatch.setenv("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3")
+    monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
+    with (
+        patch.multiple(
+            dispatcher, get_dispatcher_lock_path=lambda: tmp_path / "dispatcher.lock",
+            resolve_task_repo_path=lambda *_, **__: git_repo,
+            setup_worktree=setup, stop_task_worker=MagicMock(return_value=True),
+            fetch_pr_review_comments=lambda **_: [],
+            spawn_agent_worker=MagicMock(),
+        ),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run_command),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            run_dispatch_cycle(db_path)
+        interrupted = _read_task(db_path, task_id)
+        assert interrupted["workspace_path"] == str(legacy)
+        if accepted_feedback:
+            pending = json.loads(interrupted["metadata"])["pending_review_builder_route"]
+            assert pending["head"] == head
+            assert pending["verdict"]["pr_url"] == pr_url
+        else:
+            ref = json.loads(interrupted["metadata"])["pr_conflict_checkout_journal"]
+            with closing(sqlite3.connect(db_path)) as observer:
+                details = observer.execute(
+                    "SELECT details FROM task_activity WHERE id = ? AND task_id = ?",
+                    (ref["id"], task_id),
+                ).fetchone()[0]
+            proof = json.loads(details)
+            assert proof["inventory"] == {str(legacy): original}
+            assert proof["workspace"] == str(legacy) and proof["owner"] == ref["owner"]
+            intent = CheckoutAddIntent(**proof["checkout_add"])
+            assert (intent.repo, intent.checkout, intent.branch_ref) == (
+                str(git_repo.resolve()), str(canonical.resolve()), f"refs/heads/{branch}",
+            )
+            receipt = load_checkout_add(intent)
+            assert receipt is not None and not receipt.locked
+        assert not legacy.exists()
+        replacement = _terminal_worktree_identity(str(canonical))
+        assert replacement is not None
+        merge_head = git(canonical, "rev-parse", "MERGE_HEAD")
+        (canonical / "README.md").write_text("partial resolution from before restart\n")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("INSERT INTO zf_checkout_fences VALUES (?)", (task_id,))
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        dispatcher.spawn_agent_worker.assert_not_called()
+
+    assert seen_paths == [str(legacy), str(legacy if accepted_feedback else canonical)]
+    task = _read_task(db_path, task_id)
+    assert (task["status"], task["assignee"], task["workspace_path"]) == (
+        "todo", "zf-builder", str(canonical),
+    )
+    metadata = json.loads(task["metadata"])
+    assert metadata["conflict_retries"] == 1
+    assert "pending_review_builder_route" not in metadata
+    assert "pr_conflict_checkout_journal" not in metadata
+    assert _terminal_worktree_identity(str(canonical)) == replacement
+    if accepted_feedback:
+        assert metadata["review_round"] == metadata["commit_review_count"] == 1
+        assert metadata["last_reviewed_commit"] == head
+        assert metadata["conflict_review_feedback"]["pr_url"] == pr_url
+    assert git(canonical, "rev-parse", "MERGE_HEAD") == merge_head
+    assert (canonical / "README.md").read_text() == "partial resolution from before restart\n"
+    with sqlite3.connect(db_path) as conn:
+        assert not conn.execute("SELECT 1 FROM zf_checkout_fences").fetchone()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'review_refresh_checkout_captured'",
+            (task_id,),
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT action FROM task_activity WHERE task_id = ? AND action = 'pr_conflict'",
+            (task_id,),
+        ).fetchall() == [("pr_conflict",)]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'changes_requested'",
+            (task_id,),
+        ).fetchone() == (int(accepted_feedback),)
 
 
 @pytest.mark.parametrize(
@@ -2466,7 +2707,8 @@ def test_run_dispatch_cycle_skips_pr_conflict_for_queued_or_builder_task(
         assert meta.get("conflict_retries", 1) == 1
 
 
-def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path: Path):
+@pytest.mark.parametrize("kind", ["inventory", "candidates"])
+def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path: Path, kind: str):
     """A conflicting PR awaiting human review is routed to zf-builder for resolution."""
     db_path = tmp_path / "test.db"
     _init_test_db(db_path)
@@ -2485,10 +2727,24 @@ def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path
 
     lock_file = tmp_path / "dispatcher.lock"
     import dispatcher
+    head = "a" * 40
+    checkout_stat = workspace.lstat()
+    sibling = workspace.with_name("sibling")
+    primary = {
+        "workspace_inode": f"{checkout_stat.st_dev}:{checkout_stat.st_ino}",
+        "branch": "refs/heads/task/t-conf-blocked",
+    }
+    original_sibling = {"workspace_inode": "original-sibling"}
+    inventory = {str(workspace): primary, str(sibling): original_sibling}
+
+    def capture_terminal(*_args):
+        return {f"worktree_{kind}": dict(inventory)}
 
     def fake_run(cmd, *args, **kwargs):
         if "rev-parse" in cmd:
             return MagicMock(returncode=0, stdout=str(tmp_path))
+        if cmd[:3] == ["gh", "pr", "view"]:
+            inventory[str(sibling)] = {"workspace_inode": "replacement-sibling"}
         return MagicMock(
             returncode=0,
             stdout=json.dumps(
@@ -2496,6 +2752,7 @@ def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path
                     "state": "OPEN",
                     "mergeable": "CONFLICTING",
                     "url": "https://github.com/foo/bar/pull/20",
+                    "headRefOid": head,
                 }
             ),
         )
@@ -2511,6 +2768,7 @@ def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path
             },
         ),
         patch("dispatcher.resolve_task_repo_path", return_value=tmp_path),
+        patch("dispatcher.scheduler._capture_terminal_worktrees", side_effect=capture_terminal) as capture,
         patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run),
         patch.object(
             dispatcher, "_handle_pr_conflict_from_github"
@@ -2518,7 +2776,21 @@ def test_run_dispatch_cycle_routes_blocked_human_pr_conflict_to_builder(tmp_path
     ):
         res = run_dispatch_cycle(db_path)
         assert res["ok"] is True
+        capture.assert_called_once()
         mock_handle_conflict.assert_called_once()
+        assert mock_handle_conflict.call_args.args[1] == "t-conf-blocked"
+        assert mock_handle_conflict.call_args.kwargs == {
+            "expected_source": {
+                "workspace": str(workspace),
+                kind: {str(sibling): original_sibling, str(workspace): primary},
+            },
+            "expected_snapshot": _review_poll_snapshot(_read_task(db_path, "t-conf-blocked")),
+            "expected_repository": ("b1", None, None),
+            "expected_checkout": (checkout_stat.st_dev, checkout_stat.st_ino, checkout_stat.st_ctime_ns),
+            "pr_id": None,
+            "pr_url": "https://github.com/foo/bar/pull/20",
+            "pr_head": head,
+        }
 
 
 def test_run_dispatch_cycle_routes_blocked_builder_pr_conflict_to_builder(
@@ -2576,6 +2848,17 @@ def test_run_dispatch_cycle_routes_blocked_builder_pr_conflict_to_builder(
         res = run_dispatch_cycle(db_path)
         assert res["ok"] is True
         mock_handle_conflict.assert_called_once()
+        assert mock_handle_conflict.call_args.args[1] == "t-conf-builder-blocked"
+        checkout_stat = workspace.lstat()
+        assert mock_handle_conflict.call_args.kwargs == {
+            "expected_snapshot": _review_poll_snapshot(_read_task(db_path, "t-conf-builder-blocked")),
+            "expected_repository": ("b1", None, None),
+            "expected_source": {"workspace": str(workspace), "capture_lost": True},
+            "expected_checkout": (checkout_stat.st_dev, checkout_stat.st_ino, checkout_stat.st_ctime_ns),
+            "pr_id": None,
+            "pr_url": "https://github.com/foo/bar/pull/30",
+            "pr_head": None,
+        }
 
 
 def test_run_dispatch_cycle_logs_conflict_fixing_activity(tmp_path: Path):
@@ -2706,62 +2989,610 @@ def test_run_dispatch_cycle_logs_conflict_resolved_activity(tmp_path: Path):
         assert old_metadata.keys().isdisjoint(json.loads(row["metadata"]))
 
 
-def test_run_dispatch_cycle_manual_done_archives_pr_and_stays_done(tmp_path: Path):
-    """A human-closed ('done') task with an open PR is archived once (PR closed,
-    remote branch deleted) and never dispatched back to todo."""
+@pytest.mark.parametrize(
+    "url_tail",
+    ["/files?diff=split#diff-abcd", f"/files/{'b' * 40}#diff-abcd", f"/commits/{'b' * 40}"],
+)
+@pytest.mark.parametrize("host", ["GitHub.com", "gıthub.com"])
+@pytest.mark.parametrize(("proof", "clone_available"), [
+    ("matching", True), ("inconclusive", True), ("matching", False), ("replacement", False),
+])
+def test_run_dispatch_cycle_manual_done_archives_pr_and_stays_done(
+    tmp_path: Path, proof: str, clone_available: bool, host: str, url_tail: str,
+):
+    """Close the pinned PR once; replay its original lease when a clone returns."""
     db_path = tmp_path / "test.db"
     _init_test_db(db_path)
 
-    task_id, pr_url = "t-manual-done", "https://github.com/foo/bar/pull/77"
-    _insert_task(
-        db_path, id=task_id, title="Ship feature", status="done", assignee="zf-reviewer",
-        workspace_path=None, pr_url=pr_url, metadata=json.dumps({"close_pr": True}),
-        priority="P1", created_at=1000, updated_at=1000,
-    )
+    now = 1000
+    canonical_url = "https://github.com/foo/bar/pull/77"
+    stored_url = f"https://{host}/Foo/Bar/pull/77{url_tail}"
+    lease = {"remote": "https://github.com/foo/bar.git", "head": "a" * 40, "repo_id": "R_original"}
+    authorization = {"pr_url": stored_url, "manual_pr_id": "PR_original", "branch_lease": lease}
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO tasks "
+            + _TASK_COLS
+            + " VALUES ('t-manual-done', 'Ship feature', 'desc', 'done', 'zf-reviewer', 'P1', ?, '[]', '', NULL, '', 'b1', '', ?, ?, ?)",
+            (json.dumps({"close_pr": authorization}), stored_url, now, now),
+        )
+        conn.commit()
+
+    lock_file = tmp_path / "dispatcher.lock"
     import dispatcher
 
-    run = MagicMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-    stop_worker = MagicMock(return_value=False)
-    delete_branch = MagicMock()
+    captured = []
+    close_mutations = []
 
-    def close_commands():
-        return [
-            call.args[0] for call in run.call_args_list
-            if call.args[0][:3] == ["gh", "pr", "close"]
-        ]
+    def resolve_repo(*_args, **_kwargs):
+        return tmp_path if clone_available else None
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        if cmd[:3] == ["gh", "pr", "view"]:
+            assert cmd[3] == canonical_url
+            assert "headRepository" in cmd[-1].split(",")
+            assert kwargs["cwd"] == (tmp_path if clone_available else None)
+            return MagicMock(returncode=0, stdout=json.dumps({
+                "id": "PR_original",
+                "state": "OPEN", "url": canonical_url, "headRefOid": "a" * 40,
+                "headRefName": "task/t-manual-done", "isCrossRepository": False,
+                "headRepository": {"id": lease["repo_id"]},
+            }))
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            if "closePullRequest(" in cmd[6]:
+                close_mutations.append(cmd)
+                assert cmd[:6] == ["gh", "api", "graphql", "--hostname", "github.com", "-f"]
+                assert " ".join(cmd[6].split()) == (
+                    "query= mutation($id: ID!, $comment: String!) { "
+                    "closePullRequest(input: {pullRequestId: $id}) { pullRequest { id state } } "
+                    "addComment(input: {subjectId: $id, body: $comment}) { __typename } }"
+                )
+                assert cmd[7:] == [
+                    "-f", "id=PR_original", "-f",
+                    "comment=Task manually closed in Zero Factory; archiving this PR.",
+                ]
+                pending = json.loads(_read_task(db_path, "t-manual-done")["metadata"])["terminal_pr_cleanup"]
+                assert pending["manual_pr_id"] == "PR_original"
+                assert pending["branch_lease"] == lease
+                assert pending["repo_path"] == (str(tmp_path.resolve()) if clone_available else None)
+                return MagicMock(returncode=0, stdout=json.dumps({"data": {
+                    "closePullRequest": {"pullRequest": {"id": "PR_original", "state": "CLOSED"}},
+                }}))
+            assert clone_available and kwargs["cwd"] == tmp_path.resolve()
+            if proof == "inconclusive":
+                return MagicMock(returncode=1, stderr="GitHub unavailable")
+            return MagicMock(returncode=0, stdout=json.dumps({"data": {"repository": {
+                "nameWithOwner": "foo/bar",
+                "id": "R_replacement" if proof == "replacement" else lease["repo_id"],
+                "ref": {
+                    "name": "task/t-manual-done", "prefix": "refs/heads/",
+                    "target": {"oid": "a" * 40},
+                    "associatedPullRequests": {"totalCount": 0, "pageInfo": {"hasNextPage": False}},
+                },
+            }}}))
+        return MagicMock(returncode=0, stdout="", stderr="")
 
     with (
-        patch.object(
-            dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "dispatcher.lock"
-        ),
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
         patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
-        patch.multiple(
-            dispatcher, resolve_task_repo_path=MagicMock(return_value=tmp_path),
-            stop_task_worker=stop_worker, _remove_worktree=MagicMock(),
-            _delete_remote_branch=delete_branch,
-        ),
-        patch("dispatcher.scheduler.subprocess.run", run),
+        patch.object(dispatcher, "resolve_task_repo_path", side_effect=resolve_repo),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run),
+        patch.object(dispatcher, "stop_task_worker", return_value=False) as stop_worker,
+        patch.object(dispatcher, "_remove_worktree"),
+        patch.object(dispatcher, "_delete_remote_branch") as unconditional_delete,
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
-        assert not close_commands()
-        delete_branch.assert_not_called()
-        assert json.loads(_read_task(db_path, task_id)["metadata"])["close_pr"] is True
+        assert not close_mutations
+        assert not any(cmd[0] == "git" and "push" in cmd for cmd in captured)
+        unconditional_delete.assert_not_called()
+        with sqlite3.connect(str(db_path)) as conn:
+            metadata = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = 't-manual-done'"
+            ).fetchone()[0]
+            pending = json.loads(metadata)
+            if host == "GitHub.com":
+                assert pending["close_pr"] == authorization
+                assert pending["terminal_pr_cleanup"]["manual_pr_id"] == authorization["manual_pr_id"]
+                assert any(call.args[0] == "t-manual-done" for call in stop_worker.call_args_list)
+            else:
+                assert pending == {"terminal_pr_cleanup": False}
+                assert not any(cmd[0] == "gh" for cmd in captured)
+        captured.clear()
 
         stop_worker.return_value = True
         assert run_dispatch_cycle(db_path)["ok"] is True
-        assert len(close_commands()) == 1 and pr_url in close_commands()[0]
-        delete_branch.assert_called_once()
-        row = _read_task(db_path, task_id)
-        assert (row["status"], row["assignee"], row["workspace_path"]) == (
-            "done", "zf-reviewer", None,
-        )
-        assert "close_pr" not in json.loads(row["metadata"] or "{}")
-        with sqlite3.connect(db_path) as conn:
-            assert "manual_done" in [event[1] for event in _task_activity(conn, task_id)]
 
+    if host != "GitHub.com":
+        assert not any(cmd[0] == "gh" or "push" in cmd for cmd in captured)
+        unconditional_delete.assert_not_called()
+        with sqlite3.connect(db_path) as conn:
+            status, metadata = conn.execute(
+                "SELECT status, metadata FROM tasks WHERE id = 't-manual-done'"
+            ).fetchone()
+        assert status == "done"
+        assert json.loads(metadata) == {"terminal_pr_cleanup": False}
+        return
+    assert [cmd[3] for cmd in captured if cmd[:3] == ["gh", "pr", "view"]] == [canonical_url]
+    assert len(close_mutations) == 1
+    unconditional_delete.assert_not_called()
+    ref = "refs/heads/task/t-manual-done"
+    pushes = [cmd for cmd in captured if cmd[0] == "git" and "push" in cmd]
+    assert len(pushes) == int(proof == "matching" and clone_available)
+    if pushes:
+        cmd = pushes[0]
+        target = cmd[-2]
+        assert f"url.https://github.com/foo/bar.git.pushInsteadOf={target}" in cmd
+        assert cmd[-3:] == [f"--force-with-lease={ref}:{'a' * 40}", target, f":{ref}"]
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT status, assignee, workspace_path, metadata FROM tasks WHERE id = 't-manual-done'"
+        ).fetchone()
+        # Terminal: still done, never re-routed to reviewer/todo
+        assert row["status"] == "done"
+        assert row["assignee"] == "zf-reviewer"
+        assert row["workspace_path"] is None
+        assert "close_pr" not in (row["metadata"] or "")
+        if not clone_available:
+            pending = json.loads(row["metadata"])["terminal_pr_cleanup"]
+            assert pending["manual_pr_id"] == "PR_original"
+            assert pending["branch_lease"] == lease and pending["repo_path"] is None
+        acts = [
+            a["action"]
+            for a in conn.execute(
+                "SELECT action FROM task_activity WHERE task_id = 't-manual-done'"
+            ).fetchall()
+        ]
+        assert acts.count("manual_done") == 1
+
+    # The quiet cycle can recover an archived lease, not re-open PR discovery.
+    clone_available = True
+    with (
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
+        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch.object(dispatcher, "resolve_task_repo_path", side_effect=resolve_repo),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run),
+        patch.object(dispatcher, "stop_task_worker"),
+        patch.object(dispatcher, "_remove_worktree"),
+        patch.object(dispatcher, "_delete_remote_branch"),
+    ):
+        res2 = run_dispatch_cycle(db_path)
+        assert res2["ok"] is True
+
+    assert len(close_mutations) == 1
+    assert [cmd[3] for cmd in captured if cmd[:3] == ["gh", "pr", "view"]] == [canonical_url]
+    preflights = [cmd for cmd in captured if cmd[:3] == ["gh", "api", "graphql"] and "ref=" in " ".join(cmd)]
+    assert len(preflights) == (2 if proof == "inconclusive" else 1)
+    pushes = [cmd for cmd in captured if cmd[0] == "git" and "push" in cmd]
+    assert len(pushes) == int(proof == "matching")
+    if pushes:
+        cmd = pushes[0]
+        assert cmd[-3:] == [f"--force-with-lease={ref}:{lease['head']}", cmd[-2], f":{ref}"]
+    if proof != "inconclusive":
+        assert "terminal_pr_cleanup" not in json.loads(_read_task(db_path, "t-manual-done")["metadata"])
+    with sqlite3.connect(db_path) as conn:
+        assert sum(
+            action == "manual_done"
+            for _, action, _, _ in _task_activity(conn, "t-manual-done")
+        ) == 1
+
+
+@pytest.mark.parametrize(
+    "state, observed_number, resolved_id, resolved_url_matches, settled",
+    [
+        ("MERGED", 77, "PR_observed", True, True),
+        ("CLOSED", 77, "PR_observed", True, True),
+        ("MERGED", 77, "PR_other", True, False),
+        ("MERGED", 77, "PR_observed", False, False),
+        ("CLOSED", 78, "PR_observed", True, False),
+        ("OPEN", 77, "PR_observed", True, False),
+    ],
+)
+def test_run_dispatch_cycle_manual_done_recognizes_verified_terminal_rename(
+    tmp_path: Path, state: str, observed_number: int, resolved_id: str,
+    resolved_url_matches: bool, settled: bool,
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    canonical_url = "https://github.com/foo/bar/pull/77"
+    stored_url = f"https://GitHub.com/Foo/Bar/pull/77/files/{'b' * 40}#diff-abcd"
+    renamed_url = f"https://github.com/foo/renamed/pull/{observed_number}"
+    task_id = "t-manual-renamed"
+    authorization = {"pr_url": stored_url, "manual_pr_id": "PR_observed", "branch_lease": None}
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, metadata, pr_url, board_slug) "
+            "VALUES (?, 'Archive renamed PR', 'done', 'human', ?, ?, 'b1')",
+            (task_id, json.dumps({"close_pr": authorization}), stored_url),
+        )
+
+    github_calls = []
+
+    def run(cmd, *args, **kwargs):
+        if cmd[0] == "gh":
+            github_calls.append(cmd[:3])
+        assert not (cmd[0] == "git" and "push" in cmd)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            assert cmd[3] == canonical_url
+            assert "id" in cmd[5].split(",")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "id": "PR_observed", "state": state, "url": renamed_url,
+                "headRefOid": "a" * 40, "headRefName": f"task/{task_id}",
+                "isCrossRepository": False,
+            }), "")
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            assert cmd[3:5] == ["--hostname", "github.com"]
+            assert "followRenames: true" in cmd[6]
+            assert cmd[7:] == ["-f", "owner=foo", "-f", "repo=bar", "-F", "number=77"]
+            resolved_url = renamed_url if resolved_url_matches else canonical_url
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"repository": {
+                "pullRequest": {"id": resolved_id, "url": resolved_url},
+            }}}), "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "dispatcher.lock"),
+        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run),
+        patch.object(dispatcher, "_delete_remote_branch") as unconditional_delete,
+    ):
+        for _ in range(2):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+
+    expected_calls = [["gh", "pr", "view"]]
+    if state != "OPEN" and observed_number == 77:
+        expected_calls.append(["gh", "api", "graphql"])
+    assert github_calls == expected_calls * (1 if settled else 2)
+    unconditional_delete.assert_not_called()
+    with sqlite3.connect(db_path) as conn:
+        status, pr_url, metadata = conn.execute(
+            "SELECT status, pr_url, metadata FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        actions = conn.execute(
+            "SELECT action FROM task_activity WHERE task_id = ? AND action = 'manual_done'", (task_id,),
+        ).fetchall()
+    assert (status, pr_url) == ("done", stored_url)
+    meta = json.loads(metadata)
+    if settled:
+        assert meta == {}
+    else:
+        assert meta["close_pr"] == authorization
+        assert meta["terminal_pr_cleanup"]["owner"]["pr_url"] == stored_url
+    assert actions == ([("manual_done",)] if settled else [])
+
+
+@pytest.mark.parametrize("legacy", ["bare", "url", "null-node"])
+def test_done_poll_retires_unverified_close_without_looking_up_a_replacement(tmp_path, legacy):
+    import dispatcher
+    from dispatcher.scheduler import _terminal_checkout_owner
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-legacy-unverified-close"
+    pr_url = "https://github.com/example/repo/pull/7"
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, pr_url, board_slug) "
+            "VALUES (?, 'Archive old PR', 'done', 'human', ?, 'b1')",
+            (task_id, pr_url),
+        )
+        metadata = {"close_pr": True if legacy == "bare" else {"pr_url": pr_url}}
+        if legacy == "null-node":
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            metadata["terminal_pr_cleanup"] = {
+                "manual": True, "manual_pr_id": None, "owner": _terminal_checkout_owner(row),
+            }
+        conn.execute("UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(metadata), task_id))
+
+    with (
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "dispatcher.lock"),
+        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch("dispatcher.scheduler._read_pr_for_branch_cleanup", return_value={
+            "id": "PR_replacement", "url": pr_url, "state": "OPEN",
+        }) as read_pr,
+        patch("dispatcher.scheduler._close_terminal_pr") as close_pr,
+        patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
+    ):
+        for _ in range(2):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+
+    read_pr.assert_not_called()
+    close_pr.assert_not_called()
+    delete_branch.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "done"
+    assert json.loads(row["metadata"]) == {
+        "terminal_pr_cleanup": False, "manual_close_renewal_pr": pr_url,
+    }
+    with sqlite3.connect(db_path) as conn:
+        [(details,)] = conn.execute(
+            "SELECT details FROM task_activity WHERE task_id = ? AND action = 'manual_close_unverified'",
+            (task_id,),
+        ).fetchall()
+    assert "move to Done again" in details
+
+
+@pytest.mark.parametrize(("returned_node", "state", "confirmed"), [
+    ("PR_original", "CLOSED", True),
+    ("PR_replacement", "CLOSED", False),
+    ("PR_original", "OPEN", False),
+])
+def test_manual_close_confirmation_requires_the_exact_node(tmp_path, returned_node, state, confirmed):
+    from dispatcher.scheduler import _close_terminal_pr
+
+    result = subprocess.CompletedProcess([], 0, json.dumps({"data": {
+        "closePullRequest": {"pullRequest": {"id": returned_node, "state": state}},
+    }}), "")
+    with (
+        (tmp_path / "checkout.lock").open("w") as lock,
+        patch("dispatcher.scheduler.subprocess.run", return_value=result) as run,
+    ):
+        assert _close_terminal_pr("t-manual", "PR_original", tmp_path, lock.fileno()) is confirmed
+    assert "id=PR_original" in run.call_args.args[0]
+
+
+@pytest.mark.parametrize("journal_key", ["pr_conflict_checkout_journal", "review_fix_checkout_journal"])
+@pytest.mark.parametrize("cleanup", ["new", "retired", "captured"])
+def test_manual_done_does_not_adopt_checkout_with_unresolved_journal(tmp_path, journal_key, cleanup):
+    import dispatcher
+    from dispatcher.scheduler import _terminal_checkout_owner
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-manual-done-journal"
+    pr_url = "https://github.com/example/repo/pull/7"
+    workspace = tmp_path / "replacement"
+    workspace.mkdir()
+    replacement = workspace / "dirty.txt"
+    replacement.write_text("remaining work")
+    journal = {"id": 7}
+    authorization = {"pr_url": pr_url, "manual_pr_id": "PR_original", "branch_lease": None}
+    _insert_task(
+        db_path, id=task_id, title="Archive PR but keep checkout", status="done", assignee="human",
+        pr_url=pr_url, workspace_path=str(workspace), created_at=1, updated_at=1,
+    )
+    metadata = {journal_key: journal, "close_pr": authorization}
+    if cleanup == "retired":
+        metadata["terminal_pr_cleanup"] = False
+    elif cleanup == "captured":
+        metadata["terminal_pr_cleanup"] = {
+            "manual": True, "owner": _terminal_checkout_owner(_read_task(db_path, task_id)),
+            "manual_pr_id": "PR_original", "repo_path": str(tmp_path), "worktree_candidates": [str(workspace)],
+        }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(metadata), task_id))
+
+    with (
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "dispatcher.lock"),
+        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch("dispatcher.scheduler._checkout_common_repo", return_value=tmp_path),
+        patch("dispatcher.scheduler._read_pr_for_branch_cleanup", return_value={
+            "url": pr_url, "id": "PR_original", "state": "OPEN",
+        }),
+        patch("dispatcher.scheduler._close_terminal_pr", return_value=True) as close,
+        patch("dispatcher.scheduler._capture_terminal_worktrees") as capture,
+        patch("dispatcher.scheduler._resume_terminal_worktree_capture") as resume,
+        patch("dispatcher.worktree._provisioned_terminal_inventory") as provisioned,
+        patch("dispatcher.worktree._remove_terminal_task_checkout") as remove,
+    ):
         assert run_dispatch_cycle(db_path)["ok"] is True
-        assert len(close_commands()) == 1
-        delete_branch.assert_called_once()
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    assert [call.args[:2] for call in close.call_args_list] == [(task_id, "PR_original")]
+    for cleanup_mock in (capture, resume, provisioned, remove):
+        cleanup_mock.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["workspace_path"] == str(workspace)
+    assert json.loads(row["metadata"]) == {journal_key: journal, "terminal_pr_cleanup": False}
+    assert replacement.read_text() == "remaining work"
+
+
+def test_replacement_terminal_pr_cannot_adopt_a_parked_checkout(tmp_path: Path, git_repo: Path):
+    import dispatcher
+
+    db_path, workspace_root = tmp_path / "test.db", tmp_path / "workspaces"
+    _init_test_db(db_path)
+    task_id = "t-replaced-park-pr"
+    branch = f"task/{task_id}"
+    workspace = workspace_root / "b1" / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    original_url = "https://github.com/foo/bar/pull/50"
+    replacement_url = "https://github.com/foo/bar/pull/51"
+    real_run = subprocess.run
+
+    def git(*args):
+        return real_run(
+            ["git", *args], cwd=git_repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("worktree", "add", "-b", branch, str(workspace))
+    git("worktree", "lock", str(workspace))
+    head = git("rev-parse", branch)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("INSERT INTO boards (slug, name) VALUES ('b1', 'Board')")
+    _insert_task(
+        db_path, id=task_id, title="Review PR", status="blocked", assignee="zf-reviewer",
+        workspace_path=str(workspace), branch_name=branch, pr_url=original_url,
+    )
+
+    polled = []
+
+    def run(cmd, *args, **kwargs):
+        if cmd[0] != "gh":
+            return real_run(cmd, *args, **kwargs)
+        assert cmd[:3] == ["gh", "pr", "view"]
+        ref = cmd[3]
+        polled.append(ref)
+        assert ref in (branch, original_url, replacement_url)
+        replaced = ref == replacement_url
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "id": "PR_replacement" if replaced else "PR_original",
+            "url": replacement_url if replaced else original_url,
+            "state": "MERGED" if replaced else "OPEN",
+            "reviewDecision": "APPROVED",
+            "mergeable": "MERGEABLE",
+            "headRefOid": head,
+            "headRefName": branch,
+            "isCrossRepository": False,
+        }), "")
+
+    with (
+        patch.dict(os.environ, ZEROFACTORY_WORKSPACES_DIR=str(workspace_root), ZEROFACTORY_SKIP_GIT=""),
+        patch.multiple(
+            dispatcher, get_dispatcher_lock_path=lambda: tmp_path / "dispatcher.lock",
+            resolve_task_repo_path=lambda *_, **__: git_repo, fetch_pr_review_comments=lambda **_: [],
+        ),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run),
+        patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        parked = _read_task(db_path, task_id)
+        assert (parked["status"], parked["assignee"], parked["workspace_path"]) == (
+            "blocked", "human", str(workspace),
+        )
+        intent = json.loads(parked["metadata"])["review_park_cleanup"]
+        assert (intent["pr_url"], intent["pr_id"]) == (original_url, "PR_original")
+
+        # The checkout is now clean and removable; only authority, not the Git
+        # lock, should keep it safe on both terminal and generic Done cleanup.
+        git("worktree", "unlock", str(workspace))
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE tasks SET pr_url = ? WHERE id = ?", (replacement_url, task_id))
+        polled.clear()
+        for _ in range(2):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            task = _read_task(db_path, task_id)
+            assert (task["status"], task["pr_url"], task["workspace_path"]) == (
+                "done", replacement_url, str(workspace),
+            )
+            metadata = json.loads(task["metadata"])
+            assert "review_park_cleanup" not in metadata
+            assert metadata["terminal_pr_cleanup"] is False
+            assert f"worktree {workspace}" in git("worktree", "list", "--porcelain").splitlines()
+            assert (workspace / "README.md").read_text(encoding="utf-8") == "# Test Repo\n"
+
+    assert polled == [replacement_url]
+    delete_branch.assert_not_called()
+    with sqlite3.connect(db_path) as conn:
+        actions = [action for _, action, _, _ in _task_activity(conn, task_id)]
+    assert actions.count("approved") == actions.count("merged") == 1
+
+
+@pytest.mark.parametrize("stale_url", [False, True], ids=["same-pr", "stale-saved-pr"])
+@pytest.mark.parametrize("checkout", ["original", "same-path-replacement", "rediscoverable"])
+def test_legacy_park_intent_retires_before_checkout_discovery(
+    tmp_path: Path, git_repo: Path, checkout: str, stale_url: bool,
+):
+    import dispatcher
+
+    db_path, root = tmp_path / "test.db", tmp_path / "workspaces"
+    _init_test_db(db_path)
+    task_id = "t-legacy-park"
+    branch = f"task/{task_id}"
+    workspace = root / "b1" / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    url = "https://github.com/foo/bar/pull/52"
+    saved_url = "https://github.com/foo/bar/pull/51" if stale_url else url
+    real_run = subprocess.run
+
+    def git(*args):
+        return real_run(
+            ["git", *args], cwd=git_repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("worktree", "add", "-b", branch, str(workspace))
+    head = git("rev-parse", branch)
+    revision = workspace.lstat()
+    saved_path = str(workspace)
+    if checkout == "same-path-replacement":
+        git("worktree", "remove", saved_path)
+        git("worktree", "add", saved_path, branch)
+    elif checkout == "rediscoverable":
+        workspace = workspace.with_name("replacement")
+        git("worktree", "move", saved_path, str(workspace))
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("INSERT INTO boards (slug, name) VALUES ('b1', 'Board')")
+    _insert_task(
+        db_path, id=task_id, title="Legacy park", status="blocked", assignee="human",
+        workspace_path=saved_path, branch_name=branch, pr_url=saved_url,
+    )
+    owner = _read_task(db_path, task_id)
+    legacy = {
+        "owner": {
+            "pr_url": url,
+            "task": {key: owner[key] for key in ("pr_url", "workspace_path", "worker_pid", "started_at")},
+            "workspace_path": saved_path,
+            "repo_path": str(git_repo),
+            "worker": dict.fromkeys(("worker_pid", "worker_execution_id", "worker_process_identity")),
+        },
+        "checkout": [revision.st_dev, revision.st_ino, revision.st_ctime_ns],
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (json.dumps({"pending_review_park_cleanup": legacy, "blocked_reason_type": "approved"}), task_id),
+        )
+
+    state = "OPEN"
+    polled = []
+
+    def run(cmd, *args, **kwargs):
+        if cmd[0] != "gh":
+            return real_run(cmd, *args, **kwargs)
+        if stale_url and cmd[:4] == ["gh", "pr", "view", saved_url]:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"id": "PR_stale", "url": saved_url, "state": "CLOSED"}), "",
+            )
+        assert cmd[:4] == ["gh", "pr", "view", url]
+        snapshot = _read_task(db_path, task_id)
+        metadata = json.loads(snapshot["metadata"])
+        assert "pending_review_park_cleanup" not in metadata
+        assert metadata["terminal_pr_cleanup"] is False
+        assert snapshot["workspace_path"] == saved_path
+        polled.append(state)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "id": "PR_original", "url": url, "state": state, "headRefOid": head,
+            "headRefName": branch, "isCrossRepository": False,
+        }), "")
+
+    with (
+        patch.dict(os.environ, ZEROFACTORY_WORKSPACES_DIR=str(root), ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "dispatcher.lock"),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]),
+        patch.object(dispatcher, "_find_checked_out_worktree", return_value=workspace) as discover,
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run),
+        patch("dispatcher.worktree._terminal_worktree_inventory") as inventory,
+        patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        parked = _read_task(db_path, task_id)
+        assert (parked["status"], parked["pr_url"]) == ("blocked", saved_url)
+        if stale_url:
+            assert json.loads(parked["metadata"])["legacy_review_park_pr"] == {
+                "pr_url": url, "row_pr_url": saved_url,
+            }
+        state = "MERGED"
+        for _ in range(2):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            terminal = _read_task(db_path, task_id)
+            assert (terminal["status"], workspace.is_dir()) == ("done", True)
+            assert "legacy_review_park_pr" not in json.loads(terminal["metadata"])
+
+    assert polled == ["OPEN", "MERGED"]
+    discover.assert_not_called()
+    inventory.assert_not_called()
+    delete_branch.assert_not_called()
+    assert f"worktree {workspace}" in git("worktree", "list", "--porcelain").splitlines()
+    with sqlite3.connect(db_path) as conn:
+        actions = [action for _, action, _, _ in _task_activity(conn, task_id)]
+    assert actions.count("review_park_cleanup_retired") == actions.count("merged") == 1
 
 
 def test_run_dispatch_cycle_awaiting_pr_handles_conflicting_pr(tmp_path: Path):
@@ -2846,192 +3677,895 @@ def test_run_dispatch_cycle_awaiting_pr_handles_conflicting_pr(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("verdict", "delayed", "rejected_action"),
+    "outcome",
     [
-        ("CHANGES_REQUESTED", False, None),
-        ("APPROVED", False, None),
-        ("CHANGES_REQUESTED", True, None),
-        ("APPROVED", True, None),
-        ("REVIEW_REQUIRED", False, None),
-        ("CHANGES_REQUESTED", False, "review_comment"),
-        ("CHANGES_REQUESTED", False, "changes_requested"),
+        "changes", "saved-pr-fallback", "approved", "delayed-changes", "delayed-approved",
+        "interrupt", "superseded", "audit", "checkout", "feedback", "unsupported-checkout",
+        "same-head-approval", "new-head-approval", "in-flight-approval",
+        "stale-old-head-approval", "stale-old-head-approval-automerge",
+        "stale-approval-on-pending-head", "replacement-pr",
+        "standing-approval", "standing-approval-no-evidence", "newer-approval", "same-review-id",
+        "approval-after-incomplete", "older-after-incomplete", "equal-after-incomplete", "undated-after-incomplete", "missing-clock",
+        "standing-approval-conflict", "standing-approval-incomplete", "persistent-conflict",
+        "resolution-note", "review-required", "standing-changes",
     ],
 )
 def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
-    tmp_path: Path, verdict: str, delayed: bool, rejected_action: str | None,
+    tmp_path: Path, git_repo: Path, outcome: str,
 ):
-    """Cleanup keeps its route boundary; eager setup sees the committed route and audit."""
+    """Accept feedback before Git, and publish the route only after a fresh checkout."""
     import dispatcher
+    from dispatcher.worktree_provision import supports_durable_checkout_add
 
     db_path, workspace_root = tmp_path / "test.db", tmp_path / "workspaces"
     _init_test_db(db_path)
     task_id, pr_url = "t-reviewer-orphan", "https://github.com/foo/bar/pull/50"
-    workspace = _task_workspace(workspace_root, task_id)
-    repo_path = tmp_path / "repo"
-    repo_path.mkdir()
-    dirty_file = workspace / "uncommitted.txt"
-    dirty_file.write_text("uncommitted review work", encoding="utf-8")
+    workspace = workspace_root / "b1" / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    git_run = subprocess.run
 
-    approved = verdict == "APPROVED"
-    with_feedback = verdict == "REVIEW_REQUIRED" or rejected_action is not None
-    reason = "Original review wait" if with_feedback else None
+    def git(cwd, *args):
+        return git_run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+    git(git_repo, "remote", "add", "origin", str(git_repo))
+    git(git_repo, "worktree", "add", "-b", f"task/{task_id}", str(workspace))
+    persistent_conflict = outcome == "persistent-conflict"
+    conflict = persistent_conflict or outcome == "standing-approval-conflict"
+    stale_pending = outcome == "stale-approval-on-pending-head"
+    replacement_pr = outcome == "replacement-pr"
+    unknown_checkout = stale_pending or replacement_pr
+    polled_pr_url = pr_url
+    if stale_pending:
+        old_head = git(workspace, "rev-parse", "HEAD").strip()
+    if persistent_conflict:
+        (workspace / "README.md").write_text("Task version\n")
+        git(workspace, "commit", "-am", "Change README in task")
+    tracked_file = workspace / "reviewed.txt"
+    tracked_text = "committed review work"
+    tracked_file.write_text(tracked_text, encoding="utf-8")
+    git(workspace, "add", tracked_file.name)
+    git(workspace, "commit", "-m", "Record reviewed work")
+    head = git(workspace, "rev-parse", "HEAD").strip()
+    dirty_file, dirty_text = workspace / "uncommitted.txt", "uncommitted review work"
+    assert git(workspace, "status", "--porcelain") == ""
+
+    approved, delayed = outcome.endswith("approved"), outcome.startswith("delayed")
+    stale_old_head = outcome.startswith("stale-old-head-approval")
+    automerge_on_fresh = outcome == "stale-old-head-approval-automerge"
+    approval_reason = (
+        "Reviewer approved; auto-merge failed (merge failed); awaiting human merge"
+        if automerge_on_fresh else "Reviewer approved; awaiting human merge"
+    )
+    offsets = {"approval-after-incomplete": 1, "older-after-incomplete": -1,
+               "equal-after-incomplete": 0.5, "undated-after-incomplete": None, "missing-clock": 1, "same-review-id": 1}
+    superseding = stale_old_head or outcome in {"same-head-approval", "new-head-approval", "newer-approval", "in-flight-approval", "approval-after-incomplete"}
+    standing = stale_old_head or outcome in offsets or outcome.startswith("standing-approval") or outcome in {"newer-approval", "new-head-approval", "in-flight-approval"}
+    defer_checkout = unknown_checkout or standing or superseding or conflict or outcome in {"checkout", "resolution-note", "review-required", "standing-changes"}
+    if defer_checkout or outcome == "feedback":
+        dirty_file.write_text(dirty_text, encoding="utf-8")
+    retry = defer_checkout or outcome in {"interrupt", "audit"}
+    reason = "Original review wait" if unknown_checkout or conflict or outcome in {"checkout", "feedback", "audit", "same-head-approval", "newer-approval", "in-flight-approval", "approval-after-incomplete"} else None
+    if outcome == "unsupported-checkout":
+        reason = "Original review wait"
+    verdict = "APPROVED" if approved else "CHANGES_REQUESTED"
+    activity = verdict.lower()
     now = int(time.time()) - 1200
     with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         conn.execute(
             "INSERT INTO boards (slug, name, max_concurrent_running, created_at, updated_at) "
-            "VALUES ('b1', 'Board', 4, ?, ?)", (now, now),
+            "VALUES ('b1', 'Board', 4, ?, ?)", (now - 400, now - 400),
         )
-    _insert_task(
-        db_path, id=task_id, title="Review feedback task", assignee="zf-reviewer", priority="P1",
-        status="blocked" if reason else "running",
-        metadata=json.dumps({"blocked_reason": reason} if reason else {"sessions": []}),
-        blocked_reason=reason, workspace_path=str(workspace), pr_url=pr_url,
-        created_at=now, updated_at=now,
-    )
-    with sqlite3.connect(db_path) as conn:
-        if reason:
+        if outcome == "checkout":
+            conn.execute("INSERT INTO tasks (id, status, assignee) VALUES ('parent', 'blocked', 'human')")
+            conn.execute("INSERT INTO task_links (parent_id, child_id, link_type) VALUES ('parent', ?, 'blocks')", (task_id,))
+        if conflict:
             conn.execute(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
                 "VALUES (?, 'dispatcher', 'blocked', ?, ?)", (task_id, reason, now),
             )
-        if rejected_action:
+        if outcome in {"feedback", "audit"}:
+            rejected = activity if outcome == "audit" else "review_comment"
             conn.execute(
-                f"CREATE TRIGGER reject_route BEFORE INSERT ON task_activity WHEN NEW.action = '{rejected_action}' "
+                f"CREATE TRIGGER reject_route BEFORE INSERT ON task_activity WHEN NEW.action = '{rejected}' "
                 "BEGIN SELECT RAISE(ABORT, 'route history rejected'); END"
             )
+    meta = {"sessions": [], **({"blocked_reason": reason} if reason else {})}
+    if outcome == "same-head-approval":
+        meta["blocked_reason_type"] = "changes-requested"
+    _insert_task(
+        db_path, id=task_id, title="Review feedback task", assignee="zf-reviewer", priority="P1",
+        status="blocked" if reason else "running", metadata=json.dumps(meta), blocked_reason=reason,
+        workspace_path=str(workspace), pr_url=pr_url, created_at=now, updated_at=now,
+        tags='["automerge"]' if stale_pending or automerge_on_fresh or (standing and not superseding) else "[]",
+    )
     seeded = _read_task(db_path, task_id)
+    comment_id = "cmt_feedback"
+    body = "[AI:zf-reviewer] [Reviewer Feedback] Please add coverage."
+    review = dict(comment_id=comment_id, type="pr_comment", author="zf-reviewer", state="COMMENTED", body=body)
+    note = dict(review, comment_id="cmt_resolution", author="zf-builder", body="Resolution summary: already verified.")
+    def approval(timestamp, review_id="standing"):
+        return dict(id=review_id, state="APPROVED", commit={"oid": head}, submittedAt=(
+            datetime.fromtimestamp(timestamp, timezone(timedelta(hours=-5))).isoformat()
+            if timestamp is not None else None
+        ))
 
-    decision = None if delayed else verdict
-    pr_views = []
-    head = "abc1234"
-    feedback = {
-        "comment_id": "cmt_feedback", "type": "pr_comment", "author": "zf-reviewer",
-        "state": "COMMENTED", "body": "[AI:zf-reviewer] [Reviewer Feedback] Please add coverage.",
-    }
+    decision = "APPROVED" if standing else "REVIEW_REQUIRED" if replacement_pr or outcome == "review-required" else None if delayed else verdict
+    reviews = [approval(now)] if standing and (outcome not in offsets or outcome == "same-review-id") and outcome != "standing-approval-no-evidence" else []
+    pr_views, poll, conflict_route = [], {"updatedAt": None} if outcome in {"in-flight-approval", "missing-clock"} else {}, None
+    if unknown_checkout:
+        poll["mergeable"] = "UNKNOWN"
 
     def run_command(cmd, *args, **kwargs):
-        if cmd and cmd[0] == "gh":
-            pr_views.append(cmd)
-            return MagicMock(returncode=0, stdout=json.dumps({
-                "state": "OPEN", "reviewDecision": decision, "url": pr_url, "headRefOid": head,
-                "mergeable": "UNKNOWN" if verdict == "REVIEW_REQUIRED" else "MERGEABLE",
-            }))
-        if "rev-parse" in cmd:
-            return MagicMock(returncode=0, stdout=str(repo_path / ".git"))
-        return MagicMock(returncode=0, stdout="")
+        if cmd[:3] == ["git", "worktree", "remove"]:
+            return remove(cmd, *args, **kwargs)
+        if not cmd or cmd[0] != "gh":
+            return git_run(cmd, *args, **kwargs)
+        pr_views.append(cmd)
+        if outcome == "saved-pr-fallback" and cmd[3] == f"task/{task_id}":
+            return subprocess.CompletedProcess(cmd, 1, stdout="")
+        if poll.get("unreadable"):
+            return MagicMock(returncode=1)
+        return MagicMock(returncode=0, stdout=json.dumps(dict(
+            state="OPEN", reviewDecision=decision,
+            url=pr_url.replace("/50", "/51") if replacement_pr and cmd[3] == f"task/{task_id}" else polled_pr_url,
+            mergeable="MERGEABLE",
+            headRefOid=head, reviews=reviews, updatedAt=datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        ) | poll))
 
-    task_query = "SELECT status, assignee, blocked_reason, workspace_path, metadata FROM tasks WHERE id = ?"
-    phases = []
-    next_status, next_assignee = ("blocked", "human") if approved else ("todo", "zf-builder")
-    next_reason = "Reviewer approved; awaiting human merge" if approved else None
-    activity = "approved" if approved else "changes_requested"
+    attempt, preserved = 1, None
+    real_setup = dispatcher.setup_worktree
 
-    def assert_unpublished(reader):
-        assert tuple(reader.execute(task_query, (task_id,)).fetchone())[:3] == (
-            "blocked" if reason else "todo", "zf-reviewer", reason,
-        )
-        assert activity not in [action for _, action, _, _ in _task_activity(reader, task_id)]
-        assert reader.execute("SELECT body FROM task_comments").fetchall() == []
-
-    def remove_checkout(*args):
-        with closing(sqlite3.connect(db_path, timeout=0)) as reader, reader:
-            if approved or not with_feedback:
-                reader.execute("BEGIN IMMEDIATE")
-            assert_unpublished(reader)
-        dirty_file.unlink()
-        if approved:
-            workspace.rmdir()
-        phases.append("remove")
-
-    def setup_checkout(cursor, routed_id, *_args, board_slug, repo_alias, expected_task):
-        assert (routed_id, board_slug, repo_alias) == (task_id, "b1", None)
-        assert not cursor.connection.in_transaction
-        with closing(sqlite3.connect(db_path, timeout=0)) as reader, reader:
-            reader.row_factory = sqlite3.Row
-            reader.execute("BEGIN IMMEDIATE")
-            routed = reader.execute(
-                "SELECT * FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-            assert dict(expected_task) == dict(routed)
-            assert tuple(routed[key] for key in (
-                "status", "assignee", "blocked_reason", "workspace_path",
-            )) == (next_status, next_assignee, next_reason, str(workspace))
-            meta = json.loads(routed["metadata"])
-            assert "blocked_reason" not in meta
-            assert meta["processed_review_comment_ids"] == (
-                [feedback["comment_id"]] if with_feedback else []
+    def observe_checkout(phase):
+        # Approval and accepted builder feedback are published before Git.
+        # Both checkouts are removed without a SQLite writer lock.
+        with closing(sqlite3.connect(db_path, timeout=0)) as observer, observer:
+            observer.execute("BEGIN IMMEDIATE")
+            observer.row_factory = sqlite3.Row
+            snapshot = dict(observer.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            assert (snapshot["status"], snapshot["assignee"], snapshot["blocked_reason"]) == (
+                ("blocked", "human", approval_reason) if approved
+                else ("blocked" if reason else "todo", "zf-reviewer", reason)
             )
-            assert meta["review_round"] == meta["commit_review_count"] == 1
-            assert meta["last_reviewed_commit"] == head
-            actions = [action for _, action, _, _ in _task_activity(reader, task_id)]
-            assert actions.count(activity) == 1
-            assert actions.count("review_comment") == int(with_feedback)
-            if with_feedback:
-                comment = reader.execute("SELECT body FROM task_comments").fetchone()[0]
-                assert feedback["body"] in comment
-        phases.append("setup")
-        return _publish_test_checkout(workspace, cursor, task_id)
+            assert snapshot["workspace_path"] == str(workspace)
+            history = _task_activity(observer, task_id)
+            assert sum(action == activity for _, action, _, _ in history) == int(approved)
+            meta = json.loads(snapshot["metadata"])
+            if approved:
+                assert phase == "remove"
+                assert [detail for _, action, detail, _ in history if action == "blocked"] == [approval_reason]
+                assert meta["review_park_cleanup"]["pr_url"] == polled_pr_url
+                assert "pending_review_builder_route" not in meta
+                assert meta["processed_review_comment_ids"] == ([comment_id] if superseding else [])
+                assert sum(action == "review_comment" for _, action, _, _ in history) == int(superseding)
+                comments = observer.execute("SELECT body FROM task_comments").fetchall()
+                assert len(comments) == int(superseding)
+                if superseding:
+                    assert body in comments[0][0]
+            else:
+                expected_ids = [comment_id, note["comment_id"]] if outcome == "resolution-note" and attempt > 1 else [comment_id]
+                assert sorted(meta["processed_review_comment_ids"]) == expected_ids
+                assert not {"review_round", "commit_review_count"} & meta.keys()
+                assert sum(action == "review_comment" for _, action, _, _ in history) == 1
+                assert body in observer.execute("SELECT body FROM task_comments").fetchone()[0]
+            if approved or (outcome == "superseded" and phase == "remove"):
+                with pytest.raises(sqlite3.IntegrityError, match="task checkout refresh in progress"):
+                    observer.execute(
+                        "UPDATE tasks SET blocked_reason = ? WHERE id = ?",
+                        ("Operator took over", task_id),
+                    )
+                assert dict(observer.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()) == snapshot
+            observer.execute("INSERT INTO settings (key) VALUES (?)", (f"{phase}-{attempt}",))
+        return snapshot
+
+    def remove_worktree(cmd, *args, **kwargs):
+        nonlocal preserved
+        assert Path(next(arg for arg in cmd[3:] if not arg.startswith("--"))) == workspace
+        assert ("--force" in cmd) == approved
+        if os.name == "nt":
+            assert kwargs["startupinfo"].lpAttributeList["handle_list"]
+        else:
+            assert len(kwargs["pass_fds"]) == 1
+        preserved = observe_checkout("remove")
+        removed = git_run(cmd, *args, **kwargs)
+        if outcome == "interrupt" and attempt == 1:
+            raise KeyboardInterrupt
+        return removed
+
+    audit_checkout = None
+
+    def setup_worktree(*args, **kwargs):
+        nonlocal audit_checkout
+        if audit_checkout is None:
+            assert not workspace.exists()
+        else:
+            # After a failed audit, setup must adopt the already refreshed checkout.
+            entry = workspace.stat()
+            assert (entry.st_dev, entry.st_ino) == audit_checkout
+        checkout = real_setup(*args, **kwargs)
+        if outcome == "audit" and audit_checkout is None:
+            entry = workspace.stat()
+            audit_checkout = (entry.st_dev, entry.st_ino)
+        observe_checkout("setup")
+        return checkout
+
+    def fetch_feedback(**_):
+        if outcome == "in-flight-approval" and attempt == 1:
+            reviews.append(approval(now + 1, "fresh"))  # After pr view, before SQLite acceptance.
+        if outcome == "resolution-note" and attempt > 1:
+            return [note]
+        return [review] if conflict or decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"} or (standing and attempt == 1) else []
 
     spawn = MagicMock(return_value=(None, None))
-    remove = MagicMock(side_effect=remove_checkout)
-    setup = MagicMock(side_effect=setup_checkout)
-    automerge = MagicMock(return_value=(False, "unexpected attempt"))
+    automerge = MagicMock(return_value=(False, "merge failed"))
+    remove, setup = MagicMock(side_effect=remove_worktree), MagicMock(side_effect=setup_worktree)
+    feedback_fetch = MagicMock(side_effect=fetch_feedback)
     with (
         patch.dict(os.environ, {
             "ZEROFACTORY_WORKSPACES_DIR": str(workspace_root),
             "ZEROFACTORY_SKIP_GIT": "", "ZEROFACTORY_MAX_REVIEW_ROUNDS": "2",
+            "ZEROFACTORY_MAX_CONFLICT_RETRIES": "3",
         }),
         patch.multiple(
             dispatcher,
             get_dispatcher_lock_path=lambda: tmp_path / "dispatcher.lock",
-            resolve_task_repo_path=lambda *_, **__: repo_path,
-            spawn_agent_worker=spawn, setup_worktree=setup, _remove_worktree=remove,
+            resolve_task_repo_path=lambda *_, **__: None if poll.get("no_repo") else git_repo,
+            spawn_agent_worker=spawn, setup_worktree=setup,
             stop_task_worker=MagicMock(),
-            fetch_pr_review_comments=lambda **_: [feedback] if decision and with_feedback else [],
             attempt_pr_automerge=automerge,
+            fetch_pr_review_comments=feedback_fetch,
         ),
         patch("dispatcher.scheduler.subprocess.run", side_effect=run_command),
+        patch(
+            "dispatcher.scheduler.supports_durable_checkout_add",
+            side_effect=lambda repo: outcome != "unsupported-checkout" and supports_durable_checkout_add(repo),
+        ) as checkout_supported,
     ):
-        assert run_dispatch_cycle(db_path)["ok"] is True
+        if outcome == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                run_dispatch_cycle(db_path)
+        else:
+            assert run_dispatch_cycle(db_path)["ok"] is True
+        if outcome == "saved-pr-fallback":
+            assert [cmd[3] for cmd in pr_views[:2]] == [f"task/{task_id}", pr_url]
+        if outcome == "unsupported-checkout":
+            checkout_supported.assert_called_once_with(git_repo)
+            remove.assert_not_called()
+            setup.assert_not_called()
+            assert workspace.is_dir()
+            assert _read_task(db_path, task_id) == seeded
+            with closing(sqlite3.connect(db_path)) as reader:
+                assert not reader.execute("SELECT 1 FROM task_comments").fetchone()
+                assert not reader.execute(
+                    "SELECT 1 FROM task_activity "
+                    "WHERE task_id = ? AND action IN ('review_comment', 'review_refresh_checkout_captured')",
+                    (task_id,),
+                ).fetchone()
+            return
+        if replacement_pr:
+            # A branch lookup for another PR cannot replace the saved one,
+            # even after mergeability is known.
+            poll["mergeable"] = "MERGEABLE"
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            assert [cmd[3] for cmd in pr_views] == [f"task/{task_id}", pr_url] * 2
+            assert _read_task(db_path, task_id) == seeded
+            assert dirty_file.read_text(encoding="utf-8") == dirty_text
+            with sqlite3.connect(db_path) as conn:
+                assert not _task_activity(conn, task_id)
+                assert not conn.execute("SELECT 1 FROM task_comments").fetchone()
+            feedback_fetch.assert_not_called()
+            remove.assert_not_called()
+            setup.assert_not_called()
+            spawn.assert_not_called()
+            automerge.assert_not_called()
+            return
         if delayed:
             first = _read_task(db_path, task_id)
             assert (first["status"], first["assignee"]) == ("todo", "zf-reviewer")
             assert json.loads(first["metadata"])["reviewer_orphan_recovered"] is True
             decision = verdict
             assert run_dispatch_cycle(db_path)["ok"] is True
+        if defer_checkout or outcome == "feedback":
+            assert dirty_file.read_text(encoding="utf-8") == dirty_text
+            assert git(workspace, "status", "--porcelain") == "?? uncommitted.txt\n"
+            if defer_checkout:
+                setup.assert_not_called()
+                if not unknown_checkout:
+                    preserved = observe_checkout("deferred")
+        extra_polls = [
+            {"state": None}, {"headRefOid": None}, {"url": None},
+            {"mergeable": "UNKNOWN"}, {"unreadable": True}, {"no_repo": True},
+        ] if outcome == "standing-approval-incomplete" else [{"mergeable": "UNKNOWN"}] if outcome == "checkout" else []
+        if unknown_checkout:
+            remove.assert_not_called()
+            setup.assert_not_called()
+            preserved = _read_task(db_path, task_id)
+            pending = json.loads(preserved["metadata"])["pending_review_builder_route"]
+            assert preserved["pr_url"] == pending["source"][2] == pr_url
+            assert pending["verdict"]["pr_url"] == polled_pr_url
+            assert pending["head"] == head
+            assert pending["verdict"]["approval_at"] is None
+        if retry:
+            assert _read_task(db_path, task_id) == preserved
+            if outcome == "standing-approval-incomplete":
+                pending = json.loads(preserved["metadata"])["pending_review_builder_route"]
+                assert (pending["head"], pending["verdict"]["pr_url"]) == (head, pr_url)
+            if outcome in {"audit", "checkout"}:
+                with sqlite3.connect(db_path) as conn:
+                    if outcome == "audit":
+                        assert (preserved["status"], preserved["assignee"]) == ("blocked", "zf-reviewer")
+                        assert "pending_review_builder_route" in json.loads(preserved["metadata"])
+                        assert not any(action == "changes_requested" for _, action, _, _ in _task_activity(conn, task_id))
+                        spawn.assert_not_called()
+                        conn.execute("DROP TRIGGER reject_route")
+                    else:
+                        conn.execute("UPDATE tasks SET status = 'done' WHERE id = 'parent'")
+            # Quiet recovery reuses only the same head; a later approval wins.
+            attempt = 2
+            checkout_calls = (remove.call_count, setup.call_count)
+            for poll in extra_polls:
+                views_before = len(pr_views)
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                assert _read_task(db_path, task_id) == preserved
+                assert dirty_file.read_text(encoding="utf-8") == dirty_text
+                assert (remove.call_count, setup.call_count) == checkout_calls
+                if not poll.get("no_repo"):
+                    assert len(pr_views) > views_before
+            poll = {"mergeable": "CONFLICTING"} if conflict or outcome == "newer-approval" else {}
+            if outcome in offsets or outcome == "newer-approval":
+                offset = offsets.get(outcome, 1)
+                reviews[:] = [approval(now + offset if offset is not None else None,
+                                      "standing" if outcome == "same-review-id" else "fresh")]
+            if persistent_conflict:
+                (git_repo / "README.md").write_text("Main version\n")
+                git(git_repo, "commit", "-am", "Change README in main")
+            if not (standing or conflict or replacement_pr) and outcome not in {"review-required", "standing-changes"}:
+                decision = None
+            if stale_pending:
+                decision = "APPROVED"
+                reviews[:] = [dict(approval(now + 1, "fresh"), commit={"oid": old_head})]
+                poll = {"mergeable": "UNKNOWN"}
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                assert _read_task(db_path, task_id) == preserved
+                assert dirty_file.read_text(encoding="utf-8") == dirty_text
+                remove.assert_not_called()
+                setup.assert_not_called()
+                automerge.assert_not_called()
+                poll = {"mergeable": "MERGEABLE"}
+            if defer_checkout and not stale_old_head:
+                dirty_file.unlink()
+            if superseding:
+                if outcome == "new-head-approval" or stale_old_head:
+                    git(workspace, "commit", "--allow-empty", "-m", "Superseding review head")
+                    head = git(workspace, "rev-parse", "HEAD").strip()
+                    if stale_old_head:
+                        assert run_dispatch_cycle(db_path)["ok"] is True
+                        retired = _read_task(db_path, task_id)
+                        assert (retired["status"], retired["assignee"], retired["workspace_path"]) == (
+                            preserved["status"], preserved["assignee"], str(workspace)
+                        )
+                        retired_meta = json.loads(retired["metadata"])
+                        assert retired_meta["processed_review_comment_ids"] == [comment_id]
+                        assert not {"pending_review_builder_route", "review_round"} & retired_meta.keys()
+                        fence = retired_meta["review_approval_requires_head"]
+                        assert fence["pr_url"] == pr_url
+                        assert "approved_head" not in fence
+                        # A later poll must not fall back to the aggregate verdict.
+                        assert run_dispatch_cycle(db_path)["ok"] is True
+                        assert _read_task(db_path, task_id) == retired
+                        assert dirty_file.read_text(encoding="utf-8") == dirty_text
+                        remove.assert_not_called()
+                        setup.assert_not_called()
+                        automerge.assert_not_called()
+                    reviews.append(approval(now + 1, "fresh"))
+                approved, decision, activity = True, "APPROVED", "approved"
+            assert run_dispatch_cycle(db_path)["ok"] is True
+        if conflict:
+            conflict_route = _read_task(db_path, task_id)
+            spawn.assert_not_called()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            if not persistent_conflict:  # Return to review after the transient conflict clears.
+                poll = {}
+                with sqlite3.connect(db_path) as conn:
+                    conn.execute("UPDATE tasks SET status='blocked', assignee='zf-reviewer'")
+                returned = _read_task(db_path, task_id)
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                assert _read_task(db_path, task_id) == returned
 
-    spawn.assert_not_called()
-    automerge.assert_not_called()
-    assert len(pr_views) == 1 + delayed
-    task = _read_task(db_path, task_id)
+    if conflict:
+        spawn.assert_called_once()
+        args = spawn.call_args.args
+        assert (args[0], args[4], args[5]) == (task_id, "zf-builder", str(workspace))
+        assert json.loads(spawn.call_args.kwargs["metadata"])["processed_review_comment_ids"] == [comment_id]
+    else:
+        spawn.assert_not_called()
+    if automerge_on_fresh:
+        # Only the fresh GitHub review authorizes the new head in this case.
+        automerge.assert_called_once_with(pr_url, git_repo, expected_head=head)
+    else:
+        automerge.assert_not_called()
+    task = conflict_route or _read_task(db_path, task_id)
     with sqlite3.connect(db_path) as conn:
-        history = _task_activity(conn, task_id)
-        comments = conn.execute("SELECT body FROM task_comments").fetchall()
-    actions = [action for _, action, _, _ in history]
-    if rejected_action:
+        history = list(conn.execute("SELECT action, details FROM task_activity"))
+        actions = [action for action, _ in history]
+        comments = [text for (text,) in conn.execute("SELECT body FROM task_comments")]
+        probes = [key for (key,) in conn.execute("SELECT key FROM settings")]
+    if outcome == "feedback":
         remove.assert_not_called()
         setup.assert_not_called()
-        assert dirty_file.read_text(encoding="utf-8") == "uncommitted review work"
-        assert task == seeded and actions == ["blocked"] and not comments
+        assert task == seeded and not actions and not comments
         return
 
-    remove.assert_called_once_with(str(workspace), repo_path)
-    assert phases == (["remove"] if approved else ["remove", "setup"])
-    if approved:
+    if outcome != "standing-approval-incomplete":
+        assert len(pr_views) == (
+            1 + (delayed or retry) + len(extra_polls)
+            + (outcome == "saved-pr-fallback")
+            + (1 + (not persistent_conflict) if conflict else 0)
+            + 2 * stale_old_head + stale_pending
+        )
+    refresh_retired = outcome == "new-head-approval" or stale_old_head
+    if outcome == "audit":
+        # A rejected route publication must not delete the replacement on retry.
+        remove.assert_called_once()
+        entry = workspace.stat()
+        assert (entry.st_dev, entry.st_ino) == audit_checkout
+    elif refresh_retired:
+        # Fresh approval settles the review, not the retired refresh's local checkout.
+        remove.assert_not_called()
         setup.assert_not_called()
-        assert task["workspace_path"] is None
-        assert [detail for _, action, detail, _ in history if action == "blocked"] == [next_reason]
     else:
-        setup.assert_called_once()
-        assert task["branch_name"] == f"task/{task_id}"
-    assert (task["status"], task["assignee"], task["blocked_reason"]) == (
-        next_status, next_assignee, next_reason,
-    )
+        remove.assert_called_once()
+        assert setup.call_count == int(not approved)
+    for phase, mock in (("remove", remove), ("setup", setup)):
+        assert sum(key.startswith(f"{phase}-") for key in probes) == mock.call_count
     assert ("worker_recovered" in actions) == (reason is None)
+    assert (task["status"], task["assignee"]) == (("blocked", "human") if approved else ("todo", "zf-builder"))
+    assert task["workspace_path"] == (None if approved and not refresh_retired else str(workspace))
     assert actions.count(activity) == 1
-    assert actions.count("review_comment") == len(comments) == int(with_feedback)
-    if reason:
-        assert any(action == "blocked" and detail == reason for _, action, detail, _ in history)
+    if approved:
+        meta = json.loads(task["metadata"])
+        if refresh_retired:
+            assert meta["terminal_pr_cleanup"] is False
+            assert "review_park_cleanup" not in meta
+            assert git(workspace, "rev-parse", "HEAD").strip() == head
+            assert tracked_file.read_text(encoding="utf-8") == tracked_text
+            assert git(workspace, "status", "--porcelain") == ("?? uncommitted.txt\n" if stale_old_head else "")
+            if stale_old_head:
+                assert dirty_file.read_text(encoding="utf-8") == dirty_text
+        else:
+            assert not workspace.exists()
+            park = meta["review_park_cleanup"]
+            assert park["checkout_anchor"] == str(workspace)
+            assert park["pr_url"] == polled_pr_url
+            assert park["owner"]["workspace_path"] is None
+        assert task["blocked_reason"] == approval_reason
+        assert [detail for action, detail in history if action == "blocked"] == [approval_reason]
+    if superseding:
+        assert actions.count("blocked") == actions.count("review_comment") == len(comments) == 1
+        assert "changes_requested" not in actions
+        meta = json.loads(task["metadata"])
+        assert meta["processed_review_comment_ids"] == [comment_id]
+        assert not {"pending_review_builder_route", "review_round"} & meta.keys()
+    elif not approved:
+        assert task["blocked_reason"] is None
+        assert "approved" not in actions and actions.count("pr_conflict") == int(conflict)
+        meta = json.loads(task["metadata"])
+        assert meta["review_round"] == meta["commit_review_count"] == 1
+        assert meta["last_reviewed_commit"] == head
+        if outcome == "standing-approval-incomplete":
+            assert task["pr_url"] == pr_url
+            assert "pending_review_builder_route" not in meta
+            assert git(workspace, "rev-parse", "HEAD").strip() == head
+        expected_ids = [comment_id, note["comment_id"]] if outcome == "resolution-note" else [comment_id]
+        assert sorted(meta["processed_review_comment_ids"]) == expected_ids
+        assert actions.count("review_comment") == 1 and len(comments) == len(expected_ids) + int(conflict)
+        if conflict:
+            assert meta["conflict_retries"] == 1 and "pending_review_builder_route" not in meta
+            assert ("blocked", reason) in history and sum(body in text for text in comments) == 1
+        if outcome == "resolution-note":
+            assert any(note["body"] in text for text in comments)
+        assert git(workspace, "status", "--porcelain") == ("UU README.md\n" if persistent_conflict else "")
+        assert tracked_file.read_text(encoding="utf-8") == tracked_text
+
+
+@pytest.mark.parametrize(
+    ("automerge_enabled", "queued"),
+    [(False, False), (True, False), (True, True)],
+    ids=["off", "failed", "queued"],
+)
+@pytest.mark.parametrize(
+    "audit_barrier", [
+        None, "title-only", "legacy-ambiguous-update", "new-reason", "left-blocked",
+        "relinked", "workspace-replaced", "late-workspace-replaced", "late-title-only", "late-reapproved",
+        "post-merge-workspace-replaced",
+    ],
+)
+def test_local_approval_after_changed_head_feedback(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+    automerge_enabled: bool, queued: bool, audit_barrier: str | None,
+):
+    import dispatcher
+    from dashboard.models import TaskUpdate
+    from dashboard.routes.tasks import update_task
+    from dispatcher.github_pr import _AUTOMERGE_QUEUED
+    from dispatcher.scheduler import _poll_pr_and_route_review, _review_checkout_fence
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id, pr_url = "t-local-approval", "https://github.com/foo/bar/pull/50"
+    saved_pr_url = pr_url + "/files" if audit_barrier == "title-only" else pr_url
+    workspace_root = tmp_path / "workspaces"
+    workspace = workspace_root / "b1" / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
+    git_run = subprocess.run
+
+    def git(cwd, *args):
+        return git_run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    branch = f"task/{task_id}"
+    git(git_repo, "worktree", "add", "-b", branch, str(workspace))
+    original_head = git(workspace, "rev-parse", "HEAD")
+    now = int(time.time())
+    _insert_task(
+        db_path, id=task_id, title="Review fix", status="blocked", assignee="human",
+        workspace_path=str(workspace), pr_url=saved_pr_url, branch_name=branch,
+        tags='["automerge"]' if automerge_enabled else "[]",
+        blocked_reason="approved",
+        metadata=json.dumps(dict(blocked_reason="approved", blocked_reason_type="approved")),
+        created_at=now, updated_at=now,
+    )
+
+    def record_local_block(conn):
+        return conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'zf-reviewer', 'blocked', 'approved', ?)",
+            (task_id, now),
+        ).lastrowid
+
+    with sqlite3.connect(db_path) as conn:
+        record_local_block(conn)
+
+    pr = dict(
+        state="OPEN", url=pr_url, mergeable="UNKNOWN", headRefOid=original_head,
+        reviewDecision="APPROVED",
+        reviews=[dict(id="old-review", state="APPROVED", commit={"oid": original_head})],
+    )
+    comments = [dict(
+        comment_id="first-feedback", type="pr_comment", author="zf-reviewer",
+        state="COMMENTED", body="[AI:zf-reviewer] [Reviewer Feedback] Please add coverage.",
+    )]
+
+    def run_command(cmd, *args, **kwargs):
+        if cmd[0] == "gh":
+            return MagicMock(returncode=0, stdout=json.dumps(pr))
+        return git_run(cmd, *args, **kwargs)
+
+    def setup_worktree(*_args, **_kwargs):
+        git(git_repo, "worktree", "add", str(workspace), branch)
+        return str(workspace)
+
+    def poll():
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            _poll_pr_and_route_review(
+                conn, cursor, row, json.loads(row["metadata"]), row["workspace_path"],
+                git_repo, "b1", None, db_path, now,
+            )
+        return _read_task(db_path, task_id)
+
+    automerge = MagicMock()
+    inject_race = False
+    replace_after_merge = False
+    is_automerge_enabled = dispatcher.is_task_automerge_enabled
+
+    def edit_during_poll():
+        # Both edits occur in the same second; the final task row is identical.
+        before = _read_task(db_path, task_id)
+        with (
+            _dispatch_context(db_path, tmp_path, MagicMock()),
+            patch("dashboard.routes.tasks.time.time", return_value=before["updated_at"]),
+        ):
+            if audit_barrier in {"late-workspace-replaced", "post-merge-workspace-replaced"}:
+                update_task(task_id, TaskUpdate(workspace_path=str(workspace.parent)))
+                update_task(task_id, TaskUpdate(workspace_path=str(workspace)))
+            elif audit_barrier == "late-reapproved":
+                with sqlite3.connect(db_path) as conn:
+                    record_local_block(conn)
+            else:
+                update_task(task_id, TaskUpdate(title=before["title"]))
+        assert _read_task(db_path, task_id) == before
+
+    def check_automerge(*args):
+        nonlocal inject_race
+        if inject_race:
+            inject_race = False
+            edit_during_poll()
+        return is_automerge_enabled(*args)
+
+    @contextmanager
+    def checkout_fence(*args):
+        nonlocal replace_after_merge
+        with _review_checkout_fence(*args) as fd:
+            yield fd
+        if replace_after_merge and automerge.called:
+            replace_after_merge = False
+            edit_during_poll()
+
+    def merge_with_fence(*_args, expected_head):
+        assert expected_head == fixed_head
+        with closing(sqlite3.connect(db_path, timeout=0)) as conn, conn:
+            # GitHub I/O holds a committed checkout fence, not a writer.
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="checkout refresh in progress"):
+                conn.execute("UPDATE tasks SET workspace_path = NULL WHERE id = ?", (task_id,))
+        return (True, _AUTOMERGE_QUEUED) if queued else (False, "merge failed")
+
+    automerge.side_effect = merge_with_fence
+    with (
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run_command),
+        patch("dispatcher.scheduler._review_checkout_fence", checkout_fence),
+        patch.multiple(
+            dispatcher, fetch_pr_review_comments=lambda **_: comments,
+            setup_worktree=setup_worktree, attempt_pr_automerge=automerge,
+            is_task_automerge_enabled=check_automerge,
+        ),
+    ):
+        pending = json.loads(poll()["metadata"])["pending_review_builder_route"]
+        assert pending["head"] == original_head
+
+        git(workspace, "commit", "--allow-empty", "-m", "Updated PR")
+        pr.update(headRefOid=git(workspace, "rev-parse", "HEAD"), mergeable="MERGEABLE")
+        stale = poll()
+        assert "pending_review_builder_route" not in json.loads(stale["metadata"])
+        assert stale["workspace_path"] == str(workspace)
+        assert poll() == stale
+        automerge.assert_not_called()
+
+        comments.append(dict(comments[0], comment_id="changed-head-feedback"))
+        builder = poll()
+        assert (builder["status"], builder["assignee"]) == ("todo", "zf-builder")
+        assert "changed-head-feedback" in json.loads(builder["metadata"])["processed_review_comment_ids"]
+        automerge.assert_not_called()
+
+        # Model the persisted reviewer block after the builder's fix and handoff.
+        # The old and new local block events deliberately share the same clock.
+        git(workspace, "commit", "--allow-empty", "-m", "Builder fix")
+        fixed_head = git(workspace, "rev-parse", "HEAD")
+        with sqlite3.connect(db_path) as conn:
+            meta = dict(json.loads(builder["metadata"]), blocked_reason="approved", blocked_reason_type="approved")
+            if audit_barrier == "title-only":
+                meta["review_approval_requires_head"]["pr_url"] = saved_pr_url
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human', "
+                "metadata = ?, blocked_reason = 'approved' WHERE id = ?",
+                (json.dumps(meta), task_id),
+            )
+            local_approval_id = record_local_block(conn)
+            barrier = {
+                "new-reason": ("blocked", "Needs another review"),
+                "left-blocked": ("status_change", "blocked -> todo"),
+                "legacy-ambiguous-update": ("update", "title updated"),
+            }.get(audit_barrier)
+            if barrier is not None:
+                conn.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                    "VALUES (?, 'user', ?, ?, ?)", (task_id, *barrier, now),
+                )
+        if audit_barrier in {"title-only", "relinked", "workspace-replaced"}:
+            with _dispatch_context(db_path, tmp_path, MagicMock()):
+                update_task(task_id, TaskUpdate(title="Clarified title"))
+                if audit_barrier == "relinked":
+                    update_task(task_id, TaskUpdate(pr_url=pr_url.replace("/50", "/51")))
+                    update_task(task_id, TaskUpdate(pr_url=pr_url))
+                elif audit_barrier == "workspace-replaced":
+                    update_task(task_id, TaskUpdate(title="Replacement", workspace_path=str(workspace.parent)))
+                    update_task(task_id, TaskUpdate(title="Restored", workspace_path=str(workspace)))
+            with sqlite3.connect(db_path) as conn:
+                updates = [row[0] for row in conn.execute(
+                    "SELECT details FROM task_activity WHERE task_id = ? AND action = 'update' ORDER BY id",
+                    (task_id,),
+                )]
+            assert updates[0] == "title updated; checkout ownership unchanged"
+            if audit_barrier != "title-only":
+                assert len(updates) == 3 and all("checkout ownership changed" in detail for detail in updates[1:])
+        with sqlite3.connect(db_path) as conn:
+            # The dashboard writes a blocked audit even for a same-reason operator move.
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'user', 'blocked', 'approved', ?)", (task_id, now),
+            )
+
+        # A fresh event from the checkout must still not approve a different head.
+        assert poll()["workspace_path"] == str(workspace)
+        automerge.assert_not_called()
+        dirty_file = workspace / "uncommitted.txt"
+        if not automerge_enabled:
+            dirty_file.write_text("keep this", encoding="utf-8")
+        pr["headRefOid"] = fixed_head
+        if audit_barrier in {"late-workspace-replaced", "late-title-only", "late-reapproved"}:
+            inject_race = True
+        if audit_barrier == "post-merge-workspace-replaced" and automerge_enabled:
+            replace_after_merge = True
+            without_approval = poll()
+            assert not replace_after_merge
+            automerge.assert_called_once_with(pr_url, git_repo, expected_head=fixed_head)
+            assert without_approval["blocked_reason"] == "approved"
+            assert without_approval["workspace_path"] == str(workspace)
+            assert "approved_head" not in json.loads(without_approval["metadata"])["review_approval_requires_head"]
+            assert poll() == without_approval
+            automerge.assert_called_once_with(pr_url, git_repo, expected_head=fixed_head)
+            automerge.reset_mock()
+            with sqlite3.connect(db_path) as conn:
+                local_approval_id = record_local_block(conn)
+        elif audit_barrier not in {None, "title-only", "late-title-only", "post-merge-workspace-replaced"}:
+            without_approval = poll()
+            assert not inject_race
+            assert without_approval["blocked_reason"] == "approved"
+            assert without_approval["workspace_path"] == str(workspace)
+            assert "approved_head" not in json.loads(without_approval["metadata"])["review_approval_requires_head"]
+            automerge.assert_not_called()
+            with sqlite3.connect(db_path) as conn:
+                local_approval_id = record_local_block(conn)
+        approved = poll()
+        assert not inject_race
+        expected = "approved"
+        if automerge_enabled:
+            expected = (
+                "Reviewer approved; waiting for GitHub auto-merge" if queued
+                else "Reviewer approved; auto-merge failed (merge failed); awaiting human merge"
+            )
+            automerge.assert_called_once_with(pr_url, git_repo, expected_head=fixed_head)
+        else:
+            automerge.assert_not_called()
+        assert (approved["status"], approved["assignee"], approved["blocked_reason"]) == (
+            "blocked", "human", expected,
+        )
+        assert approved["pr_url"] == saved_pr_url
+        approval = json.loads(approved["metadata"])["review_approval_requires_head"]
+        assert approval["approved_head"] == fixed_head
+        assert approval["block_id"] == local_approval_id
+        if automerge_enabled:
+            assert approved["workspace_path"] is None
+        else:
+            assert approved["workspace_path"] == str(workspace)
+            assert dirty_file.read_text(encoding="utf-8") == "keep this"
+
+        def assert_same_approval(actual):
+            actual_meta = json.loads(actual["metadata"])
+            approved_meta = json.loads(approved["metadata"])
+            assert sorted(actual_meta.pop("processed_review_comment_ids")) == sorted(
+                approved_meta.pop("processed_review_comment_ids")
+            )
+            assert dict(actual, metadata=actual_meta) == dict(approved, metadata=approved_meta)
+
+        # Both failed and queued merges keep the exact approval on the selected head.
+        assert_same_approval(poll())
+        assert automerge.call_count == 2 * int(automerge_enabled)
+
+        # Neither a stale GitHub verdict nor the now-parked local one covers H4.
+        pr["headRefOid"] = "new-unreviewed-head"
+        assert_same_approval(poll())
+        assert automerge.call_count == 2 * int(automerge_enabled)
+
+
+@pytest.mark.parametrize("legacy_queue", [False, True])
+def test_same_head_rereview_cannot_revive_ready_builder_route(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, legacy_queue: bool,
+):
+    import dispatcher
+    from dispatcher.scheduler import _poll_pr_and_route_review
+    from dispatcher.state_machine import transition_task
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id, pr_url = "same-head-rereview", "https://github.com/foo/bar/pull/52"
+    branch = f"task/{task_id}"
+    workspace_root = tmp_path / "workspaces"
+    workspace = workspace_root / "b1" / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    git_run = subprocess.run
+    git_run(
+        ["git", "worktree", "add", "-b", branch, str(workspace)],
+        cwd=git_repo, check=True, capture_output=True,
+    )
+    head = git_run(
+        ["git", "rev-parse", "HEAD"], cwd=workspace, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    now = int(time.time())
+    processed_id = "already-accepted"
+    verdict = dict(pr_url=pr_url, decision="CHANGES_REQUESTED", approval_id=None, approval_at=None)
+    pending = dict(
+        source=["blocked", "human", pr_url, "approved"], head=head,
+        builder="zf-builder", round=1, verdict=verdict, detail="Previously accepted feedback",
+    )
+    _insert_task(
+        db_path, id=task_id, status="blocked", assignee="human", blocked_reason="approved",
+        board_slug="b1", workspace_path=str(workspace), pr_url=pr_url, branch_name=branch,
+        metadata=json.dumps(dict(
+            pending_review_builder_route=pending, processed_review_comment_ids=[processed_id],
+            blocked_reason="approved", blocked_reason_type="approved",
+            review_approval_requires_head=dict(pr_url=pr_url, block_id=0),
+        )),
+        created_at=now, updated_at=now,
+    )
+    comments = [dict(
+        comment_id=processed_id, type="pr_comment", author="zf-reviewer",
+        state="COMMENTED", body="[AI:zf-reviewer] [Reviewer Feedback] Please add coverage.",
+    )]
+    pr = dict(
+        state="OPEN", url=pr_url, mergeable="MERGEABLE", headRefOid=head,
+        reviewDecision="CHANGES_REQUESTED", reviews=[],
+    )
+
+    def run_command(cmd, *args, **kwargs):
+        if cmd[0] == "gh":
+            return MagicMock(returncode=0, stdout=json.dumps(pr))
+        return git_run(cmd, *args, **kwargs)
+
+    remove = MagicMock()
+    setup = MagicMock()
+    spawn = MagicMock(return_value=(None, None))
+    with (
+        closing(sqlite3.connect(db_path)) as conn,
+        patch.multiple(
+            dispatcher, get_dispatcher_lock_path=lambda: tmp_path / "dispatcher.lock",
+            resolve_task_repo_path=lambda *_, **__: git_repo,
+            fetch_pr_review_comments=lambda **_: comments, setup_worktree=setup,
+            _remove_worktree=remove, spawn_agent_worker=spawn,
+        ),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run_command),
+    ):
+        conn.row_factory = sqlite3.Row
+        if legacy_queue:
+            # Model a queued re-review created before the authorization fix.
+            with conn:
+                conn.execute(
+                    "UPDATE tasks SET status = 'todo', assignee = 'zf-reviewer', blocked_reason = NULL "
+                    "WHERE id = ?", (task_id,),
+                )
+            monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            spawn.assert_called_once()
+            assert "pending_review_builder_route" not in json.loads(spawn.call_args.kwargs["metadata"])
+        else:
+            transition_task(conn, task_id, "todo", target_assignee="zf-reviewer", actor="user")
+        assert "pending_review_builder_route" not in json.loads(_read_task(db_path, task_id)["metadata"])
+
+        # Restore the same source tuple by recording the new reviewer's verdict.
+        transition_task(
+            conn, task_id, "blocked", target_assignee="human", blocked_reason="approved",
+            metadata_patch={"blocked_reason_type": "approved"}, actor="zf-reviewer",
+        )
+        cursor = conn.cursor()
+        with conn:
+            row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            _poll_pr_and_route_review(
+                conn, cursor, row, json.loads(row["metadata"]), row["workspace_path"],
+                git_repo, "b1", None, db_path, now,
+            )
+
+        final = _read_task(db_path, task_id)
+        assert (final["status"], final["assignee"], final["pr_url"], final["blocked_reason"]) == tuple(
+            pending["source"]
+        )
+        assert final["workspace_path"] == str(workspace)
+        meta = json.loads(final["metadata"])
+        assert meta["review_approval_requires_head"]["approved_head"] == head
+        assert meta["processed_review_comment_ids"] == [processed_id]
+        assert "pending_review_builder_route" not in meta
+        assert not cursor.execute("SELECT 1 FROM task_comments").fetchone()
+        assert not cursor.execute(
+            "SELECT 1 FROM task_activity WHERE action IN ('review_comment', 'changes_requested')"
+        ).fetchone()
+        remove.assert_not_called()
+        setup.assert_not_called()
 
 
 def test_run_dispatch_cycle_reclaims_stalled_packaging_slot(tmp_path: Path):
@@ -3642,23 +5176,25 @@ def test_handle_packaging_failure_increments_and_blocks(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "outcome",
+    ("outcome", "retries"),
     [
-        "precommit",
-        "conflict",
-        "history-rejected",
-        "superseded",
-        "stop-refused",
-        "timeout-retry",
+        ("timeout", 1),
+        ("timeout", 3),
+        ("test-failure", 1),
+        ("superseded", 1),
+        ("stop-refused", 1),
+        ("conflict", 3),
+        ("history-rejected", 3),
     ],
 )
-def test_packaging_retry_requires_owned_teardown_and_atomic_reason(
-    tmp_path, monkeypatch, outcome
+def test_packaging_retry_preserves_reason_and_timeout_semantics(
+    tmp_path, monkeypatch, outcome, retries
 ):
+    import shutil
+
     from dispatcher.scheduler import _package_and_open_pr
 
-    timeout_retry = outcome == "timeout-retry"
-    retries = 1 if timeout_retry or outcome in {"superseded", "stop-refused"} else 3
+    timeout_retry = outcome == "timeout" and retries == 1
 
     db_path = tmp_path / "test.db"
     _init_test_db(db_path)
@@ -3690,15 +5226,26 @@ def test_packaging_retry_requires_owned_teardown_and_atomic_reason(
                 )
         return outcome != "stop-refused"
 
+    remove = shutil.rmtree
+
+    def cleanup(path):
+        assert path == build
+        stop_worker.assert_called_once()
+        with sqlite3.connect(db_path, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+            assert _task_activity(other, "package") == []
+        remove(path)
+
     stop_worker = MagicMock(side_effect=stop)
     with (
         sqlite3.connect(db_path) as conn,
         _mock_packaging_git(
             conflicts=MagicMock(return_value=(True, ["file.py"] if conflict else [], "")),
-            precommit=(False, "gate failed", -1),
+            precommit=(False, "gate failed", 1 if outcome == "test-failure" else -1),
             stop_task_worker=stop_worker,
             resolve_task_repo_path=MagicMock(return_value=tmp_path),
         ),
+        patch("shutil.rmtree", side_effect=cleanup) as rmtree,
     ):
         if outcome == "history-rejected":
             conn.execute(
@@ -3714,7 +5261,12 @@ def test_packaging_retry_requires_owned_teardown_and_atomic_reason(
         events = _task_activity(conn, "package")
 
     stop_worker.assert_called_once()
-    assert build.exists() == (not timeout_retry)
+    if timeout_retry:
+        rmtree.assert_called_once_with(build)
+        assert not build.exists()
+    else:
+        rmtree.assert_not_called()
+        assert build.is_dir()
 
     final = _read_task(db_path, "package")
     if outcome in {"history-rejected", "superseded", "stop-refused"}:
@@ -3727,25 +5279,29 @@ def test_packaging_retry_requires_owned_teardown_and_atomic_reason(
     final_meta = json.loads(final["metadata"])
     assert final_meta[retry_key] == retries + 1
     assert "packaging_retries" not in final_meta
-    if timeout_retry:
+    blocked = [event[:3] for event in events if event[1] == "blocked"]
+    if retries == 3:
+        reason = (
+            "Merge conflict resolution exceeded 3 attempts in: file.py"
+            if conflict
+            else "Deterministic precommit failed after 3 attempts"
+        )
+        assert (final["status"], final["assignee"], final["blocked_reason"]) == (
+            "blocked",
+            "human",
+            reason,
+        )
+        assert final_meta["blocked_reason"] == reason
+        assert blocked == [("dispatcher", "blocked", reason)]
+    else:
         assert (final["status"], final["assignee"], final["blocked_reason"]) == (
             "todo",
             "zf-builder",
             None,
         )
-        assert any(event[1] == "precommit_failed_retry" for event in events)
-        return
-    reason = (
-        "Merge conflict resolution exceeded 3 attempts in: file.py"
-        if conflict else "Deterministic precommit failed after 3 attempts"
-    )
-    assert (final["status"], final["assignee"], final["blocked_reason"]) == (
-        "blocked", "human", reason,
-    )
-    assert final_meta["blocked_reason"] == reason
-    assert [event[:3] for event in events if event[1] == "blocked"] == [
-        ("dispatcher", "blocked", reason)
-    ]
+        assert not {"awaiting_pr", "blocked_reason"} & final_meta.keys()
+        assert not blocked
+        assert [event[1] for event in events].count("precommit_failed_retry") == 1
 
 
 @pytest.mark.parametrize(
@@ -4093,6 +5649,45 @@ def test_reviewer_handoff_compares_observed_builder_state(
         assert "worker_execution_id" not in persisted
         remove_worktree.assert_called_once()
     stop.assert_called_once()
+
+
+def test_packaging_handoff_preserves_checkouts_after_recover_retires_authority(tmp_path, git_repo, monkeypatch):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-handoff-after-recover"
+    root = tmp_path / "workspaces"
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(root))
+    workspace = root / "b1" / "worktrees" / task_id / git_repo.name
+    sibling = workspace.with_name("kept-sibling")
+    workspace.parent.mkdir(parents=True)
+    for checkout, branch in ((workspace, f"task/{task_id}"), (sibling, "operator-work")):
+        subprocess.run(
+            ["git", "worktree", "add", "-b", branch, str(checkout)], cwd=git_repo,
+            check=True, capture_output=True,
+        )
+    kept = sibling / "unpublished.txt"
+    kept.write_text("operator's unpublished work")
+    pr_url = "https://github.com/o/r/pull/13"
+    meta = {"awaiting_pr": True, "reviewer_handoff_pending": True, "terminal_pr_cleanup": False}
+    _insert_task(
+        db_path, id=task_id, title="Recovered task", status="todo", assignee="zf-builder",
+        board_slug="b1", metadata=json.dumps(meta), workspace_path=str(workspace), pr_url=pr_url,
+    )
+    with (
+        closing(sqlite3.connect(db_path)) as conn, conn,
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
+        patch.object(dispatcher, "setup_worktree"),
+    ):
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert _package_test_task(cursor, row, meta, git_repo, db_path, 100, board_slug="b1")
+    stop.assert_called_once()
+    assert _read_task(db_path, task_id)["assignee"] == "zf-reviewer"
+    assert workspace.is_dir()
+    assert kept.read_text() == "operator's unpublished work"
 
 
 def test_pending_reviewer_handoff_preserves_manual_hold(tmp_path: Path):
@@ -6717,6 +8312,8 @@ def test_approval_automerge_serializes_pr_replacement(tmp_path: Path, replacemen
         assignee="zf-reviewer", pr_url=pr_url, workspace_path=str(workspace),
     )
 
+    real_run = subprocess.run
+
     def replace_pr():
         with sqlite3.connect(db_path, timeout=0) as other:
             other.execute(
@@ -6724,6 +8321,8 @@ def test_approval_automerge_serializes_pr_replacement(tmp_path: Path, replacemen
             )
 
     def poll(command, **kwargs):
+        if command[:2] == ["git", "rev-parse"]:
+            return real_run(command, **kwargs)
         assert command[:3] == ["gh", "pr", "view"]
         if replacement == "during-view":
             replace_pr()
@@ -6738,7 +8337,7 @@ def test_approval_automerge_serializes_pr_replacement(tmp_path: Path, replacemen
 
     def merge(url, _repo):
         assert url == pr_url
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
+        with pytest.raises(sqlite3.IntegrityError, match="task checkout refresh in progress"):
             replace_pr()
         return True, "merged"
 
@@ -7000,7 +8599,12 @@ def test_checkout_less_conflict_requires_saved_pr_repository(
     if admit:
         conflict.assert_called_once()
         assert conflict.call_args.args[4] == primary
+        assert conflict.call_args.kwargs["expected_snapshot"] == _review_poll_snapshot(before)
         assert conflict.call_args.kwargs["expected_checkout"] is None
+        assert conflict.call_args.kwargs["expected_source"] == {
+            "workspace": before["workspace_path"], "inventory": {},
+        }
+        assert conflict.call_args.kwargs["pr_url"] == pr_url
     else:
         conflict.assert_not_called()
         assert _read_task(db_path, task_id) == before
@@ -7177,6 +8781,78 @@ def test_pending_pr_conflict_resumes_only_in_conflict_lane(
         conflict.assert_called_once()
     for consumer in (setup, spawn, package, poll, finalize):
         consumer.assert_not_called()
+
+
+@pytest.mark.parametrize("same_path", [False, True], ids=["new-path", "same-path"])
+def test_conflict_checkout_repair_only_rebinds_an_absent_old_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_path: bool,
+):
+    from dispatcher import scheduler, worktree, worktree_provision
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-repair-conflict"
+    repo = tmp_path / "checkout-repo"
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    common_dir = (repo / ".git").resolve()
+    common_stat = common_dir.stat()
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path))
+    previous = _task_workspace(tmp_path, task_id)
+    previous.rmdir()
+    replacement = previous if same_path else previous.with_name("replacement")
+    branch = f"task/{task_id}"
+    _insert_task(
+        db_path, id=task_id, title="Reconcile pinned conflict checkout",
+        status="blocked", assignee="human", board_slug="b1",
+        workspace_path=str(previous), branch_name=branch,
+    )
+    intent = worktree_provision.CheckoutAddIntent(
+        repo=str(repo), checkout=str(replacement), branch_ref=f"refs/heads/{branch}",
+        nonce="add", directory_id="1:2", directory_witness="workspace",
+        common_dir=str(repo / ".git"), common_dir_id="1:3", common_dir_witness="common",
+    )
+    key = "pr_conflict_checkout_journal"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        source = {
+            "workspace": str(previous),
+            "checkout_add": vars(intent),
+            "repository": {
+                "common_dir": str(common_dir),
+                "common_dir_inode": f"{common_stat.st_dev}:{common_stat.st_ino}",
+            },
+        }
+        with conn:
+            event_id, saved_source = worktree._record_review_refresh_source(
+                cursor, task_id, "original-owner", source, fix=False,
+            )
+            metadata = {key: {
+                "id": event_id, "owner": "original-owner", "repo_path": str(repo),
+                "binding": worktree._active_review_journal_binding(row),
+            }}
+            cursor.execute("UPDATE tasks SET metadata = ? WHERE id = ?", (json.dumps(metadata), task_id))
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+        def load_checkout_add(observed):
+            assert observed == intent
+            replacement.mkdir()
+            return worktree_provision.CheckoutAddProof("git-dir", "1:4", "1:5", locked=False)
+
+        with patch.object(worktree_provision, "load_checkout_add", side_effect=load_checkout_add):
+            repaired = scheduler._repair_conflict_checkout_path(cursor, row, metadata, repo, db_path)
+        latest = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        latest_meta = json.loads(latest["metadata"])
+        if same_path:
+            assert repaired is None
+            assert dict(latest) == dict(row)
+        else:
+            assert repaired == (dict(latest), latest_meta)
+            assert latest["workspace_path"] == str(replacement)
+        assert replacement.is_dir()
+        assert latest_meta[key]["binding"] == worktree._active_review_journal_binding(latest)
+        assert worktree._active_review_journal_source(cursor, latest, latest_meta, repo, fix=False) == saved_source
 
 
 def test_failed_checkout_setup_cannot_make_old_path_usable(tmp_path: Path):
@@ -7665,6 +9341,7 @@ def test_reaped_builder_is_packaged(
                 assert session["session_id"] is session["started_at"] is None
 
         with (
+            patch.dict(os.environ, {"ZEROFACTORY_WORKSPACES_DIR": str(workspace_root)}),
             _mock_packaging_git(
                 format_conventional_message=MagicMock(
                     return_value=("fix: recovered builder", "")
@@ -7696,7 +9373,7 @@ def test_reaped_builder_is_packaged(
             remove_worktree.assert_not_called()
             setup_worktree.assert_not_called()
             return
-        remove_worktree.assert_called_once_with(str(ws), ws)
+        remove_worktree.assert_called_once_with(str(ws), ws, task_root=ws.parent)
         if no_diff:
             assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
                 "todo" if package_outcome == "retry" else "done",
@@ -8245,7 +9922,7 @@ def test_stale_reviewer_handoff_cas_miss_excludes_task_from_dispatch(
 
 @pytest.mark.parametrize("legacy_detachment", [False, True])
 def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
-    tmp_path: Path, legacy_detachment: bool
+    tmp_path: Path, git_repo: Path, legacy_detachment: bool
 ):
     import dispatcher
     from dispatcher.scheduler import _package_and_open_pr
@@ -8253,6 +9930,12 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
     db_path = tmp_path / "reaped-handoff-cas.db"
     _init_test_db(db_path)
     pr_url = "https://github.com/o/r/pull/24"
+    workspace = git_repo.resolve().with_name(f"{git_repo.name}-worktrees") / "t-reaped" / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "task/t-reaped", str(workspace)],
+        cwd=git_repo, check=True, capture_output=True,
+    )
     metadata = {
         "awaiting_pr": True,
         "reviewer_handoff_pending": True,
@@ -8271,9 +9954,9 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
-            "INSERT INTO tasks (id, title, status, assignee, metadata, pr_url) "
-            "VALUES ('t-reaped', 'Accepted PR', 'running', 'zf-builder', ?, ?)",
-            (json.dumps(metadata), pr_url),
+            "INSERT INTO tasks (id, title, status, assignee, metadata, pr_url, workspace_path) "
+            "VALUES ('t-reaped', 'Accepted PR', 'running', 'zf-builder', ?, ?, ?)",
+            (json.dumps(metadata), pr_url, str(workspace)),
         )
         conn.execute(
             """
@@ -8293,11 +9976,11 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
         row = cursor.execute("SELECT * FROM tasks WHERE id = 't-reaped'").fetchone()
         with (
             patch.object(dispatcher, "stop_task_worker", return_value=False) as stop,
-            patch.object(dispatcher, "_remove_worktree") as remove_worktree,
+            patch.object(dispatcher, "_remove_worktree", wraps=dispatcher._remove_worktree) as remove_worktree,
             patch.object(dispatcher, "setup_worktree") as setup_worktree,
         ):
             assert not _package_and_open_pr(
-                conn, cursor, row, metadata, None, tmp_path, None, None, db_path, 100
+                conn, cursor, row, metadata, str(workspace), git_repo, None, None, db_path, 100
             )
             row = cursor.execute("SELECT * FROM tasks WHERE id = 't-reaped'").fetchone()
             persisted = json.loads(row["metadata"])
@@ -8314,9 +9997,10 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
             stop.assert_not_called()
             remove_worktree.assert_not_called()
             setup_worktree.assert_not_called()
+            assert workspace.is_dir()
 
             assert _package_and_open_pr(
-                conn, cursor, row, persisted, None, tmp_path, None, None, db_path, 101
+                conn, cursor, row, persisted, str(workspace), git_repo, None, None, db_path, 101
             )
         routed = cursor.execute("SELECT * FROM tasks WHERE id = 't-reaped'").fetchone()
     assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
@@ -8326,8 +10010,9 @@ def test_confirmed_reaped_reviewer_handoff_cas_miss_retries_without_worker_stop(
     assert routed_meta.get("sessions") == metadata.get("sessions")
     assert "legacy_packaging_worker_detached" not in routed_meta
     stop.assert_not_called()
-    remove_worktree.assert_called_once()
+    remove_worktree.assert_called_once_with(str(workspace), git_repo, task_root=workspace.parent)
     setup_worktree.assert_called_once()
+    assert not workspace.exists()
 
 
 def test_pending_handoff_is_cleared_after_operator_routes_task_to_reviewer(
@@ -9654,6 +11339,12 @@ def test_unknown_spawn_teardown_is_quarantined_without_attaching_or_releasing(
         ("operator", "triage", "CLOSED", "", "UNKNOWN"),
         ("operator-recovered", "blocked", "CLOSED", "", "UNKNOWN"),
         ("operator-replaced-pr", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("operator-mismatched-response", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("operator-wrong-number", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("operator-missing-response", "blocked", "CLOSED", "", "UNKNOWN"),
+        ("operator-renamed", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
+        ("operator-renamed", "triage", "CLOSED", "", "UNKNOWN"),
+        ("operator-rename-unverified", "blocked", "MERGED", "APPROVED", "MERGEABLE"),
     ],
 )
 def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
@@ -9672,7 +11363,8 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
     task_id = "t-manual-hold-pr"
     pr_url = "https://github.com/o/r/pull/17"
     metadata = {"operator_note": "keep this hold"}
-    operator_terminal = hold == "operator" and pr_state in {"MERGED", "CLOSED"}
+    stored_pr = f"{pr_url}/files/{'b' * 40}" if hold.startswith("operator-rename") else pr_url
+    operator_terminal = hold in {"operator", "operator-renamed"} and pr_state in {"MERGED", "CLOSED"}
     if hold == "legacy":
         metadata.update(awaiting_pr=True, reviewer_handoff_pending=True)
     else:
@@ -9680,6 +11372,10 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
     if operator_terminal:
         # Simulate a close intent written after the hold was created.
         metadata["close_pr"] = True
+    workspace = _task_workspace(tmp_path / "workspaces", task_id)
+    entry = workspace.lstat()
+    checkout_identity = {"workspace": str(workspace), "workspace_inode": f"{entry.st_dev}:{entry.st_ino}"}
+    checkout_inventory = {str(workspace): checkout_identity}
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute("ALTER TABLE boards ADD COLUMN automerge INTEGER")
         conn.execute("INSERT INTO boards (slug, automerge) VALUES ('b1', 1)")
@@ -9689,21 +11385,61 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
             "VALUES ('completed-parent', ?, 'blocks')",
             (task_id,),
         )
-    _insert_task(
-        db_path, id=task_id, title="Manual hold PR", status=held_status, assignee="human",
-        metadata=json.dumps(metadata), pr_url=pr_url, workspace_path=None,
-    )
+        conn.execute(
+            "INSERT INTO tasks "
+            "(id, title, status, assignee, metadata, pr_url, board_slug, workspace_path) "
+            "VALUES (?, 'Manual hold PR', ?, 'human', ?, ?, 'b1', ?)",
+            (task_id, held_status, json.dumps(metadata), stored_pr, str(workspace)),
+        )
+        conn.commit()
 
-    gh_result = subprocess.CompletedProcess([], 0, json.dumps({
-        "state": pr_state, "reviewDecision": review_decision, "url": pr_url,
-        "mergeable": mergeable, "headRefOid": "deadbeef", "reviews": [],
-    }), "")
+    reported_pr = {
+        "operator-mismatched-response": "https://github.com/o/other/pull/17",
+        "operator-wrong-number": "https://github.com/o/other/pull/18",
+        "operator-missing-response": None,
+        "operator-renamed": "https://github.com/o/renamed/pull/17",
+        "operator-rename-unverified": "https://github.com/o/renamed/pull/17",
+    }.get(hold, pr_url)
+    pr_data = {
+        "id": "PR_observed",
+        "state": pr_state,
+        "reviewDecision": review_decision,
+        "url": reported_pr,
+        "mergeable": mergeable,
+        "headRefOid": "a" * 40,
+        "headRefName": f"task/{task_id}",
+        "isCrossRepository": False,
+        "headRepository": {"id": "R_observed"},
+        "reviews": [],
+    }
+    gh_result = subprocess.CompletedProcess(
+        args=["gh", "pr", "view"],
+        returncode=0,
+        stdout=json.dumps(pr_data),
+        stderr="",
+    )
 
     recovered_meta = {"orchestrator_guidance": "Retain recovery after this poll"}
     replacement_pr = "https://github.com/o/r/pull/18"
 
     def poll(cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            assert hold in {
+                "operator-renamed", "operator-mismatched-response", "operator-rename-unverified",
+            }
+            assert cmd[3:5] == ["--hostname", "github.com"]
+            assert "followRenames: true" in cmd[6]
+            assert cmd[7:] == ["-f", "owner=o", "-f", "repo=r", "-F", "number=17"]
+            if hold == "operator-rename-unverified":
+                payload = {"errors": [{"message": "Unable to resolve repository"}]}
+            else:
+                resolved_id = "PR_observed" if hold == "operator-renamed" else "PR_original"
+                payload = {"data": {"repository": {"pullRequest": {
+                    "id": resolved_id, "url": reported_pr,
+                }}}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
         if cmd[:3] == ["gh", "pr", "view"]:
+            assert "id" in cmd[5].split(",")
             # Commit a concurrent operator action before the old result returns.
             with sqlite3.connect(str(db_path), timeout=0.1) as conn:
                 if hold == "operator-recovered":
@@ -9723,44 +11459,59 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
                     )
         return gh_result
 
-    def remove_before_terminal_commit(*_args):
-        with sqlite3.connect(db_path, timeout=0) as other:
+    def remove_after_terminal_commit(*_args, expected_inventory):
+        assert expected_inventory == checkout_inventory
+        with sqlite3.connect(str(db_path), timeout=0) as other:
             assert other.execute(
                 "SELECT status, pr_url FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone() == (held_status, pr_url)
-            fence = scheduler._task_checkout_lock_path(other, db_path, task_id)
-            with scheduler._checkout_file_lock(fence) as fd:
-                assert fd is None
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
-                other.execute("BEGIN IMMEDIATE")
+            ).fetchone() == ("done", stored_pr)
+            with pytest.raises(sqlite3.IntegrityError, match="task checkout refresh in progress"):
+                other.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            other.execute(
+                "UPDATE tasks SET title = 'Cleanup observed' WHERE id = 'completed-parent'"
+            )
+        workspace.rmdir()
+        return True
 
-    def delete_without_writer(*_args):
-        with sqlite3.connect(db_path, timeout=0) as other:
+    def delete_after_terminal_commit(*_args):
+        with sqlite3.connect(str(db_path), timeout=0) as other:
             other.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="task checkout refresh in progress"):
+                other.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        return True
 
-    stop_worker = MagicMock(return_value=True)
-    remove_worktree = MagicMock(side_effect=remove_before_terminal_commit)
-    gh_view = MagicMock(side_effect=poll)
-    forbidden = {
-        name: MagicMock() for name in
-        ("setup_worktree", "attempt_pr_automerge", "_handle_pr_conflict_from_github",
-         "fetch_pr_review_comments")
-    }
-    delete_branch = MagicMock(side_effect=delete_without_writer)
-    package = MagicMock()
     with (
-        _dispatch_context(
-            db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT="",
-            ZEROFACTORY_SKIP_WORKER_SPAWN="1", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path / "workspaces"),
+        patch.object(dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "lock"),
+        patch.dict(os.environ, {
+            "ZEROFACTORY_SKIP_GIT": "",
+            "ZEROFACTORY_SKIP_WORKER_SPAWN": "1",
+            "ZEROFACTORY_WORKSPACES_DIR": str(tmp_path / "workspaces"),
+        }),
+        patch.object(dispatcher, "clean_stale_git_locks"),
+        patch.object(dispatcher, "reap_active_workers", return_value=0),
+        patch.object(dispatcher, "reap_active_scanners"),
+        patch.object(dispatcher, "get_scanner_cron_config", return_value={}),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop_worker,
+        patch(
+            "dispatcher.worktree._terminal_worktree_identity",
+            return_value=checkout_identity,
         ),
-        patch.multiple(
-            dispatcher, get_scanner_cron_config=MagicMock(return_value={}),
-            resolve_task_repo_path=MagicMock(return_value=tmp_path),
-            stop_task_worker=stop_worker, _remove_worktree=remove_worktree,
-            _delete_remote_branch=delete_branch, **forbidden,
+        patch(
+            "dispatcher.worktree._terminal_worktree_inventory",
+            return_value=checkout_inventory,
         ),
-        patch.object(scheduler.subprocess, "run", gh_view),
-        patch.object(scheduler, "_package_candidate_safely", package),
+        patch(
+            "dispatcher.worktree._remove_terminal_task_checkout",
+            side_effect=remove_after_terminal_commit,
+        ) as remove_worktree,
+        patch("dispatcher.scheduler._delete_terminal_pr_branch", side_effect=delete_after_terminal_commit) as delete_branch,
+        patch.object(dispatcher, "setup_worktree") as setup_worktree,
+        patch.object(scheduler.subprocess, "run", side_effect=poll) as gh_view,
+        patch.object(scheduler, "_package_candidate_safely") as package,
+        patch.object(dispatcher, "attempt_pr_automerge") as automerge,
+        patch.object(dispatcher, "_handle_pr_conflict_from_github") as route_conflict,
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]) as feedback,
     ):
         result = run_dispatch_cycle(db_path)
         if operator_terminal:
@@ -9772,16 +11523,29 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         for call in gh_view.call_args_list
         if call.args[0][:3] == ["gh", "pr", "view"]
     ]
-    assert selectors == ([f"task/{task_id}"] if hold == "legacy" else [pr_url])
-    for mock in (package, *forbidden.values()):
-        mock.assert_not_called()
-    stale_poll = hold in {"operator-recovered", "operator-replaced-pr"}
+    assert selectors == ([f"task/{task_id}"] if hold == "legacy" else [stored_pr])
+    package.assert_not_called()
+    setup_worktree.assert_not_called()
+    automerge.assert_not_called()
+    route_conflict.assert_not_called()
+    feedback.assert_not_called()
+    stale_poll = hold in {
+        "operator-recovered", "operator-replaced-pr", "operator-mismatched-response",
+        "operator-wrong-number", "operator-missing-response", "operator-rename-unverified",
+    }
     if pr_state in {"MERGED", "CLOSED"} and not stale_poll:
         stop_worker.assert_called_once()
-        remove_worktree.assert_called_once()
         if hold == "legacy":
+            remove_worktree.assert_called_once()
+            assert remove_worktree.call_args.args[:4] == (str(workspace), tmp_path, "b1", task_id)
             delete_branch.assert_called_once()
+            assert delete_branch.call_args.args[:3] == (
+                task_id,
+                pr_url,
+                {"remote": "https://github.com/o/r.git", "head": "a" * 40, "repo_id": "R_observed"},
+            )
         else:
+            remove_worktree.assert_not_called()
             delete_branch.assert_not_called()
             assert not any(
                 call.args[0][:2] == ["git", "push"]
@@ -9793,7 +11557,26 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         stop_worker.assert_not_called()
         delete_branch.assert_not_called()
 
-    row = _read_task(db_path, task_id)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT status, assignee, metadata, pr_url, worker_pid, workspace_path "
+            "FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if hold == "legacy" and pr_state in {"MERGED", "CLOSED"}:
+            assert conn.execute(
+                "SELECT title FROM tasks WHERE id = 'completed-parent'"
+            ).fetchone()[0] == "Cleanup observed"
+        elif stale_poll:
+            assert not conn.execute(
+                "SELECT 1 FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            assert not any(
+                call.args[0][:2] == ["git", "push"]
+                or call.args[0][:3] == ["gh", "pr", "close"]
+                for call in gh_view.call_args_list
+            )
     persisted = json.loads(row["metadata"])
     if hold == "operator-recovered":
         assert (row["status"], row["assignee"], row["pr_url"]) == (
@@ -9812,18 +11595,32 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         )
         assert persisted == metadata
         return
+    if stale_poll:
+        assert (row["status"], row["assignee"], row["pr_url"]) == (
+            held_status,
+            "human",
+            stored_pr,
+        )
+        assert row["workspace_path"] == str(workspace)
+        assert persisted == metadata
+        return
     assert (row["status"], row["assignee"]) == (
         held_status if pr_state == "OPEN" else "done",
         "human",
     )
-    assert row["pr_url"] == pr_url
+    assert row["pr_url"] == stored_pr
     assert row["worker_pid"] is None
     if pr_state == "OPEN":
         assert persisted == metadata
     else:
         assert "operator_pr_hold" not in persisted
         if operator_terminal:
+            assert workspace.is_dir()
+            assert row["workspace_path"] == str(workspace)
+            assert persisted["terminal_pr_cleanup"] is False
             assert "close_pr" not in persisted
+        else:
+            assert row["workspace_path"] is None
         assert persisted["operator_note"] == metadata["operator_note"]
 
 

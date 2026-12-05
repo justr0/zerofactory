@@ -35,7 +35,13 @@ def mock_native_worker(db_path: Path, *, pid: int = 1234):
     """Use real prompt construction, transport and registration with a mock child."""
     proc = MagicMock(pid=pid)
     proc.poll.return_value = None
-    proc.stdin.write.side_effect = len
+    prompts = []
+    proc.delivered_prompts = prompts
+
+    def capture_prompt(_argv, *, stdin, **_kwargs):
+        prompts.append(stdin.read())
+        return proc
+
     with (
         patch.dict(
             os.environ,
@@ -47,7 +53,7 @@ def mock_native_worker(db_path: Path, *, pid: int = 1234):
         patch.dict(process_manager._active_workers, clear=True),
         # The temporary workspace has no Git context; keep its probe out of Popen.
         patch("dispatcher.digest_reviewer_git_context", return_value=""),
-        patch("subprocess.Popen", return_value=proc) as popen,
+        patch("subprocess.Popen", return_value=proc, side_effect=capture_prompt) as popen,
         patch.object(worker_spawner, "IS_WINDOWS", False),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(
@@ -69,11 +75,8 @@ def prompt_from_native_worker(popen) -> str:
     popen.assert_called_once()
     argv = popen.call_args.args[0]
     assert argv[argv.index("--query-file") + 1] == "-"
-    proc = popen.return_value
-    proc.stdin.close.assert_called_once_with()
-    return b"".join(
-        bytes(call.args[0]) for call in proc.stdin.write.call_args_list
-    ).decode()
+    (prompt,) = popen.return_value.delivered_prompts
+    return prompt.decode()
 
 
 def _reviewer_prompt(

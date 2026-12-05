@@ -83,15 +83,49 @@ def test_attempt_pr_automerge_empty_url(monkeypatch):
 
 
 @patch("subprocess.run")
-def test_attempt_pr_automerge_success(mock_run, monkeypatch):
-    """Successful gh pr merge returns True."""
+@pytest.mark.parametrize("state", ["MERGED", "OPEN"])
+def test_attempt_pr_automerge_success(mock_run, monkeypatch, state):
+    """The merge command may succeed before a merge queue completes."""
     monkeypatch.delenv("ZEROFACTORY_SKIP_GIT", raising=False)
-    mock_run.return_value = MagicMock(returncode=0, stdout="Merged\n", stderr="")
-
-    ok, msg = attempt_pr_automerge("https://github.com/org/repo/pull/10", Path("/tmp"))
+    mock_run.side_effect = [
+        MagicMock(returncode=0, stdout="", stderr=""),
+        MagicMock(returncode=0, stdout=json.dumps({"state": state})),
+    ]
+    url = "https://github.com/org/repo/pull/10"
+    ok, msg = attempt_pr_automerge(url, Path("/tmp"))
     assert ok is True
-    assert "Squash merged successfully" in msg
-    mock_run.assert_called_once()
+    assert msg == (
+        "Squash merged successfully" if state == "MERGED" else "Auto-merge enabled for GitHub CI completion"
+    )
+    assert [call.args[0] for call in mock_run.call_args_list] == [
+        ["gh", "pr", "merge", url, "--squash"],
+        ["gh", "pr", "view", url, "--json", "state"],
+    ]
+
+
+@pytest.mark.parametrize("blocked_immediately", [False, True])
+def test_attempt_pr_automerge_never_merges_a_replaced_approved_head(monkeypatch, blocked_immediately):
+    monkeypatch.delenv("ZEROFACTORY_SKIP_GIT", raising=False)
+    url = "https://github.com/org/repo/pull/10"
+    approved = "a" * 40
+    current = "b" * 40 if blocked_immediately else approved
+    attempted = []
+
+    def gh_merge(cmd, **_kwargs):
+        nonlocal current
+        assert cmd[:4] == ["gh", "pr", "merge", url]
+        expected = cmd[cmd.index("--match-head-commit") + 1]
+        assert expected == approved
+        attempted.append("--auto" in cmd)
+        if current != expected:
+            return MagicMock(returncode=1, stderr="Head SHA does not match")
+        current = "b" * 40  # The branch advances before the fallback command.
+        return MagicMock(returncode=1, stderr="required status checks are in progress")
+
+    with patch("dispatcher.github_pr.subprocess.run", side_effect=gh_merge):
+        ok, msg = attempt_pr_automerge(url, Path("/tmp"), expected_head=approved)
+    assert not ok and msg == "Head SHA does not match"
+    assert attempted == ([False] if blocked_immediately else [False, True])
 
 
 @patch("subprocess.run")
@@ -110,6 +144,9 @@ def test_attempt_pr_automerge_fallback_to_auto(mock_run, monkeypatch):
     assert ok is True
     assert "Auto-merge enabled" in msg
     assert mock_run.call_count == 2
+    assert mock_run.call_args.args[0] == [
+        "gh", "pr", "merge", "https://github.com/org/repo/pull/10", "--auto", "--squash",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -281,6 +318,117 @@ def test_scheduler_automerge_on_approval(tmp_path, starting_status):
         assert act["action"] == "automerged"
         assert "Auto-Merge mode" in act["details"]
 
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("pr_state", "resolution", "expected_status", "action", "branch_disagrees"),
+    [
+        ("MERGED", "verified", "done", "merged", False),
+        ("CLOSED", "verified", "done", "closed", False),
+        ("MERGED", "different-node", "blocked", None, False),
+        ("MERGED", "auth-failure", "blocked", None, False),
+        ("MERGED", "missing-url", "blocked", None, False),
+        ("MERGED", "empty-response", "blocked", None, False),
+        ("MERGED", "verified", "done", "merged", True),
+    ],
+)
+def test_scheduler_verifies_renamed_saved_pr_fallback(
+    tmp_path, pr_state, resolution, expected_status, action, branch_disagrees
+):
+    from dispatcher.scheduler import _finalize_terminal_done, _poll_pr_and_route_review
+
+    conn, db_file = _init_automerge_poll_task(tmp_path, "blocked")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS task_activity "
+        "(id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, action TEXT, details TEXT, created_at INTEGER)"
+    )
+    workspace = tmp_path / "retained-checkout"
+    workspace.mkdir()
+    marker = workspace / "unpublished.txt"
+    marker.write_text("work not owned by the terminal PR", encoding="utf-8")
+    with conn:
+        conn.execute("UPDATE tasks SET workspace_path = ?", (str(workspace),))
+    row = conn.execute("SELECT * FROM tasks").fetchone()
+    renamed_url = "https://github.com/org/renamed/pull/100"
+    pr_data = {
+        "state": pr_state,
+        "url": renamed_url,
+        "id": "PR_original",
+        "headRefName": "task/task-100",
+        "headRefOid": "a" * 40,
+        "isCrossRepository": False,
+    }
+    if resolution == "missing-url":
+        del pr_data["url"]
+
+    commands = []
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            commands.append(cmd[3])
+            if cmd[3] == "task/task-100":
+                if branch_disagrees:
+                    discovered = {"state": "OPEN", "url": "https://github.com/elsewhere/repo/pull/100"}
+                    return MagicMock(returncode=0, stdout=json.dumps(discovered))
+                return MagicMock(returncode=1, stdout="", stderr="no pull requests found")
+            assert cmd[3] == row["pr_url"]
+            stdout = "" if resolution == "empty-response" else json.dumps(pr_data)
+            return MagicMock(returncode=0, stdout=stdout)
+        assert cmd[:3] == ["gh", "api", "graphql"]
+        commands.append("verify-rename")
+        assert "followRenames: true" in cmd[6]
+        assert cmd[7:] == ["-f", "owner=org", "-f", "repo=repo", "-F", "number=100"]
+        original = {
+            "id": "PR_other" if resolution == "different-node" else "PR_original",
+            "url": renamed_url,
+        }
+        return MagicMock(
+            returncode=int(resolution == "auth-failure"),
+            stdout=json.dumps({"data": {"repository": {"pullRequest": original}}}),
+        )
+
+    with (
+        patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run),
+        patch("dispatcher.stop_task_worker", return_value=True),
+        patch("dispatcher._delete_remote_branch") as delete_branch,
+        patch(
+            "dispatcher.scheduler._capture_terminal_worktrees",
+            return_value={"worktree_inventory": {str(workspace): {"path": str(workspace)}}},
+        ) as inventory,
+        patch("dispatcher.scheduler._cleanup_terminal_pr_checkout") as cleanup,
+    ):
+        assert _poll_pr_and_route_review(
+            conn, conn.cursor(), row, json.loads(row["metadata"]), str(workspace),
+            tmp_path, "test-board", None, db_file, 2000,
+        )
+        if expected_status == "done":
+            for now in (2001, 2002):
+                done = conn.execute("SELECT * FROM tasks").fetchone()
+                assert done["workspace_path"] == str(workspace)
+                done_meta = json.loads(done["metadata"])
+                assert done_meta["terminal_pr_cleanup"] is False
+                _finalize_terminal_done(conn.cursor(), done, done_meta, done["repo_alias"], now)
+        inventory.assert_called_once()
+        cleanup.assert_not_called()
+        delete_branch.assert_not_called()
+
+    expected_commands = ["task/task-100", row["pr_url"]]
+    if resolution not in {"missing-url", "empty-response"}:
+        expected_commands.append("verify-rename")
+    assert commands == expected_commands
+    updated = conn.execute("SELECT status, metadata, workspace_path FROM tasks").fetchone()
+    assert updated["status"] == expected_status
+    metadata = json.loads(updated["metadata"])
+    if expected_status == "done":
+        assert metadata["terminal_pr_cleanup"] is False
+    else:
+        assert "terminal_pr_cleanup" not in metadata
+    assert updated["workspace_path"] == str(workspace)
+    assert marker.read_text(encoding="utf-8") == "work not owned by the terminal PR"
+    assert [event["action"] for event in conn.execute("SELECT action FROM task_activity")] == (
+        [action] if action else []
+    )
     conn.close()
 
 
