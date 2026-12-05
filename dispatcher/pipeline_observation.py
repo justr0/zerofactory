@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -323,6 +323,43 @@ def _open_leaf(path: Path, *, publish: bool):
     return lambda: os.close(fd)
 
 
+@contextmanager
+def _try_packaging_store_lock(root: Path):
+    from .process_manager import (
+        _MARKER_LOCK_EX,
+        _MARKER_LOCK_UN,
+        _marker_flock,
+        _open_windows_stop_marker_lock,
+    )
+
+    # Use the same lock file and platform primitives as _stop_marker_lock,
+    # but don't wait for a display-only write.
+    path = root / ".stop-marker.lock"
+    if os.name == "nt":
+        try:
+            from ..zf_wincompat import LOCK_NB
+        except ImportError:
+            from zf_wincompat import LOCK_NB
+
+        fd = _open_windows_stop_marker_lock(path)
+    else:
+        from fcntl import LOCK_NB
+
+        fd = os.open(
+            path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+        )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Not a packaging store lock")
+        _marker_flock(fd, _MARKER_LOCK_EX | LOCK_NB)
+        try:
+            yield
+        finally:
+            _marker_flock(fd, _MARKER_LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _nonce(data: dict) -> str:
     value = data["nonce"]
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
@@ -334,8 +371,6 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
     """Publish only after the exclusive attempt handle is held; return cleanup."""
     release = None
     try:
-        from .process_manager import _stop_marker_lock as marker_store_lock
-
         if row["status"] != "running":
             return None
         folder = _attempt_dir(row["id"], db)
@@ -356,7 +391,7 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         ).encode()
         # Lock the stable store, not the removable task directory, so reading
         # and unlinking current cannot straddle another publisher's replace.
-        with marker_store_lock(root):
+        with _try_packaging_store_lock(root):
             folder.mkdir(mode=0o700, exist_ok=True)
             if not _private_dir(folder):
                 return None
@@ -397,10 +432,10 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         teardown, release = release, None
         with suppress(OSError):
             teardown()
-        with suppress(OSError, ValueError):
+        with suppress(OSError, ValueError, ImportError, AttributeError):
             if not _private_dir(root):
                 return
-            with marker_store_lock(root):
+            with _try_packaging_store_lock(root):
                 if not _private_dir(folder):
                     return
                 with suppress(FileNotFoundError):

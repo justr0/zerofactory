@@ -102,8 +102,36 @@ class _DisplayQueueProbeBudget:
     # Optional synchronous GitHub reads must not scale with the number of parks.
     MAX_PER_CYCLE = 2
 
-    def __init__(self) -> None:
-        self.remaining = self.MAX_PER_CYCLE
+    def __init__(self, waiting: list[str] | None) -> None:
+        self._remaining = self.MAX_PER_CYCLE
+        self._waiting = waiting or ()
+        # Reserve turns in wait order without reordering the routing scan.
+        self._reserved = set(self._waiting[: self.MAX_PER_CYCLE])
+        self._deferred: dict[str, None] = {}
+
+    def try_consume(self, task_id: str) -> bool:
+        if task_id in self._reserved:
+            self._reserved.remove(task_id)
+        elif self._remaining <= len(self._reserved):
+            self._deferred[task_id] = None
+            return False
+        self._remaining -= 1
+        return True
+
+    def next_waiting(self) -> list[str]:
+        # Keep still-eligible waiters ahead of newcomers and tasks that just
+        # had a turn. Drop tasks that no longer reached the optional probe.
+        waiting = []
+        for task_id in self._waiting:
+            if task_id in self._deferred:
+                del self._deferred[task_id]
+                waiting.append(task_id)
+        waiting.extend(self._deferred)
+        return waiting
+
+
+# Display-only scheduling state, isolated per database and guarded by _dispatcher_lock.
+_display_queue_probe_waiting: dict[str, list[str]] = {}
 
 
 def _apply_child_free_spawn_failure(
@@ -3547,7 +3575,10 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                 # 3. Handle Blocked / Completed Tasks (PR generation & Reviewer handoff)
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
                     conn.commit()
-                    display_queue_budget = _DisplayQueueProbeBudget()
+                    display_db_identity = _database_identity(db_path)
+                    display_queue_budget = _DisplayQueueProbeBudget(
+                        _display_queue_probe_waiting.get(display_db_identity)
+                    )
                     cursor.execute("""
                         SELECT * FROM tasks
                         WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
@@ -3990,6 +4021,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 "skip",
                                 f"no candidate (assignee={assignee}, status={row['status']}, pr={bool(row['pr_url'])}, awaiting_pr={bool(meta.get('awaiting_pr'))})",
                             )
+
+                    if waiting := display_queue_budget.next_waiting():
+                        _display_queue_probe_waiting[display_db_identity] = waiting
+                    else:
+                        _display_queue_probe_waiting.pop(display_db_identity, None)
 
                 # 4. Capacity-driven / Idle Improvement Scanner Check
                 _disp.reap_active_scanners(db_path=db_path)
@@ -5725,12 +5761,26 @@ def _poll_pr_and_route_review(
     siblings_remain: bool = False,
     display_queue_budget: _DisplayQueueProbeBudget | None = None,
 ) -> bool:
-    fence = None if terminal_only or conn.in_transaction else _pipeline.begin_pr_observation(row, db_path)
+    fence = (
+        None
+        if terminal_only or conn.in_transaction
+        else _pipeline.begin_pr_observation(row, db_path)
+    )
     observation = {"result": "unknown"} if fence is not None else None
     try:
         return _poll_pr_and_route_review_impl(
-            conn, cursor, row, meta, workspace_path, repo_path, board_slug, tenant,
-            db_path, now, terminal_only, siblings_remain=siblings_remain,
+            conn,
+            cursor,
+            row,
+            meta,
+            workspace_path,
+            repo_path,
+            board_slug,
+            tenant,
+            db_path,
+            now,
+            terminal_only,
+            siblings_remain=siblings_remain,
             observation=observation,
             display_queue_budget=display_queue_budget,
         )
@@ -8073,14 +8123,16 @@ def _poll_pr_and_route_review_impl(
                     and not branch_pr_conflicts
                     and not checkout_probe_failed
                 ):
+
                     def _probe_display_queue() -> bool | None:
                         # Reuse the routing result; only optional reads spend the budget.
                         if merge_pending is not None:
                             return merge_pending
-                        if display_queue_budget is not None:
-                            if display_queue_budget.remaining == 0:
-                                return None
-                            display_queue_budget.remaining -= 1
+                        if (
+                            display_queue_budget is not None
+                            and not display_queue_budget.try_consume(task_id)
+                        ):
+                            return None
                         return _github_merge_pending(pr_data)
 
                     observation.update(
@@ -8922,6 +8974,7 @@ def _package_and_open_pr(
         return False
 
     finish_observation = None
+
     def _park_unverifiable_conflicts(reason: str, details: str) -> None:
         try:
             with conn:

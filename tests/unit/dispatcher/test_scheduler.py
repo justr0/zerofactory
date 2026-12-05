@@ -4776,8 +4776,7 @@ def test_dispatch_cycle_bounds_optional_approved_park_probes(
             "revision INTEGER, audit_watermark INTEGER, details TEXT)"
         )
 
-    budget = scheduler._DisplayQueueProbeBudget.MAX_PER_CYCLE
-    quiet_ids = {f"PR_{n}" for n in range(1, budget + 5)}
+    quiet_ids = {f"PR_{n}" for n in range(1, 7)}
     queued_id = "PR_queued"
     prs_by_ref = {}
     prs_by_id = {}
@@ -4814,16 +4813,21 @@ def test_dispatch_cycle_bounds_optional_approved_park_probes(
         )
 
     probes = []
+    pr_views = []
+    queue_active = True
 
     def run(cmd, **_kwargs):
         if cmd[:3] == ["gh", "pr", "view"]:
             payload = prs_by_ref[cmd[3]]
+            pr_views.append(payload["id"])
         elif cmd[:3] == ["gh", "api", "graphql"]:
             pr_id = next(
                 arg.removeprefix("id=") for arg in cmd if arg.startswith("id=")
             )
             probes.append(pr_id)
             node = dict(prs_by_id[pr_id], autoMergeRequest=None, mergeQueueEntry=None)
+            if pr_id == queued_id and queue_active:
+                node["mergeQueueEntry"] = {"id": "MQE_active"}
             payload = {"data": {"node": node}}
         else:
             pytest.fail(f"Unexpected command: {cmd}")
@@ -4833,6 +4837,9 @@ def test_dispatch_cycle_bounds_optional_approved_park_probes(
     monkeypatch.setattr(dispatcher, "resolve_task_repo_path", lambda *_, **__: tmp_path)
     monkeypatch.setattr(dispatcher, "fetch_pr_review_comments", lambda **_: [])
     monkeypatch.setattr(dispatcher, "is_task_automerge_enabled", lambda *_: False)
+    before = {pr_id: _read_task(db_path, pr_id) for pr_id in prs_by_id}
+    covered = set()
+    routing_order = None
     with _dispatch_context(
         db_path,
         tmp_path,
@@ -4840,23 +4847,41 @@ def test_dispatch_cycle_bounds_optional_approved_park_probes(
         ZEROFACTORY_SKIP_GIT="",
         ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
     ):
-        assert run_dispatch_cycle(db_path)["ok"] is True
+        for cycle in range(4):
+            # Keep three rounds identical, then exercise routing cancellation
+            # with the optional budget still in use.
+            queue_active = cycle < 3
+            probes.clear()
+            pr_views.clear()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            if routing_order is None:
+                routing_order = pr_views.copy()
+            assert pr_views == routing_order
+            assert set(pr_views) == set(prs_by_id)
+            assert probes.count(queued_id) == 1
+            optional_probes = {probe for probe in probes if probe != queued_id}
+            assert len(probes) == 3
+            assert len(optional_probes) == 2
+            if queue_active:
+                assert optional_probes.isdisjoint(covered)
+                covered.update(optional_probes)
+                assert _read_task(db_path, queued_id) == before[queued_id]
+            with closing(sqlite3.connect(db_path)) as conn:
+                observations = dict(
+                    conn.execute("SELECT task_id, details FROM task_pr_observations")
+                )
+            assert {
+                pr_id: json.loads(observations[pr_id])["result"] for pr_id in quiet_ids
+            } == {
+                pr_id: "manual" if pr_id in optional_probes else "unknown"
+                for pr_id in quiet_ids
+            }
 
-    # The bound routing probe still runs and retires the canceled queue.
-    assert probes.count(queued_id) == 1
+    assert covered == quiet_ids
     queued = _read_task(db_path, queued_id)
     assert json.loads(queued["metadata"])["review_queued_approval"]["canceled"] is True
-    optional_probes = [probe for probe in probes if probe != queued_id]
-    assert len(optional_probes) == len(set(optional_probes)) == budget
-    with closing(sqlite3.connect(db_path)) as conn:
-        observations = dict(
-            conn.execute("SELECT task_id, details FROM task_pr_observations")
-        )
-    assert {
-        pr_id: json.loads(observations[pr_id])["result"] for pr_id in quiet_ids
-    } == {
-        pr_id: "manual" if pr_id in optional_probes else "unknown"
-        for pr_id in quiet_ids
+    assert {pr_id: _read_task(db_path, pr_id) for pr_id in quiet_ids} == {
+        pr_id: before[pr_id] for pr_id in quiet_ids
     }
 
 

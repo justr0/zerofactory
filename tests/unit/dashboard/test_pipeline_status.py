@@ -110,6 +110,53 @@ def test_packaging_finish_preserves_replacement_published_during_teardown(
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize("with_replacement", [False, True])
+def test_packaging_marker_operations_skip_contended_store_lock(
+    initialized_db, with_replacement
+):
+    from dispatcher.process_manager import _stop_marker_lock
+
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+
+    def try_publish():
+        with closing(sqlite3.connect(initialized_db)) as conn:
+            new_finish = observation.begin_packaging(row, initialized_db, conn)
+        if new_finish is not None:
+            new_finish()
+        return new_finish is not None
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        finish = observation.begin_packaging(row, initialized_db, conn)
+        assert finish is not None
+        replacement_finish = None
+        try:
+            if with_replacement:
+                replacement_finish = observation.begin_packaging(
+                    row, initialized_db, conn
+                )
+                assert replacement_finish is not None
+            payload = pointer.read_bytes()
+            assert observation.packaging_active(row, initialized_db, [], None)
+
+            # Release the lock before joining the executor if a regression blocks.
+            with ThreadPoolExecutor(1) as executor, _stop_marker_lock(folder.parent):
+                assert executor.submit(try_publish).result(timeout=3) is False
+                executor.submit(finish).result(timeout=3)
+
+                assert pointer.read_bytes() == payload
+                assert (
+                    observation.packaging_active(row, initialized_db, [], None)
+                    is with_replacement
+                )
+        finally:
+            finish()
+            if replacement_finish is not None:
+                replacement_finish()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
 def test_packaging_finish_does_not_unlink_unrecognized_pointer(initialized_db):
     row = dict(id="test-packaging", status="running")
     folder = observation._attempt_dir(row["id"], initialized_db)
