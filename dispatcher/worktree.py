@@ -33,6 +33,7 @@ from .config import (
 )
 from .git_ops import git_subprocess_env
 from .process_manager import database_path_for_connection
+from .slop_gate import _resolve_merge_base
 from .state_machine import transition_task
 from .worktree_provision import (
     CheckoutAddIntent,
@@ -3374,8 +3375,12 @@ def _handle_pr_conflict_from_github(
         )
 
 
-def run_deterministic_precommit(workspace_path: Path) -> tuple[bool, str, int]:
+def run_deterministic_precommit(
+    workspace_path: Path, *, target_branch: str | None = None
+) -> tuple[bool, str, int]:
     """Execute .zerofactory/precommit.sh in the workspace if present.
+
+    Scoped formatters receive the same merge-base policy as the slop gate.
 
     Returns:
         (passed, output_or_error, exit_code)
@@ -3404,6 +3409,9 @@ def run_deterministic_precommit(workspace_path: Path) -> tuple[bool, str, int]:
         },
         "CI": "1",
         "ZEROFACTORY_PRECOMMIT": "1",
+        "ZEROFACTORY_PRECOMMIT_BASE": _resolve_merge_base(
+            workspace_path, target_branch=target_branch
+        ),
     }
 
     try:

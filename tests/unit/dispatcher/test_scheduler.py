@@ -5207,6 +5207,54 @@ def test_handle_packaging_failure_increments_and_blocks(tmp_path: Path):
         ]
 
 
+def test_packaging_passes_repo_target_to_precommit_slop_and_merge(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    workspace = _task_workspace(tmp_path, "package")
+    meta = {"awaiting_pr": True}
+    _insert_packaging_task(
+        db_path,
+        "package",
+        "Package",
+        meta,
+        workspace_path=str(workspace),
+        repo_alias="release-repo",
+    )
+    with (
+        sqlite3.connect(db_path) as conn,
+        _mock_packaging_git(
+            pull_and_merge_main=MagicMock(return_value=(False, [], "stop before push")),
+            _handle_local_merge_conflict=MagicMock(),
+        ),
+        patch(
+            "dispatcher.scheduler.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=""),
+        ),
+    ):
+        conn.execute(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
+            "VALUES ('b1', 'primary', 'primary', 'main'), "
+            "('b1', 'release-repo', 'release-repo', 'release')"
+        )
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = 'package'").fetchone()
+        assert not _package_test_task(
+            cursor, row, meta, tmp_path, db_path, 100, board_slug="b1"
+        )
+        dispatcher.run_deterministic_precommit.assert_called_once_with(
+            workspace, target_branch="release"
+        )
+        dispatcher.run_deterministic_slop_gate.assert_called_once_with(
+            workspace, target_branch="release", spec_text="", skip_untested_check=False
+        )
+        dispatcher.pull_and_merge_main.assert_called_once_with(
+            workspace, tmp_path, default_branch="release"
+        )
+
+
 @pytest.mark.parametrize(
     ("outcome", "retries"),
     [

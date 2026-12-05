@@ -8923,31 +8923,6 @@ def _package_and_open_pr(
             )
             return False
 
-        # Deterministic Precommit check
-        steps.start("package.precommit")
-        precommit_ok, precommit_out, precommit_code = _disp.run_deterministic_precommit(
-            Path(workspace_path)
-        )
-        if not precommit_ok:
-            _log.warning(
-                "Task %s deterministic precommit check failed (code %s): %s",
-                task_id,
-                precommit_code,
-                precommit_out,
-            )
-            steps.end("fail", f"precommit exit={precommit_code}")
-            _disp._handle_precommit_failure(
-                cursor,
-                task_id,
-                workspace_path,
-                precommit_out,
-                now,
-                code=precommit_code,
-                expected_row=row,
-                db_path=db_path,
-            )
-            return False
-
         target_branch = ""
         repo_alias = str(dict(row).get("repo_alias") or "").strip()
         if board_slug:
@@ -8977,6 +8952,31 @@ def _package_and_open_pr(
                         target_branch = str(b_row[0]).strip()
             except Exception:
                 pass
+
+        # Deterministic Precommit check
+        steps.start("package.precommit")
+        precommit_ok, precommit_out, precommit_code = _disp.run_deterministic_precommit(
+            Path(workspace_path), target_branch=target_branch or None
+        )
+        if not precommit_ok:
+            _log.warning(
+                "Task %s deterministic precommit check failed (code %s): %s",
+                task_id,
+                precommit_code,
+                precommit_out,
+            )
+            steps.end("fail", f"precommit exit={precommit_code}")
+            _disp._handle_precommit_failure(
+                cursor,
+                task_id,
+                workspace_path,
+                precommit_out,
+                now,
+                code=precommit_code,
+                expected_row=row,
+                db_path=db_path,
+            )
+            return False
 
         # Deterministic Anti-Slop Gate (0 LLM tokens)
         steps.start("package.slop_gate")
