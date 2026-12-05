@@ -125,8 +125,15 @@ def test_partial_locked_git_registration_recovery(
     pointer = gitfile.read_bytes()
     unrelated = tmp_path / "unrelated"
     _git(
-        git_repo, "worktree", "add", "--detach", "--lock", "--reason",
-        "unrelated owner", str(unrelated), "HEAD",
+        git_repo,
+        "worktree",
+        "add",
+        "--detach",
+        "--lock",
+        "--reason",
+        "unrelated owner",
+        str(unrelated),
+        "HEAD",
     )
     foreign_gitfile = (unrelated / ".git").read_bytes()
     foreign_path = os.fsdecode(foreign_gitfile.removeprefix(b"gitdir: ").rstrip(b"\n"))
@@ -185,9 +192,9 @@ def test_partial_locked_git_registration_recovery(
         assert tracked.read_bytes().startswith(b"# Test Repo")
         assert (admin / "index").is_file()
         assert head.read_bytes() == original_head
-        assert (admin / os.fsdecode(common.read_bytes().removesuffix(b"\n"))).resolve() == (
-            git_repo / ".git"
-        ).resolve()
+        assert (
+            admin / os.fsdecode(common.read_bytes().removesuffix(b"\n"))
+        ).resolve() == (git_repo / ".git").resolve()
     else:
         with pytest.raises((OSError, ValueError)):
             provision.add_locked_checkout(intent, args, run_git=record_recovery)
