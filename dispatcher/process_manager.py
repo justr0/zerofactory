@@ -20,6 +20,7 @@ import time
 import uuid
 from pathlib import Path
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Tuple
 
 _WORKER_IDENTITY_ATTR = "_zerofactory_worker_process_identity"
@@ -1231,8 +1232,42 @@ def _windows_process_has_exited(pid: int) -> bool | None:
     except Exception:
         return None
 
+
+def observe_windows_worker(pid: int, identity: Mapping[str, Any]) -> bool:
+    """Observe the attached leader without opening a signal-capable handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    fields = _windows_identity_fields(identity)
+    boot = _windows_identity_boot_id(identity)
+    if (
+        not fields
+        or fields[0] != pid
+        or not boot
+        or boot != _windows_boot_identity()
+        or not _windows_job_membership_confirmed(identity)
+    ):
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    if not handle:
+        return False
+    try:
+        return (
+            _windows_pinned_process_has_exited(
+                SimpleNamespace(pid=pid, _handle=handle), fields[1]
+            )
+            is False
+        )
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _windows_pinned_process_has_exited(
-    proc: subprocess.Popen, expected_creation_time: int
+    proc: subprocess.Popen | SimpleNamespace, expected_creation_time: int
 ) -> bool | None:
     """Check exit status on this Popen's pinned handle and verify its identity."""
     if (
