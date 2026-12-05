@@ -8,8 +8,8 @@ import secrets
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from contextlib import closing, suppress
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -107,7 +107,9 @@ def _open_database(db: Path) -> sqlite3.Connection:
     return conn
 
 
-def begin_pr_observation(row: Mapping[str, Any], db: Path) -> tuple[str, int] | None:
+def begin_pr_observation(
+    row: Mapping[str, Any], db: Path
+) -> tuple[str, int, int] | None:
     if not approved_park(row):
         return None
     try:
@@ -118,16 +120,20 @@ def begin_pr_observation(row: Mapping[str, Any], db: Path) -> tuple[str, int] | 
             ).fetchone()
             park = digest(row)
             if current is not None and digest(current) == park:
-                return park, watermark(conn)
+                previous = conn.execute(
+                    "SELECT revision FROM task_pr_observations WHERE task_id = ?",
+                    (row["id"],),
+                ).fetchone()
+                return park, watermark(conn), previous[0] if previous is not None else 0
     except (sqlite3.Error, OSError, ValueError):
         pass
     return None
 
 
 def publish_pr_observation(
-    task_id: str, db: Path, fence: tuple[str, int], fact: dict
+    task_id: str, db: Path, fence: tuple[str, int, int], fact: dict
 ) -> None:
-    park, after = fence
+    park, after, revision = fence
     try:
         with closing(_open_database(db)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -136,41 +142,50 @@ def publish_pr_observation(
             ).fetchone()
             if current is None or digest(current) != park or not approved_park(current):
                 return
+            previous = conn.execute(
+                "SELECT revision FROM task_pr_observations WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if revision != (previous[0] if previous is not None else 0):
+                return
             tail = conn.execute(
                 "SELECT task_id FROM task_activity WHERE id > ? ORDER BY id LIMIT 513",
                 (after,),
             ).fetchall()
             if len(tail) > 512 or any(r[0] == task_id for r in tail):
                 return
-            if fact["result"] == "unknown":
-                # Absence is already unknown. Only write when a published
-                # observation could otherwise keep an old label visible.
-                previous = conn.execute(
-                    "SELECT action FROM (SELECT id, task_id, action FROM task_activity "
-                    "ORDER BY id DESC LIMIT 512) WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if previous is None or previous[0] != "pipeline_pr_observed":
-                    return
-            now = int(time.time())
+            # Unknown is evidence too: it supersedes known results and fences out
+            # other probes that started before this one published.
             payload = dict(fact, version=1, park=park)
-            payload.setdefault("observed", now)
-            published = conn.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'pipeline_pr_observed', ?, ?)",
-                (task_id, json.dumps(payload, separators=(",", ":")), now),
-            )
-            # Keep a fresh activity ID visible to fences captured before this poll.
+            if "observed" not in payload:
+                payload["observed"] = int(time.time())
             conn.execute(
-                "DELETE FROM task_activity WHERE task_id = ? AND actor = 'dispatcher' "
-                "AND action = 'pipeline_pr_observed' AND id < ?",
-                (task_id, published.lastrowid),
+                """
+                INSERT INTO task_pr_observations (task_id, revision, audit_watermark, details)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    revision = excluded.revision,
+                    audit_watermark = excluded.audit_watermark,
+                    details = excluded.details
+                """,
+                (
+                    task_id,
+                    revision + 1,
+                    after,
+                    json.dumps(payload, separators=(",", ":")),
+                ),
             )
     except (sqlite3.Error, OSError, ValueError):
         pass
 
 
 def pr_observation(
-    row, meta: dict, data: dict, *, head_approved: bool, queue_pending=None
+    row,
+    meta: dict,
+    data: dict,
+    *,
+    head_approved: bool,
+    probe_queue: Callable[[], bool | None] | None = None,
 ) -> dict:
     from .scheduler import _github_pr_identity
 
@@ -193,22 +208,13 @@ def pr_observation(
     anchored_node = park.get("pr_id") if isinstance(park, dict) else None
     if anchored_node and anchored_node != node:
         return {"result": "unknown"}
-    queue_matches = (
+    if "review_queued_approval" in meta and not (
         isinstance(queue, dict)
         and queue.get("pr_id") == node
         and queue.get("head") == head
         and _github_pr_identity(queue.get("pr_url")) == identity
-    )
-    auto = data.get("autoMergeRequest")
-    enabled = False
-    if isinstance(auto, dict) and isinstance(auto.get("enabledAt"), str):
-        try:
-            enabled = (
-                datetime.fromisoformat(auto["enabledAt"].replace("Z", "+00:00")).tzinfo
-                is not None
-            )
-        except ValueError:
-            pass
+    ):
+        return {"result": "unknown"}
     if (
         data.get("isDraft") is True
         or data.get("mergeable") == "CONFLICTING"
@@ -222,22 +228,12 @@ def pr_observation(
         and data.get("isDraft") is False
         and data.get("mergeable") == "MERGEABLE"
         and merge_state in ("CLEAN", "UNSTABLE", "HAS_HOOKS")
+        and probe_queue is not None
     ):
-        if (queue_pending is True and queue_matches) or (
-            enabled and (queue is None or queue_matches)
-        ):
+        queue_pending = probe_queue()
+        if queue_pending is True:
             result, reason = "queue", "github_queue"
-        elif (
-            merge_state == "CLEAN"
-            and "autoMergeRequest" in data
-            and auto is None
-            # The cancellation flag doesn't pin the head actually checked.
-            and queue is None
-            and not (
-                isinstance(park, dict)
-                and (park.get("automerge_queued") or park.get("branch_lease"))
-            )
-        ):
+        elif queue_pending is False and merge_state == "CLEAN":
             result, reason = "manual", "clean"
     return dict(
         result=result,

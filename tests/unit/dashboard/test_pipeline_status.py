@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from multiprocessing import get_context
@@ -63,62 +64,81 @@ def test_packaging_attempt_across_processes(initialized_db, crash):
         parent.close()
 
 
-def test_pr_observation_compacts_polls_without_losing_activity(initialized_db):
+def test_pr_observations_preserve_audit_and_reject_stale_polls(
+    initialized_db, api_client
+):
     task_id = "approved-pr"
+    now = int(time.time())
+    api = "/api/plugins/zerofactory"
+
+    def audit_view():
+        task_response = api_client.get(f"{api}/tasks/{task_id}")
+        stats_response = api_client.get(
+            f"{api}/activities", params={"actor": "dispatcher"}
+        )
+        task_response.raise_for_status()
+        stats_response.raise_for_status()
+        feed = task_response.json()["task"]["activity"]
+        stats = stats_response.json()
+        dispatcher = next(
+            agent for agent in stats["agents"] if agent["id"] == "dispatcher"
+        )
+        return (
+            feed,
+            stats["activities"],
+            dispatcher["last_activity"],
+            dispatcher["actions_today"],
+        )
+
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
         with conn:
-            conn.executemany(
-                "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
-                "VALUES (?, ?, 'running', 'zf-builder', '{\"awaiting_pr\":true}', 1, 1)",
-                [(task_id, "Approved PR"), ("other-pr", "Another PR")],
+            conn.execute(
+                "INSERT INTO boards (slug, created_at, updated_at) VALUES ('test', ?, ?)",
+                (now - 51, now - 51),
+            )
+            conn.execute(
+                "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, 'test', 'Approved PR', 'running', 'zf-builder', "
+                "'{\"awaiting_pr\":true}', ?, ?)",
+                (task_id, now - 51, now - 51),
             )
             retry_row = conn.execute(
                 "SELECT * FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
             retry_meta = {"awaiting_pr": True, "packaging_retries": 1}
             conn.execute(
-                "UPDATE tasks SET metadata = ?, updated_at = 2 WHERE id = ?",
-                (json.dumps(retry_meta), task_id),
+                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(retry_meta), now - 50, task_id),
             )
-            observation.record_packaging_retry(conn.cursor(), retry_row, retry_meta, 2)
+            observation.record_packaging_retry(
+                conn.cursor(), retry_row, retry_meta, now - 50
+            )
             conn.execute(
                 "UPDATE tasks SET status = 'blocked', assignee = 'human', pr_url = ?, "
-                'metadata = \'{"blocked_reason_type":"approved"}\', updated_at = 4 WHERE id = ?',
-                ("https://github.com/example/repo/pull/1", task_id),
+                'metadata = \'{"blocked_reason_type":"approved"}\', updated_at = ? WHERE id = ?',
+                ("https://github.com/example/repo/pull/1", now - 49, task_id),
+            )
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'dispatcher', 'approved', 'Approval parked', ?)",
+                (task_id, now - 49),
             )
             conn.executemany(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                [
-                    (task_id, "dispatcher", "packaging", "Packaging started", 1),
-                    (task_id, "dispatcher", "status_changed", "Approval parked", 4),
-                    (task_id, "human", "pipeline_pr_observed", "Operator history", 5),
-                    ("other-pr", "dispatcher", "pipeline_pr_observed", "Other task", 6),
-                ],
+                "VALUES (?, 'user', 'comment', ?, ?)",
+                [(task_id, f"Added comment #{i}", now - 49 + i) for i in range(1, 49)],
             )
 
-        def recent_activity(for_task):
-            return [
-                tuple(event)
-                for event in conn.execute(
-                    "SELECT id, actor, action, details FROM task_activity "
-                    "WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 50",
-                    (for_task,),
-                )
-            ]
-
-        history = recent_activity(task_id)
-        other_history = recent_activity("other-pr")
-        assert any(event[2] == "pipeline_packaging_retry" for event in history)
-
-        # An upgrade may already have multiple obsolete dispatcher observations.
-        with conn:
-            conn.executemany(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
-                "VALUES (?, 'dispatcher', 'pipeline_pr_observed', '{}', ?)",
-                [(task_id, 7), (task_id, 8)],
-            )
+        original = audit_view()
+        feed, _, last_action, actions_today = original
+        assert len(feed) == 50
+        assert feed[-1]["action"] == "pipeline_packaging_retry"
+        assert feed[-2] == last_action
+        assert last_action["action"] == "approved"
+        assert actions_today == 2
+        watermark = feed[0]["id"]
         parked = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
 
         def begin_poll():
@@ -126,42 +146,77 @@ def test_pr_observation_compacts_polls_without_losing_activity(initialized_db):
             assert fence is not None
             return fence
 
+        def publish(fence, fact):
+            observation.publish_pr_observation(task_id, initialized_db, fence, fact)
+
+        def evidence():
+            result = conn.execute(
+                "SELECT revision, audit_watermark, details "
+                "FROM task_pr_observations WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return (
+                result["revision"],
+                result["audit_watermark"],
+                json.loads(result["details"]),
+            )
+
         manual = {
             "result": "manual",
             "reason": "clean",
-            "pr": ("example", "repo", 1),
+            "pr": ["example", "repo", 1],
             "node": "PR_example",
             "head": "a" * 40,
         }
-        stale_fence = begin_poll()
+
+        # Even the first unknown publication supersedes a concurrent known probe.
+        stale_revision = begin_poll()
+        publish(begin_poll(), {"result": "unknown"})
+        first_unknown = evidence()
+        assert first_unknown[:2] == (1, watermark)
+        assert first_unknown[2]["result"] == "unknown"
+        publish(stale_revision, manual)
+        assert evidence() == first_unknown
+
         for _ in range(55):
-            observation.publish_pr_observation(
-                task_id, initialized_db, begin_poll(), manual
-            )
-        latest, *retained = recent_activity(task_id)
-        assert retained == history
-        assert latest[0] > stale_fence[1]
-        assert latest[1:3] == ("dispatcher", "pipeline_pr_observed")
-        assert json.loads(latest[3])["result"] == "manual"
+            publish(begin_poll(), manual)
+        revision, after, details = evidence()
+        assert (revision, after) == (56, watermark)
+        assert {key: details[key] for key in manual} == manual
 
         changed = dict(manual, result="blocked", reason="github_hold", head="b" * 40)
-        observation.publish_pr_observation(
-            task_id, initialized_db, begin_poll(), changed
-        )
-        blocked, *retained = recent_activity(task_id)
-        assert retained == history
-        assert blocked[0] > latest[0]
-        assert json.loads(blocked[3])["result"] == "blocked"
-        assert json.loads(blocked[3])["head"] == changed["head"]
+        publish(begin_poll(), changed)
+        revision, after, details = evidence()
+        assert (revision, after) == (57, watermark)
+        assert {key: details[key] for key in changed} == changed
 
-        observation.publish_pr_observation(
-            task_id, initialized_db, begin_poll(), {"result": "unknown"}
-        )
-        unknown, *retained = recent_activity(task_id)
-        assert retained == history
-        assert unknown[0] > blocked[0]
-        assert json.loads(unknown[3])["result"] == "unknown"
+        stale_revision = begin_poll()
+        publish(begin_poll(), {"result": "unknown"})
+        unknown = evidence()
+        assert unknown[:2] == (58, watermark)
+        assert unknown[2]["result"] == "unknown"
+        publish(stale_revision, changed)
+        assert evidence() == unknown
+        assert audit_view() == original
+        assert [
+            dict(event)
+            for event in conn.execute(
+                "SELECT * FROM task_activity WHERE task_id = ? ORDER BY id DESC",
+                (task_id,),
+            )
+        ] == feed
 
-        observation.publish_pr_observation(task_id, initialized_db, stale_fence, manual)
-        assert recent_activity(task_id) == [unknown, *history]
-        assert recent_activity("other-pr") == other_history
+        stale_audit = begin_poll()
+        with conn:
+            new_audit = conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'user', 'comment', 'Added comment #49', ?)",
+                (task_id, now),
+            ).lastrowid
+        publish(stale_audit, manual)
+        assert evidence() == unknown
+
+        publish(begin_poll(), manual)
+        revision, after, details = evidence()
+        assert (revision, after) == (59, new_audit)
+        assert {key: details[key] for key in manual} == manual

@@ -6402,7 +6402,7 @@ def _poll_pr_and_route_review_impl(
                 ref,
                 "--json",
                 "id,reviewDecision,state,url,mergeable,headRefOid,headRefName,isCrossRepository,"
-                "headRepository,reviews,updatedAt,mergeStateStatus,isDraft,autoMergeRequest",
+                "headRepository,reviews,updatedAt,mergeStateStatus,isDraft",
             ],
             capture_output=True,
             text=True,
@@ -6798,6 +6798,7 @@ def _poll_pr_and_route_review_impl(
                 row = dict(row, metadata=json.dumps(meta), updated_at=now)
 
         automerge_canceled = False
+        merge_pending = None
         if queued_approval is not None and pr_state not in ("OPEN", "MERGED", "CLOSED"):
             return True
         if isinstance(pending_park, dict):
@@ -6850,12 +6851,24 @@ def _poll_pr_and_route_review_impl(
                     return True
                 merge_pending = _github_merge_pending(pr_data)
                 if merge_pending is not False:
-                    if observation is not None and merge_pending is True and renamed_from is None and not branch_pr_conflicts and not checkout_probe_failed:
-                        observation.update(_pipeline.pr_observation(
-                            row, meta, pr_data,
-                            head_approved=_cap_arb.approval_on_head(pr_data.get("reviews"), pr_data.get("headRefOid")),
-                            queue_pending=True,
-                        ))
+                    if (
+                        observation is not None
+                        and merge_pending is True
+                        and renamed_from is None
+                        and not branch_pr_conflicts
+                        and not checkout_probe_failed
+                    ):
+                        observation.update(
+                            _pipeline.pr_observation(
+                                row,
+                                meta,
+                                pr_data,
+                                head_approved=_cap_arb.approval_on_head(
+                                    pr_data.get("reviews"), pr_data.get("headRefOid")
+                                ),
+                                probe_queue=lambda: merge_pending,
+                            )
+                        )
                     return True
                 # Retire the lease, not the original checkout pin. A standing
                 # approval cannot silently re-enable auto-merge.
@@ -8041,7 +8054,12 @@ def _poll_pr_and_route_review_impl(
                         validate=validate_local_approval,
                     )
                 elif observation is not None and renamed_from is None and not branch_pr_conflicts and not checkout_probe_failed:
-                    observation.update(_pipeline.pr_observation(row, meta, pr_data, head_approved=head_approved))
+                    observation.update(_pipeline.pr_observation(
+                        row, meta, pr_data, head_approved=head_approved,
+                        probe_queue=lambda: (
+                            _github_merge_pending(pr_data) if merge_pending is None else merge_pending
+                        ),
+                    ))
                 log_step_state(
                     "pr_poll",
                     task_id,
