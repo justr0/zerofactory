@@ -50,8 +50,37 @@ PYDANTIC_VERSION="2.13.4"
 PYYAML_VERSION="6.0.3"
 UVICORN_VERSION="0.40.0"
 
+# Packaging commits the worktree after this gate. Do not sweep unrelated
+# baseline formatting into the task branch.
+format_task_changes() (
+  local base paths path
+  local -a files=()
+  base=$(git rev-parse --verify --end-of-options "${ZEROFACTORY_PRECOMMIT_BASE:?}^{commit}")
+  if [ "$base" != "$ZEROFACTORY_PRECOMMIT_BASE" ]; then
+    echo "  (error) Scoped formatting requires a verified commit ID" >&2
+    exit 1
+  fi
+  paths=$(mktemp)
+  trap 'rm -f -- "$paths"' EXIT
+  git diff --name-only --diff-filter=ACMRT -z "$base" -- '*.py' '*.pyi' > "$paths"
+  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' >> "$paths"
+  while IFS= read -r -d '' path; do
+    if [[ -f "$path" && ! -L "$path" ]]; then
+      files+=("./$path")
+    fi
+  done < "$paths"
+  if ((${#files[@]})); then
+    ruff check --force-exclude --fix -- "${files[@]}"
+    ruff format --force-exclude -- "${files[@]}"
+  fi
+)
+
 run_format() {
   echo "▶ Zero Factory precommit: format & lint"
+  if [ "${ZEROFACTORY_PRECOMMIT:-}" = "1" ] && [ -z "${ZEROFACTORY_PRECOMMIT_BASE:-}" ]; then
+    echo "  (error) Cannot determine scoped formatting base: ${ZEROFACTORY_PRECOMMIT_BASE_ERROR:-no verified base provided}" >&2
+    return 1
+  fi
   install_log=""
   if ! command -v ruff >/dev/null 2>&1; then
     echo "  (info) ruff not found on PATH — attempting to install ruff==${RUFF_VERSION}..."
@@ -64,8 +93,12 @@ run_format() {
     fi
   fi
   if command -v ruff >/dev/null 2>&1; then
-    ruff check --fix .
-    ruff format .
+    if [ "${ZEROFACTORY_PRECOMMIT:-}" = "1" ]; then
+      format_task_changes
+    else
+      ruff check --fix .
+      ruff format .
+    fi
   else
     echo "  (error) ruff is required for Zero Factory precommit verification but could not be installed."
     if [ -n "$install_log" ]; then
