@@ -264,6 +264,8 @@ def _private_dir(path: Path) -> bool:
 
 
 def _read_pointer(path: Path) -> bytes:
+    if not _regular_leaf(path):
+        raise ValueError("Not a packaging observation")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as source:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
@@ -332,18 +334,18 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
     """Publish only after the exclusive attempt handle is held; return cleanup."""
     release = None
     try:
-        folder = _attempt_dir(row["id"], db)
-        folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not _private_dir(folder.parent):
+        from .process_manager import _stop_marker_lock as marker_store_lock
+
+        if row["status"] != "running":
             return None
-        folder.mkdir(mode=0o700, exist_ok=True)
-        if not _private_dir(folder):
+        folder = _attempt_dir(row["id"], db)
+        root = folder.parent
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _private_dir(root):
             return None
         pointer = folder / "current"
         nonce = secrets.token_hex(16)
         leaf, temp = folder / nonce, folder / f"{nonce}.tmp"
-        if row["status"] != "running":
-            return None
         payload = json.dumps(
             dict(
                 version=1,
@@ -352,25 +354,40 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
                 audit_watermark=watermark(conn),
             )
         ).encode()
-        release = _open_leaf(leaf, publish=True)
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            previous = folder / _nonce(json.loads(_read_pointer(pointer)))
-            if _regular_leaf(previous):
-                _open_leaf(previous, publish=False)()
-                previous.unlink(missing_ok=True)
-        with os.fdopen(
-            os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-        ) as stream:
-            stream.write(payload)
-        temp.replace(pointer)
+        # Lock the stable store, not the removable task directory, so reading
+        # and unlinking current cannot straddle another publisher's replace.
+        with marker_store_lock(root):
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if not _private_dir(folder):
+                return None
+            try:
+                release = _open_leaf(leaf, publish=True)
+                with suppress(OSError, ValueError, KeyError, TypeError):
+                    previous = folder / _nonce(json.loads(_read_pointer(pointer)))
+                    if _regular_leaf(previous):
+                        _open_leaf(previous, publish=False)()
+                        previous.unlink(missing_ok=True)
+                with os.fdopen(
+                    os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                ) as stream:
+                    stream.write(payload)
+                temp.replace(pointer)
+            except (OSError, ValueError, ImportError, AttributeError):
+                if release is not None:
+                    teardown, release = release, None
+                    with suppress(OSError):
+                        teardown()
+                    with suppress(OSError):
+                        leaf.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        temp.unlink(missing_ok=True)
+                with suppress(OSError):
+                    folder.rmdir()
+                return None
     except (sqlite3.Error, OSError, ValueError, TypeError, ImportError, AttributeError):
         if release is not None:
             with suppress(OSError):
                 release()
-            with suppress(OSError):
-                leaf.unlink(missing_ok=True)
-            with suppress(OSError):
-                temp.unlink(missing_ok=True)
         return None
 
     def finish():
@@ -380,8 +397,24 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         teardown, release = release, None
         with suppress(OSError):
             teardown()
-        with suppress(OSError):
-            leaf.unlink(missing_ok=True)
+        with suppress(OSError, ValueError):
+            if not _private_dir(root):
+                return
+            with marker_store_lock(root):
+                if not _private_dir(folder):
+                    return
+                with suppress(FileNotFoundError):
+                    if _regular_leaf(leaf):
+                        leaf.unlink(missing_ok=True)
+                try:
+                    current = _read_pointer(pointer)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if current != payload:
+                        return
+                    pointer.unlink()
+                folder.rmdir()
 
     return finish
 
@@ -400,11 +433,7 @@ def packaging_active(
     try:
         folder = _attempt_dir(row["id"], db)
         pointer = folder / "current"
-        if (
-            not _private_dir(folder.parent)
-            or not _private_dir(folder)
-            or not _regular_leaf(pointer)
-        ):
+        if not _private_dir(folder.parent) or not _private_dir(folder):
             return False
         raw = _read_pointer(pointer)
         data = json.loads(raw)

@@ -4761,6 +4761,105 @@ def test_approved_park_display_requires_bound_merge_probe(
     assert _read_task(db_path, task_id) == before
 
 
+def test_dispatch_cycle_bounds_optional_approved_park_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import dispatcher
+    from dispatcher import scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE task_pr_observations (task_id TEXT PRIMARY KEY, "
+            "revision INTEGER, audit_watermark INTEGER, details TEXT)"
+        )
+
+    budget = scheduler._DisplayQueueProbeBudget.MAX_PER_CYCLE
+    quiet_ids = {f"PR_{n}" for n in range(1, budget + 5)}
+    queued_id = "PR_queued"
+    prs_by_ref = {}
+    prs_by_id = {}
+    for number, pr_id in enumerate([*sorted(quiet_ids), queued_id], 1):
+        pr_url = f"https://github.com/foo/bar/pull/{number}"
+        head = f"{number:040x}"
+        pr = dict(
+            id=pr_id,
+            url=pr_url,
+            state="OPEN",
+            headRefOid=head,
+            mergeStateStatus="CLEAN",
+            isDraft=False,
+            mergeable="MERGEABLE",
+            reviewDecision="APPROVED",
+            reviews=[
+                {"id": f"R_{number}", "state": "APPROVED", "commit": {"oid": head}}
+            ],
+        )
+        prs_by_ref[f"task/{pr_id}"] = prs_by_ref[pr_url] = prs_by_id[pr_id] = pr
+        meta = {"blocked_reason_type": "approved"}
+        if pr_id == queued_id:
+            meta["review_queued_approval"] = dict(pr_id=pr_id, pr_url=pr_url, head=head)
+        _insert_task(
+            db_path,
+            id=pr_id,
+            title="Approved PR",
+            status="blocked",
+            assignee="human",
+            pr_url=pr_url,
+            metadata=json.dumps(meta),
+            created_at=1,
+            updated_at=1,
+        )
+
+    probes = []
+
+    def run(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            payload = prs_by_ref[cmd[3]]
+        elif cmd[:3] == ["gh", "api", "graphql"]:
+            pr_id = next(
+                arg.removeprefix("id=") for arg in cmd if arg.startswith("id=")
+            )
+            probes.append(pr_id)
+            node = dict(prs_by_id[pr_id], autoMergeRequest=None, mergeQueueEntry=None)
+            payload = {"data": {"node": node}}
+        else:
+            pytest.fail(f"Unexpected command: {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(scheduler.subprocess, "run", run)
+    monkeypatch.setattr(dispatcher, "resolve_task_repo_path", lambda *_, **__: tmp_path)
+    monkeypatch.setattr(dispatcher, "fetch_pr_review_comments", lambda **_: [])
+    monkeypatch.setattr(dispatcher, "is_task_automerge_enabled", lambda *_: False)
+    with _dispatch_context(
+        db_path,
+        tmp_path,
+        MagicMock(),
+        ZEROFACTORY_SKIP_GIT="",
+        ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    # The bound routing probe still runs and retires the canceled queue.
+    assert probes.count(queued_id) == 1
+    queued = _read_task(db_path, queued_id)
+    assert json.loads(queued["metadata"])["review_queued_approval"]["canceled"] is True
+    optional_probes = [probe for probe in probes if probe != queued_id]
+    assert len(optional_probes) == len(set(optional_probes)) == budget
+    with closing(sqlite3.connect(db_path)) as conn:
+        observations = dict(
+            conn.execute("SELECT task_id, details FROM task_pr_observations")
+        )
+    assert {
+        pr_id: json.loads(observations[pr_id])["result"] for pr_id in quiet_ids
+    } == {
+        pr_id: "manual" if pr_id in optional_probes else "unknown"
+        for pr_id in quiet_ids
+    }
+
+
 def test_run_dispatch_cycle_reclaims_stalled_packaging_slot(tmp_path: Path):
     """Expired workerless packaging is reaped before another task is dispatched."""
     import dispatcher

@@ -98,6 +98,14 @@ from .worktree import (
 from .worktree_provision import supports_durable_checkout_add
 
 
+class _DisplayQueueProbeBudget:
+    # Optional synchronous GitHub reads must not scale with the number of parks.
+    MAX_PER_CYCLE = 2
+
+    def __init__(self) -> None:
+        self.remaining = self.MAX_PER_CYCLE
+
+
 def _apply_child_free_spawn_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3539,6 +3547,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                 # 3. Handle Blocked / Completed Tasks (PR generation & Reviewer handoff)
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
                     conn.commit()
+                    display_queue_budget = _DisplayQueueProbeBudget()
                     cursor.execute("""
                         SELECT * FROM tasks
                         WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
@@ -3847,6 +3856,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     now,
                                     terminal_only=True,
                                     siblings_remain=siblings_remain,
+                                    display_queue_budget=display_queue_budget,
                                 )
                             continue
 
@@ -3888,6 +3898,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 tenant,
                                 db_path,
                                 now,
+                                display_queue_budget=display_queue_budget,
                             ):
                                 continue
                             if conn.in_transaction:
@@ -5712,6 +5723,7 @@ def _poll_pr_and_route_review(
     terminal_only: bool = False,
     *,
     siblings_remain: bool = False,
+    display_queue_budget: _DisplayQueueProbeBudget | None = None,
 ) -> bool:
     fence = None if terminal_only or conn.in_transaction else _pipeline.begin_pr_observation(row, db_path)
     observation = {"result": "unknown"} if fence is not None else None
@@ -5720,6 +5732,7 @@ def _poll_pr_and_route_review(
             conn, cursor, row, meta, workspace_path, repo_path, board_slug, tenant,
             db_path, now, terminal_only, siblings_remain=siblings_remain,
             observation=observation,
+            display_queue_budget=display_queue_budget,
         )
     finally:
         if fence is not None and observation is not None:
@@ -5741,6 +5754,7 @@ def _poll_pr_and_route_review_impl(
     *,
     siblings_remain: bool = False,
     observation: dict | None = None,
+    display_queue_budget: _DisplayQueueProbeBudget | None = None,
 ) -> bool:
     """Poll the task's PR and route on its state and review verdicts.
 
@@ -8053,13 +8067,31 @@ def _poll_pr_and_route_review_impl(
                         record_followup=_record_approved_poll,
                         validate=validate_local_approval,
                     )
-                elif observation is not None and renamed_from is None and not branch_pr_conflicts and not checkout_probe_failed:
-                    observation.update(_pipeline.pr_observation(
-                        row, meta, pr_data, head_approved=head_approved,
-                        probe_queue=lambda: (
-                            _github_merge_pending(pr_data) if merge_pending is None else merge_pending
-                        ),
-                    ))
+                elif (
+                    observation is not None
+                    and renamed_from is None
+                    and not branch_pr_conflicts
+                    and not checkout_probe_failed
+                ):
+                    def _probe_display_queue() -> bool | None:
+                        # Reuse the routing result; only optional reads spend the budget.
+                        if merge_pending is not None:
+                            return merge_pending
+                        if display_queue_budget is not None:
+                            if display_queue_budget.remaining == 0:
+                                return None
+                            display_queue_budget.remaining -= 1
+                        return _github_merge_pending(pr_data)
+
+                    observation.update(
+                        _pipeline.pr_observation(
+                            row,
+                            meta,
+                            pr_data,
+                            head_approved=head_approved,
+                            probe_queue=_probe_display_queue,
+                        )
+                    )
                 log_step_state(
                     "pr_poll",
                     task_id,

@@ -57,11 +57,73 @@ def test_packaging_attempt_across_processes(initialized_db, crash):
         process.join(10)
         assert not process.is_alive()
         assert not observation.packaging_active(row, initialized_db, [], None)
+        if not crash:
+            assert not observation._attempt_dir(row["id"], initialized_db).exists()
     finally:
         if process.is_alive():
             process.terminate()
             process.join(10)
         parent.close()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_finish_preserves_replacement_published_during_teardown(
+    initialized_db, monkeypatch
+):
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+    open_leaf = observation._open_leaf
+    replacement_finish = replacement_payload = None
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+
+        def open_first_leaf(path, *, publish):
+            release = open_leaf(path, publish=publish)
+            if not publish:
+                return release
+
+            def release_and_replace():
+                nonlocal replacement_finish, replacement_payload
+                release()
+                replacement_finish = observation.begin_packaging(
+                    row, initialized_db, conn
+                )
+                replacement_payload = pointer.read_bytes()
+
+            return release_and_replace
+
+        with monkeypatch.context() as patch:
+            patch.setattr(observation, "_open_leaf", open_first_leaf)
+            finish = observation.begin_packaging(row, initialized_db, conn)
+        assert finish is not None
+        old_payload = pointer.read_bytes()
+        try:
+            finish()
+            assert replacement_finish is not None
+            assert pointer.read_bytes() == replacement_payload != old_payload
+            assert observation.packaging_active(row, initialized_db, [], None)
+        finally:
+            if replacement_finish is not None:
+                replacement_finish()
+        assert not folder.exists()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_finish_does_not_unlink_unrecognized_pointer(initialized_db):
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        finish = observation.begin_packaging(row, initialized_db, conn)
+    assert finish is not None
+    leaf = folder / json.loads(pointer.read_bytes())["nonce"]
+    try:
+        pointer.write_bytes(b"not a packaging pointer")
+    finally:
+        finish()
+    assert pointer.read_bytes() == b"not a packaging pointer"
+    assert not leaf.exists()
 
 
 def test_pr_observations_preserve_audit_and_reject_stale_polls(
