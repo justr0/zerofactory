@@ -187,6 +187,16 @@ def _task_workspace(root: Path, task_id: str) -> Path:
     return workspace
 
 
+def _publish_test_checkout(cursor: sqlite3.Cursor, task_id: str, workspace: Path) -> str:
+    cursor.execute(
+        "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, branch_name = ? "
+        "WHERE id = ?",
+        (str(workspace), f"task/{task_id}", task_id),
+    )
+    cursor.connection.commit()
+    return str(workspace)
+
+
 def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
     import dispatcher
 
@@ -437,6 +447,11 @@ def test_run_dispatch_cycle_does_not_claim_task_if_blocker_is_added_during_setup
                 "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
                 "VALUES ('parent', 'child', 'blocks', ?)",
                 (now,),
+            )
+            conn.execute(
+                "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+                "branch_name = 'task/child' WHERE id = 'child'",
+                (str(tmp_path),),
             )
         return str(tmp_path)
 
@@ -941,7 +956,11 @@ def test_workerless_pending_handoff_releases_only_its_worker_slot(
         patch.object(dispatcher, "reap_active_scanners"),
         patch.object(dispatcher, "clean_stale_git_locks"),
         patch.object(
-            dispatcher, "setup_worktree", return_value=str(next_workspace)
+            dispatcher,
+            "setup_worktree",
+            side_effect=lambda cursor, task_id, *_args, **_kwargs: _publish_test_checkout(
+                cursor, task_id, next_workspace
+            ),
         ),
         patch.object(dispatcher, "resolve_task_repo_path", return_value=repo),
         patch.object(
@@ -6134,6 +6153,433 @@ def test_dispatch_aborts_when_worktree_setup_fails(tmp_path: Path):
         assert task["assignee"] == "zf-builder"
 
 
+def test_dispatch_does_not_provision_task_moved_to_human_after_selection(
+    tmp_path: Path, git_repo: Path,
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-held-before-setup"
+    _insert_task(db_path, id=task_id, title="Held", status="todo", assignee="zf-builder")
+    real_setup = dispatcher.setup_worktree
+
+    def move_to_human(*args, **kwargs):
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human' WHERE id = ?",
+                (task_id,),
+            )
+        return real_setup(*args, **kwargs)
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path, tmp_path, spawn,
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "setup_worktree", side_effect=move_to_human) as setup,
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "sync_repo_main", return_value="main") as sync,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    setup.assert_called_once()
+    sync.assert_not_called()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert (row["status"], row["assignee"], row["workspace_path"]) == ("blocked", "human", "")
+    assert json.loads(row["metadata"]) == {}
+    assert not (tmp_path / "b1" / "worktrees" / task_id / git_repo.name).exists()
+
+
+def test_dispatch_claim_rejects_workspace_replaced_after_setup(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-checkout-claim-race"
+    _insert_task(db_path, id=task_id, title="Claim race", status="todo", assignee="zf-builder")
+    workspace = _task_workspace(tmp_path, task_id)
+    replacement = workspace.with_name("replacement")
+    replacement.mkdir()
+
+    def publish(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ? WHERE id = ?",
+            (str(workspace), f"task/{task_id}", task_id),
+        )
+        cursor.connection.commit()
+        return str(workspace)
+
+    def replace_workspace(path):
+        assert path == workspace
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+                (str(replacement), task_id),
+            )
+        return True, [], None
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path, tmp_path, spawn,
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "setup_worktree", side_effect=publish),
+        patch.object(dispatcher, "pull_and_merge_main", return_value=(True, [], "")),
+        patch.object(
+            dispatcher, "check_unresolved_conflicts_safe", side_effect=replace_workspace,
+        ) as inspect,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    inspect.assert_called_once()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "todo"
+    assert row["workspace_path"] == str(replacement)
+
+
+def test_packaging_defers_fallback_when_provisioning_starts_after_selection(tmp_path: Path):
+    import dispatcher
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-package-checkout-race"
+    _insert_task(db_path, id=task_id, title="Pack", status="blocked", assignee="zf-builder")
+    workspace = _task_workspace(tmp_path, task_id)
+    (workspace / ".git").mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pending = {"pending_checkout_add": {"phase": "adding"}}
+
+    def concurrent_setup(*args, **kwargs):
+        with sqlite3.connect(db_path, timeout=0) as conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(pending), task_id),
+            )
+        return repo
+
+    with (
+        _dispatch_context(
+            db_path, tmp_path, MagicMock(),
+            ZEROFACTORY_SKIP_GIT="", ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "resolve_task_repo_path", side_effect=concurrent_setup) as resolve,
+        patch.object(dispatcher, "_find_checked_out_worktree", return_value=workspace) as find,
+        patch.object(scheduler, "_package_candidate_safely") as package,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+    resolve.assert_called_once()
+    find.assert_not_called()
+    package.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["workspace_path"] == ""
+    assert json.loads(row["metadata"]) == pending
+
+
+@pytest.mark.parametrize("pr_state", ["MERGED", "CLOSED"])
+def test_terminal_poll_preserves_checkout_claim_created_during_view(
+    tmp_path: Path, git_repo: Path, pr_state: str,
+):
+    import dispatcher
+    from dispatcher import scheduler, worktree
+
+    if not worktree.supports_durable_checkout_add():
+        pytest.skip("requires durable checkout add support")
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-checkout-during-pr-view"
+    pr_url = "https://github.com/o/r/pull/29"
+    meta = {"awaiting_pr": True}
+    _insert_task(
+        db_path, id=task_id, title="Pack", status="running", assignee="zf-builder",
+        board_slug="", pr_url=pr_url, metadata=json.dumps(meta),
+    )
+    checkout = git_repo.parent / f"{git_repo.name}-worktrees" / task_id / git_repo.name
+    real_run = subprocess.run
+    claimed = None
+
+    class InterruptedAfterAdd(BaseException):
+        pass
+
+    def poll(command, *args, **kwargs):
+        nonlocal claimed
+        if command[:3] == ["gh", "pr", "view"]:
+            assert not checkout.exists()
+            # A second packaging cycle can begin an add after the first found
+            # no workspace. Use the real protocol on an independent connection.
+            with sqlite3.connect(db_path, timeout=0) as other:
+                other.row_factory = sqlite3.Row
+                with pytest.raises(InterruptedAfterAdd):
+                    dispatcher.setup_worktree(
+                        other.cursor(), task_id, "Pack", "zf-builder", "", db_path,
+                        board_slug="", repo_path=git_repo,
+                    )
+            claimed = _read_task(db_path, task_id)
+            return subprocess.CompletedProcess(
+                command, 0, stdout=json.dumps({"state": pr_state, "url": pr_url}),
+            )
+        result = real_run(command, *args, **kwargs)
+        if command[:3] == ["git", "worktree", "add"]:
+            raise InterruptedAfterAdd
+        return result
+
+    with (
+        _dispatch_context(db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "sync_repo_main", return_value="main"),
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
+        patch.object(dispatcher, "_remove_worktree", wraps=dispatcher._remove_worktree) as remove,
+        patch.object(dispatcher, "_delete_remote_branch") as delete,
+        patch.object(scheduler.subprocess, "run", side_effect=poll),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert claimed is not None
+    latest = _read_task(db_path, task_id)
+    assert latest == claimed
+    assert latest["status"] == "running"
+    assert latest["workspace_path"] == ""
+    journal = json.loads(latest["metadata"])["pending_checkout_add"]
+    assert journal["phase"] == "adding"
+    administrative_dir = (checkout / ".git").read_text().strip().removeprefix("gitdir: ")
+    assert (checkout / administrative_dir / "locked").is_file()
+    stop.assert_not_called()
+    remove.assert_not_called()
+    delete.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement", ["during-view", "during-merge", "other-pr"])
+def test_approval_automerge_serializes_pr_replacement(tmp_path: Path, replacement: str):
+    import dispatcher
+    from dispatcher import scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-automerge-pr-binding"
+    pr_url = "https://github.com/o/r/pull/29"
+    replacement_url = "https://github.com/o/r/pull/30"
+    _insert_task(
+        db_path, id=task_id, title="Approved", status="blocked",
+        assignee="zf-reviewer", pr_url=pr_url,
+    )
+
+    def replace_pr():
+        with sqlite3.connect(db_path, timeout=0) as other:
+            other.execute(
+                "UPDATE tasks SET pr_url = ? WHERE id = ?", (replacement_url, task_id)
+            )
+
+    def poll(command, **kwargs):
+        assert command[:3] == ["gh", "pr", "view"]
+        if replacement == "during-view":
+            replace_pr()
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps({
+                "state": "OPEN", "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+                "url": replacement_url if replacement == "other-pr" else pr_url,
+            }),
+        )
+
+    def merge(url, _repo):
+        assert url == pr_url
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            replace_pr()
+        return True, "merged"
+
+    with (
+        _dispatch_context(db_path, tmp_path, MagicMock(), ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "is_task_automerge_enabled", return_value=True),
+        patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]),
+        patch.object(dispatcher, "attempt_pr_automerge", side_effect=merge) as attempt,
+        patch.object(dispatcher, "stop_task_worker", return_value=True),
+        patch.object(dispatcher, "_remove_worktree"),
+        patch.object(dispatcher, "_delete_remote_branch"),
+        patch.object(scheduler.subprocess, "run", side_effect=poll),
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    row = _read_task(db_path, task_id)
+    if replacement == "during-merge":
+        attempt.assert_called_once_with(pr_url, tmp_path)
+        assert (row["status"], row["pr_url"]) == ("done", pr_url)
+    else:
+        attempt.assert_not_called()
+        expected_url = replacement_url if replacement == "during-view" else pr_url
+        assert (row["status"], row["pr_url"]) == ("blocked", expected_url)
+
+
+@pytest.mark.parametrize(
+    ("status", "handoff", "should_retry"),
+    [
+        ("todo", False, True),
+        ("blocked", False, True),
+        ("blocked", True, False),
+        ("done", False, False),
+    ],
+)
+def test_pending_checkout_add_fences_existing_workspace(
+    tmp_path: Path, status: str, handoff: bool, should_retry: bool
+):
+    import dispatcher
+    import dispatcher.scheduler as scheduler
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-pending-checkout"
+    workspace = _task_workspace(tmp_path, task_id)
+    # Even a malformed marker must not make an existing path usable.
+    metadata = {"pending_checkout_add": None}
+    if handoff:
+        metadata["reviewer_handoff_pending"] = True
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Pending checkout",
+        status=status,
+        assignee="zf-builder",
+        metadata=json.dumps(metadata),
+        workspace_path=str(workspace),
+        pr_url="https://github.com/o/r/pull/7" if handoff else "",
+    )
+    spawn = MagicMock()
+    with (
+        _dispatch_context(db_path, tmp_path, spawn, ZEROFACTORY_SKIP_GIT=""),
+        patch.object(dispatcher, "setup_worktree", return_value=None) as setup,
+        patch.object(scheduler, "_package_candidate_safely") as package,
+        patch.object(scheduler, "_poll_pr_and_route_review") as poll,
+        patch.object(scheduler, "_finalize_terminal_done") as finalize,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    if should_retry:
+        setup.assert_called_once()
+        assert setup.call_args.args[1] == task_id
+    else:
+        setup.assert_not_called()
+    spawn.assert_not_called()
+    package.assert_not_called()
+    poll.assert_not_called()
+    finalize.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == status
+    assert json.loads(row["metadata"]) == metadata
+
+
+def test_failed_checkout_setup_cannot_make_old_path_usable(tmp_path: Path):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-interrupted-checkout"
+    workspace = tmp_path / "b1" / "worktrees" / task_id / "repo"
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Interrupted checkout",
+        status="todo",
+        assignee="zf-builder",
+        workspace_path=str(workspace),
+    )
+    metadata = {"pending_checkout_add": {"version": 1}}
+
+    def interrupt_setup(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (json.dumps(metadata), task_id),
+        )
+        cursor.connection.commit()
+        workspace.mkdir(parents=True)
+        return None
+
+    spawn = MagicMock()
+    with (
+        _dispatch_context(
+            db_path,
+            tmp_path,
+            spawn,
+            ZEROFACTORY_SKIP_GIT="",
+            ZEROFACTORY_WORKSPACES_DIR=str(tmp_path),
+        ),
+        patch.object(dispatcher, "setup_worktree", side_effect=interrupt_setup),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(dispatcher, "check_unresolved_conflicts_safe") as inspect_checkout,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    assert workspace.exists()
+    inspect_checkout.assert_not_called()
+    spawn.assert_not_called()
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "todo"
+    assert json.loads(row["metadata"]) == metadata
+
+
+@pytest.mark.parametrize("already_pending", [False, True])
+def test_dispatch_uses_fresh_workspace_snapshot_after_setup(
+    tmp_path: Path, already_pending: bool
+):
+    import dispatcher
+
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-resumed-checkout"
+    workspace = _task_workspace(tmp_path, task_id)
+    _insert_task(
+        db_path,
+        id=task_id,
+        title="Resume checkout",
+        status="todo",
+        assignee="zf-builder",
+        workspace_path=str(workspace) if already_pending else None,
+        metadata=(
+            '{"pending_checkout_add": {"version": 1}, "category": "fix"}'
+            if already_pending
+            else '{"category":"fix"}'
+        ),
+    )
+    branch = f"task/{task_id}"
+
+    def finish_setup(cursor, *args, **kwargs):
+        cursor.execute(
+            "UPDATE tasks SET metadata = ?, workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ? WHERE id = ?",
+            (json.dumps({"category": "fix"}), str(workspace), branch, task_id),
+        )
+        cursor.connection.commit()
+        return str(workspace)
+
+    spawn = MagicMock(side_effect=_spawn_registered_test_worker)
+    with (
+        _dispatch_context(db_path, tmp_path, spawn, ZEROFACTORY_SKIP_GIT=""),
+        patch.dict(dispatcher.config._active_workers),
+        patch.dict(os.environ, {"ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)}),
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
+        patch.object(
+            dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], None)
+        ),
+        patch.object(dispatcher, "pull_and_merge_main", return_value=(True, [], "")),
+        patch.object(dispatcher, "setup_worktree", side_effect=finish_setup) as setup,
+    ):
+        assert run_dispatch_cycle(db_path)["ok"] is True
+
+    setup.assert_called_once()
+    spawn.assert_called_once()
+    assert spawn.call_args.args[5:7] == (str(workspace), branch)
+    assert "pending_checkout_add" not in json.loads(spawn.call_args.kwargs["metadata"])
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "running"
+    assert "pending_checkout_add" not in json.loads(row["metadata"])
+
+
 def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
     """When awaiting_pr is True and workspace_path is None, packaging attempts setup_worktree even if pr_url is None."""
     import dispatcher
@@ -6159,8 +6605,14 @@ def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
 
     called_setup = []
 
-    def mock_setup_wt(*args, **kwargs):
+    def mock_setup_wt(cursor, *args, **kwargs):
         called_setup.append(True)
+        cursor.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = 'task/t-pkg-no-pr' WHERE id = 't-pkg-no-pr'",
+            (str(ws_mock_dir),),
+        )
+        cursor.connection.commit()
         return str(ws_mock_dir)
 
     lock_file = tmp_path / "dispatcher.lock"
@@ -6168,11 +6620,12 @@ def test_packaging_reprovisions_worktree_when_pr_url_is_none(tmp_path: Path):
         patch.object(dispatcher, "get_dispatcher_lock_path", return_value=lock_file),
         patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
         patch.object(dispatcher, "setup_worktree", side_effect=mock_setup_wt),
-        patch("dispatcher.scheduler._package_candidate_safely", return_value=True),
+        patch("dispatcher.scheduler._package_candidate_safely", return_value=True) as package,
     ):
         res = run_dispatch_cycle(db_path)
         assert res["ok"] is True
         assert len(called_setup) == 1
+        package.assert_called_once()
     with sqlite3.connect(str(db_path)) as conn:
         assert (
             conn.execute(
@@ -7803,8 +8256,7 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
     task_id = "t-new-pending-handoff"
     repo = tmp_path / "repo"
     repo.mkdir()
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    workspace = _task_workspace(tmp_path, task_id)
     pid = 54332
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
@@ -7848,7 +8300,13 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
         patch.object(dispatcher, "reap_active_scanners"),
         patch.object(dispatcher, "clean_stale_git_locks"),
         patch.object(dispatcher, "resolve_task_repo_path", return_value=repo),
-        patch.object(dispatcher, "setup_worktree", return_value=str(workspace)),
+        patch.object(
+            dispatcher,
+            "setup_worktree",
+            side_effect=lambda cursor, task_id, *_args, **_kwargs: _publish_test_checkout(
+                cursor, task_id, workspace
+            ),
+        ),
         patch.object(dispatcher, "get_active_scanner_pids", return_value={}),
         patch.object(dispatcher.scanner, "get_active_scanner_pids", return_value={}),
         patch.object(
@@ -7867,14 +8325,18 @@ def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
         ),
         patch.object(
             scheduler, "_package_candidate_safely", side_effect=record_unconfirmed_handoff
-        ),
+        ) as package,
         patch.object(dispatcher, "spawn_board_scanner", return_value=54333) as spawn,
-        patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+        patch.dict(
+            os.environ,
+            {"ZEROFACTORY_SKIP_GIT": "", "ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)},
+        ),
         patch.dict(scheduler._last_idle_scan_times, {}, clear=True),
     ):
         result = run_dispatch_cycle(db_path)
 
     assert result["ok"] is True
+    package.assert_called_once()
     assert result["scans_triggered"] == 0
     spawn.assert_not_called()
 
@@ -8585,10 +9047,16 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         return gh_result
 
     def remove_while_fenced(*_args):
-        if hold != "legacy":
-            with sqlite3.connect(str(db_path), timeout=0) as other:
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    other.execute("BEGIN IMMEDIATE")
+        with sqlite3.connect(db_path, timeout=0) as other:
+            fence = scheduler._task_checkout_lock_path(other, db_path, task_id)
+            with scheduler._checkout_file_lock(fence) as fd:
+                assert fd is None
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+
+    def delete_without_writer(*_args):
+        with sqlite3.connect(db_path, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
 
     with (
         patch.object(
@@ -8611,7 +9079,9 @@ def test_manual_reviewer_handoff_hold_polls_only_terminal_pr_state(
         patch.object(
             dispatcher, "_remove_worktree", side_effect=remove_while_fenced
         ) as remove_worktree,
-        patch.object(dispatcher, "_delete_remote_branch") as delete_branch,
+        patch.object(
+            dispatcher, "_delete_remote_branch", side_effect=delete_without_writer
+        ) as delete_branch,
         patch.object(dispatcher, "setup_worktree") as setup_worktree,
         patch.object(scheduler.subprocess, "run", side_effect=poll) as gh_view,
         patch.object(scheduler, "_package_candidate_safely") as package,

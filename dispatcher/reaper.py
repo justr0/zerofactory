@@ -35,6 +35,7 @@ from .process_manager import (
 )
 
 from .state_machine import transition_task
+from .worktree import _PENDING_CHECKOUT_ADD
 
 
 def _canonical_path(path: str | Path | None) -> Path | None:
@@ -1974,13 +1975,18 @@ def reap_active_workers(
             and not pid
             and not has_ongoing_session
         ):
-            if (
-                awaiting_builder_packaging
-                and meta.get("legacy_packaging_worker_detached") is True
-                and "worker_execution_id" not in meta
-                and "worker_process_identity" not in meta
-            ):
-                continue
+            if awaiting_builder_packaging:
+                # A durable checkout journal belongs to packaging even after
+                # spawn grace expires. Its presence does not authorize recovery
+                # here, even if packaging cannot prove or resume the attempt.
+                if _PENDING_CHECKOUT_ADD in meta:
+                    continue
+                if (
+                    meta.get("legacy_packaging_worker_detached") is True
+                    and "worker_execution_id" not in meta
+                    and "worker_process_identity" not in meta
+                ):
+                    continue
             claim_age = max(0, now - int(row["updated_at"] or now))
             spawning_at = meta.get("spawning_at")
             spawn_age = max(0, now - int(spawning_at)) if spawning_at else claim_age
@@ -2000,7 +2006,18 @@ def reap_active_workers(
                 )
                 else "todo"
             )
+            owns_orphan_transaction = not conn.in_transaction
             try:
+                if owns_orphan_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                # Compare the exact scan row under the writer fence before
+                # transition_task can reread and act on a different owner.
+                # Raw metadata binds the no-journal/session/PID checks above.
+                if cursor.execute(
+                    f"SELECT 1 FROM tasks WHERE {timeout_snapshot_where}",
+                    (task_id, *(row[column] for column in timeout_snapshot_columns)),
+                ).fetchone() is None:
+                    continue
                 transition_task(
                     conn,
                     task_id,
@@ -2032,6 +2049,9 @@ def reap_active_workers(
                     exc,
                 )
                 continue
+            finally:
+                if owns_orphan_transaction and conn.in_transaction:
+                    conn.rollback()
             cursor.execute(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_recovered', 'Orphaned running task (no active worker process or session) recovered to todo', ?)",
                 (task_id, now),

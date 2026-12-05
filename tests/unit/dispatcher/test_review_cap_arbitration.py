@@ -39,6 +39,8 @@ from dispatcher.github_pr import (
 )
 from dispatcher.scheduler import run_dispatch_cycle
 from tests.unit.dispatcher.test_egm_triage import reap_mock_worker
+from tests.unit.dispatcher.test_review_cap import _init_test_db as _init_db
+from tests.unit.dispatcher.test_review_cap import _managed_workspace, _seed_blocked_pr
 from tests.unit.dispatcher.test_reviewer_prompt import (
     mock_native_worker,
     prompt_from_native_worker,
@@ -126,115 +128,16 @@ def _request_body(key: str, head: str = HEAD) -> str:
     )
 
 
-def _init_db(db_path: Path):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT,
-                description TEXT,
-                status TEXT DEFAULT 'todo',
-                assignee TEXT,
-                priority TEXT DEFAULT 'P1',
-                metadata TEXT,
-                skills TEXT,
-                workspace_kind TEXT,
-                workspace_path TEXT,
-                branch_name TEXT,
-                board_slug TEXT,
-                tenant TEXT,
-                pr_url TEXT,
-                worker_pid INTEGER,
-                started_at INTEGER,
-                blocked_reason TEXT,
-                updated_at INTEGER,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_links (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                parent_id TEXT,
-                child_id TEXT,
-                link_type TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_activity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                actor TEXT,
-                action TEXT,
-                details TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE task_comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT,
-                author TEXT,
-                body TEXT,
-                created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE boards (
-                slug TEXT PRIMARY KEY,
-                name TEXT,
-                description TEXT,
-                git_url TEXT,
-                target_branch TEXT,
-                max_concurrent_running INTEGER DEFAULT 1
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at INTEGER
-            )
-            """
-        )
-        conn.commit()
-
-
 def _seed(db_path: Path, task_id: str, meta: dict, *, assignee="human", workspace=None):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, workspace_path, branch_name) "
-            "VALUES (?, ?, 'blocked', ?, ?, ?, ?, ?)",
-            (
-                task_id,
-                "feat: arbitrated",
-                assignee,
-                PR,
-                json.dumps(meta),
-                workspace,
-                f"task/{task_id}",
-            ),
-        )
-        conn.commit()
-
-
-def _managed_workspace(repo_path: Path, task_id: str) -> Path:
-    """Workspace under the managed ``<repo>-worktrees/<task>`` boundary the
-    dispatcher now validates before touching a task's worktree."""
-    workspace = repo_path.parent / f"{repo_path.name}-worktrees" / task_id
-    workspace.mkdir(parents=True, exist_ok=True)
-    return workspace
+    _seed_blocked_pr(
+        db_path,
+        task_id,
+        "feat: arbitrated",
+        PR,
+        meta,
+        assignee=assignee,
+        workspace=workspace,
+    )
 
 
 def _row(db_path: Path, task_id: str):
@@ -288,10 +191,31 @@ def _update_task(
     meta: dict,
     workspace: str | None = None,
 ):
+    if status != "running":
+        meta = {
+            key: value
+            for key, value in meta.items()
+            if key
+            not in (
+                "worker_pid",
+                "started_at",
+                "worker_execution_id",
+                "worker_process_identity",
+            )
+        }
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
-            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, workspace_path = ? WHERE id = ?",
-            (status, assignee, json.dumps(meta), workspace, task_id),
+            "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, workspace_path = ?, "
+            "worker_pid = ?, started_at = ? WHERE id = ?",
+            (
+                status,
+                assignee,
+                json.dumps(meta),
+                workspace,
+                meta.get("worker_pid"),
+                meta.get("started_at"),
+                task_id,
+            ),
         )
         conn.commit()
 
@@ -1345,8 +1269,15 @@ class TestArbitrationCycle:
             def fake_setup(
                 cursor, task_id, title, assignee, tenant, db, *args, **kwargs
             ):
-                # The real helper provisions <repo>-worktrees/<task>; mirror that.
-                return str(_managed_workspace(db.parent, task_id))
+                # Model the persisted checkout publication, not just the Git path.
+                workspace = str(_managed_workspace(db.parent, task_id))
+                with cursor.connection:
+                    cursor.execute(
+                        "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+                        "branch_name = ? WHERE id = ?",
+                        (workspace, f"task/{task_id}", task_id),
+                    )
+                return workspace
 
             mock_setup = stack.enter_context(
                 patch.object(dispatcher, "setup_worktree", side_effect=fake_setup)
@@ -2268,9 +2199,6 @@ _OLDER_AT = _POSTED_AT - 7200
 
 def _tag(db_path: Path, task_id: str, tags: str) -> None:
     with sqlite3.connect(str(db_path)) as conn:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
-        if "tags" not in cols:
-            conn.execute("ALTER TABLE tasks ADD COLUMN tags TEXT")
         conn.execute("UPDATE tasks SET tags = ? WHERE id = ?", (tags, task_id))
 
 

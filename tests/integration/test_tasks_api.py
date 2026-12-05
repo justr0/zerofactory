@@ -1,6 +1,7 @@
 """Integration tests for Task API endpoints (/api/plugins/zerofactory/tasks)."""
 
 import json
+import subprocess
 from collections.abc import Mapping
 
 from fastapi.testclient import TestClient
@@ -173,6 +174,408 @@ def test_task_api_validates_linked_aliases_on_create_update_and_board_move(
     task = api_client.get(f"{endpoint}/{task_id}").json()["task"]
     assert (task["board_slug"], task["repo_alias"]) == ("other-board", "backend")
     assert task["metadata"]["target_repos"] == ["backend"]
+
+
+def _task_row(task_id: str) -> dict | None:
+    with get_db_conn() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+
+@pytest.mark.parametrize("proof", [{"phase": "published"}, None], ids=["proof", "null"])
+def test_task_create_and_patch_reject_reserved_checkout_metadata(
+    api_client: TestClient, default_board: str, proof: dict | None
+):
+    endpoint = "/api/plugins/zerofactory/tasks"
+    existing = api_client.post(
+        endpoint, json={"title": "Existing task", "board_slug": default_board}
+    )
+    assert existing.status_code == 200
+    task_id = existing.json()["id"]
+    before = _task_row(task_id)
+    assert before is not None
+
+    metadata = {"pending_checkout_add": proof}
+    create = api_client.post(
+        endpoint,
+        json={
+            "task_id": "zf-forged-checkout",
+            "title": "Forged checkout",
+            "board_slug": default_board,
+            "metadata": metadata,
+        },
+    )
+    update = api_client.patch(
+        f"{endpoint}/{task_id}", json={"title": "Unexpected edit", "metadata": metadata}
+    )
+    for response in (create, update):
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Checkout provisioning metadata is reserved."
+    assert _task_row("zf-forged-checkout") is None
+    assert _task_row(task_id) == before
+
+
+@pytest.mark.parametrize("repo_alias", ["zerofactory", ""], ids=["explicit", "default"])
+@pytest.mark.parametrize("proof", [{"phase": "published"}, None], ids=["proof", "null"])
+def test_pending_checkout_blocks_task_ownership_changes_and_deletes(
+    api_client: TestClient,
+    default_board: str,
+    tmp_path,
+    proof: dict | None,
+    repo_alias: str,
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    boards = "/api/plugins/zerofactory/boards"
+    other_board = "other-board"
+    with get_db_conn() as conn:
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, 1, 1)",
+            (other_board,),
+        )
+        conn.executemany(
+            "INSERT INTO board_repositories "
+            "(board_slug, repo_alias, git_url, created_at, updated_at) VALUES (?, ?, ?, 1, 1)",
+            [
+                (default_board, "alternate", "https://example.com/alternate.git"),
+                (other_board, "zerofactory", "https://example.com/zerofactory.git"),
+            ],
+        )
+        conn.commit()
+
+    created = api_client.post(
+        tasks,
+        json={
+            "title": "Pending checkout",
+            "board_slug": default_board,
+            "repo_alias": "zerofactory",
+        },
+    )
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    board_url = f"{boards}/{default_board}"
+
+    # Seed the persisted marker directly: the public API does not own it.
+    metadata = {"pending_checkout_add": proof, "note": "keep"}
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ?, metadata = ?, repo_alias = ? WHERE id = ?",
+            (
+                str(tmp_path / "checkout"),
+                f"task/{task_id}",
+                json.dumps(metadata),
+                repo_alias,
+                task_id,
+            ),
+        )
+        conn.commit()
+    before = _task_row(task_id)
+    assert before is not None
+
+    for changes in (
+        {"workspace_path": str(tmp_path / "replacement")},
+        {"workspace_kind": "worktree"},
+        {"branch_name": "task/replacement"},
+        {"repo_alias": "alternate"},
+        {"board_slug": other_board},
+    ):
+        response = api_client.patch(task_url, json=changes)
+        assert response.status_code == 409, response.text
+        assert _task_row(task_id) == before
+
+    for url in (task_url, board_url):
+        response = api_client.delete(url)
+        assert response.status_code == 409, response.text
+        assert _task_row(task_id) == before
+    assert api_client.get(board_url).status_code == 200
+
+    board_before = api_client.get(board_url).json()["board"]
+    repos_url = f"{board_url}/repositories"
+    repo_url = f"{repos_url}/zerofactory"
+    for method, url, payload in (
+        ("DELETE", repo_url, None),
+        ("PATCH", repo_url, {"git_url": "https://example.com/replacement.git"}),
+        ("PUT", repo_url, {"target_branch": "replacement"}),
+        ("PATCH", board_url, {"target_branch": "replacement"}),
+        (
+            "PATCH",
+            board_url,
+            {
+                "description": "Must roll back too",
+                "repositories": [
+                    {"repo_alias": "new", "git_url": "https://example.com/new.git"},
+                    {
+                        "repo_alias": "zerofactory",
+                        "git_url": "https://example.com/new.git",
+                    },
+                ],
+            },
+        ),
+    ):
+        response = api_client.request(method, url, json=payload)
+        assert response.status_code == 409, response.text
+        assert "pending checkout provisioning" in response.json()["detail"]
+        assert api_client.get(board_url).json()["board"] == board_before
+        assert _task_row(task_id) == before
+
+    primary = board_before["repositories"][0]
+    assert (
+        api_client.patch(
+            repo_url,
+            json={
+                "git_url": primary["git_url"],
+                "target_branch": primary["target_branch"],
+                "additional_reviewer_usernames": ["reviewer"],
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        api_client.patch(
+            board_url, json={"description": "A normal board edit"}
+        ).status_code
+        == 200
+    )
+    assert api_client.delete(f"{repos_url}/alternate").status_code == 200
+    assert api_client.delete(f"{repos_url}/missing").status_code == 404
+
+    # An ordinary PATCH can merge metadata without disturbing the marker.
+    edited = api_client.patch(
+        task_url,
+        json={
+            "title": "Edited title",
+            "board_slug": default_board,
+            "workspace_path": before["workspace_path"],
+            "metadata": {"note": "updated"},
+        },
+    )
+    assert edited.status_code == 200
+    after = _task_row(task_id)
+    assert after is not None
+    assert after["title"] == "Edited title"
+    assert json.loads(after["metadata"]) == {**metadata, "note": "updated"}
+    assert (
+        api_client.post(
+            f"{task_url}/comments", json={"body": "Checkout still in progress"}
+        ).status_code
+        == 200
+    )
+    assert _task_row(task_id) == after
+
+    unrelated = api_client.post(
+        tasks, json={"title": "Unrelated task", "board_slug": default_board}
+    )
+    assert unrelated.status_code == 200
+    unrelated_id = unrelated.json()["id"]
+    assert api_client.delete(f"{tasks}/{unrelated_id}").status_code == 200
+    assert _task_row(unrelated_id) is None
+    assert api_client.delete(f"{boards}/{other_board}").status_code == 200
+    assert api_client.get(f"{boards}/{other_board}").status_code == 404
+    assert _task_row(task_id) == after
+
+
+@pytest.mark.parametrize(
+    ("method", "route", "status", "payload"),
+    [
+        ("POST", "recover", "blocked", {"guidance": "Try again"}),
+        ("PUT", "recover", "blocked", {"guidance": "Try again"}),
+        ("POST", "split", "triage", {"repos": ["zerofactory", "alternate"]}),
+        ("POST", "move", "todo", {"status": "human"}),
+        ("POST", "move", "todo", {"status": "todo", "assignee": "zf-reviewer"}),
+        ("POST", "stop", "todo", {}),
+        ("POST", "triage", "todo", {}),
+        ("POST", "approve", "triage", {}),
+        ("POST", "reject", "triage", {"feedback": "Revise the specification"}),
+        ("POST", "interview-reply", "triage", {"selection": "First"}),
+        ("POST", "report-bug", "todo", {"title": "Test defect", "create_issue": False}),
+    ],
+)
+def test_pending_checkout_rejects_lifecycle_without_changing_published_task(
+    api_client: TestClient, default_board: str, tmp_path, method, route, status, payload
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    created = api_client.post(
+        tasks, json={"title": "Pending checkout", "board_slug": default_board}
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    metadata = {
+        "pending_checkout_add": {"phase": "published"},
+        "target_repos": ["zerofactory", "alternate"],
+        "awaiting_interview": True,
+    }
+    with get_db_conn() as conn:
+        conn.execute(
+            "UPDATE tasks SET status = ?, workspace_kind = 'dir', workspace_path = ?, "
+            "branch_name = ?, metadata = ? WHERE id = ?",
+            (
+                status,
+                str(tmp_path / "checkout"),
+                f"task/{task_id}",
+                json.dumps(metadata),
+                task_id,
+            ),
+        )
+        conn.commit()
+        count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    before = _task_row(task_id)
+    details_before = api_client.get(task_url).json()["task"]
+
+    response = api_client.request(method, f"{task_url}/{route}", json=payload)
+
+    assert response.status_code == 409, response.text
+    assert "pending checkout provisioning" in response.json()["detail"]
+    assert _task_row(task_id) == before
+    details_after = api_client.get(task_url).json()["task"]
+    assert details_after["comments"] == details_before["comments"]
+    assert details_after["activity"] == details_before["activity"]
+    with get_db_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == count
+
+
+def test_report_bug_rejects_invalid_recovery_count_before_github(
+    api_client: TestClient, default_board: str, monkeypatch
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    created = api_client.post(
+        tasks,
+        json={
+            "title": "Task with invalid metadata",
+            "board_slug": default_board,
+            "metadata": {"orchestrator_recovery_count": None},
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    task_url = f"{tasks}/{task_id}"
+    before = _task_row(task_id)
+    assert json.loads(before["metadata"])["orchestrator_recovery_count"] is None
+    details_before = api_client.get(task_url).json()["task"]
+
+    def unexpected_gh(cmd, **kwargs):
+        pytest.fail(f"Invalid recovery count must not reach GitHub: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_gh)
+    response = api_client.post(
+        f"{task_url}/report-bug", json={"title": "Test defect", "create_issue": True}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "orchestrator_recovery_count" in response.json()["detail"]
+    assert _task_row(task_id) == before
+    assert api_client.get(task_url).json()["task"] == details_before
+
+
+@pytest.mark.parametrize(
+    ("change", "conflict"),
+    [
+        ("pending", "pending checkout provisioning"),
+        ("status", "ownership"),
+        ("owner", "ownership"),
+        ("deleted", "not found"),
+        ("invalid_counter", "orchestrator_recovery_count"),
+        ("metadata", None),
+    ],
+)
+def test_report_bug_rechecks_task_after_unlocked_github_calls(
+    api_client: TestClient,
+    default_board: str,
+    monkeypatch,
+    change: str,
+    conflict: str | None,
+):
+    tasks = "/api/plugins/zerofactory/tasks"
+    task_id, other_id = (
+        api_client.post(
+            tasks, json={"title": title, "board_slug": default_board, "status": "todo"}
+        ).json()["id"]
+        for title in ("Task with a defect", "Unrelated task")
+    )
+    task_url = f"{tasks}/{task_id}"
+    before = api_client.get(task_url).json()["task"]
+    issue_url = "https://github.com/hotcode-dev/zerofactory/issues/73"
+    calls = []
+    concurrent_row = None
+
+    def run_gh(cmd, **kwargs):
+        nonlocal concurrent_row
+        assert cmd[:2] == ["gh", "issue"]
+        action = cmd[2]
+        with get_db_conn() as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (action, other_id))
+            if action == "create":
+                if change == "pending":
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, "
+                        "'$.pending_checkout_add', json(?)) WHERE id = ?",
+                        (json.dumps({"phase": "published"}), task_id),
+                    )
+                elif change == "status":
+                    conn.execute(
+                        "UPDATE tasks SET status = 'triage' WHERE id = ?", (task_id,)
+                    )
+                elif change == "owner":
+                    conn.execute(
+                        "UPDATE tasks SET assignee = 'zf-reviewer' WHERE id = ?",
+                        (task_id,),
+                    )
+                elif change == "deleted":
+                    conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+                elif change == "invalid_counter":
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, "
+                        "'$.orchestrator_recovery_count', NULL) WHERE id = ?",
+                        (task_id,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET metadata = json_set(metadata, '$.note', ?) "
+                        "WHERE id = ?",
+                        ("concurrent edit", task_id),
+                    )
+            conn.commit()
+        concurrent_row = _task_row(task_id)
+        calls.append(action)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="[]" if action == "list" else f"{issue_url}\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run_gh)
+    response = api_client.post(
+        f"{task_url}/report-bug", json={"title": "Test defect", "create_issue": True}
+    )
+
+    assert calls == ["list", "create"]
+    assert _task_row(other_id)["title"] == "create"
+    if change == "deleted":
+        assert response.status_code == 404, response.text
+        detail = response.json()["detail"]
+        assert conflict and conflict in detail
+        assert "Defect was not recorded on the task." in detail
+        assert f"GitHub issue created: {issue_url}" in detail
+        assert _task_row(task_id) is None
+        return
+    after = api_client.get(task_url).json()["task"]
+    if change == "metadata":
+        assert response.status_code == 200, response.text
+        assert response.json()["issue_url"] == issue_url
+        assert after["status"] == "blocked"
+        assert after["assignee"] == "human"
+        assert after["metadata"]["note"] == "concurrent edit"
+        assert after["metadata"]["zf_bug_report"]["issue_url"] == issue_url
+        assert len(after["comments"]) == len(before["comments"]) + 1
+    else:
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert conflict and conflict in detail
+        assert f"GitHub issue created: {issue_url}" in detail
+        assert "Defect was not recorded on the task." in detail
+        assert _task_row(task_id) == concurrent_row
+        assert after["comments"] == before["comments"]
+        assert after["activity"] == before["activity"]
 
 
 @pytest.mark.parametrize(
