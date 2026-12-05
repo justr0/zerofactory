@@ -453,27 +453,11 @@ class TestWireFormat:
         )
 
 
-def _builder_exits(db_path: Path, task_id: str, *, workspace: Path | None = None) -> None:
-    """The builder has committed its fix and its worker exited cleanly: the
-    reaper stamps awaiting_pr, so the next cycle packages the fix commit."""
-    now = int(time.time())
-    meta = _meta(db_path, task_id)
-    meta.update(
-        session_id="sess-fix",
-        started_at=now - 60,
-        sessions=[
-            {"session_id": "sess-fix", "status": "ongoing", "started_at": now - 60}
-        ],
-    )
-    _update_task(
-        db_path,
-        task_id,
-        status="running",
-        assignee="zf-builder",
-        meta=meta,
-        workspace=str(workspace if workspace is not None else _managed_workspace(db_path.parent, task_id)),
-    )
-    reap_mock_worker(db_path, task_id, now)
+def _builder_exits(db_path: Path, task_id: str) -> None:
+    """Reap the dispatched builder so the next cycle packages its fix."""
+    row = _row(db_path, task_id)
+    assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+    reap_mock_worker(db_path, task_id, int(time.time()))
     assert _meta(db_path, task_id)["awaiting_pr"] is True
 
 
@@ -2540,7 +2524,7 @@ class TestArbitrationCycle:
         )
         fix_head = git("-C", str(workspace), "rev-parse", "HEAD")
         assert fix_head != head
-        _builder_exits(db_path, task_id, workspace=workspace)
+        _builder_exits(db_path, task_id)
         assert (
             _meta(db_path, task_id)[arb.STATE_KEY]["status"] == arb.STATUS_FIX_REQUESTED
         )
@@ -3067,7 +3051,7 @@ class TestArbitrationCycle:
         _git(workspace, "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fix arbitration finding")
         fix_head = _git(workspace, "rev-parse", "HEAD")
         assert fix_head != head
-        _builder_exits(db_path, task_id, workspace=workspace)
+        _builder_exits(db_path, task_id)
         pkg_calls, package = _packaged_fix()
 
         # Pre-push: the head GitHub reports is the head the approval is on; the
@@ -3119,35 +3103,48 @@ class TestArbitrationCycle:
         assert arb.fix_round_closed_by(_meta(db_path, task_id)) == "approval"
         assert arb.fix_round_brief(_meta(db_path, task_id)) is None
 
-    def test_recovery_after_an_approved_fix_round_keeps_the_closed_scope_out(self, db_path):
+    def test_recovery_after_an_approved_fix_round_keeps_the_closed_scope_out(self, fix_db):
         """A fix round the reviewer approved, then an operator recovery: the
         builder's prompt carries the operator's guidance and the reviewer's live
         feedback, and nothing of the closed verdict."""
         from dashboard.models import TaskRecoverRequest
         from dashboard.routes.tasks import recover_task
 
+        db_path, head = fix_db
         task_id = "t-arb-recovered"
-        self._seed_parked_with_request(db_path, task_id)
-        self._run(db_path, [_std(501, _verdict_body("FIX", task_id))])
-        self._run(db_path, [], conversation=[])
-        _builder_exits(db_path, task_id)
-        _, package = _packaged_fix()
-        self._run(db_path, [], conversation=[], package=package)
-        # The reviewer approved the fix as it reached review, and said one more
-        # thing about the new head; the operator then sends it back to build.
-        _update_task(
-            db_path,
-            task_id,
-            status="blocked",
-            assignee="human",
-            meta={
-                **_meta(db_path, task_id),
-                "blocked_reason_type": "approved",
-                "last_reviewed_commit": HEAD_2,
-            },
-            workspace=str(_managed_workspace(db_path.parent, task_id)),
+        state = _parked_state(task_id, request_head=head, request_key=_key(task_id, head))
+        self._seed_parked_with_request(db_path, task_id, state)
+        self._run(
+            db_path, [_std(501, _verdict_body("FIX", task_id, head=head))],
+            head=head, real_checkout=True,
         )
-        self._run(db_path, [], conversation=[], head=HEAD_2)
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        workspace = Path(row["workspace_path"])
+        spawned = self._run(db_path, [], head=head, conversation=[])
+        spawned.spawn.assert_called_once()
+        _git(
+            workspace, "commit", "--allow-empty", "--no-gpg-sign",
+            "-m", "Fix arbitration finding",
+        )
+        fix_head = _git(workspace, "rev-parse", "HEAD")
+        assert fix_head != head
+        _builder_exits(db_path, task_id)
+        pkg_calls, package = _packaged_fix()
+        self._run(db_path, [], head=head, conversation=[], package=package)
+        assert pkg_calls == [task_id]
+
+        # After the reviewer exits, a GitHub reviewer approves the fix head.
+        spawned = self._run(db_path, [], head=fix_head, conversation=[])
+        spawned.spawn.assert_called_once()
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("running", "zf-reviewer")
+        reap_mock_worker(db_path, task_id, int(time.time()))
+        self._run(
+            db_path, [], head=fix_head, conversation=[], review_decision="APPROVED",
+        )
+        row = _row(db_path, task_id)
+        assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert arb.fix_round_closed_by(_meta(db_path, task_id)) == "approval"
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
@@ -3168,7 +3165,7 @@ class TestArbitrationCycle:
             )
 
         assert _row(db_path, task_id)["status"] == "todo"
-        prompt = _builder_prompt(db_path, task_id)
+        prompt = _builder_prompt(db_path, task_id, str(workspace))
         assert "Keep the lock-free read." in prompt
         assert "Rename the retry helper." in prompt
         assert "ARBITRATION VERDICT" not in prompt
@@ -3338,6 +3335,7 @@ _POLLS = [
 def _builder_prompt(db_path: Path, task_id: str, workspace: str) -> str:
     """The real builder prompt for the task as it stands in ``db_path``."""
     import dispatcher
+    from dispatcher.worker_spawner import spawn_agent_worker
 
     prompts = []
 
@@ -3353,7 +3351,7 @@ def _builder_prompt(db_path: Path, task_id: str, workspace: str) -> str:
         mock_native_worker(db_path) as mock_popen,
     ):
         mock_popen.side_effect = capture_prompt
-        dispatcher.spawn_agent_worker(
+        spawn_agent_worker(
             task_id=task_id,
             title="Fix Task",
             description="desc",
@@ -3362,6 +3360,7 @@ def _builder_prompt(db_path: Path, task_id: str, workspace: str) -> str:
             workspace_path=workspace,
             branch_name=f"task/{task_id}",
             metadata=json.dumps({}),
+            db_path=db_path,
         )
     mock_popen.assert_called_once()
     return prompts[0]

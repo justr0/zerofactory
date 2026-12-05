@@ -1,9 +1,12 @@
 """Unit tests for the `[AI:<role>]` attribution prefix applied to agent-authored GitHub PRs/comments."""
 
 import subprocess
+import time
+from pathlib import Path
 from unittest.mock import patch
 
 from dispatcher import ai_prefix
+from tests.unit.dispatcher.test_egm_triage import reap_mock_worker
 
 
 class TestAiPrefix:
@@ -39,7 +42,7 @@ class TestAiPrefix:
 class TestDispatcherPrCreationUsesAiPrefix:
     """The dispatcher's `gh pr create` call must prefix title and body with `[AI:<role>]`."""
 
-    def test_pr_create_command_captures_ai_prefixed_title_and_body(self):
+    def test_pr_create_command_captures_ai_prefixed_title_and_body(self, request):
         """Exercise the scheduler PR-open code path via the fake-gh e2e pattern."""
         try:
             from tests.e2e.test_multi_agent_workflow import TestMultiAgentLifecycleE2E
@@ -51,18 +54,12 @@ class TestDispatcherPrCreationUsesAiPrefix:
         case = TestMultiAgentLifecycleE2E(
             "test_01_full_delivery_cycle_builder_review_rounds_approval_and_merge"
         )
+        request.addfinalizer(case.doCleanups)
         # Reuse setUp to create db + board + repo, then drive the same
         # builder-finished -> dispatch -> PR-opened sequence as test_01.
         case.setUp()
         try:
-            from dashboard.plugin_api import (
-                create_task,
-                get_task,
-                init_db,
-                move_task,
-                TaskCreate,
-                TaskMove,
-            )
+            from dashboard.plugin_api import TaskCreate, create_task, get_task
 
             t_res = create_task(
                 TaskCreate(
@@ -76,27 +73,22 @@ class TestDispatcherPrCreationUsesAiPrefix:
             )
             task_id = t_res["id"]
 
-            import dispatcher as dispatcher_mod
+            import dispatcher
 
-            dispatcher_mod.run_dispatch_cycle(case.db_path)
+            with patch.object(
+                dispatcher, "spawn_agent_worker", return_value=(4242, "sess-builder")
+            ) as spawn:
+                assert dispatcher.run_dispatch_cycle(case.db_path)["ok"]
+            spawn.assert_called_once()
             t_info = get_task(task_id)["task"]
-            worktree_path = t_info["workspace_path"]
+            assert (t_info["status"], t_info["assignee"]) == ("running", "zf-builder")
+            worktree_path = Path(t_info["workspace_path"])
 
-            from pathlib import Path
-
-            (Path(worktree_path) / "feature.py").write_text("def f(): pass\n")
-            case._git(Path(worktree_path), "add", ".")
-            case._git(Path(worktree_path), "commit", "-m", "feat: implement feature")
-
-            metadata = get_task(task_id)["task"].get("metadata") or {}
-            move_task(
-                task_id,
-                TaskMove(
-                    status="done",
-                    actor="zf-builder",
-                    worker_execution_id=metadata.get("worker_execution_id"),
-                ),
-            )
+            (worktree_path / "feature.py").write_text("def f(): pass\n")
+            case._git(worktree_path, "add", ".")
+            case._git(worktree_path, "commit", "-m", "feat: implement feature")
+            reap_mock_worker(case.db_path, task_id, int(time.time()))
+            assert get_task(task_id)["task"]["metadata"]["awaiting_pr"] is True
 
             pr_url = "https://github.com/example/repo/pull/900"
             captured = []
@@ -127,7 +119,7 @@ class TestDispatcherPrCreationUsesAiPrefix:
                 return orig_run(cmd, *args, **kwargs)
 
             with patch("subprocess.run", side_effect=mock_gh_run):
-                res = dispatcher_mod.run_dispatch_cycle(case.db_path)
+                res = dispatcher.run_dispatch_cycle(case.db_path)
             assert res["ok"]
 
             create_cmds = [c for c in captured if "create" in c]
@@ -146,5 +138,6 @@ class TestDispatcherPrCreationUsesAiPrefix:
 
             t_info2 = get_task(task_id)["task"]
             assert t_info2["assignee"] == "zf-reviewer"
+            assert t_info2["pr_url"] == pr_url
         finally:
             case.tearDown()

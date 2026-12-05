@@ -3640,7 +3640,6 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             if (
                                 status == "blocked" and assignee == "human"
                                 and _github_pr_identity(legacy_pr) is not None
-                                and legacy_pr != row["pr_url"]
                                 and isinstance(legacy_task, dict) and legacy_task.get("pr_url") == row["pr_url"]
                             ):
                                 legacy_park_pr = legacy_pr
@@ -3657,7 +3656,9 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 retired = _persist_review_park(
                                     cursor, row, meta, now, metadata_only=True,
                                     retire_park_cleanup=True,
-                                    legacy_park_pr=legacy_park_pr,
+                                    legacy_park_binding={
+                                        "pr_url": legacy_park_pr, "row_pr_url": row["pr_url"],
+                                    },
                                 )
                             if retired is None:
                                 continue
@@ -5095,7 +5096,7 @@ def _persist_review_park(
     record_followup: Callable[[bool], None] | None = None,
     match_full_row: bool = False,
     retire_park_cleanup: bool = False,
-    legacy_park_pr: str | None = None,
+    legacy_park_binding: dict[str, str | None] | None = None,
     validate: Callable[[], bool] | None = None,
 ) -> bool | None:
     """Persist a review park, transition, or bookkeeping with its follow-up.
@@ -5127,11 +5128,9 @@ def _persist_review_park(
         savepoint_open = True
         if retire_park_cleanup:
             retire_review_park_cleanup(cursor, row["id"], task_meta, actor="dispatcher", now=now)
-            if legacy_park_pr is not None:
-                # Migration keeps the observed PR, not the old checkout authority.
-                task_meta["legacy_review_park_pr"] = {
-                    "pr_url": legacy_park_pr, "row_pr_url": row["pr_url"],
-                }
+            if legacy_park_binding is not None:
+                # The record fences routing even without an authenticated PR selector.
+                task_meta["legacy_review_park_pr"] = legacy_park_binding
 
         if metadata_only:
             cursor.execute(
@@ -6503,10 +6502,12 @@ def _poll_pr_and_route_review(
         # GitHub read. Reuse the terminal probe when it already captured that
         # set; authenticated conflict and feedback journals need no new source.
         polled_conflict_source = None
+        retired_legacy_park = "legacy_review_park_pr" in meta
         if (
             not checkout_probe_failed and not (operator_hold or terminal_only)
             and row["status"] in ("blocked", "done")
             and pending_fix is None and bound_request_url is None
+            and not retired_legacy_park
             and not meta.get("permanently_blocked")
             and not _cap_arb.is_arbitration_park(meta, status=row["status"], assignee=assignee)
             and not any(key in meta for key in (
@@ -6985,7 +6986,7 @@ def _poll_pr_and_route_review(
         _arb_parked = _cap_arb.is_arbitration_park(
             meta, status=row["status"], assignee=assignee
         )
-        if terminal_only or operator_hold or _LEGACY_REVIEW_CAP_CHECKOUT in meta:
+        if terminal_only or operator_hold or retired_legacy_park or _LEGACY_REVIEW_CAP_CHECKOUT in meta:
             return True
         if "pr_conflict_checkout_journal" in meta:
             if pr_state == "OPEN" and mergeable == "CONFLICTING":

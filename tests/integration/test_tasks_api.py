@@ -4,6 +4,7 @@ import json
 import subprocess
 from collections.abc import Mapping
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import pytest
@@ -79,6 +80,33 @@ def create_task(api_client, default_board):
         return task_id, f"{TASKS_URL}/{task_id}"
 
     return create
+
+
+@pytest.fixture
+def attach_builder_execution(monkeypatch):
+    from dispatcher import process_manager
+
+    # Run the real stop-task and transition guards; simulate only process teardown.
+    terminate = Mock(return_value=True)
+    monkeypatch.setattr(process_manager, "terminate_worker_process", terminate)
+    monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", Mock())
+
+    def attach(task_id, execution_id, **metadata):
+        pid = 4242
+        metadata.update(
+            worker_execution_id=execution_id,
+            worker_process_identity={"pid": pid},
+            worker_pid=pid,
+        )
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+                "worker_pid = ?, started_at = ?, metadata = ? WHERE id = ?",
+                (pid, 1_800_000_000, json.dumps(metadata), task_id),
+            )
+        return terminate
+
+    return attach
 
 
 def _stub_bug_issues(monkeypatch, path, issue_title, before_write=None):
@@ -333,6 +361,7 @@ def test_dashboard_park_history_survives_recovery(
         ("duplicate", "blocked_reason", "Operator pause"),
         ("duplicate", "status", "todo"),
         ("failed", "metadata", '{"operator_pr_hold": true}'),
+        ("failed", "metadata", '{"blocked_reason_type": "approved"}'),
         ("created", "assignee", "operator"),
         ("created", "title", "Renamed by operator"),
     ],
@@ -358,8 +387,8 @@ def test_dashboard_bug_report_does_not_park_superseded_task(
     result = api_client.post(f"{url}/report-bug", json=payload)
     assert result.status_code == 409, result.text
     detail = result.json()["detail"]
-    assert "Task changed" in detail
-    assert (ISSUE_URL in detail) == (path == "created")
+    assert "not recorded" in detail.lower()
+    assert (ISSUE_URL in detail) == (path in {"created", "duplicate"})
     assert dict(_persisted_task(task_id)) == {**before, column: value}
     assert _persisted_activity(task_id) == original_activity
     assert api_client.get(url).json()["task"]["comments"] == []
@@ -1326,7 +1355,7 @@ def test_interview_reply_rejects_non_pending_task_without_mutation(
 
 
 def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
-    api_client, create_task, monkeypatch
+    api_client, create_task, monkeypatch, attach_builder_execution
 ):
     """Human moves are terminal; builder completion queues PR packaging."""
     task_id, url = create_task("Done Semantics Task", status="todo", assignee="zf-builder")
@@ -1341,12 +1370,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     assert metadata().get("awaiting_pr") is None
 
     # Give the builder an owned execution before reporting completion.
-    with get_db_conn() as conn:
-        conn.execute(
-            "UPDATE tasks SET status = 'running', metadata = ? WHERE id = ?",
-            (json.dumps({"worker_execution_id": "execution-current"}), task_id),
-        )
-        conn.commit()
+    terminate = attach_builder_execution(task_id, "execution-current")
     completion = _post(
         api_client,
         move_url,
@@ -1357,10 +1381,17 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     assert completion.get("ignored") is not True
     meta = metadata()
     assert meta.get("awaiting_pr") is True
-    assert meta.get("worker_execution_id") is None
+    assert meta["worker_execution_id"] == "execution-current"
+    assert _persisted_task(task_id)["worker_pid"] == 4242
+    terminate.assert_not_called()
 
-    _post(api_client, move_url, status="todo", actor="zf-builder")
-    assert metadata().get("awaiting_pr") is None
+    requeued = _post(api_client, move_url, status="todo", actor="user")
+    assert requeued["status"] == "todo"
+    terminate.assert_called_once()
+    assert terminate.call_args.kwargs["execution_id"] == "execution-current"
+    assert _persisted_task(task_id)["worker_pid"] is None
+    assert "worker_execution_id" not in metadata()
+    assert "awaiting_pr" not in metadata()
 
     # A human close with an open PR marks it for archival until requeued.
     pr_url = "https://github.com/example/repo/pull/42"
@@ -1551,15 +1582,13 @@ def test_unknown_status_rejected(api_client, create_task):
     assert res.status_code in (400, 422)
 
 
-def test_stale_agent_completion_cannot_clobber_parked_state(api_client, create_task):
-    """Regression (zf-hdz-4dc03cee): a zombie builder's `move done` flipped an
-    approved-for-merge task back to running and wiped its blocked_reason.
+def test_stale_agent_completion_cannot_clobber_parked_state(
+    api_client, create_task, attach_builder_execution
+):
+    """A builder's old completion cannot reopen a review or terminal park.
 
-    'done' is strictly terminal and 'blocked' is a human/reviewer gate — stale
-    worker completions must be ignored for both, except the builder-bound
-    'changes-requested' park where finishing the fix is the desired outcome.
-    (The reviewer parks its own task; a reviewer report on a builder-owned task
-    is stale and covered by the re-route test below.)
+    A changes-requested park only accepts completion after a new builder
+    execution has taken ownership of the running task.
     """
     task_id, url = create_task(
         "Stale completion guard", status="todo", assignee="zf-reviewer"
@@ -1587,13 +1616,18 @@ def test_stale_agent_completion_cannot_clobber_parked_state(api_client, create_t
         assert check["metadata"]["blocked_reason_type"] == parked_reason
 
     # Changes-requested remains builder-bound, but an untracked report is rejected.
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+    park_res = api_client.post(
+        f"{url}/move",
         json={
             "status": "blocked",
             "actor": "zf-reviewer",
             "reason": "changes-requested",
         },
+    )
+    assert park_res.status_code == 200, park_res.text
+    assert park_res.json()["status"] == "blocked"
+    assert api_client.get(url).json()["task"]["metadata"]["blocked_reason_type"] == (
+        "changes-requested"
     )
     stale_fix = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
@@ -1602,20 +1636,9 @@ def test_stale_agent_completion_cannot_clobber_parked_state(api_client, create_t
     assert stale_fix.json()["ignored"] is True
 
     # The next dispatcher-tracked builder execution can complete the fix.
-    with get_db_conn() as conn:
-        conn.execute(
-            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', metadata = ? WHERE id = ?",
-            (
-                json.dumps(
-                    {
-                        "blocked_reason_type": "changes-requested",
-                        "worker_execution_id": "execution-fix",
-                    }
-                ),
-                task_id,
-            ),
-        )
-        conn.commit()
+    terminate = attach_builder_execution(
+        task_id, "execution-fix", blocked_reason_type="changes-requested"
+    )
     fix_res = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
         json={
@@ -1629,13 +1652,18 @@ def test_stale_agent_completion_cannot_clobber_parked_state(api_client, create_t
     assert fix_res.json()["status"] == "running"
 
     # Terminal 'done' is also protected: a late completion cannot resurrect it.
-    api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "user"},
-    )
+    terminal = _post(api_client, f"{url}/move", status="done", actor="user")
+    assert terminal["status"] == "done"
+    terminate.assert_called_once()
+    assert terminate.call_args.kwargs["execution_id"] == "execution-fix"
+    assert _persisted_task(task_id)["worker_pid"] is None
     late_res = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "done", "actor": "zf-builder"},
+        json={
+            "status": "done",
+            "actor": "zf-builder",
+            "worker_execution_id": "execution-fix",
+        },
     )
     assert late_res.status_code == 200
     assert late_res.json()["ignored"] is True

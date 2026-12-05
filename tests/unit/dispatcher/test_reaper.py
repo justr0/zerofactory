@@ -5962,6 +5962,8 @@ def test_same_task_id_in_another_database_keeps_its_handle_and_exit_artifact(
     assert owner_b == db_b.resolve()
     _persist_worker_identity(conn_b, task_id, identity_b)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("ZEROFACTORY_TASK_TIMEOUT_SECONDS", "3600")
+    monkeypatch.setenv("ZEROFACTORY_INACTIVITY_TIMEOUT_SECONDS", "3600")
     foreign_exit = get_exit_file_path(
         task_id, identity=identity_b, db_path=db_b
     )
