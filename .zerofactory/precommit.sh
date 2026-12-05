@@ -50,6 +50,23 @@ PYDANTIC_VERSION="2.13.4"
 PYYAML_VERSION="6.0.3"
 UVICORN_VERSION="0.40.0"
 
+# Packaging commits the worktree after this gate. Do not sweep unrelated
+# baseline formatting into the task branch.
+format_task_changes() (
+  local base paths
+  local -a files
+  base=$(git merge-base HEAD origin/main)
+  paths=$(mktemp)
+  trap 'rm -f -- "$paths"' EXIT
+  git diff --name-only --diff-filter=ACMRT -z "$base" -- '*.py' '*.pyi' > "$paths"
+  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' >> "$paths"
+  mapfile -d '' -t files < "$paths"
+  if ((${#files[@]})); then
+    ruff check --force-exclude --fix -- "${files[@]}"
+    ruff format --force-exclude -- "${files[@]}"
+  fi
+)
+
 run_format() {
   echo "▶ Zero Factory precommit: format & lint"
   install_log=""
@@ -64,8 +81,12 @@ run_format() {
     fi
   fi
   if command -v ruff >/dev/null 2>&1; then
-    ruff check --fix .
-    ruff format .
+    if [ "${ZEROFACTORY_PRECOMMIT:-}" = "1" ]; then
+      format_task_changes
+    else
+      ruff check --fix .
+      ruff format .
+    fi
   else
     echo "  (error) ruff is required for Zero Factory precommit verification but could not be installed."
     if [ -n "$install_log" ]; then
