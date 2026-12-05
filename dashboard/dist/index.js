@@ -2865,27 +2865,44 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	//#endregion
 	//#region dashboard/src/components/GrillInterviewPanel.jsx
-	function GrillInterviewPanel({ task, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
+	function GrillInterviewPanel({ task, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
 		const taskId = task.id;
-		const [pair, setPair] = useState(null);
+		const [read, setRead] = useState(null);
+		const [attempt, setAttempt] = useState(0);
 		const [customNotes, setCustomNotes] = useState("");
 		const [submittingKey, setSubmittingKey] = useState(null);
 		const [isSubmitting, setIsSubmitting] = useState(false);
 		const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
 		useEffect(() => {
 			let active = true;
-			fetchJSON(`${API_BASE}/tasks/${taskId}/interview`).then((data) => {
-				if (active) setPair(data);
+			fetchJSON(`${API_BASE}/tasks/${taskId}/interview`).then((pair) => {
+				if (active) setRead({
+					taskId,
+					pair
+				});
 			}).catch(() => {
-				if (active) setPair({});
+				if (active) setRead({
+					taskId,
+					failed: true
+				});
 			});
 			return () => {
 				active = false;
 			};
-		}, [taskId]);
-		if (!pair) return null;
-		const interview = parseActiveGrillQuestion(pair.question, pair.reply, task);
-		const isTriage = task.status === "triage";
+		}, [taskId, attempt]);
+		if (read?.taskId !== taskId) return null;
+		if (read.failed) return /* @__PURE__ */ React.createElement("div", {
+			role: "alert",
+			className: "rounded-lg border border-red-500/40 p-3 text-xs text-red-300"
+		}, "Could not load the interview.", " ", /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			className: "font-semibold underline",
+			onClick: () => {
+				setRead(null);
+				setAttempt((current) => current + 1);
+			}
+		}, "Retry"));
+		const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
 		const handleStartTriage = async (mode = "grill") => {
 			setIsDispatchingTriage(mode);
 			try {
@@ -2985,7 +3002,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			disabled: isSubmitting || !customNotes.trim(),
 			className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 active:bg-slate-800 border border-slate-700 transition-colors cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
 		}, isSubmitting && submittingKey === "custom" ? "Submitting..." : "Submit Custom Answer →")))));
-		if (isTriage) return React.createElement("div", { className: "rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-3" }, React.createElement("div", { className: "space-y-0.5 min-w-0" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Triage Action Required")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-snug" }, "Choose a triage protocol to analyze this task before implementation by zf-builder:")), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-slate-900/80 border border-indigo-900/40 flex flex-col justify-between gap-2.5" }, React.createElement("div", { className: "space-y-1" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🧭"), React.createElement("span", null, "Grill Me (Small Task)")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-relaxed" }, "Fast 1-turn clarification & trade-offs interview. Formulates acceptance criteria directly for zf-builder.")), React.createElement("button", {
+		if (canStartTriage) return React.createElement("div", { className: "rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-3" }, React.createElement("div", { className: "space-y-0.5 min-w-0" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Triage Action Required")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-snug" }, "Choose a triage protocol to analyze this task before implementation by zf-builder:")), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-slate-900/80 border border-indigo-900/40 flex flex-col justify-between gap-2.5" }, React.createElement("div", { className: "space-y-1" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🧭"), React.createElement("span", null, "Grill Me (Small Task)")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-relaxed" }, "Fast 1-turn clarification & trade-offs interview. Formulates acceptance criteria directly for zf-builder.")), React.createElement("button", {
 			type: "button",
 			onClick: () => handleStartTriage("grill"),
 			disabled: Boolean(isDispatchingTriage),
@@ -3141,43 +3158,7 @@ var ZeroFactoryDashboard = (function(exports) {
 						showToast("Split failed: " + err.message, "error");
 					}
 				}
-			}, "🔀 Split into Todo"), selectedTask.status === "triage" && !Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) && React.createElement(React.Fragment, null, React.createElement("button", {
-				type: "button",
-				className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 hover:text-white bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-				title: "Grill Me: fast 1-turn clarification & trade-offs interview",
-				onClick: async () => {
-					try {
-						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/triage", {
-							method: "POST",
-							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({ mode: "grill" })
-						});
-						showToast("🧭 Grill-with-Docs triage dispatched to zf-orchestrator", "success");
-						loadTaskDetails(selectedTask.id);
-						loadTasksAndStats();
-					} catch (err) {
-						showToast("Triage dispatch failed: " + err.message, "error");
-					}
-				}
-			}, "🧭 Grill Me"), React.createElement("button", {
-				type: "button",
-				className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-purple-300 hover:text-white bg-purple-950/70 hover:bg-purple-900 border border-purple-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-				title: "Run EGM Spec: 2-stage spec drafting and adversarial audit",
-				onClick: async () => {
-					try {
-						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/triage", {
-							method: "POST",
-							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({ mode: "egm" })
-						});
-						showToast("🐘 Sequential EGM spec drafting dispatched to zf-orchestrator", "success");
-						loadTaskDetails(selectedTask.id);
-						loadTasksAndStats();
-					} catch (err) {
-						showToast("Triage dispatch failed: " + err.message, "error");
-					}
-				}
-			}, "🐘 Run EGM Spec")), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
+			}, "🔀 Split into Todo"), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-amber-300 hover:text-white bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				title: "Reset failure counters and retry task in Todo",
@@ -3308,6 +3289,7 @@ var ZeroFactoryDashboard = (function(exports) {
 		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
 			key: detailVersion,
 			task: selectedTask,
+			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
 			loadTaskDetails,
 			loadTasksAndStats,
 			showToast

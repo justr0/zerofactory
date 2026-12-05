@@ -6,12 +6,14 @@ import { fetchJSON } from "../sdk.js";
 
 export function GrillInterviewPanel({
   task,
+  canStartTriage,
   loadTaskDetails,
   loadTasksAndStats,
   showToast = () => {}
 }) {
   const taskId = task.id;
-  const [pair, setPair] = useState(null);
+  const [read, setRead] = useState(null);
+  const [attempt, setAttempt] = useState(0);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -21,14 +23,30 @@ export function GrillInterviewPanel({
   useEffect(() => {
     let active = true;
     fetchJSON(`${API_BASE}/tasks/${taskId}/interview`)
-      .then(data => { if (active) setPair(data); })
-      .catch(() => { if (active) setPair({}); });
+      .then(pair => { if (active) setRead({ taskId, pair }); })
+      .catch(() => { if (active) setRead({ taskId, failed: true }); });
     return () => { active = false; };
-  }, [taskId]);
+  }, [taskId, attempt]);
 
-  if (!pair) return null;
-  const interview = parseActiveGrillQuestion(pair.question, pair.reply, task);
-  const isTriage = task.status === "triage";
+  if (read?.taskId !== taskId) return null;
+  if (read.failed) {
+    return (
+      <div role="alert" className="rounded-lg border border-red-500/40 p-3 text-xs text-red-300">
+        Could not load the interview.{" "}
+        <button
+          type="button"
+          className="font-semibold underline"
+          onClick={() => {
+            setRead(null);
+            setAttempt(current => current + 1);
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
 
   // Trigger Grill-with-Docs or Sequential EGM triage dispatch
   const handleStartTriage = async (mode = "grill") => {
@@ -370,7 +388,7 @@ export function GrillInterviewPanel({
   }
 
   // If in Triage and no interview has been requested yet: show Triage Dispatch CTAs
-  if (isTriage) {
+  if (canStartTriage) {
     return React.createElement(
       "div",
       {

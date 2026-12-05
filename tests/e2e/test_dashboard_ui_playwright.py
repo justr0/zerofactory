@@ -441,6 +441,124 @@ def test_task_discussion_pages_playwright(api_client, default_board, bundle):
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_interview_read_failure_retries_without_dispatching_playwright(
+    api_client, default_board, bundle
+):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    tasks_path = "/api/plugins/zerofactory/tasks"
+    pending_title = "Triage with a pending design decision"
+    empty_title = "Triage with no interview"
+    triage = {"board_slug": default_board, "status": "triage", "assignee": "human"}
+    pending = api_client.post(
+        tasks_path,
+        json={
+            **triage,
+            "title": pending_title,
+            "metadata": {"awaiting_interview": True},
+        },
+    ).raise_for_status()
+    empty = api_client.post(tasks_path, json={**triage, "title": empty_title})
+    empty.raise_for_status()
+    task_path = f"{tasks_path}/{pending.json()['id']}"
+    interview_path = f"{task_path}/interview"
+    question = "Which key format should we use?"
+    body = (
+        "Grill-with-Docs: Decision Required\n"
+        f"**Question:** {question}\n"
+        "- **Option A:** Stable keys\n"
+        "- **Option B:** Generated keys"
+    )
+    api_client.post(
+        f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
+    ).raise_for_status()
+
+    def is_interview_read(response):
+        return (
+            response.request.method == "GET"
+            and urlparse(response.url).path == interview_path
+        )
+
+    writes = []
+
+    def record_task_write(request):
+        path = urlparse(request.url).path
+        if request.method not in ("GET", "HEAD", "OPTIONS") and (
+            path == task_path or path.startswith(f"{task_path}/")
+        ):
+            writes.append((request.method, path))
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            page.on("request", record_task_write)
+            page.route(
+                f"**{interview_path}", lambda route: route.fulfill(status=503), times=1
+            )
+            page.goto(f"http://127.0.0.1:{port}/")
+            with page.expect_response(is_interview_read) as failed:
+                page.locator(f'[role="button"][aria-label$="{pending_title}"]').click()
+            assert failed.value.status == 503
+
+            dialog = page.get_by_role("dialog")
+            alert = dialog.get_by_role("alert")
+            retry = dialog.get_by_role("button", name="Retry", exact=True)
+            grill = dialog.get_by_role("button", name="Grill Me")
+            egm = dialog.get_by_role("button", name="Run EGM Spec")
+            rerun = dialog.get_by_role("button", name="Re-run Triage")
+            option_a = dialog.get_by_role("button", name="Choose Option A")
+            option_b = dialog.get_by_role("button", name="Choose Option B")
+            expect(alert).to_be_visible()
+            expect(alert).to_contain_text("Could not load the interview.")
+            expect(retry).to_be_visible()
+            expect(grill).to_have_count(0)
+            expect(egm).to_have_count(0)
+            expect(rerun).to_have_count(0)
+            expect(option_a).to_have_count(0)
+            assert not writes
+
+            with page.expect_response(is_interview_read) as recovered:
+                retry.click()
+            assert recovered.value.status == 200
+            pair = recovered.value.json()
+            assert pair["question"]["body"] == body
+            assert pair["reply"] is None
+            expect(dialog.get_by_text("Awaiting Human Input", exact=True)).to_be_visible()
+            expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+            expect(option_a).to_be_visible()
+            expect(option_a).to_be_enabled()
+            expect(option_b).to_be_visible()
+            expect(option_b).to_be_enabled()
+            expect(alert).to_have_count(0)
+            expect(retry).to_have_count(0)
+            expect(grill).to_have_count(0)
+            expect(egm).to_have_count(0)
+            expect(rerun).to_have_count(0)
+            assert not writes
+
+            dialog.get_by_role("button", name="Close dialog").click()
+            page.locator(f'[role="button"][aria-label$="{empty_title}"]').click()
+            expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
+            expect(grill).to_be_enabled()
+            expect(egm).to_be_enabled()
+            expect(alert).to_have_count(0)
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
 def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeypatch):
     sync_api = pytest.importorskip("playwright.sync_api")
     if not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
