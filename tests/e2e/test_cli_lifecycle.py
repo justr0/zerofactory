@@ -11,10 +11,11 @@ import subprocess
 import tempfile
 import time
 import unittest
-from types import SimpleNamespace
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import count
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import __init__ as zf_cli
 from dashboard.plugin_api import init_db
@@ -115,21 +116,8 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         import dispatcher as dispatcher_mod
         import dispatcher.process_manager as process_manager
         import dispatcher.worker_spawner as spawner_mod
-        from dispatcher.worker_handoff import HEADER_INSTRUCTION, token_from_prompt
-
-        def synthetic_worker_identity(proc, db_path, token):
-            """Give the stand-in process a schema-valid Linux identity."""
-            pid = proc.pid
-            return {
-                "version": process_manager._WORKER_IDENTITY_VERSION,
-                "db_path": str(Path(db_path).expanduser().resolve()),
-                "pid": pid,
-                "pgid": pid,
-                "start_time": 1,
-                "boot_id": "test-boot-id",
-                "token": token,
-                "pid_namespace": [0, 0],
-            }
+        from dispatcher.worker_handoff import token_from_prompt
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
 
         self._run_cli(["board", "create", "https://github.com/example/handoff.git"])
         out_create = self._run_cli(
@@ -157,50 +145,51 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 "CREATE TABLE sessions (id TEXT, started_at REAL, title TEXT, cwd TEXT)"
             )
 
-        # Dispatch state this test owns: the worker adapter settings (an inherited
-        # external adapter would launch a real process) and the registry of spawned
-        # workers. The first is cleared for the test, the second restored on teardown,
-        # assertion failure or not.
-        adapter_env = {
-            key: os.environ.pop(key)
-            for key in ("ZEROFACTORY_WORKER_COMMAND", "ZEROFACTORY_WORKER_ARGS")
-            if key in os.environ
-        }
-        self.addCleanup(os.environ.update, adapter_env)
-        self.addCleanup(spawner_mod._active_workers.pop, task_id, None)
+        # Keep this test's synthetic children out of the shared registry.
+        self.enterContext(patch.dict(spawner_mod._active_workers, clear=True))
+
+        def worker_group_gone(proc, pid, identity):
+            assert proc is not None and proc.pid == pid == identity["pid"]
+            assert identity == process_manager.get_worker_process_identity(
+                task_id, db_path=self.db_path
+            )
+            return proc.poll() is not None
+
+        self.enterContext(
+            patch.object(
+                process_manager, "_worker_process_group_gone", worker_group_gone
+            )
+        )
 
         launched = []
-        real_popen = subprocess.Popen
         launch_marker = "zf-e2e-worker-launch"
         starting = {"session": None}
+        next_pid = count(424242)
 
         def worker_launch_marker(cmd, exit_prefix, *, report_launch=False):
-            """Stand-in for the platform wrapper: every launch family — POSIX shell
-            script, Windows helper, external adapter — passes here with the unwrapped
-            worker argv, and only the marker reaches Popen."""
             assert report_launch
-            launched.append([list(cmd), None, None])
-            return [launch_marker, *cmd]
+            return [launch_marker, str(exit_prefix), *cmd]
 
-        def popen(argv, *args, **kwargs):
-            if not argv or argv[0] != launch_marker:
-                # Git and other helpers the dispatch cycle runs are real.
-                return real_popen(argv, *args, **kwargs)
-            launched[-1][1:] = [kwargs["env"], kwargs["cwd"]]
-            # Hermes starts the worker session: a sessions row, and the submitted
-            # prompt persisted as its first user message.
-            prompt_path = Path(argv[argv.index("--query-file") + 1])
-            prompt = prompt_path.read_text(encoding="utf-8")
+        def popen(argv, *, stdin, env, cwd, **_kwargs):
+            assert argv[0] == launch_marker
+            exit_prefix, *cmd = argv[1:]
+            assert cmd[cmd.index("--query-file") + 1] == "-"
+            prompt = stdin.read().decode("utf-8")
+            launched.append((env, prompt))
+            # Hermes persists the prompt read from stdin as the first user message.
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
                     "INSERT INTO sessions VALUES (?, ?, '', ?)",
-                    (starting["session"], time.time(), kwargs["cwd"]),
+                    (starting["session"], time.time(), cwd),
                 )
                 conn.execute(
                     "INSERT INTO messages VALUES (?, 'user', ?)",
                     (starting["session"], prompt),
                 )
-            return SimpleNamespace(pid=424242, poll=lambda: 0)
+            Path(f"{exit_prefix}.spawn").write_text(
+                '{"started": true}', encoding="utf-8"
+            )
+            return SimpleNamespace(pid=next(next_pid), poll=Mock(return_value=None))
 
         def tracked():
             """The task's status and metadata as the dispatcher tracks them."""
@@ -213,45 +202,50 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         def dispatch(session):
             """Dispatch the task for real; the worker's Hermes session `session`
             starts and persists the launched prompt as its first user message."""
-            # Model confirmed cleanup of the previous synthetic worker.
-            spawner_mod._active_workers.pop(task_id, None)
-            with sqlite3.connect(str(self.db_path)) as conn:
-                conn.execute(
-                    "UPDATE tasks SET status = 'todo', metadata = '{}', worker_pid = NULL WHERE id = ?",
-                    (task_id,),
+            if tracked()[0] == "running":
+                spawner_mod._active_workers[task_id].poll.return_value = 0
+                # Requeue through the real stop-and-transition path; the last
+                # synthetic child has already exited and has no descendants.
+                self.assertEqual(
+                    self._run_cli(["move", task_id, "todo", "--actor", "user"]).strip(),
+                    f"Moved task {task_id} to todo",
                 )
             launched.clear()
             starting["session"] = session
-            # Only the process launch is stood in for: scheduler, spawner, git
-            # helpers and the move route are the real ones.
-            subprocess_stub = SimpleNamespace(
-                Popen=popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT
-            )
-            skip_spawn = os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
-            try:
-                with (
-                    patch.object(
-                        spawner_mod, "build_shell_wrapper", worker_launch_marker
+            # The fake wrapper acknowledges exec; prompt transport, scheduler
+            # attachment and session lookup are the real implementations.
+            subprocess_stub = SimpleNamespace(Popen=popen, STDOUT=subprocess.STDOUT)
+            with (
+                patch.dict(os.environ),
+                patch.object(spawner_mod, "build_shell_wrapper", worker_launch_marker),
+                patch.object(
+                    spawner_mod, "worker_identity_capture_supported", return_value=True
+                ),
+                patch.object(
+                    spawner_mod,
+                    "_worker_identity_for_process",
+                    side_effect=lambda proc, db, token: mock_worker_identity(
+                        proc.pid, db, token
                     ),
-                    patch.object(
-                        spawner_mod,
-                        "_worker_identity_for_process",
-                        synthetic_worker_identity,
-                    ),
-                    patch.object(spawner_mod, "subprocess", subprocess_stub),
-                ):
-                    dispatcher_mod.run_dispatch_cycle(self.db_path)
-            finally:
-                if skip_spawn is not None:
-                    os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"] = skip_spawn
+                ),
+                patch.object(spawner_mod, "_spawn_windows_job_process", popen),
+                patch.object(spawner_mod, "subprocess", subprocess_stub),
+            ):
+                os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+                os.environ.pop("ZEROFACTORY_WORKER_COMMAND", None)
+                os.environ.pop("ZEROFACTORY_WORKER_ARGS", None)
+                self.assertTrue(dispatcher_mod.run_dispatch_cycle(self.db_path)["ok"])
             self.assertEqual(len(launched), 1, "one worker per dispatch")
-            cmd, env, _cwd = launched[0]
-            token = tracked()[1]["worker_execution_id"]
+            env, prompt = launched[0]
+            status, meta = tracked()
+            self.assertEqual(status, "running")
+            token = meta["worker_execution_id"]
             self.assertEqual(env["ZEROFACTORY_WORKER_EXECUTION_ID"], token)
-            # The header sits above the untouched task body, as the parser expects.
-            prompt = Path(cmd[cmd.index("--query-file") + 1]).read_text(
-                encoding="utf-8"
+            self.assertEqual(
+                meta["worker_process_identity"]["token"],
+                env["ZEROFACTORY_WORKER_GROUP_TOKEN"],
             )
+            # The header sits above the untouched task body, as the parser expects.
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token
@@ -309,15 +303,15 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
 
         # A stale env token outranks the transcript even where the transcript holds
         # the current one: precedence is env over session, not "whichever matches".
-        newest = dispatch("sess-worker")
+        newest = dispatch("sess-newest")
         assert (
-            report("sess-worker", env={"ZEROFACTORY_WORKER_EXECUTION_ID": stale})
+            report("sess-newest", env={"ZEROFACTORY_WORKER_EXECUTION_ID": stale})
             == "exit 1"
         )
         status, meta = tracked()
         assert status == "running" and meta["worker_execution_id"] == newest
         assert not meta.get("awaiting_pr")
-        assert report("sess-worker") == f"Moved task {task_id} to done"
+        assert report("sess-newest") == f"Moved task {task_id} to done"
 
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""

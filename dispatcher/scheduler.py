@@ -3640,7 +3640,6 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                             if (
                                 status == "blocked" and assignee == "human"
                                 and _github_pr_identity(legacy_pr) is not None
-                                and legacy_pr != row["pr_url"]
                                 and isinstance(legacy_task, dict) and legacy_task.get("pr_url") == row["pr_url"]
                             ):
                                 legacy_park_pr = legacy_pr
@@ -6503,10 +6502,12 @@ def _poll_pr_and_route_review(
         # GitHub read. Reuse the terminal probe when it already captured that
         # set; authenticated conflict and feedback journals need no new source.
         polled_conflict_source = None
+        retired_legacy_park = "legacy_review_park_pr" in meta
         if (
             not checkout_probe_failed and not (operator_hold or terminal_only)
             and row["status"] in ("blocked", "done")
             and pending_fix is None and bound_request_url is None
+            and not retired_legacy_park
             and not meta.get("permanently_blocked")
             and not _cap_arb.is_arbitration_park(meta, status=row["status"], assignee=assignee)
             and not any(key in meta for key in (
@@ -6985,7 +6986,7 @@ def _poll_pr_and_route_review(
         _arb_parked = _cap_arb.is_arbitration_park(
             meta, status=row["status"], assignee=assignee
         )
-        if terminal_only or operator_hold or _LEGACY_REVIEW_CAP_CHECKOUT in meta:
+        if terminal_only or operator_hold or retired_legacy_park or _LEGACY_REVIEW_CAP_CHECKOUT in meta:
             return True
         if "pr_conflict_checkout_journal" in meta:
             if pr_state == "OPEN" and mergeable == "CONFLICTING":

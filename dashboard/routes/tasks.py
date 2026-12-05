@@ -4043,8 +4043,8 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             )
             activity = ("zf_bug_recorded", f"Internal bug recorded locally: {raw_title}")
 
-    # Recheck ownership with the final update, and merge into current metadata
-    # so independent edits made during the GitHub calls are not lost.
+    # Recheck the task context and lifecycle intent under the writer lock,
+    # while preserving unrelated metadata edits made during the GitHub calls.
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         current_row = conn.execute(
@@ -4068,8 +4068,10 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             current.get(key) != task.get(key)
             for key in (
                 "created_at",
+                "title",
                 "status",
                 "assignee",
+                "blocked_reason",
                 "tenant",
                 "board_slug",
                 "repo_alias",
@@ -4082,16 +4084,24 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
             )
         ) or any(
             meta.get(key) != original_meta.get(key)
-            for key in (
+            for key in _TASK_INTENT_METADATA
+            | {
+                "awaiting_pr",
+                "blocked_reason",
+                "blocked_reason_type",
+                "pending_worker_timeout",
+                "pending_worker_transition",
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "superseded_worker_stop_pending",
                 "target_repos",
-                "worker_execution_id",
-                "worker_process_identity",
+                "triage_phase",
+                "worker_teardown_unconfirmed",
                 "zf_bug_report",
-            )
+            }
         ):
             raise HTTPException(
                 status_code=409,
-                detail=f"Task status, ownership, or defect report changed. {not_recorded}",
+                detail=f"Task context, ownership, or lifecycle state changed. {not_recorded}",
             )
 
         recovery_count = _bug_report_recovery_count(meta, outcome=f" {not_recorded}")

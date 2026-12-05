@@ -975,7 +975,8 @@ def test_conflict_refresh_recovers_after_cycle_repairs_legacy_workspace(
             ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
         ).stdout.strip()
 
-    git(git_repo, "remote", "add", "origin", str(git_repo))
+    origin = "https://github.com/foo/bar.git"
+    git(git_repo, "remote", "add", "origin", origin)
     git(git_repo, "worktree", "add", "-b", branch, str(legacy))
     (legacy / "README.md").write_text("task edit\n")
     git(legacy, "commit", "-am", "Task edit")
@@ -1006,6 +1007,9 @@ def test_conflict_refresh_recovers_after_cycle_repairs_legacy_workspace(
                 "headRefOid": head,
             }))
         assert cmd[0] == "git", cmd
+        if cmd[:3] == ["git", "fetch", "origin"]:
+            # Keep the saved PR's repository identity while fetching the test base locally.
+            cmd = ["git", "-c", f"url.{git_repo}.insteadOf={origin}", *cmd[1:]]
         return git_run(cmd, *args, **kwargs)
 
     real_setup = dispatcher.setup_worktree
@@ -1649,6 +1653,8 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
             "running",
             "zf-orchestrator",
         )
+        # This test exercises incident prompts, not a race against worker exit.
+        assert worker_spawner._active_workers[task_id].wait(timeout=10) == 0
         moved = move_task(
             task_id,
             TaskMove(status="todo", assignee="zf-builder", actor="user"),
@@ -1717,6 +1723,7 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
         next_prompt = _read_worker_prompt(db_path, task_id, hermes_home)
         assert f"- Failure Summary: {precommit_summary}" in next_prompt
         assert f"- Failure Summary: {conflict_summary}" not in next_prompt
+        assert worker_spawner._active_workers[task_id].wait(timeout=10) == 0
 
 
 @pytest.mark.parametrize(
@@ -3558,7 +3565,7 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
         polled.append(state)
         return subprocess.CompletedProcess(cmd, 0, json.dumps({
             "id": "PR_original", "url": url, "state": state, "headRefOid": head,
-            "headRefName": branch, "isCrossRepository": False,
+            "headRefName": branch, "isCrossRepository": False, "mergeable": "CONFLICTING",
         }), "")
 
     with (
@@ -3567,6 +3574,7 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
         patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
         patch.object(dispatcher, "fetch_pr_review_comments", return_value=[]),
         patch.object(dispatcher, "_find_checked_out_worktree", return_value=workspace) as discover,
+        patch.object(dispatcher, "_handle_pr_conflict_from_github") as route_conflict,
         patch("dispatcher.scheduler.subprocess.run", side_effect=run),
         patch("dispatcher.worktree._terminal_worktree_inventory") as inventory,
         patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
@@ -3582,11 +3590,15 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
         for _ in range(2):
             assert run_dispatch_cycle(db_path)["ok"] is True
             terminal = _read_task(db_path, task_id)
-            assert (terminal["status"], workspace.is_dir()) == ("done", True)
-            assert "legacy_review_park_pr" not in json.loads(terminal["metadata"])
+            assert (terminal["status"], terminal["workspace_path"]) == ("done", saved_path)
+            assert workspace.is_dir()
+            terminal_meta = json.loads(terminal["metadata"])
+            assert terminal_meta["terminal_pr_cleanup"] is False
+            assert "legacy_review_park_pr" not in terminal_meta
 
     assert polled == ["OPEN", "MERGED"]
     discover.assert_not_called()
+    route_conflict.assert_not_called()
     inventory.assert_not_called()
     delete_branch.assert_not_called()
     assert f"worktree {workspace}" in git("worktree", "list", "--porcelain").splitlines()
@@ -10415,30 +10427,22 @@ def test_tagged_stop_marker_exception_is_deferred_but_other_errors_propagate(
                 db_path,
                 100,
             )
-        state = conn.execute(
-            "SELECT status, assignee, metadata FROM tasks WHERE id = 't-tagged'"
-        ).fetchone()
+        state = conn.execute("SELECT * FROM tasks WHERE id = 't-tagged'").fetchone()
+        persisted = json.loads(state["metadata"])
 
-        with (
-            patch.object(
-                scheduler, "_package_and_open_pr", side_effect=RuntimeError("other")
-            ),
-            pytest.raises(RuntimeError, match="other"),
-        ):
-            scheduler._package_candidate_safely(
-                conn,
-                conn.cursor(),
-                row,
-                metadata,
-                None,
-                tmp_path,
-                None,
-                None,
-                db_path,
-                101,
+        with patch.object(
+            scheduler, "_package_and_open_pr", side_effect=RuntimeError("other")
+        ) as package:
+            # The deferral changed the row, so the old candidate must not run again.
+            assert not scheduler._package_candidate_safely(
+                conn, conn.cursor(), row, metadata, None, tmp_path, None, None, db_path, 101,
             )
-
-    persisted = json.loads(state["metadata"])
+            package.assert_not_called()
+            with pytest.raises(RuntimeError, match="other"):
+                scheduler._package_candidate_safely(
+                    conn, conn.cursor(), state, persisted, None, tmp_path, None, None, db_path, 101,
+                )
+            package.assert_called_once()
     assert (state["status"], state["assignee"]) == ("running", "zf-builder")
     assert persisted["packaging_retries"] == 2
     assert persisted["reviewer_handoff_pending"] is True
