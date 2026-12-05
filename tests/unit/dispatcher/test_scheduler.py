@@ -3490,10 +3490,18 @@ def test_replacement_terminal_pr_cannot_adopt_a_parked_checkout(tmp_path: Path, 
     assert actions.count("approved") == actions.count("merged") == 1
 
 
-@pytest.mark.parametrize("stale_url", [False, True], ids=["same-pr", "stale-saved-pr"])
-@pytest.mark.parametrize("checkout", ["original", "same-path-replacement", "rediscoverable"])
+@pytest.mark.parametrize(("checkout", "binding"), [
+    ("original", "same-pr"),
+    ("same-path-replacement", "same-pr"),
+    ("rediscoverable", "same-pr"),
+    ("original", "stale-saved-pr"),
+    ("same-path-replacement", "stale-saved-pr"),
+    ("rediscoverable", "stale-saved-pr"),
+    ("same-path-replacement", "stale-owner-task-pr"),
+    ("same-path-replacement", "invalid-legacy-pr"),
+])
 def test_legacy_park_intent_retires_before_checkout_discovery(
-    tmp_path: Path, git_repo: Path, checkout: str, stale_url: bool,
+    tmp_path: Path, git_repo: Path, checkout: str, binding: str,
 ):
     import dispatcher
 
@@ -3503,8 +3511,12 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
     branch = f"task/{task_id}"
     workspace = root / "b1" / "worktrees" / task_id / git_repo.name
     workspace.parent.mkdir(parents=True)
-    url = "https://github.com/foo/bar/pull/52"
-    saved_url = "https://github.com/foo/bar/pull/51" if stale_url else url
+    original_url = "https://github.com/foo/bar/pull/52"
+    saved_url = original_url if binding == "same-pr" else "https://github.com/foo/bar/pull/51"
+    legacy_url = "not-a-pr" if binding == "invalid-legacy-pr" else original_url
+    legacy_selector = legacy_url if binding in ("same-pr", "stale-saved-pr") else None
+    poll_url = legacy_selector or saved_url
+    retirement = {"pr_url": legacy_selector, "row_pr_url": saved_url}
     real_run = subprocess.run
 
     def git(*args):
@@ -3519,6 +3531,10 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
     if checkout == "same-path-replacement":
         git("worktree", "remove", saved_path)
         git("worktree", "add", saved_path, branch)
+        replacement = workspace.lstat()
+        assert (replacement.st_dev, replacement.st_ino, replacement.st_ctime_ns) != (
+            revision.st_dev, revision.st_ino, revision.st_ctime_ns,
+        )
     elif checkout == "rediscoverable":
         workspace = workspace.with_name("replacement")
         git("worktree", "move", saved_path, str(workspace))
@@ -3530,10 +3546,14 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
         workspace_path=saved_path, branch_name=branch, pr_url=saved_url,
     )
     owner = _read_task(db_path, task_id)
+    owner_task = {key: owner[key] for key in ("pr_url", "workspace_path", "worker_pid", "started_at")}
+    if binding == "stale-owner-task-pr":
+        # A valid legacy selector cannot override a row its owner snapshot no longer matches.
+        owner_task["pr_url"] = legacy_url
     legacy = {
         "owner": {
-            "pr_url": url,
-            "task": {key: owner[key] for key in ("pr_url", "workspace_path", "worker_pid", "started_at")},
+            "pr_url": legacy_url,
+            "task": owner_task,
             "workspace_path": saved_path,
             "repo_path": str(git_repo),
             "worker": dict.fromkeys(("worker_pid", "worker_execution_id", "worker_process_identity")),
@@ -3552,19 +3572,20 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
     def run(cmd, *args, **kwargs):
         if cmd[0] != "gh":
             return real_run(cmd, *args, **kwargs)
-        if stale_url and cmd[:4] == ["gh", "pr", "view", saved_url]:
-            return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"id": "PR_stale", "url": saved_url, "state": "CLOSED"}), "",
-            )
-        assert cmd[:4] == ["gh", "pr", "view", url]
+        assert cmd[:3] == ["gh", "pr", "view"]
+        polled.append((cmd[3], state))
+        assert cmd[3] == poll_url
         snapshot = _read_task(db_path, task_id)
         metadata = json.loads(snapshot["metadata"])
         assert "pending_review_park_cleanup" not in metadata
         assert metadata["terminal_pr_cleanup"] is False
+        assert metadata["legacy_review_park_pr"] == retirement
+        with sqlite3.connect(db_path) as conn:
+            actions = [action for _, action, _, _ in _task_activity(conn, task_id)]
+        assert actions.count("review_park_cleanup_retired") == 1
         assert snapshot["workspace_path"] == saved_path
-        polled.append(state)
         return subprocess.CompletedProcess(cmd, 0, json.dumps({
-            "id": "PR_original", "url": url, "state": state, "headRefOid": head,
+            "id": "PR_polled", "url": poll_url, "state": state, "headRefOid": head,
             "headRefName": branch, "isCrossRepository": False, "mergeable": "CONFLICTING",
         }), "")
 
@@ -3577,15 +3598,16 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
         patch.object(dispatcher, "_handle_pr_conflict_from_github") as route_conflict,
         patch("dispatcher.scheduler.subprocess.run", side_effect=run),
         patch("dispatcher.worktree._terminal_worktree_inventory") as inventory,
+        patch("dispatcher.worktree._remove_terminal_task_checkout") as remove_worktree,
         patch("dispatcher.scheduler._delete_terminal_pr_branch") as delete_branch,
     ):
         assert run_dispatch_cycle(db_path)["ok"] is True
         parked = _read_task(db_path, task_id)
         assert (parked["status"], parked["pr_url"]) == ("blocked", saved_url)
-        if stale_url:
-            assert json.loads(parked["metadata"])["legacy_review_park_pr"] == {
-                "pr_url": url, "row_pr_url": saved_url,
-            }
+        assert json.loads(parked["metadata"])["legacy_review_park_pr"] == retirement
+        assert polled == [(poll_url, "OPEN")]
+        for unexpected in (discover, route_conflict, inventory):
+            unexpected.assert_not_called()
         state = "MERGED"
         for _ in range(2):
             assert run_dispatch_cycle(db_path)["ok"] is True
@@ -3596,11 +3618,9 @@ def test_legacy_park_intent_retires_before_checkout_discovery(
             assert terminal_meta["terminal_pr_cleanup"] is False
             assert "legacy_review_park_pr" not in terminal_meta
 
-    assert polled == ["OPEN", "MERGED"]
-    discover.assert_not_called()
-    route_conflict.assert_not_called()
-    inventory.assert_not_called()
-    delete_branch.assert_not_called()
+    assert polled == [(poll_url, "OPEN"), (poll_url, "MERGED")]
+    for unexpected in (discover, route_conflict, inventory, remove_worktree, delete_branch):
+        unexpected.assert_not_called()
     assert f"worktree {workspace}" in git("worktree", "list", "--porcelain").splitlines()
     with sqlite3.connect(db_path) as conn:
         actions = [action for _, action, _, _ in _task_activity(conn, task_id)]
