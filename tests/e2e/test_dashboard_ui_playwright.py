@@ -457,6 +457,7 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
     tasks_path = "/api/plugins/zerofactory/tasks"
     pending_title = "Triage with a pending design decision"
     empty_title = "Triage with no interview"
+    approval_title = "Specification approval with an answered interview"
     triage = {"board_slug": default_board, "status": "triage", "assignee": "human"}
     pending = api_client.post(
         tasks_path,
@@ -468,8 +469,20 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
     ).raise_for_status()
     empty = api_client.post(tasks_path, json={**triage, "title": empty_title})
     empty.raise_for_status()
+    approval = api_client.post(
+        tasks_path,
+        json={
+            **triage,
+            "title": approval_title,
+            "metadata": {
+                "triage_phase": "human_approval",
+                "specification": "Use stable keys in the public API.",
+            },
+        },
+    ).raise_for_status()
     task_path = f"{tasks_path}/{pending.json()['id']}"
     interview_path = f"{task_path}/interview"
+    approval_path = f"{tasks_path}/{approval.json()['id']}"
     question = "Which key format should we use?"
     body = (
         "Grill-with-Docs: Decision Required\n"
@@ -480,6 +493,15 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
     api_client.post(
         f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
     ).raise_for_status()
+    discussion_note = "Separate discussion: the open API docs need updating."
+    api_client.post(
+        f"{task_path}/comments", json={"author": "user", "body": discussion_note}
+    ).raise_for_status()
+    historical_answer = "Prior interview answer: choose stable keys."
+    for author, comment in (("zf-orchestrator", body), ("human", historical_answer)):
+        api_client.post(
+            f"{approval_path}/comments", json={"author": author, "body": comment}
+        ).raise_for_status()
 
     def is_interview_read(response):
         return (
@@ -491,8 +513,9 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
 
     def record_task_write(request):
         path = urlparse(request.url).path
-        if request.method not in ("GET", "HEAD", "OPTIONS") and (
-            path == task_path or path.startswith(f"{task_path}/")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and any(
+            path == base or path.startswith(f"{base}/")
+            for base in (task_path, approval_path)
         ):
             writes.append((request.method, path))
 
@@ -535,6 +558,8 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
             assert pair["reply"] is None
             expect(dialog.get_by_text("Awaiting Human Input", exact=True)).to_be_visible()
             expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+            expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
+            expect(dialog.get_by_text("Decision Recorded", exact=True)).to_have_count(0)
             expect(option_a).to_be_visible()
             expect(option_a).to_be_enabled()
             expect(option_b).to_be_visible()
@@ -552,6 +577,18 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
             expect(grill).to_be_enabled()
             expect(egm).to_be_enabled()
             expect(alert).to_have_count(0)
+
+            dialog.get_by_role("button", name="Close dialog").click()
+            page.locator(f'[role="button"][aria-label$="{approval_title}"]').click()
+            expect(dialog.get_by_role("button", name="Approve Spec")).to_be_enabled()
+            expect(dialog.get_by_text("Decision Recorded", exact=True)).to_be_visible()
+            answer = dialog.get_by_text(historical_answer, exact=True)
+            expect(answer).to_have_count(2)  # Interview panel and original discussion.
+            expect(answer.first).to_be_visible()
+            expect(grill).to_have_count(0)
+            expect(egm).to_have_count(0)
+            expect(rerun).to_have_count(0)
+            assert not writes
             browser.close()
     finally:
         httpd.shutdown()

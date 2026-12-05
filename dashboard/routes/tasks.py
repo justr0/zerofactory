@@ -3105,7 +3105,10 @@ def get_interview(task_id: str):
     init_db()
     with get_db_conn() as conn:
         conn.execute("BEGIN")
-        if not conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+        task = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
         question = conn.execute(
@@ -3129,7 +3132,8 @@ def get_interview(task_id: str):
                 "ORDER BY created_at, id LIMIT 1",
                 params,
             ).fetchone()
-            if reply is None:
+            # Only historical interviews may have an unmarked reply.
+            if reply is None and row_to_dict(task)["stage"] != "interview":
                 reply = conn.execute(
                     f"{after_question} AND author IN ('human', 'user') "
                     "ORDER BY created_at, id LIMIT 1",

@@ -222,7 +222,7 @@ export function GrillInterviewPanel({
                 React.createElement("span", null, "✓"),
                 React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")
               ),
-              React.createElement(
+              canStartTriage && React.createElement(
                 "button",
                 {
                   type: "button",

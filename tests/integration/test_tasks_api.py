@@ -552,6 +552,39 @@ def test_interview_reads_old_question_and_reply_outside_discussion(
     assert api_client.get(url).json()["reply"]["id"] == 107
 
 
+@pytest.mark.parametrize(
+    "marker", ["[Grill-with-Docs Human Response]", "Grill-with-Docs Response"]
+)
+def test_pending_interview_reads_only_marked_replies(api_client, create_task, marker):
+    _, detail = create_task(
+        "Pending interview",
+        status="triage",
+        assignee="human",
+        metadata={"awaiting_interview": True},
+    )
+    comments = f"{detail}/comments"
+    interview = f"{detail}/interview"
+    question = _post(
+        api_client,
+        comments,
+        author="zf-orchestrator",
+        body="Grill-with-Docs: Decision Required",
+    )
+    for author in ("user", "human"):
+        _post(api_client, comments, author=author, body="An ordinary discussion comment")
+
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == question["id"]
+    assert pair["reply"] is None
+
+    marked = _post(
+        api_client, comments, author="operator", body=f"{marker}: Selection: Option A"
+    )
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == question["id"]
+    assert pair["reply"]["id"] == marked["id"]
+
+
 @pytest.mark.parametrize("unsafe", ["/tmp/outside", "../outside"])
 def test_task_api_rejects_unsafe_path_components(
     api_client: TestClient, default_board: str, unsafe: str
