@@ -70,11 +70,12 @@ def test_materialize_rejects_copied_stamp_on_empty_stage(
     assert all(os.getxattr(stage, name) == data for name, data in stamps.items())
 
 
-@pytest.mark.parametrize("name", ["line\u2028separator", os.fsdecode(b"raw-\xff")])
+@pytest.mark.parametrize("name", ["line\u2028separator", b"raw-\xff"])
 def test_checkout_proof_round_trips_git_path_bytes(
-    git_repo: Path, tmp_path: Path, name: str
+    git_repo: Path, tmp_path: Path, name: str | bytes
 ):
-    checkout = tmp_path / name
+    # Decode only after the platform skip; Windows cannot decode the raw bytes.
+    checkout = tmp_path / os.fsdecode(name)
     intent = provision.prepare_checkout_add(
         git_repo, checkout, _REF, _NONCE, new_branch_from="HEAD"
     )
