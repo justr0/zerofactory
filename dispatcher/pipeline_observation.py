@@ -432,15 +432,16 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         teardown, release = release, None
         with suppress(OSError):
             teardown()
+        # Only this attempt owns its nonce. Retire it even if current is locked.
+        with suppress(OSError):
+            if _private_dir(root) and _private_dir(folder) and _regular_leaf(leaf):
+                leaf.unlink(missing_ok=True)
         with suppress(OSError, ValueError, ImportError, AttributeError):
             if not _private_dir(root):
                 return
             with _try_packaging_store_lock(root):
                 if not _private_dir(folder):
                     return
-                with suppress(FileNotFoundError):
-                    if _regular_leaf(leaf):
-                        leaf.unlink(missing_ok=True)
                 try:
                     current = _read_pointer(pointer)
                 except FileNotFoundError:

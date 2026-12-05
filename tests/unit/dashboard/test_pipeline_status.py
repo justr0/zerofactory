@@ -132,6 +132,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
         assert finish is not None
         replacement_finish = None
         try:
+            old_leaf = folder / json.loads(pointer.read_bytes())["nonce"]
             if with_replacement:
                 replacement_finish = observation.begin_packaging(
                     row, initialized_db, conn
@@ -139,6 +140,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                 assert replacement_finish is not None
             payload = pointer.read_bytes()
             assert observation.packaging_active(row, initialized_db, [], None)
+            assert old_leaf.is_file()
 
             # Release the lock before joining the executor if a regression blocks.
             with ThreadPoolExecutor(1) as executor, _stop_marker_lock(folder.parent):
@@ -146,6 +148,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                 executor.submit(finish).result(timeout=3)
 
                 assert pointer.read_bytes() == payload
+                assert not old_leaf.exists()
                 assert (
                     observation.packaging_active(row, initialized_db, [], None)
                     is with_replacement
@@ -154,6 +157,9 @@ def test_packaging_marker_operations_skip_contended_store_lock(
             finish()
             if replacement_finish is not None:
                 replacement_finish()
+
+    assert try_publish()
+    assert not folder.exists()
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
