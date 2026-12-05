@@ -568,6 +568,8 @@ def test_interview_reads_old_question_and_reply_outside_discussion(
         "[Grill-with-Docs Human Response]: Selection: Option A",
         "Grill-with-Docs Response: Option A confirmed",
         "Grill-with-Docs Response: Selection: Option A",
+        "🎯 **[Grill-with-Docs Human Response]**\n"
+        "**Selection:** \u00a0\u2003Clés stables 🔑\u2028Notes",
     ],
 )
 def test_pending_interview_reads_only_marked_replies(api_client, create_task, body):
@@ -608,6 +610,13 @@ def test_pending_interview_reads_only_marked_replies(api_client, create_task, bo
             "🎯 **[Grill-with-Docs Human Response]**\n"
             "**Selection:** \n\n**Additional Notes / Constraints:**\nOption A?",
         ),
+        (
+            "human",
+            "🎯 **[Grill-with-Docs Human Response]**\n"
+            "**Selection:** \u00a0\nUse stable keys as a note only.",
+        ),
+        ("human", "[Grill-with-Docs Human Response] Selection:\u2028Stable keys"),
+        ("human", "Grill-with-Docs Response:\u2003\x85Stable keys"),
         ("human", "[Grill-with-Docs Human Response]"),
     ]:
         _post(api_client, comments, author=author, body=discussion)

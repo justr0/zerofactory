@@ -497,9 +497,15 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         "[Grill-with-Docs Human Response] is just the label; "
         "it does not mean Option A was selected."
     )
-    api_client.post(
-        f"{task_path}/comments", json={"author": "user", "body": discussion_note}
-    ).raise_for_status()
+    for comment in (
+        discussion_note,
+        "🎯 **[Grill-with-Docs Human Response]**\n"
+        "**Selection:** \u00a0\nUse stable keys as a note only.",
+        "[Grill-with-Docs Human Response] Selection:\u2028Stable keys",
+    ):
+        api_client.post(
+            f"{task_path}/comments", json={"author": "user", "body": comment}
+        ).raise_for_status()
     historical_answer = "Prior interview answer: choose stable keys."
     for author, comment in (("zf-orchestrator", body), ("human", historical_answer)):
         api_client.post(

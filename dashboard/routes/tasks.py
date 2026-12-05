@@ -3097,7 +3097,6 @@ _INTERVIEW_REPLY_MARKER = "[Grill-with-Docs Human Response]"
 _LEGACY_INTERVIEW_REPLY_MARKER = "Grill-with-Docs Response"
 _INTERVIEW_REPLY_PREFIX = f"🎯 **{_INTERVIEW_REPLY_MARKER}**\n**Selection:** "
 # Match the endpoint format and historical leading headers, not quotes in discussion.
-# Check the payload on the same line as its label; notes alone are not a selection.
 _INTERVIEW_REPLY_PAYLOAD_SQL = (
     "CASE "
     + " ".join(
@@ -3114,11 +3113,15 @@ _INTERVIEW_REPLY_PAYLOAD_SQL = (
     )
     + " ELSE '' END"
 )
-_INTERVIEW_MARKED_REPLY_SQL = (
-    f"(ltrim({_INTERVIEW_REPLY_PAYLOAD_SQL}, char(9, 32)) "
-    "GLOB ('[^' || char(10, 11, 12, 13) || ']*'))"
-)
+_INTERVIEW_MARKED_REPLY_SQL = f"interview_has_selection({_INTERVIEW_REPLY_PAYLOAD_SQL})"
 _INTERVIEW_QUESTION_START_SQL = "ltrim(body, ' #*🎯')"
+# Skip Unicode whitespace except for str.splitlines() boundaries. A selection
+# needs non-whitespace on the first logical line, without splitting the notes.
+_INTERVIEW_FIRST_LINE_SELECTION = re.compile(r"[^\S\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\S")
+
+
+def _interview_has_selection(payload: str) -> bool:
+    return _INTERVIEW_FIRST_LINE_SELECTION.match(payload) is not None
 
 
 @router.get("/tasks/{task_id}/interview")
@@ -3126,6 +3129,9 @@ def get_interview(task_id: str):
     """Read the latest Grill-with-Docs question and its first matching reply."""
     init_db()
     with get_db_conn() as conn:
+        conn.create_function(
+            "interview_has_selection", 1, _interview_has_selection, deterministic=True
+        )
         conn.execute("BEGIN")
         task = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
