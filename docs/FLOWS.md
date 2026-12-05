@@ -71,6 +71,28 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Discussion and Interview Reads
+
+The embedded and standalone dashboards share the same task router.
+`GET /tasks/{task_id}` returns the newest comment page inside `task`.
+`GET /tasks/{task_id}/comments` returns that page at the top level or seeks strictly
+older when given both `before_created_at` and `before_id`. Both GETs default
+`limit` to 99 and clamp larger positive integers to 99; invalid limits or
+partial/invalid cursor pairs return 422.
+
+Pages are ordered by `(created_at DESC, id DESC)`. `comment_count` counts all
+stored comments for the task, and `next_cursor` is the last returned row's
+`{created_at, id}` when another page exists, otherwise `null`. The modal shows
+the total and reverses each page for chronological display. **Load older
+comments** prepends to the loaded history; comments inserted ahead of the cursor
+appear after reopening or refreshing task details, not while paging backwards.
+Session polling does not reset the discussion.
+
+`GET /tasks/{task_id}/interview` selects the latest Grill-with-Docs question and
+its earliest marked reply (or a legacy human/user reply) independently of the
+discussion page. It returns `{ok, question, reply}`, with absent records set to
+`null`. None of these reads changes or removes comments.
+
 ---
 
 ## 2. Board & Task Model

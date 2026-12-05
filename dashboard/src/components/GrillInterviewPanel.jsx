@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { parseActiveGrillQuestion } from "../utils/grillParser.js";
 import { MarkdownView } from "./MarkdownView.jsx";
 import { API_BASE } from "../constants.js";
@@ -6,19 +6,47 @@ import { fetchJSON } from "../sdk.js";
 
 export function GrillInterviewPanel({
   task,
+  canStartTriage,
   loadTaskDetails,
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  if (!task) return null;
-
-  const interview = parseActiveGrillQuestion(task.comments || [], task);
-  const isTriage = task.status === "triage";
-
+  const taskId = task.id;
+  const [read, setRead] = useState(null);
+  const [attempt, setAttempt] = useState(0);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
+
+  // The modal remounts this panel on a fresh detail load, not on session polling.
+  useEffect(() => {
+    let active = true;
+    fetchJSON(`${API_BASE}/tasks/${taskId}/interview`)
+      .then(pair => { if (active) setRead({ taskId, pair }); })
+      .catch(() => { if (active) setRead({ taskId, failed: true }); });
+    return () => { active = false; };
+  }, [taskId, attempt]);
+
+  if (read?.taskId !== taskId) return null;
+  if (read.failed) {
+    return (
+      <div role="alert" className="rounded-lg border border-red-500/40 p-3 text-xs text-red-300">
+        Could not load the interview.{" "}
+        <button
+          type="button"
+          className="font-semibold underline"
+          onClick={() => {
+            setRead(null);
+            setAttempt(current => current + 1);
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
 
   // Trigger Grill-with-Docs or Sequential EGM triage dispatch
   const handleStartTriage = async (mode = "grill") => {
@@ -194,7 +222,7 @@ export function GrillInterviewPanel({
                 React.createElement("span", null, "✓"),
                 React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")
               ),
-              React.createElement(
+              canStartTriage && React.createElement(
                 "button",
                 {
                   type: "button",
@@ -360,7 +388,7 @@ export function GrillInterviewPanel({
   }
 
   // If in Triage and no interview has been requested yet: show Triage Dispatch CTAs
-  if (isTriage) {
+  if (canStartTriage) {
     return React.createElement(
       "div",
       {

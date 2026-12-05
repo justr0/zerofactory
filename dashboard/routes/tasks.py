@@ -11,7 +11,7 @@ import sys
 import time
 from contextlib import ExitStack, closing
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent.parent)
 if _PLUGIN_ROOT not in sys.path:
@@ -21,6 +21,7 @@ if _DASHBOARD_ROOT not in sys.path:
     sys.path.insert(0, _DASHBOARD_ROOT)
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BeforeValidator
 
 try:
     from ...paths import (
@@ -871,11 +872,60 @@ def create_task(req: TaskCreate):
     return {"ok": True, "id": task_id}
 
 
+_MAX_COMMENT_PAGE = 99
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
+
+
+def _require_integer_query(value: object) -> object:
+    # Pydantic's default integer coercion also accepts strings like "1.0".
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?[0-9]+", value):
+        raise ValueError("Expected an integer")
+    return value
+
+
+_QueryInteger = Annotated[int, BeforeValidator(_require_integer_query)]
+
+
+def _read_comment_page(
+    conn: sqlite3.Connection,
+    task_id: str,
+    limit: int,
+    before: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    limit = min(limit, _MAX_COMMENT_PAGE)
+    where = "task_id = ?"
+    params: tuple[str | int, ...] = (task_id,)
+    if before is not None:
+        where += " AND (created_at, id) < (?, ?)"
+        params += before
+    # idx_comments_task orders by task_id, created_at, and implicit rowid (id).
+    rows = conn.execute(
+        f"SELECT * FROM task_comments WHERE {where} "
+        "ORDER BY created_at DESC, id DESC LIMIT ?",
+        (*params, limit + 1),
+    ).fetchall()
+    count = conn.execute(
+        "SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (task_id,)
+    ).fetchone()[0]
+    next_cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        next_cursor = {"created_at": last["created_at"], "id": last["id"]}
+    return {
+        "comments": [dict(row) for row in rows[:limit]],
+        "comment_count": count,
+        "next_cursor": next_cursor,
+    }
+
+
 @router.get("/tasks/{task_id}")
-def get_task(task_id: str):
-    """Get full task details including dependencies, comments, and activity."""
+def get_task(
+    task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
+):
+    """Get task details including dependencies, the newest comment page, and activity."""
     init_db()
     with get_db_conn() as conn:
+        conn.execute("BEGIN")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -906,11 +956,7 @@ def get_task(task_id: str):
         )
         task["children"] = [dict(r) for r in cursor.fetchall()]
 
-        cursor.execute(
-            "SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at ASC",
-            (task_id,),
-        )
-        task["comments"] = [dict(r) for r in cursor.fetchall()]
+        task.update(_read_comment_page(conn, task_id, limit))
 
         cursor.execute(
             "SELECT * FROM task_activity WHERE task_id = ? ORDER BY created_at DESC LIMIT 50",
@@ -918,9 +964,9 @@ def get_task(task_id: str):
         )
         task["activity"] = [dict(r) for r in cursor.fetchall()]
 
-        task["session_progress"] = resolve_task_session_progress(task, backfill=False)
+    task["session_progress"] = resolve_task_session_progress(task, backfill=False)
 
-        return {"ok": True, "task": task}
+    return {"ok": True, "task": task}
 
 
 @router.get("/tasks/{task_id}/session")
@@ -3025,14 +3071,110 @@ def delete_task(task_id: str):
 
 
 @router.get("/tasks/{task_id}/comments")
-def get_comments(task_id: str):
+def get_comments(
+    task_id: str,
+    limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE,
+    before_created_at: Annotated[
+        _QueryInteger | None, Query(ge=0, le=_SQLITE_MAX_INTEGER)
+    ] = None,
+    before_id: Annotated[
+        _QueryInteger | None, Query(ge=1, le=_SQLITE_MAX_INTEGER)
+    ] = None,
+):
+    if (before_created_at is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="Both cursor fields are required")
+    before = (
+        (before_created_at, before_id)
+        if before_created_at is not None and before_id is not None
+        else None
+    )
     with get_db_conn() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at ASC",
-            (task_id,),
+        conn.execute("BEGIN")
+        return {"ok": True, **_read_comment_page(conn, task_id, limit, before)}
+
+
+_INTERVIEW_REPLY_MARKER = "[Grill-with-Docs Human Response]"
+_LEGACY_INTERVIEW_REPLY_MARKER = "Grill-with-Docs Response"
+_INTERVIEW_REPLY_PREFIX = f"🎯 **{_INTERVIEW_REPLY_MARKER}**\n**Selection:** "
+# Match the endpoint format and historical leading headers, not quotes in discussion.
+_INTERVIEW_REPLY_PAYLOAD_SQL = (
+    "CASE "
+    + " ".join(
+        f"WHEN instr(body, '{prefix}') = 1 THEN substr(body, {len(prefix) + 1})"
+        for prefix in (
+            _INTERVIEW_REPLY_PREFIX,
+            f"{_INTERVIEW_REPLY_MARKER} Selection:",
+            f"{_INTERVIEW_REPLY_MARKER}: Selection:",
+            # The bare bracketed label must introduce a legacy A/B/C option title.
+            *(f"{_INTERVIEW_REPLY_MARKER} Option {letter}:" for letter in "ABC"),
+            f"{_LEGACY_INTERVIEW_REPLY_MARKER}: Selection:",
+            f"{_LEGACY_INTERVIEW_REPLY_MARKER}:",
         )
-        return {"ok": True, "comments": [dict(r) for r in cursor.fetchall()]}
+    )
+    + " ELSE '' END"
+)
+_INTERVIEW_MARKED_REPLY_SQL = f"interview_has_selection({_INTERVIEW_REPLY_PAYLOAD_SQL})"
+_INTERVIEW_QUESTION_START_SQL = "ltrim(body, ' #*🎯')"
+# Skip Unicode whitespace except for str.splitlines() boundaries. A selection
+# needs non-whitespace on the first logical line, without splitting the notes.
+_INTERVIEW_FIRST_LINE_SELECTION = re.compile(r"[^\S\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\S")
+
+
+def _interview_has_selection(payload: str) -> bool:
+    return _INTERVIEW_FIRST_LINE_SELECTION.match(payload) is not None
+
+
+@router.get("/tasks/{task_id}/interview")
+def get_interview(task_id: str):
+    """Read the latest Grill-with-Docs question and its first matching reply."""
+    init_db()
+    with get_db_conn() as conn:
+        conn.create_function(
+            "interview_has_selection", 1, _interview_has_selection, deterministic=True
+        )
+        conn.execute("BEGIN")
+        task = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+
+        question = conn.execute(
+            f"""SELECT * FROM task_comments WHERE task_id = ?
+                AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
+                AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
+                AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
+                AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
+                     OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
+                ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        reply = None
+        if question is not None:
+            params = (task_id, question["created_at"], question["id"])
+            after_question = (
+                "SELECT * FROM task_comments WHERE task_id = ? "
+                "AND (created_at, id) > (?, ?)"
+            )
+            reply = conn.execute(
+                f"{after_question} AND {_INTERVIEW_MARKED_REPLY_SQL} "
+                "ORDER BY created_at, id LIMIT 1",
+                params,
+            ).fetchone()
+            # Only historical interviews may have an unmarked reply.
+            if reply is None and row_to_dict(task)["stage"] != "interview":
+                reply = conn.execute(
+                    f"""{after_question} AND author IN ('human', 'user')
+                        AND instr(body, '{_INTERVIEW_REPLY_MARKER}') = 0
+                        AND instr(body, '{_LEGACY_INTERVIEW_REPLY_MARKER}') = 0
+                        ORDER BY created_at, id LIMIT 1""",
+                    params,
+                ).fetchone()
+        return {
+            "ok": True,
+            "question": dict(question) if question is not None else None,
+            "reply": dict(reply) if reply is not None else None,
+        }
 
 
 @router.post("/tasks/{task_id}/comments")
@@ -3475,9 +3617,10 @@ def reply_interview(task_id: str, req: InterviewReply):
             )
         _require_checkout_provisioned(meta, "resuming triage for this task")
 
-        reply_lines = [
-            f"🎯 **[Grill-with-Docs Human Response]**\n**Selection:** {req.selection.strip()}"
-        ]
+        selection = req.selection.strip()
+        if not selection:
+            raise HTTPException(status_code=422, detail="Selection must not be blank")
+        reply_lines = [f"{_INTERVIEW_REPLY_PREFIX}{selection}"]
         if req.notes and req.notes.strip():
             reply_lines.append(
                 f"**Additional Notes / Constraints:**\n{req.notes.strip()}"
@@ -3491,7 +3634,7 @@ def reply_interview(task_id: str, req: InterviewReply):
         )
         comment_id = cursor.lastrowid
         meta["last_interview_reply"] = {
-            "selection": req.selection.strip(),
+            "selection": selection,
             "notes": (req.notes or "").strip(),
             "replied_at": now,
         }

@@ -2275,7 +2275,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			].map((c) => React.createElement("div", {
 				key: c.id,
 				className: "bg-slate-950/80 border border-slate-700/80 rounded-xl p-4.5 space-y-2.5 shadow-sm"
-			}, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300" }, c.title), React.createElement("span", { className: "text-xs font-mono font-semibold px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200" }, c.id)), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, c.desc), React.createElement("div", { className: "text-xs text-slate-300 pt-2 border-t border-slate-800 font-medium flex items-center justify-between gap-2 flex-wrap" }, React.createElement("span", null, "Trigger:"), React.createElement("span", { className: "text-white font-semibold bg-slate-900 px-2 py-0.5 rounded border border-slate-700/80" }, c.trigger)))))), React.createElement("div", { className: "bg-gradient-to-br from-purple-950/50 via-slate-900/80 to-slate-900/80 border border-purple-600/70 rounded-2xl p-4 sm:p-6 space-y-3 shadow-md" }, React.createElement("div", { className: "flex items-center gap-3" }, React.createElement("div", { className: "p-2.5 rounded-xl bg-purple-900/80 text-purple-200 border border-purple-500/50 shadow-xs" }, renderPrIcon("w-4 h-4")), React.createElement("h3", { className: "text-base font-bold text-white m-0 tracking-wide" }, "Pull Request Tracking & Verification")), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Tasks with active GitHub Pull Requests display an interactive PR link badge directly on the Kanban card. You can click the badge to jump straight to the GitHub review interface. Use the toolbar's ", React.createElement("span", { className: "font-mono text-purple-200 bg-slate-900 px-1.5 py-0.5 rounded border border-purple-500/60 font-bold text-xs" }, "Has PR"), " filter button to instantly isolate all tickets currently under active Pull Request review.")), React.createElement("div", { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-4 shadow-md" }, React.createElement("div", { className: "flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-slate-800" }, React.createElement("h3", { className: "text-sm font-bold text-white m-0 flex items-center gap-2 tracking-wide" }, "🛠️ Self-Healing, Process Reaping & Autonomous Recovery"), React.createElement("span", { className: "text-xs font-mono text-emerald-200 bg-emerald-950/80 px-3 py-1 rounded-md border border-emerald-500/60 font-semibold" }, "3-Tier Fault Tolerance")), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: \"blocked\" and reason. Read previous reasons under Activities → Timeline."), React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" }, [
+			}, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300" }, c.title), React.createElement("span", { className: "text-xs font-mono font-semibold px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200" }, c.id)), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, c.desc), React.createElement("div", { className: "text-xs text-slate-300 pt-2 border-t border-slate-800 font-medium flex items-center justify-between gap-2 flex-wrap" }, React.createElement("span", null, "Trigger:"), React.createElement("span", { className: "text-white font-semibold bg-slate-900 px-2 py-0.5 rounded border border-slate-700/80" }, c.trigger)))))), React.createElement("div", { className: "bg-gradient-to-br from-purple-950/50 via-slate-900/80 to-slate-900/80 border border-purple-600/70 rounded-2xl p-4 sm:p-6 space-y-3 shadow-md" }, React.createElement("div", { className: "flex items-center gap-3" }, React.createElement("div", { className: "p-2.5 rounded-xl bg-purple-900/80 text-purple-200 border border-purple-500/50 shadow-xs" }, renderPrIcon("w-4 h-4")), React.createElement("h3", { className: "text-base font-bold text-white m-0 tracking-wide" }, "Pull Request Tracking & Verification")), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Tasks with active GitHub Pull Requests display an interactive PR link badge directly on the Kanban card. You can click the badge to jump straight to the GitHub review interface. Use the toolbar's ", React.createElement("span", { className: "font-mono text-purple-200 bg-slate-900 px-1.5 py-0.5 rounded border border-purple-500/60 font-bold text-xs" }, "Has PR"), " filter button to instantly isolate all tickets currently under active Pull Request review."), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "In task detail, Discussion & Activity shows the total comment count and opens with the newest 99 comments in chronological order. Use Load older comments to prepend earlier messages. The task-detail and comments APIs cap responses at 99 comments per page; the comments API uses a cursor for older pages. Grill-with-Docs questions and replies load separately, so they stay visible even when older than the newest page.")), React.createElement("div", { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-4 shadow-md" }, React.createElement("div", { className: "flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-slate-800" }, React.createElement("h3", { className: "text-sm font-bold text-white m-0 flex items-center gap-2 tracking-wide" }, "🛠️ Self-Healing, Process Reaping & Autonomous Recovery"), React.createElement("span", { className: "text-xs font-mono text-emerald-200 bg-emerald-950/80 px-3 py-1 rounded-md border border-emerald-500/60 font-semibold" }, "3-Tier Fault Tolerance")), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"), React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" }, "Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: \"blocked\" and reason. Read previous reasons under Activities → Timeline."), React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" }, [
 				{
 					title: "1. Deterministic Reaper (0 Tokens)",
 					badge: "Dispatcher Reaper",
@@ -2656,8 +2656,8 @@ var ZeroFactoryDashboard = (function(exports) {
 	/**
 	* Parser for Grill-with-Docs interview questions and human replies.
 	*/
-	function parseActiveGrillQuestion(comments = [], task = {}) {
-		if (!comments || comments.length === 0) {
+	function parseActiveGrillQuestion(question, reply, task = {}) {
+		if (!question) {
 			const meta = typeof task.metadata === "string" ? safeJsonParse(task.metadata) : task.metadata || {};
 			if (meta.active_interview && !meta.last_interview_reply) return {
 				questionText: meta.active_interview.question || "Technical Decision Required",
@@ -2667,73 +2667,59 @@ var ZeroFactoryDashboard = (function(exports) {
 			};
 			return null;
 		}
-		for (let i = comments.length - 1; i >= 0; i--) {
-			const c = comments[i];
-			const body = c.body || "";
-			if (body.includes("Grill-with-Docs: Decision Required") || body.includes("Grill-with-Docs") && (body.includes("Option A") || body.includes("Question:"))) {
-				const replyComment = comments.slice(i + 1).find((sub) => (sub.body || "").includes("[Grill-with-Docs Human Response]") || (sub.body || "").includes("Grill-with-Docs Response") || sub.author === "human" || sub.author === "user");
-				const hasReplied = Boolean(replyComment);
-				let questionText = "";
-				const qMatch = body.match(/\*\*Question:\*\*\s*(.+?)(?=\n\s*[-*0-9]|\n\*\*|$)/s);
-				if (qMatch) questionText = qMatch[1].trim();
-				else {
-					const qLine = body.split("\n").find((l) => l.toLowerCase().includes("question:") || l.startsWith("###"));
-					questionText = qLine ? qLine.replace(/^###\s*|^\*\*Question:\*\*\s*/i, "").trim() : "Technical & Architectural Decision Required";
-				}
-				const options = [];
-				const optionHeaderRegex = /(?:^|\n)(?:[-*]\s*(?:\[[\sXx]?\]\s*)?|\d+\.\s*)\*\*Option\s+([A-Z0-9]+):\*\*\s*/gi;
-				const matches = [];
-				let m;
-				while ((m = optionHeaderRegex.exec(body)) !== null) matches.push({
-					id: m[1].trim(),
-					index: m.index,
-					headerEnd: m.index + m[0].length
-				});
-				const docContextIdx = body.search(/\n\s*\*\*Documentation Context:\*\*/i);
-				const endLimit = docContextIdx !== -1 ? docContextIdx : body.length;
-				if (matches.length > 0) matches.forEach((cur, idx) => {
-					const nextStart = idx + 1 < matches.length ? matches[idx + 1].index : endLimit;
-					const rawChunk = body.slice(cur.headerEnd, nextStart).trim();
-					const firstLine = rawChunk.split("\n")[0].trim();
-					const isRecommended = rawChunk.includes("(Recommended)") || firstLine.includes("(Recommended)");
-					options.push({
-						id: cur.id,
-						key: `Option ${cur.id}`,
-						label: `Option ${cur.id}: ${firstLine.replace(/\(Recommended\)/i, "").trim()}`,
-						details: firstLine,
-						content: rawChunk,
-						isRecommended
-					});
-				});
-				else {
-					const fallbackRegex = /(?:[-*]\s*|\d+\.\s*)Option\s+([A-Z0-9]+)[:\s-]+([^\n]+)/gi;
-					let fbMatch;
-					while ((fbMatch = fallbackRegex.exec(body)) !== null) options.push({
-						id: fbMatch[1].trim(),
-						key: `Option ${fbMatch[1].trim()}`,
-						label: `Option ${fbMatch[1].trim()}: ${fbMatch[2].trim()}`,
-						details: fbMatch[2].trim(),
-						content: fbMatch[2].trim(),
-						isRecommended: fbMatch[2].includes("(Recommended)")
-					});
-				}
-				let contextText = "";
-				const ctxMatch = body.match(/\*\*Documentation Context:\*\*\s*(.+?)(?=\n\n|$)/s);
-				if (ctxMatch) contextText = ctxMatch[1].trim();
-				return {
-					commentId: c.id,
-					author: c.author,
-					createdAt: c.created_at,
-					questionText,
-					options,
-					contextText,
-					rawBody: body,
-					hasReplied,
-					lastReply: replyComment ? replyComment.body : null
-				};
-			}
+		const body = question.body || "";
+		let questionText = "";
+		const qMatch = body.match(/\*\*Question:\*\*\s*(.+?)(?=\n\s*[-*0-9]|\n\*\*|$)/s);
+		if (qMatch) questionText = qMatch[1].trim();
+		else {
+			const qLine = body.split("\n").find((l) => l.toLowerCase().includes("question:") || l.startsWith("###"));
+			questionText = qLine ? qLine.replace(/^###\s*|^\*\*Question:\*\*\s*/i, "").trim() : "Technical & Architectural Decision Required";
 		}
-		return null;
+		const options = [];
+		const optionHeaderRegex = /(?:^|\n)(?:[-*]\s*(?:\[[\sXx]?\]\s*)?|\d+\.\s*)\*\*Option\s+([A-Z0-9]+):\*\*\s*/gi;
+		const matches = [];
+		let m;
+		while ((m = optionHeaderRegex.exec(body)) !== null) matches.push({
+			id: m[1].trim(),
+			index: m.index,
+			headerEnd: m.index + m[0].length
+		});
+		const docContextIdx = body.search(/\n\s*\*\*Documentation Context:\*\*/i);
+		const endLimit = docContextIdx !== -1 ? docContextIdx : body.length;
+		if (matches.length > 0) matches.forEach((cur, idx) => {
+			const nextStart = idx + 1 < matches.length ? matches[idx + 1].index : endLimit;
+			const rawChunk = body.slice(cur.headerEnd, nextStart).trim();
+			const firstLine = rawChunk.split("\n")[0].trim();
+			const isRecommended = rawChunk.includes("(Recommended)") || firstLine.includes("(Recommended)");
+			options.push({
+				id: cur.id,
+				key: `Option ${cur.id}`,
+				label: `Option ${cur.id}: ${firstLine.replace(/\(Recommended\)/i, "").trim()}`,
+				details: firstLine,
+				content: rawChunk,
+				isRecommended
+			});
+		});
+		else {
+			const fallbackRegex = /(?:[-*]\s*|\d+\.\s*)Option\s+([A-Z0-9]+)[:\s-]+([^\n]+)/gi;
+			let fbMatch;
+			while ((fbMatch = fallbackRegex.exec(body)) !== null) options.push({
+				id: fbMatch[1].trim(),
+				key: `Option ${fbMatch[1].trim()}`,
+				label: `Option ${fbMatch[1].trim()}: ${fbMatch[2].trim()}`,
+				details: fbMatch[2].trim(),
+				content: fbMatch[2].trim(),
+				isRecommended: fbMatch[2].includes("(Recommended)")
+			});
+		}
+		const ctxMatch = body.match(/\*\*Documentation Context:\*\*\s*(.+?)(?=\n\n|$)/s);
+		return {
+			questionText,
+			options,
+			contextText: ctxMatch ? ctxMatch[1].trim() : "",
+			hasReplied: Boolean(reply),
+			lastReply: reply?.body ?? null
+		};
 	}
 	function safeJsonParse(val) {
 		try {
@@ -2879,14 +2865,44 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	//#endregion
 	//#region dashboard/src/components/GrillInterviewPanel.jsx
-	function GrillInterviewPanel({ task, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
-		if (!task) return null;
-		const interview = parseActiveGrillQuestion(task.comments || [], task);
-		const isTriage = task.status === "triage";
+	function GrillInterviewPanel({ task, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
+		const taskId = task.id;
+		const [read, setRead] = useState(null);
+		const [attempt, setAttempt] = useState(0);
 		const [customNotes, setCustomNotes] = useState("");
 		const [submittingKey, setSubmittingKey] = useState(null);
 		const [isSubmitting, setIsSubmitting] = useState(false);
 		const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
+		useEffect(() => {
+			let active = true;
+			fetchJSON(`${API_BASE}/tasks/${taskId}/interview`).then((pair) => {
+				if (active) setRead({
+					taskId,
+					pair
+				});
+			}).catch(() => {
+				if (active) setRead({
+					taskId,
+					failed: true
+				});
+			});
+			return () => {
+				active = false;
+			};
+		}, [taskId, attempt]);
+		if (read?.taskId !== taskId) return null;
+		if (read.failed) return /* @__PURE__ */ React.createElement("div", {
+			role: "alert",
+			className: "rounded-lg border border-red-500/40 p-3 text-xs text-red-300"
+		}, "Could not load the interview.", " ", /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			className: "font-semibold underline",
+			onClick: () => {
+				setRead(null);
+				setAttempt((current) => current + 1);
+			}
+		}, "Retry"));
+		const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
 		const handleStartTriage = async (mode = "grill") => {
 			setIsDispatchingTriage(mode);
 			try {
@@ -2956,7 +2972,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				setSubmittingKey(null);
 			}
 		};
-		if (interview) return React.createElement("div", { className: "rounded-xl border p-4 space-y-4 shadow-sm transition-all " + (interview.hasReplied ? "bg-slate-950/60 border-slate-800" : "bg-indigo-950/30 border-indigo-500/40 shadow-indigo-950/20") }, React.createElement("div", { className: "flex items-center justify-between gap-2 flex-wrap" }, React.createElement("div", { className: "flex items-center gap-2" }, React.createElement("span", { className: "text-base" }, "🧭"), React.createElement("span", { className: "font-semibold text-xs text-indigo-200 tracking-wide uppercase" }, "Grill-with-Docs • Requirements & Design Interview")), React.createElement("span", { className: "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " + (interview.hasReplied ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300" : "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse") }, React.createElement("span", { className: "w-2 h-2 rounded-full " + (interview.hasReplied ? "bg-emerald-400" : "bg-amber-400") }), interview.hasReplied ? "Decision Recorded" : "Awaiting Human Input")), React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-3.5 space-y-2 text-xs text-slate-200" }, React.createElement("div", { className: "font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Design Decision / Clarification Question:")), React.createElement("div", { className: "pl-5" }, React.createElement(MarkdownView, { content: interview.questionText })), interview.contextText && React.createElement("div", { className: "mt-2 pt-2 border-t border-slate-800 text-[0.6875rem] text-slate-400 space-y-1" }, React.createElement("div", { className: "flex items-center gap-1.5 font-semibold text-slate-400" }, React.createElement("span", null, "📚"), React.createElement("span", null, "Documentation Context:")), React.createElement("div", { className: "pl-5 font-mono text-[0.625rem] text-slate-300" }, React.createElement(MarkdownView, { content: interview.contextText })))), interview.hasReplied && React.createElement("div", { className: "space-y-2.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-xs text-emerald-300 space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold flex items-center gap-1.5" }, React.createElement("span", null, "✓"), React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")), React.createElement("button", {
+		if (interview) return React.createElement("div", { className: "rounded-xl border p-4 space-y-4 shadow-sm transition-all " + (interview.hasReplied ? "bg-slate-950/60 border-slate-800" : "bg-indigo-950/30 border-indigo-500/40 shadow-indigo-950/20") }, React.createElement("div", { className: "flex items-center justify-between gap-2 flex-wrap" }, React.createElement("div", { className: "flex items-center gap-2" }, React.createElement("span", { className: "text-base" }, "🧭"), React.createElement("span", { className: "font-semibold text-xs text-indigo-200 tracking-wide uppercase" }, "Grill-with-Docs • Requirements & Design Interview")), React.createElement("span", { className: "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " + (interview.hasReplied ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300" : "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse") }, React.createElement("span", { className: "w-2 h-2 rounded-full " + (interview.hasReplied ? "bg-emerald-400" : "bg-amber-400") }), interview.hasReplied ? "Decision Recorded" : "Awaiting Human Input")), React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-3.5 space-y-2 text-xs text-slate-200" }, React.createElement("div", { className: "font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Design Decision / Clarification Question:")), React.createElement("div", { className: "pl-5" }, React.createElement(MarkdownView, { content: interview.questionText })), interview.contextText && React.createElement("div", { className: "mt-2 pt-2 border-t border-slate-800 text-[0.6875rem] text-slate-400 space-y-1" }, React.createElement("div", { className: "flex items-center gap-1.5 font-semibold text-slate-400" }, React.createElement("span", null, "📚"), React.createElement("span", null, "Documentation Context:")), React.createElement("div", { className: "pl-5 font-mono text-[0.625rem] text-slate-300" }, React.createElement(MarkdownView, { content: interview.contextText })))), interview.hasReplied && React.createElement("div", { className: "space-y-2.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-xs text-emerald-300 space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold flex items-center gap-1.5" }, React.createElement("span", null, "✓"), React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")), canStartTriage && React.createElement("button", {
 			type: "button",
 			onClick: handleStartTriage,
 			disabled: isDispatchingTriage,
@@ -2986,7 +3002,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			disabled: isSubmitting || !customNotes.trim(),
 			className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 active:bg-slate-800 border border-slate-700 transition-colors cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
 		}, isSubmitting && submittingKey === "custom" ? "Submitting..." : "Submit Custom Answer →")))));
-		if (isTriage) return React.createElement("div", { className: "rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-3" }, React.createElement("div", { className: "space-y-0.5 min-w-0" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Triage Action Required")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-snug" }, "Choose a triage protocol to analyze this task before implementation by zf-builder:")), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-slate-900/80 border border-indigo-900/40 flex flex-col justify-between gap-2.5" }, React.createElement("div", { className: "space-y-1" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🧭"), React.createElement("span", null, "Grill Me (Small Task)")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-relaxed" }, "Fast 1-turn clarification & trade-offs interview. Formulates acceptance criteria directly for zf-builder.")), React.createElement("button", {
+		if (canStartTriage) return React.createElement("div", { className: "rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 space-y-3" }, React.createElement("div", { className: "space-y-0.5 min-w-0" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Triage Action Required")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-snug" }, "Choose a triage protocol to analyze this task before implementation by zf-builder:")), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-slate-900/80 border border-indigo-900/40 flex flex-col justify-between gap-2.5" }, React.createElement("div", { className: "space-y-1" }, React.createElement("div", { className: "text-xs font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🧭"), React.createElement("span", null, "Grill Me (Small Task)")), React.createElement("div", { className: "text-[0.6875rem] text-slate-400 leading-relaxed" }, "Fast 1-turn clarification & trade-offs interview. Formulates acceptance criteria directly for zf-builder.")), React.createElement("button", {
 			type: "button",
 			onClick: () => handleStartTriage("grill"),
 			disabled: Boolean(isDispatchingTriage),
@@ -3002,7 +3018,7 @@ var ZeroFactoryDashboard = (function(exports) {
 	//#endregion
 	//#region dashboard/src/modals/TaskDetailModal.jsx
 	function TaskDetailModal(props) {
-		const { selectedTask, setSelectedTask, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopTaskSession, stoppingSessionId, activeRunningTaskId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
+		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopTaskSession, stoppingSessionId, activeRunningTaskId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
 		const [depTaskId, setDepTaskId] = React.useState("");
 		const [depLinkType, setDepLinkType] = React.useState("blocks");
 		const [depSearchQuery, setDepSearchQuery] = React.useState("");
@@ -3057,7 +3073,7 @@ var ZeroFactoryDashboard = (function(exports) {
 		})() : selectedTask.metadata || {};
 		return React.createElement(Modal, {
 			isOpen: Boolean(selectedTask),
-			onClose: () => setSelectedTask(null),
+			onClose: closeTaskDetails,
 			title: React.createElement("div", { className: "flex items-center gap-2 sm:gap-3 min-w-0" }, React.createElement("span", { className: "font-mono text-xs font-semibold px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/60 shrink-0" }, selectedTask.id), (() => {
 				const cleanTags = (Array.isArray(selectedTask.tags) ? selectedTask.tags : typeof selectedTask.tags === "string" ? selectedTask.tags.split(",") : []).map((x) => String(x).trim().toLowerCase());
 				if (cleanTags.some((x) => x === "hitl" || x === "manual-review" || x === "tag:hitl" || x === "tag:manual-review")) return null;
@@ -3142,43 +3158,7 @@ var ZeroFactoryDashboard = (function(exports) {
 						showToast("Split failed: " + err.message, "error");
 					}
 				}
-			}, "🔀 Split into Todo"), selectedTask.status === "triage" && !Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) && React.createElement(React.Fragment, null, React.createElement("button", {
-				type: "button",
-				className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 hover:text-white bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-				title: "Grill Me: fast 1-turn clarification & trade-offs interview",
-				onClick: async () => {
-					try {
-						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/triage", {
-							method: "POST",
-							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({ mode: "grill" })
-						});
-						showToast("🧭 Grill-with-Docs triage dispatched to zf-orchestrator", "success");
-						loadTaskDetails(selectedTask.id);
-						loadTasksAndStats();
-					} catch (err) {
-						showToast("Triage dispatch failed: " + err.message, "error");
-					}
-				}
-			}, "🧭 Grill Me"), React.createElement("button", {
-				type: "button",
-				className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-purple-300 hover:text-white bg-purple-950/70 hover:bg-purple-900 border border-purple-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-				title: "Run EGM Spec: 2-stage spec drafting and adversarial audit",
-				onClick: async () => {
-					try {
-						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/triage", {
-							method: "POST",
-							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({ mode: "egm" })
-						});
-						showToast("🐘 Sequential EGM spec drafting dispatched to zf-orchestrator", "success");
-						loadTaskDetails(selectedTask.id);
-						loadTasksAndStats();
-					} catch (err) {
-						showToast("Triage dispatch failed: " + err.message, "error");
-					}
-				}
-			}, "🐘 Run EGM Spec")), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
+			}, "🔀 Split into Todo"), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-amber-300 hover:text-white bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				title: "Reset failure counters and retry task in Todo",
@@ -3307,7 +3287,9 @@ var ZeroFactoryDashboard = (function(exports) {
 				if (e.key === "Enter") e.target.blur();
 			}
 		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
+			key: detailVersion,
 			task: selectedTask,
+			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
 			loadTaskDetails,
 			loadTasksAndStats,
 			showToast
@@ -3446,8 +3428,14 @@ var ZeroFactoryDashboard = (function(exports) {
 			disabled: !depTaskId,
 			className: "px-3 py-1.5 rounded text-xs font-medium text-indigo-300 bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/40 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0",
 			onClick: handleLinkDependency
-		}, "+ Link"))), React.createElement("div", { className: "space-y-2" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Discussion & Activity (" + (selectedTask.comments && selectedTask.comments.length || 0) + ")"), React.createElement("div", { className: "space-y-2 max-h-52 overflow-y-auto zfk-scrollbar pr-1" }, !selectedTask.comments || selectedTask.comments.length === 0 ? React.createElement("div", { className: "text-xs text-slate-500 italic py-2" }, "No comments yet.") : selectedTask.comments.map((c) => React.createElement("div", {
+		}, "+ Link"))), React.createElement("div", { className: "space-y-2" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Discussion & Activity (" + (selectedTask.comment_count ?? 0) + ")"), selectedTask.next_cursor && React.createElement("button", {
+			type: "button",
+			disabled: commentPageBusy,
+			onClick: loadOlderComments,
+			className: "px-2 py-1 rounded text-xs text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+		}, "Load older comments"), React.createElement("div", { className: "space-y-2 max-h-52 overflow-y-auto zfk-scrollbar pr-1" }, !selectedTask.comments || selectedTask.comments.length === 0 ? React.createElement("div", { className: "text-xs text-slate-500 italic py-2" }, "No comments yet.") : selectedTask.comments.map((c) => React.createElement("div", {
 			key: c.id,
+			"data-comment-id": c.id,
 			className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5"
 		}, React.createElement("div", { className: "flex items-center justify-between text-xs" }, React.createElement("span", { className: "font-semibold text-indigo-400" }, "@" + c.author), React.createElement("span", { className: "text-[0.6875rem] text-slate-500" }, timeAgo(c.created_at))), React.createElement("div", { className: "text-xs text-slate-300 whitespace-pre-wrap leading-relaxed" }, c.body)))), React.createElement("form", {
 			onSubmit: handleAddCommentSubmit,
@@ -4670,6 +4658,9 @@ var ZeroFactoryDashboard = (function(exports) {
 		const [dragOverCol, setDragOverCol] = useState(null);
 		const [toast, setToast] = useState(null);
 		const [selectedTask, setSelectedTask] = useState(null);
+		const [detailVersion, setDetailVersion] = useState(0);
+		const [commentPageBusy, setCommentPageBusy] = useState(false);
+		const detailRequestRef = useRef(null);
 		const [showNewTaskModal, setShowNewTaskModal] = useState(false);
 		const [showNewBoardModal, setShowNewBoardModal] = useState(false);
 		const [showEditBoardModal, setShowEditBoardModal] = useState(false);
@@ -5957,7 +5948,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				});
 				showToast("Task " + task.id + " advanced to " + nextStatus, "success");
 				loadTasksAndStats();
-				if (selectedTask && selectedTask.id === task.id) loadTaskDetails(task.id);
+				if (selectedTask && selectedTask.id === task.id) reloadSelectedTask(task.id);
 			} catch (err) {
 				showToast("Error advancing task: " + err.message, "error");
 			}
@@ -5972,20 +5963,76 @@ var ZeroFactoryDashboard = (function(exports) {
 				});
 				showToast((mode === "egm" ? "🐘 Sequential EGM spec drafting" : "🧭 Grill-with-Docs triage") + " dispatched to zf-orchestrator", "success");
 				loadTasksAndStats();
-				if (selectedTask && selectedTask.id === taskId) loadTaskDetails(taskId);
+				if (selectedTask && selectedTask.id === taskId) reloadSelectedTask(taskId);
 			} catch (err) {
 				showToast("Triage dispatch failed: " + err.message, "error");
 			}
 		};
+		const closeTaskDetails = () => {
+			detailRequestRef.current = null;
+			setSelectedTask(null);
+			setCommentPageBusy(false);
+		};
 		const loadTaskDetails = async (taskId) => {
+			const previous = detailRequestRef.current;
+			const sameSelection = previous?.taskId === taskId;
+			if (!sameSelection) setSelectedTask(null);
+			const request = {
+				taskId,
+				busy: true,
+				selection: sameSelection ? previous.selection : {}
+			};
+			detailRequestRef.current = request;
+			setCommentPageBusy(true);
 			try {
 				const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
-				if (res && res.task) {
+				if (detailRequestRef.current === request && res?.task) {
 					setSelectedSessionIdx(0);
-					setSelectedTask(res.task);
+					setSelectedTask({
+						...res.task,
+						comments: [...res.task.comments].reverse()
+					});
+					setDetailVersion((version) => version + 1);
 				}
 			} catch (err) {
-				showToast("Failed to load task details", "error");
+				if (detailRequestRef.current === request) showToast("Failed to load task details", "error");
+			} finally {
+				if (detailRequestRef.current === request) {
+					request.busy = false;
+					setCommentPageBusy(false);
+				}
+			}
+		};
+		const currentDetailRequest = detailRequestRef.current;
+		const reloadSelectedTask = (taskId) => {
+			if (currentDetailRequest?.taskId === taskId && detailRequestRef.current?.selection === currentDetailRequest.selection) return loadTaskDetails(taskId);
+		};
+		const loadOlderComments = async () => {
+			const request = detailRequestRef.current;
+			const cursor = selectedTask?.next_cursor;
+			if (!request || request.busy || request.taskId !== selectedTask?.id || !cursor) return;
+			request.busy = true;
+			setCommentPageBusy(true);
+			try {
+				const query = new URLSearchParams({
+					before_created_at: cursor.created_at,
+					before_id: cursor.id
+				});
+				const page = await fetchJSON(`${API_BASE}/tasks/${request.taskId}/comments?${query}`);
+				if (detailRequestRef.current !== request) return;
+				setSelectedTask((prev) => ({
+					...prev,
+					comments: [...page.comments].reverse().concat(prev.comments),
+					comment_count: page.comment_count,
+					next_cursor: page.next_cursor
+				}));
+			} catch (err) {
+				if (detailRequestRef.current === request) showToast("Failed to load older comments", "error");
+			} finally {
+				if (detailRequestRef.current === request) {
+					request.busy = false;
+					setCommentPageBusy(false);
+				}
 			}
 		};
 		const refreshSessionProgress = async (taskId) => {
@@ -6328,8 +6375,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						body: newCommentText.trim()
 					})
 				});
-				setNewCommentText("");
-				loadTaskDetails(selectedTask.id);
+				if (detailRequestRef.current?.selection === currentDetailRequest?.selection) setNewCommentText("");
+				reloadSelectedTask(selectedTask.id);
 				showToast("Comment posted", "success");
 			} catch (err) {
 				showToast("Failed to post comment: " + err.message, "error");
@@ -6345,7 +6392,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			try {
 				await fetchJSON(API_BASE + "/tasks/" + taskId, { method: "DELETE" });
 				showToast("Task " + taskId + " deleted", "info");
-				setSelectedTask(null);
+				if (detailRequestRef.current?.taskId === taskId) closeTaskDetails();
 				loadTasksAndStats();
 			} catch (err) {
 				showToast("Failed to delete task: " + err.message, "error");
@@ -6368,7 +6415,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				loadTasksAndStats();
 				if (activeView === "sessions") loadSessions();
 				if (activeView === "agents") loadAgents();
-				if (selectedTask && (!taskId || selectedTask.id === taskId)) loadTaskDetails(selectedTask.id);
+				if (selectedTask && (!taskId || selectedTask.id === taskId)) reloadSelectedTask(selectedTask.id);
 			} catch (err) {
 				showToast("Failed to stop session: " + err.message, "error");
 			} finally {
@@ -6572,7 +6619,10 @@ var ZeroFactoryDashboard = (function(exports) {
 			handleTriageTask
 		})), React.createElement(TaskDetailModal, {
 			selectedTask,
-			setSelectedTask,
+			closeTaskDetails,
+			detailVersion,
+			commentPageBusy,
+			loadOlderComments,
 			boards,
 			tasks,
 			handleDeleteTask,
@@ -6583,7 +6633,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			setNewCommentText,
 			handleAddCommentSubmit,
 			loadTasksAndStats,
-			loadTaskDetails,
+			loadTaskDetails: reloadSelectedTask,
 			showToast,
 			selectedSessionIdx,
 			setSelectedSessionIdx,

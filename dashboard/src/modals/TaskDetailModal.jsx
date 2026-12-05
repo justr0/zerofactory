@@ -9,7 +9,10 @@ import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
 export function TaskDetailModal(props) {
   const {
     selectedTask,
-    setSelectedTask,
+    closeTaskDetails,
+    detailVersion,
+    commentPageBusy,
+    loadOlderComments,
     boards = [],
     handleUpdateTask,
     handleDeleteTask,
@@ -88,7 +91,7 @@ export function TaskDetailModal(props) {
     Modal,
     {
       isOpen: Boolean(selectedTask),
-      onClose: () => setSelectedTask(null),
+      onClose: closeTaskDetails,
       title: React.createElement(
         "div",
         { className: "flex items-center gap-2 sm:gap-3 min-w-0" },
@@ -218,58 +221,6 @@ export function TaskDetailModal(props) {
                 }
               },
               "🔀 Split into Todo"
-            ),
-          selectedTask.status === "triage" &&
-            !Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
-            React.createElement(
-              React.Fragment,
-              null,
-              React.createElement(
-                "button",
-                {
-                  type: "button",
-                  className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 hover:text-white bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-                  title: "Grill Me: fast 1-turn clarification & trade-offs interview",
-                  onClick: async () => {
-                    try {
-                      await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/triage", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ mode: "grill" })
-                      });
-                      showToast("🧭 Grill-with-Docs triage dispatched to zf-orchestrator", "success");
-                      loadTaskDetails(selectedTask.id);
-                      loadTasksAndStats();
-                    } catch (err) {
-                      showToast("Triage dispatch failed: " + err.message, "error");
-                    }
-                  }
-                },
-                "🧭 Grill Me"
-              ),
-              React.createElement(
-                "button",
-                {
-                  type: "button",
-                  className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-purple-300 hover:text-white bg-purple-950/70 hover:bg-purple-900 border border-purple-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-                  title: "Run EGM Spec: 2-stage spec drafting and adversarial audit",
-                  onClick: async () => {
-                    try {
-                      await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/triage", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ mode: "egm" })
-                      });
-                      showToast("🐘 Sequential EGM spec drafting dispatched to zf-orchestrator", "success");
-                      loadTaskDetails(selectedTask.id);
-                      loadTasksAndStats();
-                    } catch (err) {
-                      showToast("Triage dispatch failed: " + err.message, "error");
-                    }
-                  }
-                },
-                "🐘 Run EGM Spec"
-              )
             ),
           (selectedTask.status === "blocked" || selectedTask.status === "running") &&
             React.createElement(
@@ -607,7 +558,11 @@ export function TaskDetailModal(props) {
 
                 // Grill-with-Docs Interactive Requirements & Decision Panel
                 React.createElement(GrillInterviewPanel, {
+                  key: detailVersion,
                   task: selectedTask,
+                  canStartTriage: selectedTask.status === "triage" &&
+                    !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval &&
+                    taskMeta?.triage_phase !== "human_approval",
                   loadTaskDetails,
                   loadTasksAndStats,
                   showToast
@@ -1154,7 +1109,17 @@ export function TaskDetailModal(props) {
                   React.createElement(
                     "label",
                     { className: "block text-xs font-semibold text-slate-400 tracking-wide" },
-                    "Discussion & Activity (" + ((selectedTask.comments && selectedTask.comments.length) || 0) + ")"
+                    "Discussion & Activity (" + (selectedTask.comment_count ?? 0) + ")"
+                  ),
+                  selectedTask.next_cursor && React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      disabled: commentPageBusy,
+                      onClick: loadOlderComments,
+                      className: "px-2 py-1 rounded text-xs text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+                    },
+                    "Load older comments"
                   ),
                   React.createElement(
                     "div",
@@ -1164,7 +1129,7 @@ export function TaskDetailModal(props) {
                       : selectedTask.comments.map((c) =>
                         React.createElement(
                           "div",
-                          { key: c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
+                          { key: c.id, "data-comment-id": c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
                           React.createElement(
                             "div",
                             { className: "flex items-center justify-between text-xs" },
