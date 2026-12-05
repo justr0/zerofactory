@@ -112,9 +112,10 @@ def format_gate(monkeypatch):
     [
         ("release", "refs/remotes/origin/release"),
         ("release", "refs/heads/release"),
+        ("release-alias", "refs/remotes/origin/release"),
         (None, "refs/remotes/origin/release"),
     ],
-    ids=["remote", "local", "default-branch"],
+    ids=["remote", "local", "remote-alias", "default-branch"],
 )
 def test_packaging_precommit_formats_only_task_python(
     git_repo: Path, monkeypatch, format_gate, target_branch: str | None, target_ref: str
@@ -135,6 +136,8 @@ def test_packaging_precommit_formats_only_task_python(
     git("update-ref", target_ref, "HEAD")
     if target_branch is None:
         git("symbolic-ref", "refs/remotes/origin/HEAD", target_ref)
+    elif target_branch == "release-alias":
+        git("symbolic-ref", "refs/remotes/origin/release-alias", target_ref)
 
     filename = "-task file\nname.py" if os.name == "posix" else "-task file.py"
     committed = git_repo / filename
@@ -252,6 +255,8 @@ def test_packaging_precommit_rejects_unverified_merge_head(
         ("missing", "Missing precommit target branch: release"),
         ("unrelated", "has no common ancestor with HEAD"),
         ("broken-remote", "git show-ref"),
+        ("dangling-remote", "git show-ref"),
+        ("dangling-default", "git show-ref"),
         ("malformed-remote", "git for-each-ref"),
     ],
 )
@@ -267,6 +272,23 @@ def test_packaging_precommit_rejects_unverified_target(
             git_repo, "commit-tree", "HEAD^{tree}", "-m", "Unrelated history"
         ).stdout.strip()
         _git(git_repo, "update-ref", "refs/remotes/origin/release", target)
+    elif state == "dangling-remote":
+        _git(git_repo, "branch", "release", "HEAD~1")
+        _git(
+            git_repo,
+            "symbolic-ref",
+            "refs/remotes/origin/release",
+            "refs/remotes/origin/missing",
+        )
+    elif state == "dangling-default":
+        _git(git_repo, "branch", "-m", "task/format")
+        _git(git_repo, "branch", "main", "HEAD~1")
+        _git(
+            git_repo,
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        )
     elif state in ("broken-remote", "malformed-remote"):
         _git(git_repo, "branch", "release", "HEAD~1")
         ref = git_repo / ".git" / "refs" / "remotes" / "origin" / "release"
@@ -278,7 +300,8 @@ def test_packaging_precommit_rejects_unverified_target(
     format_gate(git_repo, ruff_must_not_run=True)
     monkeypatch.setenv("ZEROFACTORY_PRECOMMIT_BASE", "HEAD~1")
 
-    passed, out, code = run_deterministic_precommit(git_repo, target_branch="release")
+    target_branch = None if state == "dangling-default" else "release"
+    passed, out, code = run_deterministic_precommit(git_repo, target_branch=target_branch)
 
     assert not passed and code == 1, out
     assert error in out

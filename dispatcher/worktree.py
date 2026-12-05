@@ -3399,7 +3399,11 @@ def _resolve_precommit_base(workspace_path: Path, target_branch: str | None) -> 
     def ref_exists(ref: str) -> bool:
         # Git can warn and omit a malformed ref. Do not fall back on that.
         refs = git("for-each-ref", "--format=%(refname)", "--", ref, reject_warnings=True)
-        return ref in (refs or "").splitlines()
+        if ref in (refs or "").splitlines():
+            return True
+        # Enumeration silently omits dangling symrefs. Detect them without
+        # resolving the referent so strict verification can reject them.
+        return git("symbolic-ref", "--quiet", "--no-recurse", ref, absent=1) is not None
 
     remote_head = "refs/remotes/origin/HEAD"
     remote_prefix = "refs/remotes/origin/"
@@ -3409,6 +3413,7 @@ def _resolve_precommit_base(workspace_path: Path, target_branch: str | None) -> 
         if default_ref:
             if not default_ref.startswith(remote_prefix):
                 raise RuntimeError(f"Unexpected default branch ref {default_ref}")
+            git("show-ref", "--verify", "--hash", remote_head)
             branch = default_ref.removeprefix(remote_prefix)
 
     prefixes = (remote_prefix, "refs/heads/")
