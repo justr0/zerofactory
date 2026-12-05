@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { parseActiveGrillQuestion } from "../utils/grillParser.js";
 import { MarkdownView } from "./MarkdownView.jsx";
 import { API_BASE } from "../constants.js";
@@ -10,15 +10,25 @@ export function GrillInterviewPanel({
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  if (!task) return null;
-
-  const interview = parseActiveGrillQuestion(task.comments || [], task);
-  const isTriage = task.status === "triage";
-
+  const taskId = task.id;
+  const [pair, setPair] = useState(null);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
+
+  // The modal remounts this panel on a fresh detail load, not on session polling.
+  useEffect(() => {
+    let active = true;
+    fetchJSON(`${API_BASE}/tasks/${taskId}/interview`)
+      .then(data => { if (active) setPair(data); })
+      .catch(() => { if (active) setPair({}); });
+    return () => { active = false; };
+  }, [taskId]);
+
+  if (!pair) return null;
+  const interview = parseActiveGrillQuestion(pair.question, pair.reply, task);
+  const isTriage = task.status === "triage";
 
   // Trigger Grill-with-Docs or Sequential EGM triage dispatch
   const handleStartTriage = async (mode = "grill") => {

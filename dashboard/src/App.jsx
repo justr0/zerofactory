@@ -42,6 +42,9 @@ export function ZeroFactoryKanbanApp() {
 
     // Modals
     const [selectedTask, setSelectedTask] = useState(null);
+    const [detailVersion, setDetailVersion] = useState(0);
+    const [commentPageBusy, setCommentPageBusy] = useState(false);
+    const detailRequestRef = useRef(null);
     const [showNewTaskModal, setShowNewTaskModal] = useState(false);
     const [showNewBoardModal, setShowNewBoardModal] = useState(false);
     const [showEditBoardModal, setShowEditBoardModal] = useState(false);
@@ -1386,7 +1389,7 @@ export function ZeroFactoryKanbanApp() {
         showToast("Task " + task.id + " advanced to " + nextStatus, "success");
         loadTasksAndStats();
         if (selectedTask && selectedTask.id === task.id) {
-          loadTaskDetails(task.id);
+          reloadSelectedTask(task.id);
         }
       } catch (err) {
         showToast("Error advancing task: " + err.message, "error");
@@ -1406,7 +1409,7 @@ export function ZeroFactoryKanbanApp() {
         showToast(label + " dispatched to zf-orchestrator", "success");
         loadTasksAndStats();
         if (selectedTask && selectedTask.id === taskId) {
-          loadTaskDetails(taskId);
+          reloadSelectedTask(taskId);
         }
       } catch (err) {
         showToast("Triage dispatch failed: " + err.message, "error");
@@ -1414,15 +1417,67 @@ export function ZeroFactoryKanbanApp() {
     };
 
     // Task Details
+    const closeTaskDetails = () => {
+      detailRequestRef.current = null;
+      setSelectedTask(null);
+      setCommentPageBusy(false);
+    };
+
     const loadTaskDetails = async (taskId) => {
+      const previous = detailRequestRef.current;
+      const sameSelection = previous?.taskId === taskId;
+      if (!sameSelection) setSelectedTask(null);
+      const request = { taskId, busy: true, selection: sameSelection ? previous.selection : {} };
+      detailRequestRef.current = request;
+      setCommentPageBusy(true);
       try {
         const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
-        if (res && res.task) {
+        if (detailRequestRef.current === request && res?.task) {
           setSelectedSessionIdx(0);
-          setSelectedTask(res.task);
+          setSelectedTask({ ...res.task, comments: [...res.task.comments].reverse() });
+          setDetailVersion(version => version + 1);
         }
       } catch (err) {
-        showToast("Failed to load task details", "error");
+        if (detailRequestRef.current === request) showToast("Failed to load task details", "error");
+      } finally {
+        if (detailRequestRef.current === request) {
+          request.busy = false;
+          setCommentPageBusy(false);
+        }
+      }
+    };
+
+    // Mutation callbacks from the modal must not reopen it after navigation.
+    const currentDetailRequest = detailRequestRef.current;
+    const reloadSelectedTask = (taskId) => {
+      if (currentDetailRequest?.taskId === taskId && detailRequestRef.current?.selection === currentDetailRequest.selection) {
+        return loadTaskDetails(taskId);
+      }
+    };
+
+    const loadOlderComments = async () => {
+      const request = detailRequestRef.current;
+      const cursor = selectedTask?.next_cursor;
+      if (!request || request.busy || request.taskId !== selectedTask?.id || !cursor) return;
+      request.busy = true;
+      setCommentPageBusy(true);
+      try {
+        const query = new URLSearchParams({ before_created_at: cursor.created_at, before_id: cursor.id });
+        const page = await fetchJSON(`${API_BASE}/tasks/${request.taskId}/comments?${query}`);
+        if (detailRequestRef.current !== request) return;
+        setSelectedTask(prev => ({
+          ...prev,
+          comments: [...page.comments].reverse().concat(prev.comments),
+          comment_count: page.comment_count,
+          next_cursor: page.next_cursor
+        }));
+      } catch (err) {
+        if (detailRequestRef.current === request) showToast("Failed to load older comments", "error");
+      } finally {
+        if (detailRequestRef.current === request) {
+          request.busy = false;
+          setCommentPageBusy(false);
+        }
       }
     };
 
@@ -1796,8 +1851,8 @@ export function ZeroFactoryKanbanApp() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ author: "user", body: newCommentText.trim() })
         });
-        setNewCommentText("");
-        loadTaskDetails(selectedTask.id);
+        if (detailRequestRef.current?.selection === currentDetailRequest?.selection) setNewCommentText("");
+        reloadSelectedTask(selectedTask.id);
         showToast("Comment posted", "success");
       } catch (err) {
         showToast("Failed to post comment: " + err.message, "error");
@@ -1816,7 +1871,7 @@ export function ZeroFactoryKanbanApp() {
       try {
         await fetchJSON(API_BASE + "/tasks/" + taskId, { method: "DELETE" });
         showToast("Task " + taskId + " deleted", "info");
-        setSelectedTask(null);
+        if (detailRequestRef.current?.taskId === taskId) closeTaskDetails();
         loadTasksAndStats();
       } catch (err) {
         showToast("Failed to delete task: " + err.message, "error");
@@ -1851,7 +1906,7 @@ export function ZeroFactoryKanbanApp() {
           loadAgents();
         }
         if (selectedTask && (!taskId || selectedTask.id === taskId)) {
-          loadTaskDetails(selectedTask.id);
+          reloadSelectedTask(selectedTask.id);
         }
       } catch (err) {
         showToast("Failed to stop session: " + err.message, "error");
@@ -2082,7 +2137,10 @@ export function ZeroFactoryKanbanApp() {
                 ),
       React.createElement(TaskDetailModal, {
         selectedTask,
-        setSelectedTask,
+        closeTaskDetails,
+        detailVersion,
+        commentPageBusy,
+        loadOlderComments,
         boards,
         tasks,
         handleDeleteTask,
@@ -2093,7 +2151,7 @@ export function ZeroFactoryKanbanApp() {
         setNewCommentText,
         handleAddCommentSubmit,
         loadTasksAndStats,
-        loadTaskDetails,
+        loadTaskDetails: reloadSelectedTask,
         showToast,
         selectedSessionIdx,
         setSelectedSessionIdx,

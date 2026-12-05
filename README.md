@@ -114,6 +114,14 @@ hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
 
+Task detail's **Discussion & Activity** shows the total stored comment count and
+opens with the newest 99 comments, displayed oldest first. Use **Load older
+comments** to prepend earlier pages without losing the latest messages. The
+task-detail and comments GET APIs cap each page at 99 and return a cursor for
+older comments; [see the API flow](docs/FLOWS.md#dashboard-discussion-and-interview-reads).
+Grill-with-Docs questions and replies are loaded separately, even when they are
+older than the discussion page. No comments are removed.
+
 ### Standalone dashboard and external worker adapter
 
 The API and a lightweight task dashboard can run without the Hermes dashboard:

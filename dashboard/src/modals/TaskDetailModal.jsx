@@ -9,7 +9,10 @@ import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
 export function TaskDetailModal(props) {
   const {
     selectedTask,
-    setSelectedTask,
+    closeTaskDetails,
+    detailVersion,
+    commentPageBusy,
+    loadOlderComments,
     boards = [],
     handleUpdateTask,
     handleDeleteTask,
@@ -88,7 +91,7 @@ export function TaskDetailModal(props) {
     Modal,
     {
       isOpen: Boolean(selectedTask),
-      onClose: () => setSelectedTask(null),
+      onClose: closeTaskDetails,
       title: React.createElement(
         "div",
         { className: "flex items-center gap-2 sm:gap-3 min-w-0" },
@@ -607,6 +610,7 @@ export function TaskDetailModal(props) {
 
                 // Grill-with-Docs Interactive Requirements & Decision Panel
                 React.createElement(GrillInterviewPanel, {
+                  key: detailVersion,
                   task: selectedTask,
                   loadTaskDetails,
                   loadTasksAndStats,
@@ -1154,7 +1158,17 @@ export function TaskDetailModal(props) {
                   React.createElement(
                     "label",
                     { className: "block text-xs font-semibold text-slate-400 tracking-wide" },
-                    "Discussion & Activity (" + ((selectedTask.comments && selectedTask.comments.length) || 0) + ")"
+                    "Discussion & Activity (" + (selectedTask.comment_count ?? 0) + ")"
+                  ),
+                  selectedTask.next_cursor && React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      disabled: commentPageBusy,
+                      onClick: loadOlderComments,
+                      className: "px-2 py-1 rounded text-xs text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+                    },
+                    "Load older comments"
                   ),
                   React.createElement(
                     "div",
@@ -1164,7 +1178,7 @@ export function TaskDetailModal(props) {
                       : selectedTask.comments.map((c) =>
                         React.createElement(
                           "div",
-                          { key: c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
+                          { key: c.id, "data-comment-id": c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
                           React.createElement(
                             "div",
                             { className: "flex items-center justify-between text-xs" },

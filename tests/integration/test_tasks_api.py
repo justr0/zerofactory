@@ -394,6 +394,164 @@ def test_dashboard_bug_report_does_not_park_superseded_task(
     assert api_client.get(url).json()["task"]["comments"] == []
 
 
+def test_task_comment_pages(api_client: TestClient, create_task):
+    task_id, detail = create_task("Discussion")
+    other_id, other_detail = create_task("Other discussion")
+    _, empty_detail = create_task("Empty discussion")
+    comments = f"{detail}/comments"
+    insert_sql = "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)"
+    original = [
+        (i, task_id, "zf-builder", "Identical body", 100 + i // 4)
+        for i in range(1, 221)
+    ]
+    with get_db_conn() as conn:
+        conn.executemany(
+            insert_sql, original + [(221, other_id, "user", "Other task", 155)]
+        )
+        conn.commit()
+
+    def page(url, **params):
+        response = api_client.get(url, params=params)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        return data.get("task", data)
+
+    expected = list(range(220, 0, -1))
+    for url in (detail, comments):
+        for params, size in (({}, 99), ({"limit": 500}, 99), ({"limit": 2}, 2)):
+            result = page(url, **params)
+            assert [row["id"] for row in result["comments"]] == expected[:size]
+            assert result["comment_count"] == len(original)
+            last = original[expected[size - 1] - 1]
+            assert result["next_cursor"] == {"created_at": last[4], "id": last[0]}
+        for limit in (0, -1, "abc", "1.5", "1.0"):
+            assert api_client.get(url, params={"limit": limit}).status_code == 422
+
+    for params in (
+        {"before_created_at": 130},
+        {"before_id": 122},
+        {"before_created_at": "invalid", "before_id": 122},
+        {"before_created_at": "130.0", "before_id": 122},
+        {"before_created_at": 130, "before_id": "122.0"},
+        {"before_created_at": -1, "before_id": 122},
+        {"before_created_at": 130, "before_id": 0},
+        {"before_created_at": 130, "before_id": 2**63},
+    ):
+        assert api_client.get(comments, params=params).status_code == 422
+
+    first = page(comments)
+    cursor = first["next_cursor"]
+    assert cursor == {"created_at": 130, "id": 122}
+    with get_db_conn() as conn:
+        conn.executemany(
+            insert_sql,
+            [
+                (222, task_id, "user", "Newest insert", 156),
+                (223, task_id, "user", "Tie insert", 130),
+            ],
+        )
+        conn.commit()
+
+    def older(boundary, **params):
+        return page(
+            comments,
+            before_created_at=boundary["created_at"],
+            before_id=boundary["id"],
+            **params,
+        )
+
+    seen = [row["id"] for row in first["comments"]]
+    for ids in (expected[99:198], expected[198:]):
+        result = older(cursor)
+        assert [row["id"] for row in result["comments"]] == ids
+        assert result["comment_count"] == 222
+        seen.extend(ids)
+        cursor = result["next_cursor"]
+    assert seen == expected
+    assert cursor is None
+    # Exactly limit rows remaining still exhausts the history.
+    terminal = older({"created_at": 100, "id": 2}, limit=1)
+    assert [row["id"] for row in terminal["comments"]] == [1]
+    assert terminal["next_cursor"] is None
+    assert older({"created_at": 100, "id": 1}) == {
+        "ok": True,
+        "comments": [],
+        "comment_count": 222,
+        "next_cursor": None,
+    }
+
+    for url in (detail, comments):
+        fresh = page(url)
+        assert [row["id"] for row in fresh["comments"]] == [222, *expected[:97], 223]
+        assert fresh["comment_count"] == 222
+    empty = {"ok": True, "comments": [], "comment_count": 0, "next_cursor": None}
+    assert page(f"{empty_detail}/comments") == empty
+    assert page(f"{TASKS_URL}/missing/comments") == empty
+    assert api_client.get(f"{TASKS_URL}/missing").status_code == 404
+    other = page(f"{other_detail}/comments")
+    assert [row["id"] for row in other["comments"]] == [221]
+    assert other["comment_count"] == 1
+    assert other["next_cursor"] is None
+    counts = {
+        row["id"]: row["comment_count"]
+        for row in api_client.get(TASKS_URL).json()["tasks"]
+    }
+    assert counts[task_id] == 222
+    assert counts[other_id] == 1
+    with get_db_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM task_comments WHERE task_id = ? AND id <= 220 ORDER BY id",
+            (task_id,),
+        )
+        assert [tuple(row) for row in rows] == original
+
+
+def test_interview_reads_old_question_and_reply_outside_discussion(
+    api_client: TestClient, create_task
+):
+    task_id, detail = create_task("Interview")
+    url = f"{detail}/interview"
+    assert api_client.get(f"{TASKS_URL}/missing/interview").status_code == 404
+    assert api_client.get(url).json() == {"ok": True, "question": None, "reply": None}
+
+    insert_sql = "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)"
+    with get_db_conn() as conn:
+        conn.executemany(
+            insert_sql,
+            [
+                (task_id, "zf-orchestrator", "Grill-with-Docs: Decision Required", 1),
+                (task_id, "zf-orchestrator", "Grill-with-Docs **Question:** How?", 1),
+                (task_id, "user", "A legacy candidate before the marked reply", 1),
+                (
+                    task_id,
+                    "human",
+                    "[Grill-with-Docs Human Response] Selection: Option A",
+                    1,
+                ),
+                (task_id, "human", "Grill-with-Docs Response: Option A confirmed", 1),
+            ]
+            + [(task_id, "zf-builder", "Repeated activity", 2)] * 100,
+        )
+        conn.commit()
+
+    interview = api_client.get(url).json()
+    assert interview["question"]["id"] == 2
+    assert interview["reply"]["id"] == 4
+    with get_db_conn() as conn:
+        conn.execute(
+            insert_sql,
+            (task_id, "zf-orchestrator", "Grill-with-Docs: Decision Required again", 2),
+        )
+        conn.commit()
+    pending = api_client.get(url).json()
+    assert pending["question"]["id"] == 106
+    assert pending["reply"] is None
+    with get_db_conn() as conn:
+        conn.execute(insert_sql, (task_id, "user", "Legacy unmarked answer", 2))
+        conn.commit()
+    assert api_client.get(url).json()["reply"]["id"] == 107
+
+
 @pytest.mark.parametrize("unsafe", ["/tmp/outside", "../outside"])
 def test_task_api_rejects_unsafe_path_components(
     api_client: TestClient, default_board: str, unsafe: str
@@ -1329,6 +1487,9 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     assert any("[Grill-with-Docs Human Response]" in c["body"] for c in comments)
     assert any("Option A" in c["body"] for c in comments)
     assert any("consistent hashing" in c["body"] for c in comments)
+    pair = api_client.get(f"{url}/interview").json()
+    assert pair["question"]["body"] == question_body
+    assert "consistent hashing" in pair["reply"]["body"]
     assert "awaiting_interview" not in task_after["metadata"]
     _assert_no_block_reason(task_after)
 

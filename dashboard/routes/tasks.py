@@ -11,7 +11,7 @@ import sys
 import time
 from contextlib import ExitStack, closing
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent.parent)
 if _PLUGIN_ROOT not in sys.path:
@@ -21,6 +21,7 @@ if _DASHBOARD_ROOT not in sys.path:
     sys.path.insert(0, _DASHBOARD_ROOT)
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BeforeValidator
 
 try:
     from ...paths import (
@@ -871,11 +872,60 @@ def create_task(req: TaskCreate):
     return {"ok": True, "id": task_id}
 
 
+_MAX_COMMENT_PAGE = 99
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
+
+
+def _require_integer_query(value: object) -> object:
+    # Pydantic's default integer coercion also accepts strings like "1.0".
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?[0-9]+", value):
+        raise ValueError("Expected an integer")
+    return value
+
+
+_QueryInteger = Annotated[int, BeforeValidator(_require_integer_query)]
+
+
+def _read_comment_page(
+    conn: sqlite3.Connection,
+    task_id: str,
+    limit: int,
+    before: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    limit = min(limit, _MAX_COMMENT_PAGE)
+    where = "task_id = ?"
+    params: tuple[str | int, ...] = (task_id,)
+    if before is not None:
+        where += " AND (created_at, id) < (?, ?)"
+        params += before
+    # idx_comments_task orders by task_id, created_at, and implicit rowid (id).
+    rows = conn.execute(
+        f"SELECT * FROM task_comments WHERE {where} "
+        "ORDER BY created_at DESC, id DESC LIMIT ?",
+        (*params, limit + 1),
+    ).fetchall()
+    count = conn.execute(
+        "SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (task_id,)
+    ).fetchone()[0]
+    next_cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        next_cursor = {"created_at": last["created_at"], "id": last["id"]}
+    return {
+        "comments": [dict(row) for row in rows[:limit]],
+        "comment_count": count,
+        "next_cursor": next_cursor,
+    }
+
+
 @router.get("/tasks/{task_id}")
-def get_task(task_id: str):
-    """Get full task details including dependencies, comments, and activity."""
+def get_task(
+    task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
+):
+    """Get task details including dependencies, the newest comment page, and activity."""
     init_db()
     with get_db_conn() as conn:
+        conn.execute("BEGIN")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
@@ -906,11 +956,7 @@ def get_task(task_id: str):
         )
         task["children"] = [dict(r) for r in cursor.fetchall()]
 
-        cursor.execute(
-            "SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at ASC",
-            (task_id,),
-        )
-        task["comments"] = [dict(r) for r in cursor.fetchall()]
+        task.update(_read_comment_page(conn, task_id, limit))
 
         cursor.execute(
             "SELECT * FROM task_activity WHERE task_id = ? ORDER BY created_at DESC LIMIT 50",
@@ -918,9 +964,9 @@ def get_task(task_id: str):
         )
         task["activity"] = [dict(r) for r in cursor.fetchall()]
 
-        task["session_progress"] = resolve_task_session_progress(task, backfill=False)
+    task["session_progress"] = resolve_task_session_progress(task, backfill=False)
 
-        return {"ok": True, "task": task}
+    return {"ok": True, "task": task}
 
 
 @router.get("/tasks/{task_id}/session")
@@ -3025,14 +3071,75 @@ def delete_task(task_id: str):
 
 
 @router.get("/tasks/{task_id}/comments")
-def get_comments(task_id: str):
+def get_comments(
+    task_id: str,
+    limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE,
+    before_created_at: Annotated[
+        _QueryInteger | None, Query(ge=0, le=_SQLITE_MAX_INTEGER)
+    ] = None,
+    before_id: Annotated[
+        _QueryInteger | None, Query(ge=1, le=_SQLITE_MAX_INTEGER)
+    ] = None,
+):
+    if (before_created_at is None) != (before_id is None):
+        raise HTTPException(status_code=422, detail="Both cursor fields are required")
+    before = (
+        (before_created_at, before_id)
+        if before_created_at is not None and before_id is not None
+        else None
+    )
     with get_db_conn() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT * FROM task_comments WHERE task_id = ? ORDER BY created_at ASC",
+        conn.execute("BEGIN")
+        return {"ok": True, **_read_comment_page(conn, task_id, limit, before)}
+
+
+_INTERVIEW_REPLY_MARKER_SQL = """(
+    instr(body, '[Grill-with-Docs Human Response]') > 0
+    OR instr(body, 'Grill-with-Docs Response') > 0
+)"""
+
+
+@router.get("/tasks/{task_id}/interview")
+def get_interview(task_id: str):
+    """Read the latest Grill-with-Docs question and its first matching reply."""
+    init_db()
+    with get_db_conn() as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+
+        question = conn.execute(
+            f"""SELECT * FROM task_comments WHERE task_id = ?
+                AND NOT {_INTERVIEW_REPLY_MARKER_SQL}
+                AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
+                     OR (instr(body, 'Grill-with-Docs') > 0
+                         AND (instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)))
+                ORDER BY created_at DESC, id DESC LIMIT 1""",
             (task_id,),
-        )
-        return {"ok": True, "comments": [dict(r) for r in cursor.fetchall()]}
+        ).fetchone()
+        reply = None
+        if question is not None:
+            params = (task_id, question["created_at"], question["id"])
+            after_question = (
+                "SELECT * FROM task_comments WHERE task_id = ? "
+                "AND (created_at, id) > (?, ?)"
+            )
+            reply = conn.execute(
+                f"{after_question} AND {_INTERVIEW_REPLY_MARKER_SQL} "
+                "ORDER BY created_at, id LIMIT 1",
+                params,
+            ).fetchone()
+            if reply is None:
+                reply = conn.execute(
+                    f"{after_question} AND author IN ('human', 'user') "
+                    "ORDER BY created_at, id LIMIT 1",
+                    params,
+                ).fetchone()
+        return {
+            "ok": True,
+            "question": dict(question) if question is not None else None,
+            "reply": dict(reply) if reply is not None else None,
+        }
 
 
 @router.post("/tasks/{task_id}/comments")

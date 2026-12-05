@@ -47,9 +47,7 @@ def _start_http_bridge(
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length > 0 else b""
             headers = {
-                k: v
-                for k, v in self.headers.items()
-                if k.lower() not in ("host", "content-length")
+                k: v for k, v in self.headers.items() if k.lower() != "content-length"
             }
             resp = client.request(
                 self.command, self.path, content=body, headers=headers
@@ -282,6 +280,160 @@ def test_board_creation_git_slug_fallbacks_playwright(tmp_path, monkeypatch):
                 assert payload["slug"] == expected_slug
                 assert payload["repositories"][0]["repo_alias"] == expected_alias
 
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_task_discussion_pages_playwright(api_client, default_board, bundle):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    from dashboard.db import get_db_conn
+
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    title = "Task with long discussion"
+    task_id = api_client.post(
+        "/api/plugins/zerofactory/tasks",
+        json={"title": title, "board_slug": default_board},
+    ).json()["id"]
+    insert = "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)"
+    question = "Grill-with-Docs: Decision Required\n**Question:** Which strategy?"
+    reply = "[Grill-with-Docs Human Response] Option A: Stable keys"
+    with get_db_conn() as conn:
+        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
+        conn.executemany(
+            insert,
+            [
+                (1, task_id, "zf-orchestrator", question, 100),
+                (2, task_id, "human", reply, 100),
+            ]
+            + [
+                (i, task_id, "zf-builder", "Repeated note", 100 + i // 4)
+                for i in range(3, 221)
+            ],
+        )
+        conn.commit()
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{port}/")
+            card = page.locator(f'[role="button"][aria-label$="{title}"]')
+            card.click()
+            dialog = page.get_by_role("dialog")
+            text = dialog.get_by_text
+            older = dialog.get_by_role("button", name="Load older comments")
+            rows = dialog.locator("[data-comment-id]")
+
+            def assert_ids(expected):
+                expect(rows).to_have_count(len(expected))
+                ids = rows.evaluate_all(
+                    "rows => rows.map(row => +row.dataset.commentId)"
+                )
+                assert ids == expected
+
+            expect(text("Discussion & Activity (220)")).to_be_visible()
+            expect(text("Which strategy?", exact=True)).to_be_visible()
+            expect(text("Decision Recorded", exact=True)).to_be_visible()
+            expect(text(reply)).to_be_visible()
+            assert_ids(list(range(122, 221)))
+
+            with get_db_conn() as conn:
+                conn.executemany(
+                    insert,
+                    [
+                        (221, task_id, "user", "Newest insert", 156),
+                        (222, task_id, "user", "Tied insert", 130),
+                    ],
+                )
+                conn.commit()
+
+            older_route = f"**/tasks/{task_id}/comments?before_created_at=*"
+            page.route(older_route, lambda route: route.fulfill(status=503), times=1)
+            older.click()
+            expect(page.get_by_text("Failed to load older comments")).to_be_visible()
+            expect(older).to_be_enabled()
+            assert_ids(list(range(122, 221)))
+
+            older.click()
+            assert_ids(list(range(23, 221)))
+            older.click()
+            assert_ids(list(range(1, 221)))
+            expect(older).to_have_count(0)
+            expect(text("Discussion & Activity (222)")).to_be_visible()
+            with page.expect_response(
+                lambda res: res.url.endswith(f"/tasks/{task_id}/session")
+            ):
+                pass  # Background polling must leave the fully loaded discussion intact.
+            assert_ids(list(range(1, 221)))
+
+            dialog.get_by_role("button", name="Close dialog").click()
+            card.click()
+            expect(text("Discussion & Activity (222)")).to_be_visible()
+            assert_ids([222, *range(124, 222)])
+
+            # Hold an older response across closing and reopening the modal.
+            held = []
+            page.route(older_route, lambda route: held.append(route), times=1)
+            with page.expect_request(
+                lambda req: "/comments?before_created_at=" in req.url
+            ):
+                older.click()
+            expect(older).to_be_disabled()
+            # Reopen on a newly pending interview, then answer it in the modal.
+            with get_db_conn() as conn:
+                conn.execute(
+                    "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?",
+                    (json.dumps({"awaiting_interview": True}), task_id),
+                )
+                conn.execute(
+                    insert,
+                    (
+                        223,
+                        task_id,
+                        "zf-orchestrator",
+                        question + "\n- **Option A:** New keys",
+                        int(time.time()),
+                    ),
+                )
+                conn.commit()
+            dialog.get_by_role("button", name="Close dialog").click()
+            card.click()
+            expect(text("Discussion & Activity (223)")).to_be_visible()
+            with page.expect_event(
+                "requestfinished", lambda req: req.url == held[0].request.url
+            ):
+                held[0].continue_()
+            expect(text("Awaiting Human Input", exact=True)).to_be_visible()
+            assert_ids([*range(124, 222), 223])
+
+            # Hold another page during the reply-triggered detail reload.
+            page.route(older_route, lambda route: held.append(route), times=1)
+            with page.expect_request(
+                lambda req: "/comments?before_created_at=" in req.url
+            ):
+                older.click()
+            expect(older).to_be_disabled()
+            dialog.get_by_role("button", name="Choose Option A").click()
+            expect(text("Discussion & Activity (224)")).to_be_visible()
+            expect(text("Decision Recorded", exact=True)).to_be_visible()
+            expect(older).to_be_enabled()
+            with page.expect_event(
+                "requestfinished", lambda req: req.url == held[1].request.url
+            ):
+                held[1].continue_()
+            assert_ids([*range(125, 222), 223, 224])
             browser.close()
     finally:
         httpd.shutdown()
