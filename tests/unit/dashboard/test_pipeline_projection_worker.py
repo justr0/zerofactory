@@ -124,6 +124,7 @@ def test_pipeline_projects_only_current_unstopped_worker(
         assert active["key"] == "review_active"
         assert active["activity"] == "worker"
         assert active["active_session_id"] == SESSION_ID
+        assert active["worker_execution_id"] == EXECUTION_ID
 
         if invalidation == "quarantined_execution":
             conn.execute(
@@ -147,6 +148,7 @@ def test_pipeline_projects_only_current_unstopped_worker(
         assert inactive["key"] == "worker_unconfirmed"
         assert inactive["activity"] is None
         assert inactive["active_session_id"] is None
+        assert "worker_execution_id" not in inactive
 
 
 def test_windows_live_worker_needs_execution_pin_and_is_not_quarantined(

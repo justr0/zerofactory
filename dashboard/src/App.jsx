@@ -1840,7 +1840,7 @@ export function ZeroFactoryKanbanApp() {
     };
 
     // Stop / Abort AI Session
-    const handleStopTaskSession = async (taskId, sessionId) => {
+    const stopTaskSession = async (taskId, sessionId, expectedExecutionId) => {
       const targetLabel = taskId ? ("Task " + taskId) : ("Session " + (sessionId ? sessionId.slice(0, 8) + "..." : ""));
       const ok = await confirmAction({
         title: "Stop AI Session",
@@ -1854,7 +1854,8 @@ export function ZeroFactoryKanbanApp() {
       try {
         let res;
         if (taskId) {
-          res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop", { method: "POST" });
+          const query = expectedExecutionId ? "?expected_execution_id=" + encodeURIComponent(expectedExecutionId) : "";
+          res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop" + query, { method: "POST" });
         } else if (sessionId) {
           res = await fetchJSON(API_BASE + "/sessions/" + encodeURIComponent(sessionId) + "/stop", { method: "POST" });
         }
@@ -1875,6 +1876,8 @@ export function ZeroFactoryKanbanApp() {
         setStoppingSessionId(null);
       }
     };
+    const handleStopTaskSession = (taskId, sessionId) => stopTaskSession(taskId, sessionId);
+    const handleStopProjectedWorker = (taskId, executionId) => stopTaskSession(taskId, null, executionId);
 
     // Run Dispatcher (single cycle)
     const handleRunDispatcher = async () => {
@@ -2091,7 +2094,7 @@ export function ZeroFactoryKanbanApp() {
                     selectedBoard,
                     currentBoard: boards.find(b => b.slug === selectedBoard),
                     stoppingSessionId,
-                    handleStopTaskSession,
+                    handleStopProjectedWorker,
                     handleAdvanceTask,
                     handleTriageTask
                   })
@@ -2106,7 +2109,7 @@ export function ZeroFactoryKanbanApp() {
         boards,
         tasks,
         handleDeleteTask,
-        handleStopTaskSession,
+        handleStopProjectedWorker,
         stoppingSessionId,
         newCommentText,
         setNewCommentText,

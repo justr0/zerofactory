@@ -751,24 +751,25 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	function PipelineStatus({ task, onStop, stopping }) {
 		const shown = usePipelineStatus(task);
+		const executionId = shown.worker_execution_id;
 		const style = STAGE_META[task.stage] || STAGE_META.triage;
 		return React.createElement("div", {
 			className: "p-1.5 rounded-md border text-xs space-y-1 " + style.badgeClass,
 			"data-pipeline-status": shown.key
-		}, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold" }, style.icon + " " + shown.label), shown.activity === "worker" && React.createElement("button", {
+		}, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold" }, style.icon + " " + shown.label), shown.activity === "worker" && executionId && React.createElement("button", {
 			type: "button",
 			disabled: stopping,
 			className: "px-1 rounded border cursor-pointer",
 			onClick: (e) => {
 				e.stopPropagation();
-				onStop(task.id);
+				onStop(task.id, executionId);
 			}
 		}, stopping ? "Stopping…" : "Stop current task worker")), shown.reason && React.createElement("p", { className: "break-words" }, shown.reason), shown.next_action && React.createElement("p", null, shown.next_action));
 	}
 	//#endregion
 	//#region dashboard/src/components/KanbanBoard.jsx
 	function KanbanBoard(props) {
-		const { tasksByColumn, doneArchiveDays = 7, dragOverCol, handleDragOver, handleDragLeave, handleDrop, handleDragStart, loadTaskDetails, selectedBoard, currentBoard, stoppingSessionId, handleStopTaskSession, handleAdvanceTask, handleTriageTask } = props;
+		const { tasksByColumn, doneArchiveDays = 7, dragOverCol, handleDragOver, handleDragLeave, handleDrop, handleDragStart, loadTaskDetails, selectedBoard, currentBoard, stoppingSessionId, handleStopProjectedWorker, handleAdvanceTask, handleTriageTask } = props;
 		const [openLaneInfo, setOpenLaneInfo] = React.useState({});
 		const [showArchivedDone, setShowArchivedDone] = React.useState(false);
 		const toggleLaneInfo = (colId) => {
@@ -882,7 +883,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					return issueLabels.some((x) => x === "automerge" || x === "yolo") || currentBoard?.automerge ? policyBadge() : null;
 				})()), React.createElement(PipelineStatus, {
 					task: t,
-					onStop: handleStopTaskSession,
+					onStop: handleStopProjectedWorker,
 					stopping: stoppingSessionId === t.id
 				}), t.session_progress?.sessions?.length > 0 && (() => {
 					const sessions = t.session_progress.sessions;
@@ -3047,7 +3048,7 @@ var ZeroFactoryDashboard = (function(exports) {
 	//#endregion
 	//#region dashboard/src/modals/TaskDetailModal.jsx
 	function TaskDetailModal(props) {
-		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopTaskSession, stoppingSessionId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
+		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopProjectedWorker, stoppingSessionId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
 		const pipeline = usePipelineStatus(selectedTask);
 		const liveSessionId = pipeline.activity === "worker" ? pipeline.active_session_id : null;
 		const [prUrlEdit, setPrUrlEdit] = React.useState(null);
@@ -3259,7 +3260,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			value: c.id
 		}, c.title)))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Pipeline status"), React.createElement(PipelineStatus, {
 			task: selectedTask,
-			onStop: handleStopTaskSession,
+			onStop: handleStopProjectedWorker,
 			stopping: stoppingSessionId === selectedTask.id
 		}))), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-4" }, React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Priority"), React.createElement("select", {
 			className: "w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors cursor-pointer",
@@ -6422,7 +6423,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				showToast("Failed to delete task: " + err.message, "error");
 			}
 		};
-		const handleStopTaskSession = async (taskId, sessionId) => {
+		const stopTaskSession = async (taskId, sessionId, expectedExecutionId) => {
 			const targetLabel = taskId ? "Task " + taskId : "Session " + (sessionId ? sessionId.slice(0, 8) + "..." : "");
 			if (!await confirmAction({
 				title: "Stop AI Session",
@@ -6433,8 +6434,10 @@ var ZeroFactoryDashboard = (function(exports) {
 			setStoppingSessionId(sessionId || taskId);
 			try {
 				let res;
-				if (taskId) res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop", { method: "POST" });
-				else if (sessionId) res = await fetchJSON(API_BASE + "/sessions/" + encodeURIComponent(sessionId) + "/stop", { method: "POST" });
+				if (taskId) {
+					const query = expectedExecutionId ? "?expected_execution_id=" + encodeURIComponent(expectedExecutionId) : "";
+					res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop" + query, { method: "POST" });
+				} else if (sessionId) res = await fetchJSON(API_BASE + "/sessions/" + encodeURIComponent(sessionId) + "/stop", { method: "POST" });
 				showToast(res?.message || "AI session stopped successfully", "info");
 				loadTasksAndStats();
 				if (activeView === "sessions") loadSessions();
@@ -6446,6 +6449,8 @@ var ZeroFactoryDashboard = (function(exports) {
 				setStoppingSessionId(null);
 			}
 		};
+		const handleStopTaskSession = (taskId, sessionId) => stopTaskSession(taskId, sessionId);
+		const handleStopProjectedWorker = (taskId, executionId) => stopTaskSession(taskId, null, executionId);
 		const handleRunDispatcher = async () => {
 			setIsDispatching(true);
 			try {
@@ -6638,7 +6643,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			selectedBoard,
 			currentBoard: boards.find((b) => b.slug === selectedBoard),
 			stoppingSessionId,
-			handleStopTaskSession,
+			handleStopProjectedWorker,
 			handleAdvanceTask,
 			handleTriageTask
 		})), React.createElement(TaskDetailModal, {
@@ -6651,7 +6656,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			boards,
 			tasks,
 			handleDeleteTask,
-			handleStopTaskSession,
+			handleStopProjectedWorker,
 			stoppingSessionId,
 			newCommentText,
 			setNewCommentText,

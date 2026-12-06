@@ -36,14 +36,15 @@ export function usePipelineStatus(task) {
 
 export function PipelineStatus({ task, onStop, stopping }) {
   const shown = usePipelineStatus(task);
+  const executionId = shown.worker_execution_id;
   const style = STAGE_META[task.stage] || STAGE_META.triage;
   return React.createElement(
     "div", { className: "p-1.5 rounded-md border text-xs space-y-1 " + style.badgeClass, "data-pipeline-status": shown.key },
     React.createElement("div", { className: "flex items-center justify-between gap-2" },
       React.createElement("span", { className: "font-semibold" }, style.icon + " " + shown.label),
-      shown.activity === "worker" && React.createElement("button", {
+      shown.activity === "worker" && executionId && React.createElement("button", {
         type: "button", disabled: stopping, className: "px-1 rounded border cursor-pointer",
-        onClick: e => { e.stopPropagation(); onStop(task.id); },
+        onClick: e => { e.stopPropagation(); onStop(task.id, executionId); },
       }, stopping ? "Stopping…" : "Stop current task worker")),
     shown.reason && React.createElement("p", { className: "break-words" }, shown.reason),
     shown.next_action && React.createElement("p", null, shown.next_action),

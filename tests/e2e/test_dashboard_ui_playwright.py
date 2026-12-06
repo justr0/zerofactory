@@ -460,16 +460,48 @@ def test_task_discussion_pages_playwright(api_client, default_board, bundle):
         thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
-def test_task_pr_url_poll_preserves_draft_playwright(api_client, default_board, bundle):
+@pytest.fixture
+def playwright_dashboard(bundle):
     sync_api = pytest.importorskip("playwright.sync_api")
-    expect = sync_api.expect
-    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
-        pytest.skip("React UMD assets not found in node_modules")
     if bundle == "standalone":
         from dashboard.standalone import app
+
     else:
+        if not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+            pytest.skip("React UMD assets not found in node_modules")
         app = _build_test_app()
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=_find_chromium_executable()
+            )
+            yield browser.new_page(), sync_api.expect, f"http://127.0.0.1:{port}/"
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def make_dashboard_task(api_client, default_board):
+    def create(title, **fields):
+        response = api_client.post(
+            "/api/plugins/zerofactory/tasks",
+            json={"title": title, "board_slug": default_board, **fields},
+        )
+        return response.raise_for_status().json()["id"]
+
+    return create
+
+
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_task_pr_url_poll_preserves_draft_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
 
     base = "/api/plugins/zerofactory/tasks"
     pr_base = "https://github.com/example/repo/pull/"
@@ -478,101 +510,61 @@ def test_task_pr_url_poll_preserves_draft_playwright(api_client, default_board, 
     )
     title, other_title = "Task with editable PR", "Task with a different PR"
 
-    def create_task(name, pr_url):
-        return (
-            api_client.post(
-                base,
-                json={"title": name, "board_slug": default_board, "pr_url": pr_url},
-            )
-            .raise_for_status()
-            .json()["id"]
-        )
-
-    task_id = create_task(title, initial)
-    create_task(other_title, other)
+    task_id = make_dashboard_task(title, pr_url=initial)
+    make_dashboard_task(other_title, pr_url=other)
     task_path = f"{base}/{task_id}"
 
-    httpd, thread, port = _start_http_bridge(app)
-    try:
-        with sync_api.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=_find_chromium_executable())
-            page = browser.new_page()
-            page.clock.install()
-            page.goto(f"http://127.0.0.1:{port}/")
-            dialog = page.get_by_role("dialog")
-            field = dialog.get_by_placeholder(
-                "e.g. https://github.com/owner/repo/pull/123"
-            )
-            server_link = dialog.get_by_role("link", name="Open Link")
+    page.clock.install()
+    page.goto(url)
+    dialog = page.get_by_role("dialog")
+    field = dialog.get_by_placeholder("e.g. https://github.com/owner/repo/pull/123")
+    server_link = dialog.get_by_role("link", name="Open Link")
 
-            def open_task(name):
-                page.locator(f'[role="button"][aria-label$="{name}"]').click()
+    def open_task(name):
+        page.locator(f'[role="button"][aria-label$="{name}"]').click()
 
-            def update_server_url(pr_url):
-                api_client.patch(task_path, json={"pr_url": pr_url}).raise_for_status()
-                page.clock.fast_forward(8_000)
-                expect(server_link).to_have_attribute("href", pr_url)
+    def update_server_url(pr_url):
+        api_client.patch(task_path, json={"pr_url": pr_url}).raise_for_status()
+        page.clock.fast_forward(8_000)
+        expect(server_link).to_have_attribute("href", pr_url)
 
-            open_task(title)
-            expect(field).to_have_value(initial)
-            update_server_url(unedited)
-            expect(field).to_have_value(unedited)
+    open_task(title)
+    expect(field).to_have_value(initial)
+    update_server_url(unedited)
+    expect(field).to_have_value(unedited)
 
-            field.fill(draft)
-            update_server_url(concurrent)
-            expect(field).to_be_focused()
-            expect(field).to_have_value(draft)
-            with page.expect_response(
-                lambda res: res.url.endswith(task_path) and res.request.method == "PATCH"
-            ) as saved:
-                field.press("Enter")
-            assert saved.value.ok
-            expect(server_link).to_have_attribute("href", draft)
+    field.fill(draft)
+    update_server_url(concurrent)
+    expect(field).to_be_focused()
+    expect(field).to_have_value(draft)
+    with page.expect_response(
+        lambda res: res.url.endswith(task_path) and res.request.method == "PATCH"
+    ) as saved:
+        field.press("Enter")
+    assert saved.value.ok
+    expect(server_link).to_have_attribute("href", draft)
 
-            field.fill(initial)
-            page.keyboard.press("Escape")
-            expect(dialog).to_have_count(0)
-            open_task(other_title)
-            expect(field).to_have_value(other)
-            browser.close()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+    field.fill(initial)
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    open_task(other_title)
+    expect(field).to_have_value(other)
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
-def test_open_task_polls_linked_blockers_playwright(api_client, default_board, bundle):
-    sync_api = pytest.importorskip("playwright.sync_api")
-    expect = sync_api.expect
-    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
-        pytest.skip("React UMD assets not found in node_modules")
+def test_open_task_polls_linked_blockers_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
     from dashboard.db import get_db_conn
 
-    if bundle == "standalone":
-        from dashboard.standalone import app
-    else:
-        app = _build_test_app()
+    page, expect, url = playwright_dashboard
 
     base = "/api/plugins/zerofactory/tasks"
     child_title, parent_title = "Queued dependent task", "Prerequisite task"
 
-    def create_task(title):
-        return (
-            api_client.post(
-                base,
-                json={
-                    "title": title,
-                    "board_slug": default_board,
-                    "status": "todo",
-                    "assignee": "zf-builder",
-                },
-            )
-            .raise_for_status()
-            .json()["id"]
-        )
-
-    child_id, parent_id = create_task(child_title), create_task(parent_title)
+    queued = {"status": "todo", "assignee": "zf-builder"}
+    child_id = make_dashboard_task(child_title, **queued)
+    parent_id = make_dashboard_task(parent_title, **queued)
     dependency_path = f"{base}/{child_id}/dependencies"
     with get_db_conn() as conn, conn:
         conn.executemany(
@@ -580,67 +572,63 @@ def test_open_task_polls_linked_blockers_playwright(api_client, default_board, b
             [(child_id, "human", f"Discussion note {i}", i) for i in range(100)],
         )
 
-    httpd, thread, port = _start_http_bridge(app)
-    try:
-        with sync_api.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=_find_chromium_executable())
-            page = browser.new_page()
-            browser_now = datetime.now(timezone.utc)
-            page.clock.install(time=browser_now - timedelta(seconds=1))
-            page.clock.pause_at(browser_now)
-            page.goto(f"http://127.0.0.1:{port}/")
-            page.get_by_role("button", name=f"Open task {child_id}:").click()
+    browser_now = datetime.now(timezone.utc)
+    page.clock.install(time=browser_now - timedelta(seconds=1))
+    page.clock.pause_at(browser_now)
+    page.goto(url)
+    page.get_by_role("button", name=f"Open task {child_id}:").click()
 
-            dialog = page.get_by_role("dialog")
-            status = dialog.locator("[data-pipeline-status]")
-            upstream_heading = dialog.get_by_text("Upstream Dependencies:", exact=True)
-            upstream = upstream_heading.locator("..")
-            parent = upstream.get_by_text(parent_title, exact=True)
-            oldest_comment = dialog.get_by_text("Discussion note 0", exact=True)
-            draft = dialog.get_by_placeholder("Write a note or comment...")
-            draft_text = "Keep this discussion draft while links change."
+    dialog = page.get_by_role("dialog")
+    status = dialog.locator("[data-pipeline-status]")
+    upstream_heading = dialog.get_by_text("Upstream Dependencies:", exact=True)
+    upstream = upstream_heading.locator("..")
+    parent = upstream.get_by_text(parent_title, exact=True)
+    oldest_comment = dialog.get_by_text("Discussion note 0", exact=True)
+    draft = dialog.get_by_placeholder("Write a note or comment...")
+    draft_text = "Keep this discussion draft while links change."
 
-            expect(status).to_contain_text("Queued for implementation")
-            expect(upstream_heading).to_have_count(0)
-            expect(oldest_comment).to_have_count(0)
-            dialog.get_by_role("button", name="Load older comments").click()
-            expect(oldest_comment).to_be_visible()
-            draft.fill(draft_text)
+    queued_label = "Queued for implementation"
+    expect(status).to_contain_text(queued_label)
+    expect(upstream_heading).to_have_count(0)
+    expect(oldest_comment).to_have_count(0)
+    dialog.get_by_role("button", name="Load older comments").click()
+    expect(oldest_comment).to_be_visible()
+    draft.fill(draft_text)
 
-            api_client.post(
-                dependency_path, json={"parent_id": parent_id, "link_type": "blocks"}
-            ).raise_for_status()
-            page.clock.fast_forward(8_000)
-            expect(status).to_contain_text("Waiting on dependencies")
-            expect(status).to_contain_text("Inspect the linked blocking tasks.")
-            expect(parent).to_be_visible()
-            expect(upstream.get_by_text(f"#{parent_id}", exact=True)).to_be_visible()
-            expect(upstream.get_by_text("🔴 Blocks", exact=True)).to_be_visible()
+    api_client.post(
+        dependency_path, json={"parent_id": parent_id, "link_type": "blocks"}
+    ).raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(status).to_contain_text("Waiting on dependencies")
+    expect(status).to_contain_text("Inspect the linked blocking tasks.")
+    expect(parent).to_be_visible()
+    expect(upstream.get_by_text(f"#{parent_id}", exact=True)).to_be_visible()
+    expect(upstream.get_by_text("🔴 Blocks", exact=True)).to_be_visible()
 
-            api_client.post(
-                f"{base}/{parent_id}/move", json={"status": "done", "actor": "user"}
-            ).raise_for_status()
-            page.clock.fast_forward(8_000)
-            expect(status).to_contain_text("Queued for implementation")
-            expect(parent).to_be_visible()
-            expect(upstream.get_by_text("done", exact=True)).to_be_visible()
+    api_client.post(
+        f"{base}/{parent_id}/move", json={"status": "done", "actor": "user"}
+    ).raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(status).to_contain_text(queued_label)
+    expect(parent).to_be_visible()
+    expect(upstream.get_by_text("done", exact=True)).to_be_visible()
 
-            api_client.delete(f"{dependency_path}/{parent_id}").raise_for_status()
-            page.clock.fast_forward(8_000)
-            expect(upstream_heading).to_have_count(0)
-            expect(status).to_contain_text("Queued for implementation")
-            expect(oldest_comment).to_be_visible()
-            expect(draft).to_have_value(draft_text)
-            browser.close()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+    api_client.delete(f"{dependency_path}/{parent_id}").raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(upstream_heading).to_have_count(0)
+    expect(status).to_contain_text(queued_label)
+    expect(oldest_comment).to_be_visible()
+    expect(draft).to_have_value(draft_text)
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
 def test_pipeline_status_on_cards_and_details(
-    api_client, default_board, initialized_db, bundle, monkeypatch, request
+    api_client,
+    make_dashboard_task,
+    initialized_db,
+    playwright_dashboard,
+    monkeypatch,
+    request,
 ):
     from dashboard import pipeline_status
     from dashboard.db import get_db_conn
@@ -648,31 +636,18 @@ def test_pipeline_status_on_cards_and_details(
     from dispatcher import pipeline_observation
     from dispatcher.scheduler import _ensure_superseded_worker_stop_table
 
-    sync_api = pytest.importorskip("playwright.sync_api")
-    expect = sync_api.expect
-    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
-        pytest.skip("React UMD assets not found in node_modules")
-    if bundle == "standalone":
-        from dashboard.standalone import app
-    else:
-        app = _build_test_app()
+    page, expect, url = playwright_dashboard
 
     now = int(time.time())
     server_now = now
     monkeypatch.setattr(pipeline_status, "time", lambda: server_now)
     base = "/api/plugins/zerofactory/tasks"
 
-    def create(title):
-        return (
-            api_client.post(base, json={"title": title, "board_slug": default_board})
-            .raise_for_status()
-            .json()["id"]
-        )
-
-    worker = create("Verified worker")
-    stale = create("Unverified worker")
-    parked = create("Approved PR")
-    packaging = create("Dispatcher packaging")
+    worker, stale, parked, packaging = map(
+        make_dashboard_task,
+        ("Verified worker", "Unverified worker", "Approved PR", "Dispatcher packaging"),
+    )
+    execution = "execution-1"
     session = {
         "session_id": "session-1",
         "status": "ongoing",
@@ -684,8 +659,12 @@ def test_pipeline_status_on_cards_and_details(
         conn.executemany(
             "UPDATE tasks SET status='running', assignee='zf-builder', worker_pid=12345, started_at=?, metadata=? WHERE id=?",
             [
-                (now, json.dumps({"sessions": [session]}), task)
-                for task in (worker, stale)
+                (
+                    now,
+                    json.dumps({"sessions": [session], "worker_execution_id": token}),
+                    task_id,
+                )
+                for task_id, token in ((worker, execution), (stale, "unconfirmed-execution"))
             ],
         )
         conn.execute(
@@ -697,19 +676,24 @@ def test_pipeline_status_on_cards_and_details(
             ),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
-        conn.execute(
-            "UPDATE tasks SET status='running', assignee='zf-builder', metadata=? WHERE id=?",
-            (json.dumps({"awaiting_pr": True}), packaging),
-        )
-    with get_db_conn() as conn:
-        packaging_row = conn.execute(
-            "SELECT * FROM tasks WHERE id=?", (packaging,)
-        ).fetchone()
-        finish = pipeline_observation.begin_packaging(
-            packaging_row, initialized_db, conn
-        )
+
+    def begin_packaging(task_id):
+        # Simulate dispatcher handoff after exit; the task API doesn't write
+        # worker lifecycle columns or publish dispatcher packaging evidence.
+        with get_db_conn() as conn:
+            conn.execute(
+                "UPDATE tasks SET status='running', assignee='zf-builder', worker_pid=NULL, started_at=NULL, metadata=? WHERE id=?",
+                ('{"awaiting_pr": true}', task_id),
+            )
+            conn.commit()
+            task_row = conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            finish = pipeline_observation.begin_packaging(task_row, initialized_db, conn)
         assert finish is not None
         request.addfinalizer(finish)
+
+    begin_packaging(packaging)
     fence = pipeline_observation.begin_pr_observation(row, initialized_db)
     assert fence is not None
     pipeline_observation.publish_pr_observation(
@@ -726,7 +710,9 @@ def test_pipeline_status_on_cards_and_details(
     )
     # The legacy progress data claims both sessions are live, but only one has proof.
     monkeypatch.setattr(
-        pipeline_status, "worker_active", lambda task, db: task["id"] == worker
+        pipeline_status,
+        "worker_active",
+        lambda task, db: task["id"] == worker and task["worker_pid"] == session["pid"],
     )
     monkeypatch.setattr(
         tasks,
@@ -738,111 +724,114 @@ def test_pipeline_status_on_cards_and_details(
         },
     )
 
-    httpd, thread, port = _start_http_bridge(app)
-    try:
-        with sync_api.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=_find_chromium_executable())
-            page = browser.new_page()
-            browser_now = now - 300
-            page.clock.install(
-                time=datetime.fromtimestamp(browser_now - 1, timezone.utc)
-            )
-            page.clock.pause_at(datetime.fromtimestamp(browser_now, timezone.utc))
-            page.goto(f"http://127.0.0.1:{port}/")
-            assert page.evaluate("Date.now()") == browser_now * 1000
-            dialog = page.get_by_role("dialog")
+    browser_now = datetime.fromtimestamp(now - 300, timezone.utc)
+    page.clock.install(time=browser_now - timedelta(seconds=1))
+    page.clock.pause_at(browser_now)
+    page.goto(url)
+    assert page.evaluate("Date.now()") == (now - 300) * 1000
+    dialog = page.get_by_role("dialog")
 
-            def card(task):
-                return page.get_by_role(
-                    "button", name=f"Open task {task}:", exact=False
-                )
+    def card(task):
+        return page.get_by_role("button", name=f"Open task {task}:")
 
-            def stop(scope):
-                return scope.get_by_role("button", name="Stop current task worker")
+    def stop(scope):
+        return scope.get_by_role("button", name="Stop current task worker")
 
-            def fail_refreshes(*paths):
-                page.route(
-                    lambda url: urlparse(url).path in paths,
-                    lambda route: route.fulfill(status=503),
-                )
+    def fail_refreshes(*paths):
+        page.route(
+            lambda url: urlparse(url).path in paths,
+            lambda route: route.fulfill(status=503),
+        )
 
-            def failed_refresh(path):
-                return page.expect_response(
-                    lambda response: urlparse(response.url).path == path
-                    and response.status == 503
-                )
+    def failed_refresh(path):
+        return page.expect_response(
+            lambda response: urlparse(response.url).path == path
+            and response.status == 503
+        )
 
-            status = "[data-pipeline-status]"
-            expect(card(parked).locator(status)).to_contain_text("Waiting for Merge")
-            card(parked).click()
-            expect(dialog.locator(status)).to_contain_text("Verify the PR on GitHub")
-            parked_path = f"{base}/{parked}"
-            parked_session = f"{parked_path}/session"
-            fail_refreshes(base, parked_path, parked_session)
-            # Polls fail before the observation expires; the cached projection
-            # must age out without a fresh server response.
-            with (
-                failed_refresh(base),
-                failed_refresh(parked_session),
-                failed_refresh(parked_path),
-            ):
-                page.clock.fast_forward(8000)
-            expect(card(parked).locator(status)).to_contain_text("Waiting for Merge")
-            expect(dialog.locator(status)).to_contain_text("Verify the PR on GitHub")
-            page.clock.fast_forward(2000)
-            server_now += 10
-            expect(dialog.locator(status)).to_contain_text("Check the PR on GitHub.")
-            expect(card(parked).locator(status)).to_contain_text("Check PR")
-            dialog.get_by_role("button", name="Close dialog").click()
+    status = "[data-pipeline-status]"
+    detail_status = dialog.locator(status)
+    close = dialog.get_by_role("button", name="Close dialog")
+    ongoing = dialog.get_by_text("Ongoing Execution", exact=False)
+    packaging_label = "Packaging in progress"
+    parked_status = card(parked).locator(status)
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    card(parked).click()
+    expect(detail_status).to_contain_text("Verify the PR on GitHub")
+    parked_path = f"{base}/{parked}"
+    parked_session = f"{parked_path}/session"
+    fail_refreshes(base, parked_path, parked_session)
+    # Polls fail before the observation expires; the cached projection
+    # must age out without a fresh server response.
+    with failed_refresh(base), failed_refresh(parked_session), failed_refresh(parked_path):
+        page.clock.fast_forward(8000)
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    expect(detail_status).to_contain_text("Verify the PR on GitHub")
+    page.clock.fast_forward(2000)
+    server_now += 10
+    expect(detail_status).to_contain_text("Check the PR on GitHub.")
+    expect(parked_status).to_contain_text("Check PR")
+    close.click()
 
-            expect(card(stale).locator(status)).to_contain_text(
-                "No active worker confirmed"
-            )
-            expect(stop(card(stale))).to_have_count(0)
-            card(stale).click()
-            expect(dialog.locator(status)).to_contain_text("Inspect the task activity.")
-            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_have_count(
-                0
-            )
-            expect(stop(dialog)).to_have_count(0)
-            dialog.get_by_role("button", name="Close dialog").click()
+    for task, card_label, detail_label in (
+        (stale, "No active worker confirmed", "Inspect the task activity."),
+        (packaging, packaging_label, packaging_label),
+    ):
+        expect(card(task).locator(status)).to_contain_text(card_label)
+        expect(stop(card(task))).to_have_count(0)
+        card(task).click()
+        expect(detail_status).to_contain_text(detail_label)
+        expect(ongoing).to_have_count(0)
+        expect(stop(dialog)).to_have_count(0)
+        close.click()
 
-            expect(card(packaging).locator(status)).to_contain_text(
-                "Packaging in progress"
-            )
-            expect(stop(card(packaging))).to_have_count(0)
-            card(packaging).click()
-            expect(dialog.locator(status)).to_contain_text("Packaging in progress")
-            expect(stop(dialog)).to_have_count(0)
-            dialog.get_by_role("button", name="Close dialog").click()
+    expect(stop(card(worker))).to_be_visible()
+    card(worker).get_by_role("heading", name="Verified worker").click()
+    expect(stop(dialog)).to_be_visible()
+    expect(ongoing).to_be_visible()
+    worker_path = f"{base}/{worker}"
+    worker_session = f"{worker_path}/session"
+    fail_refreshes(worker_path, worker_session)
+    with failed_refresh(worker_session), failed_refresh(worker_path):
+        page.clock.fast_forward(3500)
+    expect(stop(dialog)).to_be_visible()
+    page.clock.fast_forward(pipeline_status.RUNTIME_TTL * 1000 - 2500)
+    expect(detail_status).to_contain_text("Status unconfirmed")
+    expect(ongoing).to_have_count(0)
+    expect(stop(dialog)).to_have_count(0)
+    close.click()
+    for task in (worker, packaging):
+        expect(card(task).locator(status)).to_contain_text("Status unconfirmed")
+    expect(stop(card(worker))).to_have_count(0)
 
-            expect(stop(card(worker))).to_be_visible()
-            card(worker).get_by_role("heading", name="Verified worker").click()
-            expect(stop(dialog)).to_be_visible()
-            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_be_visible()
-            worker_path = f"{base}/{worker}"
-            worker_session = f"{worker_path}/session"
-            fail_refreshes(worker_path, worker_session)
-            with failed_refresh(worker_session), failed_refresh(worker_path):
-                page.clock.fast_forward(3500)
-            expect(stop(dialog)).to_be_visible()
-            page.clock.fast_forward(pipeline_status.RUNTIME_TTL * 1000 - 2500)
-            expect(dialog.locator(status)).to_contain_text("Status unconfirmed")
-            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_have_count(
-                0
-            )
-            expect(stop(dialog)).to_have_count(0)
-            dialog.get_by_role("button", name="Close dialog").click()
-            expect(card(worker).locator(status)).to_contain_text("Status unconfirmed")
-            expect(stop(card(worker))).to_have_count(0)
-            expect(card(packaging).locator(status)).to_contain_text(
-                "Status unconfirmed"
-            )
-            browser.close()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+    page.unroute_all()
+    page.reload()
+    stop(card(worker)).click()
+    confirm = page.get_by_role("dialog", name="Stop AI Session")
+    expect(confirm).to_be_visible()
+    begin_packaging(worker)
+    before = api_client.get(worker_path).raise_for_status().json()["task"]
+    assert (before["status"], before["stage"], before["worker_pid"]) == (
+        "running",
+        "packaging",
+        None,
+    )
+    # Even after the board refreshes, confirmation must send the execution
+    # it opened for, not the latest task projection.
+    page.clock.fast_forward(8000)
+    expect(card(worker).locator(status)).to_contain_text(packaging_label)
+    with page.expect_response(
+        lambda response: response.request.method == "POST"
+        and urlparse(response.url).path == f"{worker_path}/stop"
+    ) as rejected:
+        confirm.get_by_role("button", name="Stop Session").click()
+    conflict = rejected.value
+    query = dict(parse_qsl(urlparse(conflict.url).query))
+    assert query["expected_execution_id"] == execution
+    assert conflict.status == 409
+    after = api_client.get(worker_path).raise_for_status().json()["task"]
+    for key in ("status", "stage", "worker_pid", "metadata", "activity"):
+        assert after[key] == before[key]
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
@@ -1012,32 +1001,13 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
-def test_open_task_refreshes_interview_playwright(api_client, default_board, bundle):
-    sync_api = pytest.importorskip("playwright.sync_api")
-    expect = sync_api.expect
-    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
-        pytest.skip("React UMD assets not found in node_modules")
-    if bundle == "standalone":
-        from dashboard.standalone import app
-    else:
-        app = _build_test_app()
-
-    tasks_path = "/api/plugins/zerofactory/tasks"
+def test_open_task_refreshes_interview_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
     title = "Task with a live design interview"
-    task_id = (
-        api_client.post(
-            tasks_path,
-            json={
-                "title": title,
-                "board_slug": default_board,
-                "status": "triage",
-                "assignee": "human",
-            },
-        )
-        .raise_for_status()
-        .json()["id"]
-    )
-    task_path = f"{tasks_path}/{task_id}"
+    task_id = make_dashboard_task(title, status="triage", assignee="human")
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
     reply_path = f"{task_path}/interview-reply"
     discussion_note = "Keep existing integrations working."
     api_client.post(
@@ -1065,102 +1035,88 @@ def test_open_task_refreshes_interview_playwright(api_client, default_board, bun
     def read_task():
         return api_client.get(task_path).raise_for_status().json()["task"]
 
-    httpd, thread, port = _start_http_bridge(app)
-    try:
-        with sync_api.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=_find_chromium_executable())
-            page = browser.new_page()
-            now = datetime.now(timezone.utc)
-            page.clock.install(time=now)
-            page.clock.pause_at(now + timedelta(seconds=1))
-            page.goto(f"http://127.0.0.1:{port}/")
-            page.locator(f'[role="button"][aria-label$="{title}"]').click()
-            dialog = page.get_by_role("dialog")
-            choose_a = dialog.get_by_role("button", name="Choose Option A")
-            expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
-            expect(choose_a).to_have_count(0)
-            draft = dialog.get_by_placeholder("Write a note or comment...")
-            draft_text = "Check the migration plan with customers."
-            draft.fill(draft_text)
+    now = datetime.now(timezone.utc)
+    page.clock.install(time=now)
+    page.clock.pause_at(now + timedelta(seconds=1))
+    page.goto(url)
+    page.locator(f'[role="button"][aria-label$="{title}"]').click()
+    dialog = page.get_by_role("dialog")
+    choose_a = dialog.get_by_role("button", name="Choose Option A")
+    expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
+    expect(choose_a).to_have_count(0)
+    draft = dialog.get_by_placeholder("Write a note or comment...")
+    draft_text = "Check the migration plan with customers."
+    draft.fill(draft_text)
 
-            first_question = "Which key format should we use?"
-            publish_question(first_question, "Stable keys", "Generated keys")
-            mark_interview_pending()
-            page.clock.fast_forward(9_000)
-            expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
-                "Answer the interview."
-            )
-            expect(dialog.get_by_text(first_question, exact=True)).to_be_visible()
-            expect(choose_a).to_be_visible()
-            expect(choose_a).to_be_enabled()
+    first_question = "Which key format should we use?"
+    publish_question(first_question, "Stable keys", "Generated keys")
+    mark_interview_pending()
+    page.clock.fast_forward(9_000)
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Answer the interview."
+    )
+    expect(dialog.get_by_text(first_question, exact=True)).to_be_visible()
+    expect(choose_a).to_be_visible()
+    expect(choose_a).to_be_enabled()
 
-            # Another operator can answer and the orchestrator can reach its next
-            # interview before the open dashboard sees the intervening triage state.
-            api_client.post(
-                reply_path,
-                json={"selection": "Option A: Stable keys", "advance": False},
-            ).raise_for_status()
-            next_question = "How should existing keys migrate?"
-            publish_question(next_question, "Migrate on read", "Migrate in batches")
-            mark_interview_pending()
-            page.clock.fast_forward(9_000)
-            expect(dialog.get_by_text(next_question, exact=True)).to_be_visible()
-            expect(dialog.get_by_text(first_question, exact=True)).to_have_count(0)
-            expect(choose_a).to_be_visible()
-            expect(choose_a).to_be_enabled()
+    # Another operator can answer and the orchestrator can reach its next
+    # interview before the open dashboard sees the intervening triage state.
+    api_client.post(
+        reply_path, json={"selection": "Option A: Stable keys", "advance": False}
+    ).raise_for_status()
+    next_question = "How should existing keys migrate?"
+    publish_question(next_question, "Migrate on read", "Migrate in batches")
+    mark_interview_pending()
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(next_question, exact=True)).to_be_visible()
+    expect(dialog.get_by_text(first_question, exact=True)).to_have_count(0)
+    expect(choose_a).to_be_visible()
+    expect(choose_a).to_be_enabled()
 
-            # A clarification can replace an unanswered question without
-            # changing the stage or the last recorded reply.
-            before_replacement = read_task()
-            replacement = "Which keys should we migrate first?"
-            replacement_id = publish_question(
-                replacement, "Active keys first", "Oldest keys first"
-            )
-            after_replacement = read_task()
-            assert before_replacement["stage"] == "interview"
-            assert after_replacement["stage"] == "interview"
-            assert (
-                before_replacement["metadata"]["last_interview_reply"]
-                == after_replacement["metadata"]["last_interview_reply"]
-            )
-            page.clock.fast_forward(9_000)
-            expect(dialog.get_by_text(replacement, exact=True)).to_be_visible()
-            expect(dialog.get_by_text("Active keys first", exact=True)).to_be_visible()
-            expect(dialog.get_by_text(next_question, exact=True)).to_have_count(0)
-            expect(choose_a).to_be_enabled()
-            expect(draft).to_have_value(draft_text)
+    # A clarification can replace an unanswered question without
+    # changing the stage or the last recorded reply.
+    before_replacement = read_task()
+    replacement = "Which keys should we migrate first?"
+    replacement_id = publish_question(
+        replacement, "Active keys first", "Oldest keys first"
+    )
+    after_replacement = read_task()
+    assert before_replacement["stage"] == after_replacement["stage"] == "interview"
+    assert (
+        before_replacement["metadata"]["last_interview_reply"]
+        == after_replacement["metadata"]["last_interview_reply"]
+    )
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(replacement, exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Active keys first", exact=True)).to_be_visible()
+    expect(dialog.get_by_text(next_question, exact=True)).to_have_count(0)
+    expect(choose_a).to_be_enabled()
+    expect(draft).to_have_value(draft_text)
 
-            # Leave the clock paused: submit the rendered choice before the
-            # next poll can learn about another replacement.
-            latest_question = "When should the migration begin?"
-            publish_question(latest_question, "On Monday", "After the release")
-            before_click = read_task()
-            with page.expect_response(
-                lambda response: response.request.method == "POST"
-                and urlparse(response.url).path == reply_path
-            ) as rejected:
-                choose_a.click()
-            conflict = rejected.value
-            assert conflict.status == 409
-            assert conflict.request.post_data_json["question_id"] == replacement_id
-            assert (
-                conflict.request.post_data_json["selection"]
-                == "Option A: Active keys first"
-            )
-            expect(dialog.get_by_text(latest_question, exact=True)).to_be_visible()
-            expect(dialog.get_by_text("On Monday", exact=True)).to_be_visible()
-            expect(dialog.get_by_text("Active keys first", exact=True)).to_have_count(0)
-            expect(choose_a).to_be_enabled()
-            after_click = read_task()
-            for key in ("comments", "stage", "assignee", "metadata"):
-                assert after_click[key] == before_click[key]
-            expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
-            expect(draft).to_have_value(draft_text)
-            browser.close()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+    # Leave the clock paused: submit the rendered choice before the
+    # next poll can learn about another replacement.
+    latest_question = "When should the migration begin?"
+    publish_question(latest_question, "On Monday", "After the release")
+    before_click = read_task()
+    with page.expect_response(
+        lambda response: response.request.method == "POST"
+        and urlparse(response.url).path == reply_path
+    ) as rejected:
+        choose_a.click()
+    conflict = rejected.value
+    assert conflict.status == 409
+    data = conflict.request.post_data_json
+    assert data["question_id"] == replacement_id
+    assert data["selection"] == "Option A: Active keys first"
+    expect(dialog.get_by_text(latest_question, exact=True)).to_be_visible()
+    expect(dialog.get_by_text("On Monday", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Active keys first", exact=True)).to_have_count(0)
+    expect(choose_a).to_be_enabled()
+    after_click = read_task()
+    for key in ("comments", "stage", "assignee", "metadata"):
+        assert after_click[key] == before_click[key]
+    expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
+    expect(draft).to_have_value(draft_text)
 
 
 def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeypatch):

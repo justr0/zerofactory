@@ -18,7 +18,7 @@ export function TaskDetailModal(props) {
     handleUpdateTask,
     handleDeleteTask,
     handleRunAgent,
-    handleStopTaskSession,
+    handleStopProjectedWorker,
     stoppingSessionId,
     newCommentText,
     setNewCommentText,
@@ -372,7 +372,7 @@ export function TaskDetailModal(props) {
                     { className: "space-y-1.5" },
                     React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Pipeline status"),
                     React.createElement(PipelineStatus, {
-                      task: selectedTask, onStop: handleStopTaskSession, stopping: stoppingSessionId === selectedTask.id,
+                      task: selectedTask, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === selectedTask.id,
                     })
                   )
                 ),

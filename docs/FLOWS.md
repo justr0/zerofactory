@@ -86,11 +86,15 @@ on the board and no live GitHub request. Existing lane fields and session
 history remain available; neither proves worker activity or merge readiness.
 
 Both dashboards use the same status on cards and in task detail. Only fresh
-`activity: "worker"` shows the task-scoped stop control, and only a matching
-`active_session_id` marks a session ongoing. Dispatcher packaging has no worker
-stop control. When observations expire, the UI stops claiming active work or
-merge readiness even if a refresh fails. **Check PR** asks the operator to
-verify current GitHub state; an auto-merge badge is policy only.
+`activity: "worker"` with `worker_execution_id` shows the task-scoped stop
+control. `POST /tasks/{task_id}/stop` accepts that ID as the optional
+`expected_execution_id` query parameter. If the execution is no longer confirmed
+and current, the API returns 409 without stopping it; refresh before retrying.
+Omitting the parameter retains the existing stop behavior.
+Only a matching `active_session_id` marks a session ongoing. Dispatcher packaging
+has no worker stop control. When observations expire, the UI stops claiming
+active work or merge readiness even if a refresh fails. **Check PR** asks the
+operator to verify current GitHub state; an auto-merge badge is policy only.
 
 ### Dashboard Discussion and Interview Reads
 

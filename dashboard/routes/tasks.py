@@ -25,10 +25,10 @@ from pydantic import BeforeValidator
 
 try:
     from ...dispatcher.process_manager import database_path_for_connection
-    from ..pipeline_status import apply_status, read_facts
+    from ..pipeline_status import apply_status, read_facts, worker_active
 except ImportError:
     from dispatcher.process_manager import database_path_for_connection
-    from dashboard.pipeline_status import apply_status, read_facts
+    from dashboard.pipeline_status import apply_status, read_facts, worker_active
 
 try:
     from ...paths import (
@@ -1166,7 +1166,11 @@ def _finalize_stopped_execution_session(
 
 
 @router.post("/tasks/{task_id}/stop")
-def stop_task_session(task_id: str, to_status: str | None = "blocked"):
+def stop_task_session(
+    task_id: str,
+    to_status: str | None = "blocked",
+    expected_execution_id: str | None = None,
+):
     """Safely terminate any running AI session / worker for the task and update status."""
     init_db()
     now = int(time.time())
@@ -1250,6 +1254,18 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             cursor, task_id
         )
         has_pending_stop = pending_stop is not None
+        # A projected Stop authorizes only the observed worker, not any
+        # pending or quarantined teardown that the legacy route can resolve.
+        if expected_execution_id is not None and (
+            expected_execution_id != stop_execution_id
+            or has_pending_stop
+            or quarantine_execution_ids
+            or not worker_active(task, database_path_for_connection(conn))
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The observed worker is no longer confirmed. Refresh the task before stopping it.",
+            )
         needs_worker_stop = (
             current_worker_is_tracked
             or has_pending_stop

@@ -80,40 +80,32 @@ def test_pipeline_status_prefers_current_pr_observation(
 
     observed = now = int(time.time())
     monkeypatch.setattr(pipeline_status, "time", lambda: now)
-    task_id, url = create_task("Approved pull request")
     pr = "https://github.com/example/repo/pull/1"
+    task_id, url = create_task("Approved pull request")
     with get_db_conn() as conn, conn:
         conn.execute(
             "UPDATE tasks SET status='blocked', assignee='human', pr_url=?, metadata=? WHERE id=?",
-            (pr, json.dumps({"blocked_reason_type": "approved"}), task_id),
+            (pr, '{"blocked_reason_type": "approved"}', task_id),
         )
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
 
     def statuses():
-        listed = (
-            api_client.get(TASKS_URL, params={"search": task_id})
-            .raise_for_status()
-            .json()
-        )
+        listed = api_client.get(TASKS_URL).raise_for_status().json()
         detail = api_client.get(url).raise_for_status().json()["task"]
         session = api_client.get(f"{url}/session").raise_for_status().json()
         assert session["metadata"] == detail["metadata"]
         assert session["metadata"]["blocked_reason_type"] == "approved"
         assert session["assignee"] == detail["assignee"] == "human"
         assert listed["count"] == 1
-        assert listed["tasks"][0]["stage"] == detail["stage"] == "awaiting_merge"
-        status = detail["pipeline_status"]
-        assert (
-            listed["tasks"][0]["pipeline_status"]
-            == session["pipeline_status"]
-            == status
-        )
+        (entry,) = listed["tasks"]
+        status = entry["pipeline_status"]
+        assert entry["stage"] == detail["stage"] == "awaiting_merge"
+        assert status == session["pipeline_status"] == detail["pipeline_status"]
         return status
 
     unchecked = statuses()
     assert unchecked["key"] == "check_pr"
     assert "observed_at" not in unchecked
-    fence = pipeline_observation.begin_pr_observation(row, initialized_db)
+    fence = pipeline_observation.begin_pr_observation(_persisted_task(task_id), initialized_db)
     assert fence is not None
     pipeline_observation.publish_pr_observation(
         task_id,
@@ -130,17 +122,13 @@ def test_pipeline_status_prefers_current_pr_observation(
     deadline = observed + pipeline_status.PR_OBSERVATION_TTL
     now = deadline - 0.5
     fresh = statuses()
-    assert fresh["key"] == "waiting_for_merge"
-    assert fresh["activity"] is None
-    assert fresh["valid_until"] == deadline
-    assert fresh["observed_at"] == now
-    assert fresh["valid_until"] - fresh["observed_at"] == 0.5
+    assert (fresh["key"], fresh["activity"]) == ("waiting_for_merge", None)
+    assert (fresh["valid_until"], fresh["observed_at"]) == (deadline, now)
     assert "Verify the PR on GitHub" in fresh["next_action"]
 
     now = deadline
     expired = statuses()
-    assert expired["key"] == "check_pr"
-    assert expired["valid_until"] is None
+    assert (expired["key"], expired["valid_until"]) == ("check_pr", None)
     assert "observed_at" not in expired
     now = observed
     api_client.patch(url, json={"pr_url": pr[:-1] + "2"}).raise_for_status()
@@ -172,23 +160,22 @@ def test_pipeline_status_reads_dependencies_in_task_snapshot(
         return read_facts(cursor, rows, db_path)
 
     monkeypatch.setattr(tasks, "read_facts", change_links_after_task_read)
+    path = {"collection": TASKS_URL, "detail": url}.get(endpoint, f"{url}/{endpoint}")
+    body = api_client.get(path).raise_for_status().json()
     if endpoint == "collection":
-        response = api_client.get(TASKS_URL).raise_for_status().json()
-        by_id = {task["id"]: task for task in response["tasks"]}
+        by_id = {task["id"]: task for task in body["tasks"]}
         assert batches == [{parent, child, downstream}]
         assert by_id[parent]["status"] == "todo"
-        assert by_id[child]["blocking_parent_count"] == 1
-        status = by_id[child]["pipeline_status"]
+        task = by_id[child]
+        assert task["blocking_parent_count"] == 1
     else:
-        path = url if endpoint == "detail" else f"{url}/{endpoint}"
-        response = api_client.get(path).raise_for_status().json()
-        task = response["task"] if endpoint == "detail" else response
+        task = body["task"] if endpoint == "detail" else body
         assert batches == [{child}]
         assert [(link["id"], link["status"]) for link in task["parents"]] == [
             (parent, "todo")
         ]
         assert [link["id"] for link in task["children"]] == [downstream]
-        status = task["pipeline_status"]
+    status = task["pipeline_status"]
     assert status["key"] == "dependencies"
     assert status["next_action"] == "Inspect the linked blocking tasks."
 
@@ -215,11 +202,8 @@ def attach_builder_execution(monkeypatch):
 
     def attach(task_id, execution_id, **metadata):
         pid = 4242
-        metadata.update(
-            worker_execution_id=execution_id,
-            worker_process_identity={"pid": pid},
-            worker_pid=pid,
-        )
+        metadata.setdefault("worker_process_identity", {"pid": pid})
+        metadata.update(worker_execution_id=execution_id, worker_pid=pid)
         with get_db_conn() as conn, conn:
             conn.execute(
                 "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
@@ -266,6 +250,14 @@ def _persisted_activity(task_id):
             "WHERE task_id = ? ORDER BY id",
             (task_id,),
         ).fetchall()
+
+
+def _task_snapshot(api_client, task_id, url):
+    return (
+        _persisted_task(task_id),
+        _persisted_activity(task_id),
+        api_client.get(f"{url}/comments").raise_for_status().json(),
+    )
 
 
 def _set_block_reason(task_id, reason, metadata):
@@ -1565,7 +1557,7 @@ def test_task_session_routes_share_response_and_not_found_behavior(
     assert missing.json()["detail"] == "Task 'missing-task' not found"
 
 
-def test_task_dependencies(api_client: TestClient, default_board: str):
+def test_task_dependencies(api_client, default_board, create_task):
     """Verify linking and unlinking task dependencies with repo_alias and link_type."""
     with get_db_conn() as conn:
         for alias in ("common-lib", "order-service", "api-gateway"):
@@ -1575,55 +1567,22 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
             )
         conn.commit()
 
-    t1_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Parent Task",
-            "board_slug": default_board,
-            "repo_alias": "common-lib",
-        },
-    ).json()["id"]
-    t2_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Child Task",
-            "board_slug": default_board,
-            "repo_alias": "order-service",
-            "status": "todo",
-            "assignee": "zf-builder",
-        },
-    ).json()["id"]
-
-    # Verify repo_alias was set
-    t1_data = api_client.get(f"/api/plugins/zerofactory/tasks/{t1_id}").json()["task"]
-    assert t1_data["repo_alias"] == "common-lib"
-
-    # Link t1 as blocking parent of t2
-    link_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{t2_id}/dependencies",
-        json={"parent_id": t1_id, "link_type": "blocks"},
+    parent, parent_url = create_task("Parent Task", repo_alias="common-lib")
+    child, child_url = create_task(
+        "Child Task", repo_alias="order-service", status="todo", assignee="zf-builder"
     )
-    assert link_res.status_code == 200
-    assert link_res.json()["ok"] is True
-    assert link_res.json()["link_type"] == "blocks"
-
-    # Test peer link relates_to
-    t3_id = api_client.post(
-        "/api/plugins/zerofactory/tasks",
-        json={
-            "title": "Peer Task",
-            "board_slug": default_board,
-            "repo_alias": "api-gateway",
-        },
-    ).json()["id"]
-    peer_link_res = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{t3_id}/dependencies",
-        json={"parent_id": t2_id, "link_type": "relates_to"},
+    peer, peer_url = create_task("Peer Task", repo_alias="api-gateway")
+    parent_task = api_client.get(parent_url).raise_for_status().json()["task"]
+    assert parent_task["repo_alias"] == "common-lib"
+    blocker = _post(
+        api_client, f"{child_url}/dependencies", parent_id=parent, link_type="blocks"
     )
-    assert peer_link_res.status_code == 200
-    assert peer_link_res.json()["link_type"] == "relates_to"
-
-    child_url = f"{TASKS_URL}/{t2_id}"
+    assert blocker["ok"] is True
+    assert blocker["link_type"] == "blocks"
+    peer_link = _post(
+        api_client, f"{peer_url}/dependencies", parent_id=child, link_type="relates_to"
+    )
+    assert peer_link["link_type"] == "relates_to"
 
     def assert_session_links(expected_blockers):
         detail = api_client.get(child_url).raise_for_status().json()["task"]
@@ -1638,27 +1597,24 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
             assert session["pipeline_status"] == detail["pipeline_status"]
         return detail
 
-    child_details = assert_session_links(expected_blockers=1)
-    (matching_parent,) = child_details["parents"]
-    assert matching_parent["id"] == t1_id
-    assert matching_parent["link_type"] == "blocks"
-    assert matching_parent["repo_alias"] == "common-lib"
-    (matching_child,) = child_details["children"]
-    assert matching_child["id"] == t3_id
-    assert matching_child["link_type"] == "relates_to"
-    assert matching_child["repo_alias"] == "api-gateway"
-
-    # Delete link
-    del_res = api_client.delete(
-        f"/api/plugins/zerofactory/tasks/{t2_id}/dependencies/{t1_id}"
+    details = assert_session_links(expected_blockers=1)
+    (upstream,) = details["parents"]
+    (downstream,) = details["children"]
+    assert (upstream["id"], upstream["link_type"], upstream["repo_alias"]) == (
+        parent,
+        "blocks",
+        "common-lib",
     )
-    assert del_res.status_code == 200
-    assert del_res.json()["ok"] is True
-
-    # Check child task no longer has parent
+    assert (downstream["id"], downstream["link_type"], downstream["repo_alias"]) == (
+        peer,
+        "relates_to",
+        "api-gateway",
+    )
+    delete = api_client.delete(f"{child_url}/dependencies/{parent}").raise_for_status()
+    assert delete.json()["ok"] is True
     child_after = assert_session_links(expected_blockers=0)
     assert child_after["parents"] == []
-    assert child_after["children"] == child_details["children"]
+    assert child_after["children"] == details["children"]
 
 
 def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task):
@@ -1725,12 +1681,7 @@ def test_interview_reply_requires_current_question_when_bound(
 ):
     from dashboard.routes import tasks
 
-    task_id, url = create_task(
-        "Pending interview",
-        status="triage",
-        assignee="human",
-        metadata={"awaiting_interview": True},
-    )
+    task_id, url = create_task("Pending interview", status="triage", assignee="human")
     _set_human_gate(task_id, "Awaiting a decision", awaiting_interview=True)
     monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
     monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
@@ -1738,28 +1689,20 @@ def test_interview_reply_requires_current_question_when_bound(
     monkeypatch.setattr(tasks, "_trigger_async_dispatch", dispatch)
 
     def assert_projected_question(stage, question_id):
-        detail = api_client.get(url).raise_for_status().json()["task"]
-        assert (detail["stage"], detail["interview_question_id"]) == (stage, question_id)
-        for endpoint in ("session", "sessions"):
-            session = api_client.get(f"{url}/{endpoint}").raise_for_status().json()
-            assert (session["stage"], session["interview_question_id"]) == (
-                stage,
-                question_id,
-            )
+        for suffix in ("", "/session", "/sessions"):
+            body = api_client.get(url + suffix).raise_for_status().json()
+            task = body if suffix else body["task"]
+            assert (task["stage"], task["interview_question_id"]) == (stage, question_id)
 
     def reject_stale(question_id):
-        task = _persisted_task(task_id)
-        activity = _persisted_activity(task_id)
-        comments = api_client.get(f"{url}/comments").raise_for_status().json()
+        before = _task_snapshot(api_client, task_id, url)
         response = api_client.post(
             f"{url}/interview-reply",
             json={"selection": "Option A", "question_id": question_id},
         )
         assert response.status_code == 409
         assert "Refresh the task" in response.json()["detail"]
-        assert _persisted_task(task_id) == task
-        assert _persisted_activity(task_id) == activity
-        assert api_client.get(f"{url}/comments").raise_for_status().json() == comments
+        assert _task_snapshot(api_client, task_id, url) == before
         dispatch.assert_not_called()
 
     def insert_comment(body):
@@ -1816,6 +1759,83 @@ def test_interview_reply_rejects_non_pending_task_without_mutation(
     after = api_client.get(url).json()["task"]
     for field in ("status", "assignee", "metadata", "comments", "activity"):
         assert after[field] == before[field]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["packaging", "replacement", "unconfirmed", "pending", "quarantine", "current"],
+)
+def test_stop_requires_current_confirmed_execution(
+    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch, change
+):
+    from dispatcher import process_manager as pm
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    task_id, url = create_task("Stop the observed worker")
+    # Simulate the Windows launcher's liveness result; no real process is targeted.
+    identity = {
+        "version": pm._WORKER_WINDOWS_IDENTITY_VERSION,
+        "platform": "windows",
+        "db_path": str(initialized_db.resolve()),
+        "pid": 4242,
+        "token": "a" * 32,
+        "creation_time": 1000,
+        "boot_id": "b" * 16,
+        "job_membership_confirmed": True,
+    }
+    proc = SimpleNamespace(pid=4242, _zerofactory_worker_execution_id="observed")
+    pm._set_active_worker_db_identity(proc, initialized_db, identity)
+    monkeypatch.setattr(pm, "IS_WINDOWS", True)
+    monkeypatch.setattr(pm, "_win_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setitem(pm._active_workers, task_id, proc)
+    live = Mock(return_value=True)
+    monkeypatch.setattr(pm, "observe_windows_worker", live)
+    terminate = attach_builder_execution(
+        task_id, "observed", worker_process_identity=identity, started_at=1_800_000_000
+    )
+    with get_db_conn() as conn, conn:
+        _ensure_superseded_worker_stop_table(conn.cursor())
+    status = api_client.get(url).raise_for_status().json()["task"]["pipeline_status"]
+    expected = status["worker_execution_id"]
+    live.return_value = change != "unconfirmed"
+    row = _persisted_task(task_id)
+    metadata = json.loads(row["metadata"])
+    if change == "packaging":
+        metadata["awaiting_pr"] = True  # Handoff retains the builder's execution ID.
+    elif change == "replacement":
+        metadata["worker_execution_id"] = proc._zerofactory_worker_execution_id = "new"
+    elif change == "pending":
+        metadata["superseded_worker_stop_pending"] = {"worker_execution_id": "old"}
+    _set_block_reason(task_id, row["blocked_reason"], metadata)
+    if change == "quarantine":
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "INSERT INTO superseded_worker_stops "
+                "(task_id, worker_execution_id, pid, identity, created_at) "
+                "VALUES (?, 'old', 4243, ?, 1)",
+                (task_id, json.dumps({**identity, "pid": 4243})),
+            )
+    before = _task_snapshot(api_client, task_id, url)
+    response = api_client.post(f"{url}/stop", params={"expected_execution_id": expected})
+    if change == "current":
+        stopped = response.raise_for_status().json()
+        assert stopped["stopped"] is True
+        saved = _persisted_task(task_id)
+        assert (saved["status"], saved["worker_pid"]) == ("blocked", None)
+        terminate.assert_called_once()
+        assert terminate.call_args.kwargs["execution_id"] == expected
+    else:
+        assert response.status_code == 409
+        assert "Refresh the task" in response.json()["detail"]
+        terminate.assert_not_called()
+        assert _task_snapshot(api_client, task_id, url) == before
+        if change == "quarantine":
+            with get_db_conn() as conn:
+                stopped = conn.execute(
+                    "SELECT worker_execution_id, state FROM superseded_worker_stops WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                assert tuple(stopped) == ("old", "quarantined")
 
 
 def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(

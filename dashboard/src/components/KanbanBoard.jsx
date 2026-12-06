@@ -17,7 +17,7 @@ export function KanbanBoard(props) {
     selectedBoard,
     currentBoard,
     stoppingSessionId,
-    handleStopTaskSession,
+    handleStopProjectedWorker,
     handleAdvanceTask,
     handleTriageTask
   } = props;
@@ -253,7 +253,7 @@ export function KanbanBoard(props) {
                                       })()
                                     ),
                                     React.createElement(PipelineStatus, {
-                                      task: t, onStop: handleStopTaskSession, stopping: stoppingSessionId === t.id,
+                                      task: t, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === t.id,
                                     }),
                                     t.session_progress?.sessions?.length > 0 &&
                                     (() => {
