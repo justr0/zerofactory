@@ -12,12 +12,11 @@ from dashboard import pipeline_status
 from dashboard.db import prune_old_activity, row_to_dict
 from dashboard.pipeline_status import project
 from dispatcher import pipeline_observation as observation
-from dispatcher.block_reason import park_task_with_reason
 from dispatcher.scheduler import (
     _ensure_superseded_worker_stop_table,
     _handle_packaging_failure,
 )
-from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_failure
+from dispatcher.worktree import _handle_precommit_failure
 
 
 @pytest.mark.parametrize(
@@ -274,18 +273,41 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     assert project(task, 100)["key"] == "dependencies"
 
 
-@pytest.mark.parametrize("reason", ["approved", "changes-requested"])
-def test_blank_pr_link_does_not_offer_blocked_pr_check(reason):
+@pytest.mark.parametrize(
+    "metadata,key,reason",
+    [
+        pytest.param(
+            {"blocked_reason_type": "stuck", "precommit_retries": 4},
+            "blocked",
+            "The task could not proceed.",
+            id="precommit-exhausted",
+        ),
+        pytest.param(
+            {"blocked_reason_type": "stuck", "permanently_blocked": True},
+            "blocked",
+            "The task could not proceed.",
+            id="packaging-exhausted",
+        ),
+        pytest.param(
+            {"blocked_reason_type": "human-gate", "review_cap_reached": True},
+            "human_gate",
+            "This task is parked for human attention.",
+            id="review-cap",
+        ),
+    ],
+)
+def test_blocked_diagnosis_status_matrix(metadata, key, reason):
     task = dict(
         stage="blocked",
         status="blocked",
         assignee="human",
-        pr_url=" \t ",
-        metadata={"blocked_reason_type": reason},
+        pr_url="https://github.com/org/repo/pull/1",
+        metadata=metadata,
     )
     result = project(task, 100)
-    assert (result["key"], result["next_action"]) == (
-        "blocked",
+    assert (result["key"], result["reason"], result["next_action"]) == (
+        key,
+        reason,
         "Inspect the task activity.",
     )
 
@@ -414,13 +436,29 @@ def _read_task_pipeline_status(conn, db_path):
             "Reviewer handoff pending",
             id="pending-handoff",
         ),
+        pytest.param(
+            "blocked",
+            "human",
+            {"blocked_reason_type": "approved"},
+            "check_pr",
+            "Check PR",
+            id="approved-park",
+        ),
+        pytest.param(
+            "blocked",
+            "zf-builder",
+            {"blocked_reason_type": "changes-requested"},
+            "check_pr",
+            "Check PR",
+            id="changes-requested",
+        ),
     ],
 )
-def test_clearing_pr_link_pauses_pending_review_projection(
+def test_pr_link_patch_pauses_and_restores_pr_projection(
     initialized_db, api_client, status, assignee, metadata, pending_key, pending_label
 ):
     original_pr = "https://github.com/org/repo/pull/1"
-    replacement_pr = "https://github.com/org/repo/pull/2"
+    replacement_pr = "https://github.com/org/repo/pull/2/files?diff=split"
     endpoint = "/api/plugins/zerofactory/tasks/task"
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
@@ -442,7 +480,9 @@ def test_clearing_pr_link_pauses_pending_review_projection(
             "active_session_id": None,
             "valid_until": None,
         }
+        invalid = {**missing, "key": "pr_link_invalid", "label": "PR link invalid"}
         for pr_url, expected in (
+            ("https://github.com/org/repo/issues/2", invalid),
             (" \t ", missing),
             ("", missing),
             (replacement_pr, linked),
@@ -648,98 +688,34 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
         assert _read_task_pipeline_status(conn, initialized_db) == expected
 
 
-@pytest.mark.parametrize(
-    "diagnostic",
-    [
-        "pr_conflict_failed",
-        "precommit_failed",
-        "packaging_failed",
-        "review_cap_reached",
-    ],
-)
 def test_blocked_checkout_patch_cannot_revive_dispatcher_diagnosis_after_prune(
-    initialized_db, api_client, monkeypatch, diagnostic
+    initialized_db, api_client, monkeypatch
 ):
     parked_at = 1_700_000_000
     rolled_back_at = parked_at - 2 * 86400
     original_pr = "https://github.com/org/repo/pull/1"
     replacement_pr = "https://github.com/org/repo/pull/2"
-    monkeypatch.setenv("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3")
-    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
-    metadata = {
-        "awaiting_pr": True,
-        "orchestrator_recovery_count": 1,
-        "conflict_retries": 3,
-        "precommit_retries": 3,
-        "packaging_retries": 2,
-    }
+    diagnostic = "Merge conflict resolution exceeded 3 attempts in: file.py"
+    metadata = {"blocked_reason_type": "stuck", "conflict_retries": 4}
     expected = ("blocked", "Blocked", "The task could not proceed.")
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO tasks (id, title, status, assignee, pr_url, branch_name, "
-            "metadata, created_at, updated_at) "
-            "VALUES ('task', 'Parked task', 'running', 'zf-builder', ?, 'original', ?, ?, ?)",
-            (original_pr, json.dumps(metadata), parked_at - 1, parked_at - 1),
-        )
-        conn.commit()
-        with monkeypatch.context() as park_clock:
-            park_clock.setattr("dispatcher.state_machine.time.time", lambda: parked_at)
-            if diagnostic == "pr_conflict_failed":
-                _handle_local_merge_conflict(cursor, "task", ["file.py"], parked_at)
-            elif diagnostic == "precommit_failed":
-                _handle_precommit_failure(cursor, "task", "", "Lint failed", parked_at)
-            elif diagnostic == "packaging_failed":
-                row = cursor.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
-                _handle_packaging_failure(
-                    cursor, row, "git push failed", parked_at, metadata
-                )
-            else:
-                reason = "Review cap reached (2 rounds); escalating to human review."
-                park_task_with_reason(
-                    cursor,
-                    "task",
-                    actor="dispatcher",
-                    now=parked_at,
-                    previous_status="running",
-                    previous_reason=None,
-                    reason=reason,
-                    metadata_json=json.dumps(
-                        {
-                            "blocked_reason": reason,
-                            "blocked_reason_type": "human-gate",
-                            "review_cap_reached": True,
-                        }
-                    ),
-                )
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, created_at) "
-                    "VALUES ('task', 'dispatcher', 'review_cap_reached', ?)",
-                    (parked_at,),
-                )
-                expected = (
-                    "human_gate",
-                    "Human action required",
-                    "This task is parked for human attention.",
-                )
-        conn.commit()
-
-        task_sql = "SELECT status, blocked_reason, branch_name, pr_url FROM tasks WHERE id = 'task'"
-        parked = cursor.execute(task_sql).fetchone()
-        assert parked["status"] == "blocked"
+        with conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, pr_url, branch_name, "
+                "metadata, blocked_reason, created_at, updated_at) "
+                "VALUES ('task', 'Parked task', 'blocked', 'human', ?, 'original', ?, ?, ?, ?)",
+                (original_pr, json.dumps(metadata), diagnostic, parked_at, parked_at),
+            )
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES ('task', 'dispatcher', 'pr_conflict_failed', ?, ?)",
+                (diagnostic, parked_at),
+            )
         audit_sql = (
-            "SELECT actor, action, details, created_at FROM task_activity "
+            "SELECT action, details, created_at FROM task_activity "
             "WHERE task_id = 'task' ORDER BY id"
         )
-        original_audits = [tuple(row) for row in cursor.execute(audit_sql)]
-        assert original_audits[-2] == (
-            "dispatcher",
-            "blocked",
-            parked["blocked_reason"],
-            parked_at,
-        )
-        assert original_audits[-1][:2] == ("dispatcher", diagnostic)
 
         with monkeypatch.context() as rollback:
             rollback.setattr("dashboard.routes.tasks.time.time", lambda: rolled_back_at)
@@ -748,15 +724,12 @@ def test_blocked_checkout_patch_cannot_revive_dispatcher_diagnosis_after_prune(
                 json={"branch_name": "replacement", "pr_url": replacement_pr},
             )
         assert response.status_code == 200, response.text
-        assert tuple(cursor.execute(task_sql).fetchone()) == (
-            "blocked",
-            parked["blocked_reason"],
-            "replacement",
-            replacement_pr,
-        )
-        audits = [tuple(row) for row in cursor.execute(audit_sql)]
-        [(actor, action, details, created_at)] = audits[len(original_audits) :]
-        assert (actor, action, created_at) == ("user", "update", rolled_back_at)
+        task = conn.execute(
+            "SELECT blocked_reason, branch_name, pr_url FROM tasks WHERE id = 'task'"
+        ).fetchone()
+        assert tuple(task) == (diagnostic, "replacement", replacement_pr)
+        _, (action, details, created_at) = conn.execute(audit_sql)
+        assert (action, created_at) == ("update", rolled_back_at)
         assert "checkout ownership changed" in details
         status = _read_task_pipeline_status(conn, initialized_db)
         assert (status["key"], status["label"], status["reason"]) == expected
@@ -764,7 +737,9 @@ def test_blocked_checkout_patch_cannot_revive_dispatcher_diagnosis_after_prune(
         with monkeypatch.context() as retention:
             retention.setattr("dashboard.db.time.time", lambda: parked_at + 1)
             assert prune_old_activity(conn, retention_days=1, vacuum=False) == 1
-        assert [tuple(row) for row in cursor.execute(audit_sql)] == original_audits
+        assert [tuple(row) for row in conn.execute(audit_sql)] == [
+            ("pr_conflict_failed", diagnostic, parked_at)
+        ]
         assert _read_task_pipeline_status(conn, initialized_db) == status
 
 

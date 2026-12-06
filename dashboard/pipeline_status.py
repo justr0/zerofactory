@@ -35,6 +35,17 @@ def execution_id(task: dict) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _pr_link_problem(pr_url: object) -> tuple[str, str] | None:
+    if pr_url is None or (isinstance(pr_url, str) and not pr_url.strip()):
+        return "pr_link_missing", "PR link missing"
+
+    from dispatcher.scheduler import _github_pr_identity
+
+    if _github_pr_identity(pr_url) is None:
+        return "pr_link_invalid", "PR link invalid"
+    return None
+
+
 def project(
     task: dict,
     now: float,
@@ -50,8 +61,6 @@ def project(
     meta = meta if isinstance(meta, dict) else {}
     parents = task.get("blocking_parent_count", 0)
     held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
-    pr_url = task.get("pr_url")
-    has_pr = bool(pr_url and str(pr_url).strip())
 
     def result(
         key, label, reason=None, next_action=None, activity=None, sid=None, expires=None
@@ -94,7 +103,10 @@ def project(
                 "Waiting on dependencies",
                 next_action="Inspect the linked blocking tasks.",
             )
-        approval_park = has_pr and approved_park(task)
+        if kind in ("approved", "changes-requested"):
+            if problem := _pr_link_problem(task.get("pr_url")):
+                return result(*problem, next_action=RESTORE_PR)
+        approval_park = kind == "approved" and approved_park(task)
         if approval_park:
             if pr_details is not None:
                 try:
@@ -135,7 +147,7 @@ def project(
                     pass
         # The parked reason can survive relinking. It indicates where to look,
         # not what GitHub says about the currently linked PR.
-        if approval_park or (kind == "changes-requested" and has_pr):
+        if approval_park or kind == "changes-requested":
             return result("check_pr", "Check PR", next_action="Check the PR on GitHub.")
         if stage == "awaiting_merge":
             return result(
@@ -154,10 +166,8 @@ def project(
                 INSPECT,
             )
         if meta.get("reviewer_handoff_pending"):
-            if not has_pr:
-                return result(
-                    "pr_link_missing", "PR link missing", next_action=RESTORE_PR
-                )
+            if problem := _pr_link_problem(task.get("pr_url")):
+                return result(*problem, next_action=RESTORE_PR)
             return result(
                 "reviewer_handoff",
                 "Reviewer handoff pending",
@@ -188,10 +198,8 @@ def project(
             and status == "todo"
             and meta.get("reviewer_orphan_recovered")
         ):
-            if not has_pr:
-                return result(
-                    "pr_link_missing", "PR link missing", next_action=RESTORE_PR
-                )
+            if problem := _pr_link_problem(task.get("pr_url")):
+                return result(*problem, next_action=RESTORE_PR)
             return result(
                 "verdict_pending",
                 "Waiting for PR verdict",
