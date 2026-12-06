@@ -592,7 +592,7 @@ def test_live_packaging_uses_latest_same_task_audit(initialized_db, prior_audit)
 @pytest.mark.parametrize(
     "retain_newer_audit", [False, True], ids=["trailing", "interior"]
 )
-def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
+def test_recoverable_packaging_retry_requires_current_proof(
     initialized_db, api_client, monkeypatch, retain_newer_audit
 ):
     retry_at = 1_700_000_000
@@ -610,6 +610,11 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
         "active_session_id": None,
         "valid_until": None,
     }
+    queued = {
+        **expected,
+        "key": "packaging_retry",
+        "label": "Packaging retry queued",
+    }
     active = {
         **expected,
         "key": "packaging_active",
@@ -623,7 +628,7 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             "INSERT INTO tasks (id, title, status, assignee, workspace_path, pr_url, "
             "metadata, created_at, updated_at) "
             "VALUES ('task', 'Packaging', 'running', 'zf-builder', '/checkout', ?, "
-            "'{\"awaiting_pr\":true}', ?, ?)",
+            '\'{"awaiting_pr":true,"last_packaging_error":"old error"}\', ?, ?)',
             (original_pr, retry_at - 1, retry_at - 1),
         )
         conn.execute(
@@ -632,23 +637,24 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             (retry_at, retry_at),
         )
 
-        def append_retained_audit():
+        def append_retained_audit(count=1):
             with conn:
-                conn.execute(
+                conn.executemany(
                     "INSERT INTO task_activity (task_id, actor, action, created_at) "
                     "VALUES ('other', 'user', 'update', ?)",
-                    (retry_at,),
+                    [(retry_at,)] * count,
                 )
 
         task_sql = "SELECT * FROM tasks WHERE id = 'task'"
         row = conn.execute(task_sql).fetchone()
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
         _handle_packaging_failure(
             conn.cursor(), row, "git push failed", retry_at, json.loads(row["metadata"])
         )
         conn.commit()
         retry_row = row_to_dict(conn.execute(task_sql).fetchone())
         assert retry_row["metadata"]["last_packaging_error"] == "git push failed"
-        assert _read_task_pipeline_status(conn, initialized_db) == expected
+        assert _read_task_pipeline_status(conn, initialized_db) == queued
         audit_sql = (
             "SELECT actor, action, details, created_at FROM task_activity "
             "WHERE task_id = 'task' ORDER BY id"
@@ -662,14 +668,30 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
                 retry_at,
             )
         ]
+        append_retained_audit(512)
+        assert _read_task_pipeline_status(conn, initialized_db) == queued
+
+        # A stale digest is insufficient even with no newer audit or gap.
+        conn.execute("SAVEPOINT stale_retry")
+        conn.execute("UPDATE tasks SET pr_url = ? WHERE id = 'task'", (replacement_pr,))
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
+        conn.execute("ROLLBACK TO stale_retry")
+        conn.execute("RELEASE stale_retry")
 
         finish = observation.begin_packaging(retry_row, initialized_db, conn)
         assert finish is not None
         try:
             assert _read_task_pipeline_status(conn, initialized_db) == active
+            with conn:
+                conn.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, created_at) "
+                    "VALUES ('task', 'user', 'comment', ?)",
+                    (rolled_back_at,),
+                )
+            assert _read_task_pipeline_status(conn, initialized_db) == expected
             # PATCH saves the restored task timestamp before sampling the clock
-            # again for the audit. Only the ownership audits become eligible
-            # for retention, while the original attempt still holds its lock.
+            # again for the audit. The newer comment and ownership audits are
+            # eligible for retention while the original attempt holds its lock.
             with monkeypatch.context() as rollback:
                 rollback.setattr(
                     "dashboard.routes.tasks.time",
@@ -685,7 +707,11 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
 
             replayed_row = row_to_dict(conn.execute(task_sql).fetchone())
             assert observation.digest(replayed_row) == observation.digest(retry_row)
-            updates = [tuple(row) for row in conn.execute(audit_sql)][1:]
+            updates = [
+                tuple(row)
+                for row in conn.execute(audit_sql)
+                if row["action"] == "update"
+            ]
             assert len(updates) == 2
             assert all(
                 actor == "user"
@@ -698,7 +724,7 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
                 append_retained_audit()
             with conn, monkeypatch.context() as retention:
                 retention.setattr("dashboard.db.time.time", lambda: retry_at + 1)
-                assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
+                assert prune_old_activity(conn, retention_days=1, vacuum=False) == 3
             assert [tuple(row) for row in conn.execute(audit_sql)] == retry_audit
             assert _read_task_pipeline_status(conn, initialized_db) == expected
         finally:

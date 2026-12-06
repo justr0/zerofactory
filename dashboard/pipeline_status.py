@@ -62,6 +62,7 @@ def project(
     *,
     worker=False,
     packaging=False,
+    packaging_retry=False,
     pr_details: str | None = None,
 ) -> dict:
     """Classify current facts, never an assignee, session heuristic or PR link alone."""
@@ -190,6 +191,8 @@ def project(
                 activity="dispatcher",
                 expires=int(now) + RUNTIME_TTL,
             )
+        if packaging_retry:
+            return result("packaging_retry", "Packaging retry queued")
         return result("awaiting_packaging", "Awaiting packaging")
     if stage in AGENT_STAGES:
         queued, active = AGENT_STAGES[stage]
@@ -383,10 +386,10 @@ def _audit_coverage(cursor: sqlite3.Cursor, after: int) -> tuple[int, int]:
 
 def read_facts(
     cursor: sqlite3.Cursor, tasks: list[dict], db_path: Path
-) -> tuple[set[str], set[tuple[str, str | None]], dict[str, str]]:
-    """Read batched dependency, packaging activity, quarantine, and PR facts."""
+) -> tuple[set[str], set[str], set[tuple[str, str | None]], dict[str, str]]:
+    """Read batched dependency, packaging, quarantine, and PR facts."""
     if not tasks:
-        return set(), set(), {}
+        return set(), set(), set(), {}
     ids = {task["id"]: task for task in tasks}
     placeholders = ",".join("?" for _ in ids)
     for task in tasks:
@@ -400,23 +403,32 @@ def read_facts(
         tuple(ids),
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
-    attempts = {}
-    for task_id, task in ids.items():
-        if (
-            task["stage"] == "packaging"
-            and task["status"] == "running"
-            and (attempt := _packaging_candidate(task, db_path)) is not None
+    packaging_ids = [
+        task_id
+        for task_id, task in ids.items()
+        if task["stage"] == "packaging" and task["status"] == "running"
+    ]
+    attempts = {
+        task_id: attempt
+        for task_id in packaging_ids
+        if (attempt := _packaging_candidate(ids[task_id], db_path)) is not None
+    }
+    retry_candidates = {}
+    if packaging_ids:
+        packaging_placeholders = ",".join("?" for _ in packaging_ids)
+        for task_id, activity_id, retry_digest in cursor.execute(
+            "SELECT t.id, a.id, CASE WHEN a.actor = 'dispatcher' "
+            "AND a.action = 'pipeline_packaging_retry' THEN a.details END "
+            "FROM tasks t JOIN task_activity a ON a.id = ("
+            "SELECT id FROM task_activity WHERE task_id = t.id ORDER BY id DESC LIMIT 1"
+            f") WHERE t.id IN ({packaging_placeholders})",
+            packaging_ids,
         ):
-            attempts[task_id] = attempt
-    if attempts:
-        packaging_placeholders = ",".join("?" for _ in attempts)
-        for task_id, activity_id in cursor.execute(
-            "SELECT t.id, (SELECT MAX(a.id) FROM task_activity a WHERE a.task_id = t.id) "
-            f"FROM tasks t WHERE t.id IN ({packaging_placeholders})",
-            tuple(attempts),
-        ):
-            if activity_id is not None and activity_id > attempts[task_id][2]:
+            attempt = attempts.get(task_id)
+            if attempt is not None and activity_id > attempt[2]:
                 del attempts[task_id]
+            if retry_digest is not None and retry_digest == digest(ids[task_id]):
+                retry_candidates[task_id] = activity_id
     try:
         stopped = {
             (r[0], r[1])
@@ -453,11 +465,13 @@ def read_facts(
     oldest = min(
         chain(
             (after for _, _, after in attempts.values()),
+            retry_candidates.values(),
             (after for after, _ in pr_candidates.values()),
         ),
         default=None,
     )
     active_packaging = set()
+    queued_retries = set()
     pr_details = {}
     if oldest is not None:
         floor, ceiling = _audit_coverage(cursor, oldest)
@@ -476,16 +490,21 @@ def read_facts(
                         active_packaging.add(task_id)
                 except (OSError, ValueError):
                     pass
+        queued_retries = {
+            task_id
+            for task_id, after in retry_candidates.items()
+            if floor <= after <= ceiling
+        }
         pr_details = {
             task_id: details
             for task_id, (after, details) in pr_candidates.items()
             if floor <= after <= ceiling
         }
-    return active_packaging, stopped, pr_details
+    return active_packaging, queued_retries, stopped, pr_details
 
 
 def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
-    active_packaging, stopped, pr_details = facts
+    active_packaging, queued_retries, stopped, pr_details = facts
     now = time()
     for task in tasks:
         task_id = task["id"]
@@ -495,5 +514,6 @@ def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
             now,
             worker=(task_id, execution) not in stopped and worker_active(task, db_path),
             packaging=task_id in active_packaging,
+            packaging_retry=task_id in queued_retries,
             pr_details=pr_details.get(task_id),
         )
