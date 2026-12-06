@@ -1720,6 +1720,83 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     _assert_no_block_reason(task_after)
 
 
+def test_interview_reply_requires_current_question_when_bound(
+    api_client, create_task, monkeypatch
+):
+    from dashboard.routes import tasks
+
+    task_id, url = create_task(
+        "Pending interview",
+        status="triage",
+        assignee="human",
+        metadata={"awaiting_interview": True},
+    )
+    _set_human_gate(task_id, "Awaiting a decision", awaiting_interview=True)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
+    dispatch = Mock()
+    monkeypatch.setattr(tasks, "_trigger_async_dispatch", dispatch)
+
+    def assert_projected_question(stage, question_id):
+        detail = api_client.get(url).raise_for_status().json()["task"]
+        assert (detail["stage"], detail["interview_question_id"]) == (stage, question_id)
+        for endpoint in ("session", "sessions"):
+            session = api_client.get(f"{url}/{endpoint}").raise_for_status().json()
+            assert (session["stage"], session["interview_question_id"]) == (
+                stage,
+                question_id,
+            )
+
+    def reject_stale(question_id):
+        task = _persisted_task(task_id)
+        activity = _persisted_activity(task_id)
+        comments = api_client.get(f"{url}/comments").raise_for_status().json()
+        response = api_client.post(
+            f"{url}/interview-reply",
+            json={"selection": "Option A", "question_id": question_id},
+        )
+        assert response.status_code == 409
+        assert "Refresh the task" in response.json()["detail"]
+        assert _persisted_task(task_id) == task
+        assert _persisted_activity(task_id) == activity
+        assert api_client.get(f"{url}/comments").raise_for_status().json() == comments
+        dispatch.assert_not_called()
+
+    def insert_comment(body):
+        # Deliberately tie timestamps: the later question should win by ID.
+        with get_db_conn() as conn, conn:
+            return conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) "
+                "VALUES (?, 'zf-orchestrator', ?, 1)",
+                (task_id, body),
+            ).lastrowid
+
+    assert_projected_question("interview", None)
+    reject_stale(1)
+    initial = insert_comment("Grill-with-Docs: Decision Required\nOption A: Stable keys")
+    assert_projected_question("interview", initial)
+    current = insert_comment("Grill-with-Docs **Question:** What about composite keys?")
+    insert_comment("Discussion quoting Grill-with-Docs: Decision Required")
+    pair = api_client.get(f"{url}/interview").raise_for_status().json()
+    assert pair["question"]["id"] == current
+    assert pair["reply"] is None
+    assert_projected_question("interview", current)
+    reject_stale(initial)
+
+    reply = _post(
+        api_client,
+        f"{url}/interview-reply",
+        selection="Use composite keys",
+        question_id=current,
+    )
+    dispatch.assert_called_once_with("interview_reply")
+    assert_projected_question("grill", None)
+    pair = api_client.get(f"{url}/interview").raise_for_status().json()
+    assert pair["question"]["id"] == current
+    assert pair["reply"]["id"] == reply["comment_id"]
+    assert "Use composite keys" in pair["reply"]["body"]
+
+
 @pytest.mark.parametrize("status", ["done", "running", "triage"])
 def test_interview_reply_rejects_non_pending_task_without_mutation(
     api_client, create_task, status

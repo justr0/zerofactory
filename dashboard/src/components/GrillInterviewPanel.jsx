@@ -4,29 +4,34 @@ import { MarkdownView } from "./MarkdownView.jsx";
 import { API_BASE } from "../constants.js";
 import { fetchJSON } from "../sdk.js";
 
+const STALE_QUESTION_MESSAGE =
+  "The interview question changed. Refresh the task and review the current question before answering.";
+
 export function GrillInterviewPanel({
   task,
+  detailVersion,
   lastInterviewReply,
   canStartTriage,
   loadTaskDetails,
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  const { id: taskId, stage } = task;
+  const { id: taskId, stage, interview_question_id: projectedQuestionId } = task;
   const isInterview = stage === "interview";
   const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
   const [read, setRead] = useState(null);
   const [attempt, setAttempt] = useState(0);
+  const [rejectedQuestionId, setRejectedQuestionId] = useState(null);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
 
-  // The session projection can skip the exit from one interview and see the
-  // next in the same stage. The recorded reply still changes between rounds.
+  // Check the question identity as well as stage and reply: a replacement
+  // question can arrive without either the stage or the last reply changing.
   const request = useMemo(
-    () => ({ taskId, isInterview, repliedAt, selection, notes, attempt }),
-    [taskId, isInterview, repliedAt, selection, notes, attempt]
+    () => ({ taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, attempt }),
+    [taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, attempt]
   );
   useEffect(() => {
     let active = true;
@@ -52,6 +57,20 @@ export function GrillInterviewPanel({
     );
   }
   const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
+  const questionId = read.pair.question?.id;
+  const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
+
+  const handleReplyError = (err, action) => {
+    // Preserve other conflicts' details (e.g. checkout provisioning), but
+    // handle a status-only response when no detail is available.
+    if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
+      setRejectedQuestionId(questionId);
+      setAttempt(current => current + 1);
+      showToast(STALE_QUESTION_MESSAGE, "warning");
+      return;
+    }
+    showToast(`Failed to ${action}: ${err.message}`, "error");
+  };
 
   // Trigger Grill-with-Docs or Sequential EGM triage dispatch
   const handleStartTriage = async (mode = "grill") => {
@@ -82,6 +101,7 @@ export function GrillInterviewPanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          question_id: questionId,
           selection: opt.label,
           notes: "",
           advance: true
@@ -91,7 +111,7 @@ export function GrillInterviewPanel({
       await loadTaskDetails(task.id);
       loadTasksAndStats();
     } catch (err) {
-      showToast(`Failed to submit response: ${err.message}`, "error");
+      handleReplyError(err, "submit response");
     } finally {
       setIsSubmitting(false);
       setSubmittingKey(null);
@@ -113,6 +133,7 @@ export function GrillInterviewPanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          question_id: questionId,
           selection: `Custom / Other: ${customNotes.trim()}`,
           notes: customNotes.trim(),
           advance: true
@@ -123,7 +144,7 @@ export function GrillInterviewPanel({
       await loadTaskDetails(task.id);
       loadTasksAndStats();
     } catch (err) {
-      showToast(`Failed to submit custom answer: ${err.message}`, "error");
+      handleReplyError(err, "submit custom answer");
     } finally {
       setIsSubmitting(false);
       setSubmittingKey(null);
@@ -162,14 +183,16 @@ export function GrillInterviewPanel({
               "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " +
               (interview.hasReplied
                 ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-                : "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse")
+                : canAnswer
+                  ? "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse"
+                  : "bg-slate-800 border-slate-700 text-slate-300")
           },
           React.createElement("span", {
             className:
               "w-2 h-2 rounded-full " +
-              (interview.hasReplied ? "bg-emerald-400" : "bg-amber-400")
+              (interview.hasReplied ? "bg-emerald-400" : canAnswer ? "bg-amber-400" : "bg-slate-400")
           }),
-          interview.hasReplied ? "Decision Recorded" : "Awaiting Human Input"
+          interview.hasReplied ? "Decision Recorded" : canAnswer ? "Awaiting Human Input" : "Not Accepting Answers"
         )
       ),
 
@@ -249,7 +272,7 @@ export function GrillInterviewPanel({
         ),
 
       // When awaiting input: render interactive option buttons & custom other input
-      !interview.hasReplied &&
+      canAnswer && !interview.hasReplied &&
         React.createElement(
           "div",
           { className: "space-y-3" },

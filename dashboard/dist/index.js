@@ -2861,12 +2861,14 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	//#endregion
 	//#region dashboard/src/components/GrillInterviewPanel.jsx
-	function GrillInterviewPanel({ task, lastInterviewReply, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
-		const { id: taskId, stage } = task;
+	var STALE_QUESTION_MESSAGE = "The interview question changed. Refresh the task and review the current question before answering.";
+	function GrillInterviewPanel({ task, detailVersion, lastInterviewReply, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
+		const { id: taskId, stage, interview_question_id: projectedQuestionId } = task;
 		const isInterview = stage === "interview";
 		const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
 		const [read, setRead] = useState(null);
 		const [attempt, setAttempt] = useState(0);
+		const [rejectedQuestionId, setRejectedQuestionId] = useState(null);
 		const [customNotes, setCustomNotes] = useState("");
 		const [submittingKey, setSubmittingKey] = useState(null);
 		const [isSubmitting, setIsSubmitting] = useState(false);
@@ -2874,16 +2876,20 @@ var ZeroFactoryDashboard = (function(exports) {
 		const request = useMemo(() => ({
 			taskId,
 			isInterview,
+			projectedQuestionId,
 			repliedAt,
 			selection,
 			notes,
+			detailVersion,
 			attempt
 		}), [
 			taskId,
 			isInterview,
+			projectedQuestionId,
 			repliedAt,
 			selection,
 			notes,
+			detailVersion,
 			attempt
 		]);
 		useEffect(() => {
@@ -2913,6 +2919,17 @@ var ZeroFactoryDashboard = (function(exports) {
 			onClick: () => setAttempt((current) => current + 1)
 		}, "Retry"));
 		const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
+		const questionId = read.pair.question?.id;
+		const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
+		const handleReplyError = (err, action) => {
+			if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
+				setRejectedQuestionId(questionId);
+				setAttempt((current) => current + 1);
+				showToast(STALE_QUESTION_MESSAGE, "warning");
+				return;
+			}
+			showToast(`Failed to ${action}: ${err.message}`, "error");
+		};
 		const handleStartTriage = async (mode = "grill") => {
 			setIsDispatchingTriage(mode);
 			try {
@@ -2938,6 +2955,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({
+						question_id: questionId,
 						selection: opt.label,
 						notes: "",
 						advance: true
@@ -2947,7 +2965,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				await loadTaskDetails(task.id);
 				loadTasksAndStats();
 			} catch (err) {
-				showToast(`Failed to submit response: ${err.message}`, "error");
+				handleReplyError(err, "submit response");
 			} finally {
 				setIsSubmitting(false);
 				setSubmittingKey(null);
@@ -2966,6 +2984,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({
+						question_id: questionId,
 						selection: `Custom / Other: ${customNotes.trim()}`,
 						notes: customNotes.trim(),
 						advance: true
@@ -2976,18 +2995,18 @@ var ZeroFactoryDashboard = (function(exports) {
 				await loadTaskDetails(task.id);
 				loadTasksAndStats();
 			} catch (err) {
-				showToast(`Failed to submit custom answer: ${err.message}`, "error");
+				handleReplyError(err, "submit custom answer");
 			} finally {
 				setIsSubmitting(false);
 				setSubmittingKey(null);
 			}
 		};
-		if (interview) return React.createElement("div", { className: "rounded-xl border p-4 space-y-4 shadow-sm transition-all " + (interview.hasReplied ? "bg-slate-950/60 border-slate-800" : "bg-indigo-950/30 border-indigo-500/40 shadow-indigo-950/20") }, React.createElement("div", { className: "flex items-center justify-between gap-2 flex-wrap" }, React.createElement("div", { className: "flex items-center gap-2" }, React.createElement("span", { className: "text-base" }, "🧭"), React.createElement("span", { className: "font-semibold text-xs text-indigo-200 tracking-wide uppercase" }, "Grill-with-Docs • Requirements & Design Interview")), React.createElement("span", { className: "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " + (interview.hasReplied ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300" : "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse") }, React.createElement("span", { className: "w-2 h-2 rounded-full " + (interview.hasReplied ? "bg-emerald-400" : "bg-amber-400") }), interview.hasReplied ? "Decision Recorded" : "Awaiting Human Input")), React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-3.5 space-y-2 text-xs text-slate-200" }, React.createElement("div", { className: "font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Design Decision / Clarification Question:")), React.createElement("div", { className: "pl-5" }, React.createElement(MarkdownView, { content: interview.questionText })), interview.contextText && React.createElement("div", { className: "mt-2 pt-2 border-t border-slate-800 text-[0.6875rem] text-slate-400 space-y-1" }, React.createElement("div", { className: "flex items-center gap-1.5 font-semibold text-slate-400" }, React.createElement("span", null, "📚"), React.createElement("span", null, "Documentation Context:")), React.createElement("div", { className: "pl-5 font-mono text-[0.625rem] text-slate-300" }, React.createElement(MarkdownView, { content: interview.contextText })))), interview.hasReplied && React.createElement("div", { className: "space-y-2.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-xs text-emerald-300 space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold flex items-center gap-1.5" }, React.createElement("span", null, "✓"), React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")), canStartTriage && React.createElement("button", {
+		if (interview) return React.createElement("div", { className: "rounded-xl border p-4 space-y-4 shadow-sm transition-all " + (interview.hasReplied ? "bg-slate-950/60 border-slate-800" : "bg-indigo-950/30 border-indigo-500/40 shadow-indigo-950/20") }, React.createElement("div", { className: "flex items-center justify-between gap-2 flex-wrap" }, React.createElement("div", { className: "flex items-center gap-2" }, React.createElement("span", { className: "text-base" }, "🧭"), React.createElement("span", { className: "font-semibold text-xs text-indigo-200 tracking-wide uppercase" }, "Grill-with-Docs • Requirements & Design Interview")), React.createElement("span", { className: "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " + (interview.hasReplied ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300" : canAnswer ? "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse" : "bg-slate-800 border-slate-700 text-slate-300") }, React.createElement("span", { className: "w-2 h-2 rounded-full " + (interview.hasReplied ? "bg-emerald-400" : canAnswer ? "bg-amber-400" : "bg-slate-400") }), interview.hasReplied ? "Decision Recorded" : canAnswer ? "Awaiting Human Input" : "Not Accepting Answers")), React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-3.5 space-y-2 text-xs text-slate-200" }, React.createElement("div", { className: "font-semibold text-indigo-300 flex items-center gap-1.5" }, React.createElement("span", null, "🎯"), React.createElement("span", null, "Design Decision / Clarification Question:")), React.createElement("div", { className: "pl-5" }, React.createElement(MarkdownView, { content: interview.questionText })), interview.contextText && React.createElement("div", { className: "mt-2 pt-2 border-t border-slate-800 text-[0.6875rem] text-slate-400 space-y-1" }, React.createElement("div", { className: "flex items-center gap-1.5 font-semibold text-slate-400" }, React.createElement("span", null, "📚"), React.createElement("span", null, "Documentation Context:")), React.createElement("div", { className: "pl-5 font-mono text-[0.625rem] text-slate-300" }, React.createElement(MarkdownView, { content: interview.contextText })))), interview.hasReplied && React.createElement("div", { className: "space-y-2.5" }, React.createElement("div", { className: "p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-xs text-emerald-300 space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold flex items-center gap-1.5" }, React.createElement("span", null, "✓"), React.createElement("span", null, "Decision recorded. zf-orchestrator is grounding decisions into repository substrate.")), canStartTriage && React.createElement("button", {
 			type: "button",
 			onClick: handleStartTriage,
 			disabled: isDispatchingTriage,
 			className: "shrink-0 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[0.6875rem] text-slate-200 border border-slate-700 cursor-pointer"
-		}, isDispatchingTriage ? "Running..." : "Re-run Triage ↻")), interview.lastReply && React.createElement("div", { className: "pt-1 text-[0.6875rem] text-slate-300 border-t border-emerald-500/20" }, React.createElement(MarkdownView, { content: interview.lastReply })))), !interview.hasReplied && React.createElement("div", { className: "space-y-3" }, interview.options && interview.options.length > 0 && React.createElement("div", { className: "space-y-2" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("label", { className: "block text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-400" }, "Click an Option Button to Choose:"), React.createElement("span", { className: "text-[0.625rem] text-slate-500" }, "1-click selection • no typing required")), React.createElement("div", { className: "grid grid-cols-1 gap-2.5" }, interview.options.map((opt) => {
+		}, isDispatchingTriage ? "Running..." : "Re-run Triage ↻")), interview.lastReply && React.createElement("div", { className: "pt-1 text-[0.6875rem] text-slate-300 border-t border-emerald-500/20" }, React.createElement(MarkdownView, { content: interview.lastReply })))), canAnswer && !interview.hasReplied && React.createElement("div", { className: "space-y-3" }, interview.options && interview.options.length > 0 && React.createElement("div", { className: "space-y-2" }, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("label", { className: "block text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-400" }, "Click an Option Button to Choose:"), React.createElement("span", { className: "text-[0.625rem] text-slate-500" }, "1-click selection • no typing required")), React.createElement("div", { className: "grid grid-cols-1 gap-2.5" }, interview.options.map((opt) => {
 			const isThisSubmitting = isSubmitting && submittingKey === opt.key;
 			return React.createElement("div", {
 				key: opt.id,
@@ -3307,7 +3326,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				if (e.key === "Enter") e.target.blur();
 			}
 		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
-			key: detailVersion,
+			detailVersion,
 			task: selectedTask,
 			lastInterviewReply: taskMeta?.last_interview_reply,
 			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
@@ -6041,7 +6060,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
 				}
 				if (!task || detailRequestRef.current !== request) return false;
-				const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, pipeline_status, session_progress } = task;
+				const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, session_progress } = task;
 				setSelectedTask((prev) => prev?.id === taskId ? {
 					...prev,
 					...stage ? {
@@ -6053,6 +6072,7 @@ var ZeroFactoryDashboard = (function(exports) {
 						assignee,
 						parents,
 						children,
+						interview_question_id,
 						pipeline_status,
 						pipelineStatusRequestedAt
 					} : {},

@@ -1038,6 +1038,7 @@ def test_open_task_refreshes_interview_playwright(api_client, default_board, bun
         .json()["id"]
     )
     task_path = f"{tasks_path}/{task_id}"
+    reply_path = f"{task_path}/interview-reply"
     discussion_note = "Keep existing integrations working."
     api_client.post(
         f"{task_path}/comments", json={"author": "user", "body": discussion_note}
@@ -1050,13 +1051,19 @@ def test_open_task_refreshes_interview_playwright(api_client, default_board, bun
             f"- **Option A:** {option_a}\n"
             f"- **Option B:** {option_b}"
         )
-        api_client.post(
+        response = api_client.post(
             f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
-        ).raise_for_status()
+        )
+        return response.raise_for_status().json()["id"]
+
+    def mark_interview_pending():
         api_client.patch(
             task_path,
             json={"assignee": "human", "metadata": {"awaiting_interview": True}},
         ).raise_for_status()
+
+    def read_task():
+        return api_client.get(task_path).raise_for_status().json()["task"]
 
     httpd, thread, port = _start_http_bridge(app)
     try:
@@ -1073,10 +1080,12 @@ def test_open_task_refreshes_interview_playwright(api_client, default_board, bun
             expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
             expect(choose_a).to_have_count(0)
             draft = dialog.get_by_placeholder("Write a note or comment...")
-            draft.fill("Check the migration plan with customers.")
+            draft_text = "Check the migration plan with customers."
+            draft.fill(draft_text)
 
             first_question = "Which key format should we use?"
             publish_question(first_question, "Stable keys", "Generated keys")
+            mark_interview_pending()
             page.clock.fast_forward(9_000)
             expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
                 "Answer the interview."
@@ -1088,18 +1097,65 @@ def test_open_task_refreshes_interview_playwright(api_client, default_board, bun
             # Another operator can answer and the orchestrator can reach its next
             # interview before the open dashboard sees the intervening triage state.
             api_client.post(
-                f"{task_path}/interview-reply",
+                reply_path,
                 json={"selection": "Option A: Stable keys", "advance": False},
             ).raise_for_status()
             next_question = "How should existing keys migrate?"
             publish_question(next_question, "Migrate on read", "Migrate in batches")
+            mark_interview_pending()
             page.clock.fast_forward(9_000)
             expect(dialog.get_by_text(next_question, exact=True)).to_be_visible()
             expect(dialog.get_by_text(first_question, exact=True)).to_have_count(0)
             expect(choose_a).to_be_visible()
             expect(choose_a).to_be_enabled()
+
+            # A clarification can replace an unanswered question without
+            # changing the stage or the last recorded reply.
+            before_replacement = read_task()
+            replacement = "Which keys should we migrate first?"
+            replacement_id = publish_question(
+                replacement, "Active keys first", "Oldest keys first"
+            )
+            after_replacement = read_task()
+            assert before_replacement["stage"] == "interview"
+            assert after_replacement["stage"] == "interview"
+            assert (
+                before_replacement["metadata"]["last_interview_reply"]
+                == after_replacement["metadata"]["last_interview_reply"]
+            )
+            page.clock.fast_forward(9_000)
+            expect(dialog.get_by_text(replacement, exact=True)).to_be_visible()
+            expect(dialog.get_by_text("Active keys first", exact=True)).to_be_visible()
+            expect(dialog.get_by_text(next_question, exact=True)).to_have_count(0)
+            expect(choose_a).to_be_enabled()
+            expect(draft).to_have_value(draft_text)
+
+            # Leave the clock paused: submit the rendered choice before the
+            # next poll can learn about another replacement.
+            latest_question = "When should the migration begin?"
+            publish_question(latest_question, "On Monday", "After the release")
+            before_click = read_task()
+            with page.expect_response(
+                lambda response: response.request.method == "POST"
+                and urlparse(response.url).path == reply_path
+            ) as rejected:
+                choose_a.click()
+            conflict = rejected.value
+            assert conflict.status == 409
+            assert conflict.request.post_data_json["question_id"] == replacement_id
+            assert (
+                conflict.request.post_data_json["selection"]
+                == "Option A: Active keys first"
+            )
+            expect(dialog.get_by_text(latest_question, exact=True)).to_be_visible()
+            expect(dialog.get_by_text("On Monday", exact=True)).to_be_visible()
+            expect(dialog.get_by_text("Active keys first", exact=True)).to_have_count(0)
+            expect(choose_a).to_be_enabled()
+            after_click = read_task()
+            for key in ("comments", "stage", "assignee", "metadata"):
+                assert after_click[key] == before_click[key]
             expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
-            expect(draft).to_have_value("Check the migration plan with customers.")
+            expect(draft).to_have_value(draft_text)
             browser.close()
     finally:
         httpd.shutdown()

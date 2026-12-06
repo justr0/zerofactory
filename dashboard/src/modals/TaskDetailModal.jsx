@@ -548,7 +548,7 @@ export function TaskDetailModal(props) {
 
                 // Grill-with-Docs Interactive Requirements & Decision Panel
                 React.createElement(GrillInterviewPanel, {
-                  key: detailVersion,
+                  detailVersion,
                   task: selectedTask,
                   lastInterviewReply: taskMeta?.last_interview_reply,
                   canStartTriage: selectedTask.status === "triage" &&

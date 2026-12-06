@@ -388,6 +388,9 @@ class InterviewReply(BaseModel):
     advance: bool | None = Field(
         default=True, description="Whether to immediately resume triage dispatch"
     )
+    question_id: int | None = Field(
+        default=None, strict=True, description="ID of the interview question being answered"
+    )
 
 
 class DependencyLink(BaseModel):

@@ -970,6 +970,7 @@ def get_task(
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
         task = row_to_dict(task_row)
+        task["interview_question_id"] = _pending_interview_question_id(conn, task)
 
         _read_task_links(cursor, task)
 
@@ -1011,6 +1012,7 @@ def _get_task_sessions(task_id: str):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
+        task["interview_question_id"] = _pending_interview_question_id(conn, task)
         _read_task_links(cursor, task)
         db_path = database_path_for_connection(conn)
         facts = read_facts(cursor, [task], db_path)
@@ -1023,6 +1025,7 @@ def _get_task_sessions(task_id: str):
             for key in (
                 "status",
                 "stage",
+                "interview_question_id",
                 "ui_column",
                 "pr_url",
                 "pipeline_status",
@@ -3163,14 +3166,39 @@ def _interview_has_selection(payload: str) -> bool:
     return _INTERVIEW_FIRST_LINE_SELECTION.match(payload) is not None
 
 
+def _latest_interview_question(
+    conn: sqlite3.Connection, task_id: str, *, id_only: bool = False
+) -> sqlite3.Row | None:
+    conn.create_function(
+        "interview_has_selection", 1, _interview_has_selection, deterministic=True
+    )
+    columns = "id" if id_only else "*"
+    return conn.execute(
+        f"""SELECT {columns} FROM task_comments WHERE task_id = ?
+            AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
+            AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
+            AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
+            AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
+                 OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (task_id,),
+    ).fetchone()
+
+
+def _pending_interview_question_id(
+    conn: sqlite3.Connection, task: dict[str, Any]
+) -> int | None:
+    if task["stage"] != "interview":
+        return None
+    question = _latest_interview_question(conn, task["id"], id_only=True)
+    return question["id"] if question is not None else None
+
+
 @router.get("/tasks/{task_id}/interview")
 def get_interview(task_id: str):
     """Read the latest Grill-with-Docs question and its first matching reply."""
     init_db()
     with get_db_conn() as conn:
-        conn.create_function(
-            "interview_has_selection", 1, _interview_has_selection, deterministic=True
-        )
         conn.execute("BEGIN")
         task = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
@@ -3178,16 +3206,7 @@ def get_interview(task_id: str):
         if task is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
-        question = conn.execute(
-            f"""SELECT * FROM task_comments WHERE task_id = ?
-                AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
-                AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
-                AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
-                AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
-                     OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
-                ORDER BY created_at DESC, id DESC LIMIT 1""",
-            (task_id,),
-        ).fetchone()
+        question = _latest_interview_question(conn, task_id)
         reply = None
         if question is not None:
             params = (task_id, question["created_at"], question["id"])
@@ -3643,6 +3662,14 @@ def reply_interview(task_id: str, req: InterviewReply):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
+        if (
+            req.question_id is not None
+            and req.question_id != _pending_interview_question_id(conn, task)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The interview question changed. Refresh the task and review the current question before answering.",
+            )
 
         raw_meta = task.get("metadata") or "{}"
         try:

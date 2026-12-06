@@ -114,6 +114,14 @@ its earliest marked reply (or a legacy human/user reply) independently of the
 discussion page. It returns `{ok, question, reply}`, with absent records set to
 `null`. None of these reads changes or removes comments.
 
+Task details (inside `task`) and session status return `interview_question_id`:
+the same question's ID while the task awaits interview input, or `null` if there
+is no pending question. Clients can send that ID as `question_id` with
+`POST /tasks/{task_id}/interview-reply`. If that question is no longer current,
+the API returns 409 without recording a reply; refresh and review the current
+question before trying again. Clients that omit `question_id` retain the
+existing reply behavior.
+
 ---
 
 ## 2. Board & Task Model
