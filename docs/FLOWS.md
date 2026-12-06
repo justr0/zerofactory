@@ -71,6 +71,24 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Pipeline Status
+
+Task list, detail and session reads expose `pipeline_status`: `key`, `label`,
+`reason`, `next_action`, `activity`, `active_session_id`, and `valid_until`.
+For timed snapshots, subtract server `observed_at` from `valid_until` (Unix
+seconds), then subtract monotonic time elapsed since request start. Both
+dashboards stop claiming active work or merge readiness after expiry, even
+when refresh fails. Task rows and batched SQLite facts share a snapshot; the
+projection makes no live GitHub request.
+
+Only a matching `active_session_id` marks a session ongoing. Fresh
+`activity: "worker"` with `worker_execution_id` exposes Stop; dispatcher
+packaging does not. `POST /tasks/{task_id}/stop` accepts that ID as optional
+`expected_execution_id`. A stale or unconfirmed execution returns 409 without
+stopping it; refresh before retrying. Omission retains legacy behavior.
+Existing lanes, session history and auto-merge badges do not prove activity
+or merge readiness; **Check PR** asks the operator to verify GitHub state.
+
 ### Dashboard Discussion and Interview Reads
 
 The embedded and standalone dashboards share the same task router.
@@ -88,10 +106,17 @@ comments** prepends to the loaded history; comments inserted ahead of the cursor
 appear after reopening or refreshing task details, not while paging backwards.
 Session polling does not reset the discussion.
 
-`GET /tasks/{task_id}/interview` selects the latest Grill-with-Docs question and
-its earliest marked reply (or a legacy human/user reply) independently of the
-discussion page. It returns `{ok, question, reply}`, with absent records set to
-`null`. None of these reads changes or removes comments.
+`GET /tasks/{task_id}/interview` returns `{ok, question, reply, active_interview,
+question_id}` independently of discussion pagination, without changing comments.
+It selects the latest Grill-with-Docs question and earliest matching reply, or
+the metadata fallback when neither a question comment nor a recorded reply
+exists. Absent fields are `null`.
+
+`question_id` (`interview_question_id` in details and session status) is the
+comment ID or an opaque `metadata:` token while awaiting input, otherwise
+`null`. Send it with `POST /tasks/{task_id}/interview-reply` to reject stale
+answers with 409 and no changes; refresh and review before retrying. Omission
+retains legacy behavior.
 
 ---
 

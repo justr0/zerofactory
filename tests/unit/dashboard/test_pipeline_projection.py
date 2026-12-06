@@ -621,6 +621,7 @@ def test_recoverable_packaging_retry_requires_current_proof(
         "label": "Packaging in progress",
         "activity": "dispatcher",
         "valid_until": retry_at + pipeline_status.RUNTIME_TTL,
+        "observed_at": retry_at,
     }
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row

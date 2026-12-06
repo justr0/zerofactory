@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import time
 from contextlib import ExitStack, closing
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -22,6 +23,13 @@ if _DASHBOARD_ROOT not in sys.path:
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BeforeValidator
+
+try:
+    from ...dispatcher.process_manager import database_path_for_connection
+    from ..pipeline_status import apply_status, read_facts, worker_active
+except ImportError:
+    from dispatcher.process_manager import database_path_for_connection
+    from dashboard.pipeline_status import apply_status, read_facts, worker_active
 
 try:
     from ...paths import (
@@ -529,10 +537,13 @@ def list_tasks(
     query += " ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, created_at DESC"
 
     with get_db_conn() as conn:
+        conn.execute("BEGIN")
+        db_path = database_path_for_connection(conn)
         cursor = conn.cursor()
         cursor.execute(query, params)
         rows = cursor.fetchall()
         tasks = [row_to_dict(r) for r in rows]
+        facts = read_facts(cursor, tasks, db_path)
 
         task_ids = [t["id"] for t in tasks]
         if task_ids:
@@ -567,9 +578,12 @@ def list_tasks(
             )
             comment_counts = {r["task_id"]: r["count"] for r in cursor.fetchall()}
 
+            conn.commit()
+            apply_status(tasks, facts, db_path)
             for t in tasks:
                 t_id = t["id"]
                 t["parent_count"] = parent_counts.get(t_id, 0)
+                # Preserve the legacy count of all unfinished parents in the API.
                 t["blocking_parent_count"] = blocking_counts.get(t_id, 0)
                 t["child_count"] = child_counts.get(t_id, 0)
                 t["comment_count"] = comment_counts.get(t_id, 0)
@@ -918,6 +932,30 @@ def _read_comment_page(
     }
 
 
+def _read_task_links(cursor: sqlite3.Cursor, task: dict[str, Any]) -> None:
+    cursor.execute(
+        """
+        SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
+        FROM task_links tl
+        JOIN tasks t ON t.id = tl.parent_id
+        WHERE tl.child_id = ?
+        """,
+        (task["id"],),
+    )
+    task["parents"] = [dict(row) for row in cursor.fetchall()]
+
+    cursor.execute(
+        """
+        SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
+        FROM task_links tl
+        JOIN tasks t ON t.id = tl.child_id
+        WHERE tl.parent_id = ?
+        """,
+        (task["id"],),
+    )
+    task["children"] = [dict(row) for row in cursor.fetchall()]
+
+
 @router.get("/tasks/{task_id}")
 def get_task(
     task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
@@ -933,28 +971,9 @@ def get_task(
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
         task = row_to_dict(task_row)
+        task["interview_question_id"] = _pending_interview_question_id(conn, task)
 
-        cursor.execute(
-            """
-            SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
-            FROM task_links tl
-            JOIN tasks t ON t.id = tl.parent_id
-            WHERE tl.child_id = ?
-        """,
-            (task_id,),
-        )
-        task["parents"] = [dict(r) for r in cursor.fetchall()]
-
-        cursor.execute(
-            """
-            SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
-            FROM task_links tl
-            JOIN tasks t ON t.id = tl.child_id
-            WHERE tl.parent_id = ?
-        """,
-            (task_id,),
-        )
-        task["children"] = [dict(r) for r in cursor.fetchall()]
+        _read_task_links(cursor, task)
 
         task.update(_read_comment_page(conn, task_id, limit))
 
@@ -964,6 +983,9 @@ def get_task(
         )
         task["activity"] = [dict(r) for r in cursor.fetchall()]
 
+        db_path = database_path_for_connection(conn)
+        facts = read_facts(cursor, [task], db_path)
+    apply_status([task], facts, db_path)
     task["session_progress"] = resolve_task_session_progress(task, backfill=False)
 
     return {"ok": True, "task": task}
@@ -984,18 +1006,39 @@ def get_task_sessions(task_id: str):
 def _get_task_sessions(task_id: str):
     init_db()
     with get_db_conn() as conn:
+        conn.execute("BEGIN")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
-        prog = resolve_task_session_progress(task, backfill=False)
-        return {
-            "ok": True,
-            "session_progress": prog,
-            "sessions": prog.get("sessions", []),
-        }
+        task["interview_question_id"] = _pending_interview_question_id(conn, task)
+        _read_task_links(cursor, task)
+        db_path = database_path_for_connection(conn)
+        facts = read_facts(cursor, [task], db_path)
+    apply_status([task], facts, db_path)
+    prog = resolve_task_session_progress(task, backfill=False)
+    return {
+        "ok": True,
+        **{
+            key: task[key]
+            for key in (
+                "status",
+                "stage",
+                "interview_question_id",
+                "ui_column",
+                "pr_url",
+                "pipeline_status",
+                "metadata",
+                "assignee",
+                "parents",
+                "children",
+            )
+        },
+        "session_progress": prog,
+        "sessions": prog.get("sessions", []),
+    }
 
 
 def _finalize_stopped_profile_session(profile: str, session_id: str, now: int) -> None:
@@ -1124,7 +1167,11 @@ def _finalize_stopped_execution_session(
 
 
 @router.post("/tasks/{task_id}/stop")
-def stop_task_session(task_id: str, to_status: str | None = "blocked"):
+def stop_task_session(
+    task_id: str,
+    to_status: str | None = "blocked",
+    expected_execution_id: str | None = None,
+):
     """Safely terminate any running AI session / worker for the task and update status."""
     init_db()
     now = int(time.time())
@@ -1208,6 +1255,18 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             cursor, task_id
         )
         has_pending_stop = pending_stop is not None
+        # A projected Stop authorizes only the observed worker, not any
+        # pending or quarantined teardown that the legacy route can resolve.
+        if expected_execution_id is not None and (
+            expected_execution_id != stop_execution_id
+            or has_pending_stop
+            or quarantine_execution_ids
+            or not worker_active(task, database_path_for_connection(conn))
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The observed worker is no longer confirmed. Refresh the task before stopping it.",
+            )
         needs_worker_stop = (
             current_worker_is_tracked
             or has_pending_stop
@@ -3124,31 +3183,69 @@ def _interview_has_selection(payload: str) -> bool:
     return _INTERVIEW_FIRST_LINE_SELECTION.match(payload) is not None
 
 
+def _latest_interview_question(
+    conn: sqlite3.Connection, task_id: str, *, id_only: bool = False
+) -> sqlite3.Row | None:
+    conn.create_function(
+        "interview_has_selection", 1, _interview_has_selection, deterministic=True
+    )
+    columns = "id" if id_only else "*"
+    return conn.execute(
+        f"""SELECT {columns} FROM task_comments WHERE task_id = ?
+            AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
+            AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
+            AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
+            AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
+                 OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (task_id,),
+    ).fetchone()
+
+
+def _interview_binding(
+    task: dict[str, Any], question: sqlite3.Row | None
+) -> tuple[int | str | None, dict[str, Any] | None]:
+    pending = task["stage"] == "interview"
+    if question is not None:
+        return question["id"] if pending else None, None
+    meta = task.get("metadata")
+    if not isinstance(meta, dict):
+        return None, None
+    active, reply = meta.get("active_interview"), meta.get("last_interview_reply")
+    # The legacy JavaScript parser treats even empty objects and arrays as truthy.
+    if not isinstance(active, dict) or reply or isinstance(reply, (dict, list)):
+        return None, None
+    if not pending:
+        return None, active
+    canonical = json.dumps(active, sort_keys=True, separators=(",", ":"))
+    return f"metadata:{sha256(canonical.encode()).hexdigest()}", active
+
+
+def _pending_interview_question_id(
+    conn: sqlite3.Connection, task: dict[str, Any]
+) -> int | str | None:
+    if task["stage"] != "interview":
+        return None
+    question = _latest_interview_question(conn, task["id"], id_only=True)
+    return _interview_binding(task, question)[0]
+
+
 @router.get("/tasks/{task_id}/interview")
 def get_interview(task_id: str):
-    """Read the latest Grill-with-Docs question and its first matching reply."""
+    """Read the latest Grill-with-Docs question or metadata fallback and its reply."""
     init_db()
     with get_db_conn() as conn:
-        conn.create_function(
-            "interview_has_selection", 1, _interview_has_selection, deterministic=True
-        )
         conn.execute("BEGIN")
-        task = conn.execute(
-            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        if task is None:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-
-        question = conn.execute(
-            f"""SELECT * FROM task_comments WHERE task_id = ?
-                AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
-                AND instr({_INTERVIEW_QUESTION_START_SQL}, 'Grill-with-Docs') = 1
-                AND instr({_INTERVIEW_QUESTION_START_SQL}, '{_LEGACY_INTERVIEW_REPLY_MARKER}') != 1
-                AND (instr(body, 'Grill-with-Docs: Decision Required') > 0
-                     OR instr(body, 'Option A') > 0 OR instr(body, 'Question:') > 0)
-                ORDER BY created_at DESC, id DESC LIMIT 1""",
+        row = conn.execute(
+            "SELECT status, assignee, pr_url, metadata FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+        task = row_to_dict(row)
+
+        question = _latest_interview_question(conn, task_id)
+        question_id, active_interview = _interview_binding(task, question)
         reply = None
         if question is not None:
             params = (task_id, question["created_at"], question["id"])
@@ -3162,7 +3259,7 @@ def get_interview(task_id: str):
                 params,
             ).fetchone()
             # Only historical interviews may have an unmarked reply.
-            if reply is None and row_to_dict(task)["stage"] != "interview":
+            if reply is None and task["stage"] != "interview":
                 reply = conn.execute(
                     f"""{after_question} AND author IN ('human', 'user')
                         AND instr(body, '{_INTERVIEW_REPLY_MARKER}') = 0
@@ -3172,6 +3269,8 @@ def get_interview(task_id: str):
                 ).fetchone()
         return {
             "ok": True,
+            "question_id": question_id,
+            "active_interview": active_interview,
             "question": dict(question) if question is not None else None,
             "reply": dict(reply) if reply is not None else None,
         }
@@ -3604,6 +3703,14 @@ def reply_interview(task_id: str, req: InterviewReply):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
+        if (
+            req.question_id is not None
+            and req.question_id != _pending_interview_question_id(conn, task)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The interview question changed. Refresh the task and review the current question before answering.",
+            )
 
         raw_meta = task.get("metadata") or "{}"
         try:

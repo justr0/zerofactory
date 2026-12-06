@@ -23,11 +23,13 @@ import { AddMemoryModal } from "./modals/AddMemoryModal.jsx";
 
 export function ZeroFactoryKanbanApp() {
     const [boards, setBoards] = useState([]);
-    const [selectedBoard, setSelectedBoard] = useState("all");
+    const [boardSelection, setBoardSelection] = useState(() => ({ slug: "all" }));
+    const selectedBoard = boardSelection.slug;
     const boardsRef = useRef(boards);
     boardsRef.current = boards;
-    const selectedBoardRef = useRef(selectedBoard);
-    selectedBoardRef.current = selectedBoard;
+    const selectedBoardRef = useRef(boardSelection);
+    const collectionSequence = useRef(0);
+    const lastAppliedCollection = useRef(0);
     const [tasks, setTasks] = useState([]);
     const [stats, setStats] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -412,33 +414,41 @@ export function ZeroFactoryKanbanApp() {
       if (resolve) resolve(result);
     }, []);
 
+    const selectBoard = useCallback((slug) => {
+      if (selectedBoardRef.current.slug === slug) return;
+      // Invalidate the old visit immediately, even if React batches a switch away and back.
+      const selection = { slug };
+      selectedBoardRef.current = selection;
+      setBoardSelection(selection);
+      if (!slug) {
+        setTasks([]);
+        setStats(null);
+        setLoading(false);
+      }
+    }, []);
+
     // Load Boards
     const loadBoards = useCallback(async () => {
       try {
         const data = await fetchJSON(API_BASE + "/boards");
         if (data && data.boards) {
           setBoards(data.boards);
-          if (data.boards.length > 0) {
-            setSelectedBoard(prev => {
-              if (prev === "all") return "all";
-              if (prev && data.boards.some(b => b.slug === prev)) return prev;
-              return "all";
-            });
-          } else {
-            setSelectedBoard("");
-            setTasks([]);
-            setStats(null);
+          const slug = selectedBoardRef.current.slug;
+          if (data.boards.length === 0) {
+            selectBoard("");
             setShowNewBoardModal(true);
+          } else if (slug !== "all" && !data.boards.some(b => b.slug === slug)) {
+            selectBoard("all");
           }
         }
       } catch (err) {
         console.error("Failed to fetch boards:", err);
       }
-    }, [fetchJSON]);
+    }, [fetchJSON, selectBoard]);
 
     // Precommit status loader
     const loadPrecommitStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setPrecommitStatus(null);
         return;
@@ -491,7 +501,7 @@ export function ZeroFactoryKanbanApp() {
 
     // OpenWiki status loader
     const loadOpenwikiStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setOpenwikiStatus(null);
         return;
@@ -544,7 +554,7 @@ export function ZeroFactoryKanbanApp() {
 
     // GitHub Issues status loader
     const loadGhIssuesStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setGhIssuesStatus(null);
         return;
@@ -620,28 +630,25 @@ export function ZeroFactoryKanbanApp() {
     };
 
     // Load Tasks & Stats
-    const loadTasksAndStats = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
-      if (!bSlug) {
-        setLoading(false);
-        setTasks([]);
-        setStats(null);
-        return;
-      }
+    const loadTasksAndStats = useCallback(async (bSlug = selectedBoardRef.current.slug) => {
+      const selection = selectedBoardRef.current;
+      if (!bSlug || bSlug !== selection.slug) return;
+      const request = ++collectionSequence.current;
       try {
-        const bParam = (bSlug && bSlug !== "all") ? ("?board=" + encodeURIComponent(bSlug)) : "";
+        const bParam = bSlug === "all" ? "" : "?board=" + encodeURIComponent(bSlug);
+        const pipelineStatusRequestedAt = performance.now();
         const [tasksData, statsData] = await Promise.all([
           fetchJSON(API_BASE + "/tasks" + bParam),
           fetchJSON(API_BASE + "/stats" + bParam)
         ]);
 
-        if (tasksData && tasksData.tasks) {
-          setTasks(tasksData.tasks);
-        }
-        if (statsData) {
-          setStats(statsData);
-        }
-        if (bSlug && bSlug !== "all") {
+        // Compare with the last applied result, not the last poll started.
+        if (selection !== selectedBoardRef.current || request < lastAppliedCollection.current) return;
+        const nextTasks = tasksData?.tasks?.map(task => ({ ...task, pipelineStatusRequestedAt }));
+        if (nextTasks || statsData) lastAppliedCollection.current = request;
+        if (nextTasks) setTasks(nextTasks);
+        if (statsData) setStats(statsData);
+        if (bSlug !== "all") {
           loadPrecommitStatus(bSlug);
           loadOpenwikiStatus(bSlug);
           loadGhIssuesStatus(bSlug);
@@ -651,11 +658,13 @@ export function ZeroFactoryKanbanApp() {
           setGhIssuesStatus(null);
         }
       } catch (err) {
-        console.error("Failed to load kanban data:", err);
+        if (selection === selectedBoardRef.current && request >= lastAppliedCollection.current) {
+          console.error("Failed to load kanban data:", err);
+        }
       } finally {
-        setLoading(false);
+        if (selection === selectedBoardRef.current && request >= lastAppliedCollection.current) setLoading(false);
       }
-    }, [fetchJSON, loadPrecommitStatus, loadOpenwikiStatus]);
+    }, [fetchJSON, loadPrecommitStatus, loadOpenwikiStatus, loadGhIssuesStatus]);
 
     // Cron management handlers
     const loadCronJobs = useCallback(async () => {
@@ -910,7 +919,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load AI Agent Sessions
     const loadSessions = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       try {
         setSessionsLoading(true);
         const query = (bSlug && bSlug !== "all") ? ("?limit=15&board_slug=" + encodeURIComponent(bSlug)) : "?limit=15";
@@ -927,7 +936,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load Specialist Agents Status
     const loadAgents = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       try {
         setAgentsLoading(true);
         const query = (bSlug && bSlug !== "all") ? ("?board_slug=" + encodeURIComponent(bSlug)) : "";
@@ -944,7 +953,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load Board Memories
     const loadMemories = useCallback(async (slug) => {
-      const bSlug = (typeof slug === "string" && slug) ? slug : selectedBoardRef.current;
+      const bSlug = (typeof slug === "string" && slug) ? slug : selectedBoardRef.current.slug;
       if (!bSlug) return;
       try {
         setMemoriesLoading(true);
@@ -1017,12 +1026,12 @@ export function ZeroFactoryKanbanApp() {
     }, [loadTasksAndStats, loadMemories, loadSessions, loadAgents]);
 
     const handleSelectBoard = useCallback((boardSlug) => {
-      if (boardSlug === selectedBoardRef.current) {
+      if (boardSlug === selectedBoardRef.current.slug) {
         loadBoardData(boardSlug);
       } else {
-        setSelectedBoard(boardSlug);
+        selectBoard(boardSlug);
       }
-    }, [loadBoardData]);
+    }, [loadBoardData, selectBoard]);
 
     const handleDeleteMemory = useCallback(async (memId) => {
       const ok = await confirmAction({
@@ -1101,14 +1110,14 @@ export function ZeroFactoryKanbanApp() {
     }, [loadBoards, loadTasksAndStats, loadCronJobs, loadSettings, loadActivities, loadSessions, loadAgents, loadMemories, loadSetupStatus]);
 
     // On selectedBoard change: reload board-specific data (tasks, stats, memories, sessions, agents)
-    const prevSelectedBoard = useRef(selectedBoard);
+    const prevBoardSelection = useRef(boardSelection);
     useEffect(() => {
-      if (prevSelectedBoard.current === selectedBoard) return;
-      prevSelectedBoard.current = selectedBoard;
-      if (selectedBoard) {
+      if (prevBoardSelection.current === boardSelection) return;
+      prevBoardSelection.current = boardSelection;
+      if (boardSelection === selectedBoardRef.current && selectedBoard) {
         loadBoardData(selectedBoard);
       }
-    }, [selectedBoard, loadBoardData]);
+    }, [boardSelection, selectedBoard, loadBoardData]);
 
     // Fetch activities on view switch or filter changes
     useEffect(() => {
@@ -1120,12 +1129,12 @@ export function ZeroFactoryKanbanApp() {
     // Load session/agent data when entering the view; board changes are handled above.
     useEffect(() => {
       if (activeView !== "sessions" && activeView !== "agents") return;
-      const boardSlug = selectedBoardRef.current;
+      const boardSlug = selectedBoardRef.current.slug;
       loadSessions(boardSlug);
       loadAgents(boardSlug);
       loadMemories(boardSlug);
       const sTimer = setInterval(() => {
-        const currentBoard = selectedBoardRef.current;
+        const currentBoard = selectedBoardRef.current.slug;
         loadSessions(currentBoard);
         loadAgents(currentBoard);
       }, 3500);
@@ -1148,52 +1157,14 @@ export function ZeroFactoryKanbanApp() {
       return () => clearInterval(timer);
     }, [autoRefresh, activeView, selectedBoard, loadTasksAndStats, loadActivities, loadSessions, loadAgents]);
 
-    const liveAgents = useMemo(() => {
-      const baseAgents = activitiesAgents.length > 0 ? activitiesAgents : [
+    const liveAgents = useMemo(() => activitiesAgents.length > 0 ? activitiesAgents : [
         { id: "zf-orchestrator", name: "zf-orchestrator", role: "Architecture & Scanner", status: "idle" },
         { id: "zf-builder", name: "zf-builder", role: "Implementation & Tests", status: "idle" },
         { id: "zf-reviewer", name: "zf-reviewer", role: "PR & Quality Gate", status: "idle" },
         { id: "dispatcher", name: "dispatcher", role: "Supervisor Engine", status: "active" }
-      ];
+      ], [activitiesAgents]);
 
-      return baseAgents.map((agent) => {
-        // Look up running task from tasks state matching this agent
-        const runningTask = tasks.find((t) => {
-          if (t.status !== "running") return false;
-          const ass = (t.assignee || "").toLowerCase();
-          const aid = agent.id.toLowerCase();
-          return (
-            ass === aid ||
-            ass.includes(aid)
-          );
-        });
-
-        if (runningTask && !agent.current_task) {
-          const startedAt = runningTask.metadata?.started_at;
-          const runningSec = startedAt ? Math.max(0, Math.floor(Date.now() / 1000) - startedAt) : 0;
-          return {
-            ...agent,
-            status: "active",
-            current_task: {
-              id: runningTask.id,
-              title: runningTask.title,
-              board_slug: runningTask.board_slug || selectedBoard,
-              priority: runningTask.priority,
-              running_seconds: runningSec
-            }
-          };
-        }
-
-        return agent;
-      });
-    }, [activitiesAgents, tasks, selectedBoard]);
-
-    const hasActiveAgents = useMemo(() => {
-      return (
-        liveAgents.some((a) => a.status === "active" && a.id !== "dispatcher") ||
-        tasks.some((t) => t.status === "running")
-      );
-    }, [liveAgents, tasks]);
+    const hasActiveAgents = liveAgents.some((a) => a.status === "active" && a.id !== "dispatcher");
 
     const effectiveActivities = useMemo(() => {
       let list = activities || [];
@@ -1359,7 +1330,7 @@ export function ZeroFactoryKanbanApp() {
 
       // Optimistic update
       setTasks((prev) =>
-        prev.map((t) => (t.id === taskId ? { ...t, ui_column: targetStatus } : t))
+        prev.map((t) => (t.id === taskId ? { ...t, ui_column: targetStatus, pipeline_status: null } : t))
       );
 
       try {
@@ -1431,10 +1402,11 @@ export function ZeroFactoryKanbanApp() {
       detailRequestRef.current = request;
       setCommentPageBusy(true);
       try {
+        const pipelineStatusRequestedAt = performance.now();
         const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
         if (detailRequestRef.current === request && res?.task) {
           setSelectedSessionIdx(0);
-          setSelectedTask({ ...res.task, comments: [...res.task.comments].reverse() });
+          setSelectedTask({ ...res.task, pipelineStatusRequestedAt, comments: [...res.task.comments].reverse() });
           setDetailVersion(version => version + 1);
         }
       } catch (err) {
@@ -1481,25 +1453,40 @@ export function ZeroFactoryKanbanApp() {
       }
     };
 
-    // Refresh Session Progress
+    const readSessionProgress = async (taskId) => {
+      const request = detailRequestRef.current;
+      if (request?.taskId !== taskId || request.busy || request.readingSession) return false;
+      request.readingSession = true;
+      try {
+        let task;
+        let pipelineStatusRequestedAt = performance.now();
+        try {
+          task = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
+        } catch (err) {
+          if (detailRequestRef.current !== request) return false;
+          pipelineStatusRequestedAt = performance.now();
+          task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
+        }
+        if (!task || detailRequestRef.current !== request) return false;
+        const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, session_progress } = task;
+        setSelectedTask(prev => prev?.id === taskId ? {
+          ...prev,
+          ...(stage ? {
+            status, stage, ui_column, pr_url, metadata, assignee, parents, children,
+            interview_question_id, pipeline_status, pipelineStatusRequestedAt,
+            sessionVersion: (prev.sessionVersion ?? 0) + 1
+          } : {}),
+          session_progress: session_progress || prev.session_progress,
+        } : prev);
+        return Boolean(session_progress);
+      } finally {
+        request.readingSession = false;
+      }
+    };
+
     const refreshSessionProgress = async (taskId) => {
       try {
-        let prog = null;
-        try {
-          const res = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
-          if (res && res.session_progress) {
-            prog = res.session_progress;
-          }
-        } catch (subErr) {
-          // Fallback to task details if /session endpoint is unavailable
-          const tRes = await fetchJSON(API_BASE + "/tasks/" + taskId);
-          if (tRes && tRes.task && tRes.task.session_progress) {
-            prog = tRes.task.session_progress;
-          }
-        }
-
-        if (prog) {
-          setSelectedTask(prev => prev && prev.id === taskId ? { ...prev, session_progress: prog } : prev);
+        if (await readSessionProgress(taskId)) {
           showToast("Session progress updated", "success");
         } else {
           showToast("No active session details found", "info");
@@ -1509,28 +1496,14 @@ export function ZeroFactoryKanbanApp() {
       }
     };
 
-    // Auto-poll session progress while modal is open for a running task
-    const activeRunningTaskId = (selectedTask && selectedTask.status === "running") ? selectedTask.id : null;
+    // Refresh the projection without replacing paginated discussion or form state.
+    const openTaskId = selectedTask?.id;
+    const runningTaskOpen = selectedTask?.status === "running";
     useEffect(() => {
-      if (!activeRunningTaskId) return;
-      const timer = setInterval(async () => {
-        try {
-          const res = await fetchJSON(API_BASE + "/tasks/" + activeRunningTaskId + "/session");
-          if (res && res.session_progress) {
-            setSelectedTask(prev => prev && prev.id === activeRunningTaskId ? { ...prev, session_progress: res.session_progress } : prev);
-          }
-        } catch (e) {
-          // Fallback poll
-          try {
-            const tRes = await fetchJSON(API_BASE + "/tasks/" + activeRunningTaskId);
-            if (tRes && tRes.task && tRes.task.session_progress) {
-              setSelectedTask(prev => prev && prev.id === activeRunningTaskId ? { ...prev, session_progress: tRes.task.session_progress } : prev);
-            }
-          } catch (_) { }
-        }
-      }, 3500);
+      if (!openTaskId || (!runningTaskOpen && !autoRefresh)) return;
+      const timer = setInterval(() => readSessionProgress(openTaskId).catch(() => {}), runningTaskOpen ? 3500 : 8000);
       return () => clearInterval(timer);
-    }, [activeRunningTaskId]);
+    }, [openTaskId, runningTaskOpen, autoRefresh]);
 
     // Create Task
     const handleCreateTaskSubmit = async (e) => {
@@ -1668,7 +1641,7 @@ export function ZeroFactoryKanbanApp() {
         });
         setCreateBoardError("");
         await loadBoards();
-        setSelectedBoard(createdSlug);
+        selectBoard(createdSlug);
       } catch (err) {
         const msg = (err && err.message) ? err.message : "Failed to create board";
         setCreateBoardError(msg);
@@ -1827,13 +1800,8 @@ export function ZeroFactoryKanbanApp() {
         setShowEditBoardModal(false);
         const remaining = boards.filter((b) => b.slug !== selectedBoard);
         setBoards(remaining);
-        const nextSlug = remaining.length > 0 ? "all" : "";
-        setSelectedBoard(nextSlug);
-        if (remaining.length === 0) {
-          setTasks([]);
-          setStats(null);
-          setShowNewBoardModal(true);
-        }
+        selectBoard(remaining.length > 0 ? "all" : "");
+        if (remaining.length === 0) setShowNewBoardModal(true);
         await loadBoards();
       } catch (err) {
         showToast("Failed to delete board: " + err.message, "error");
@@ -1879,7 +1847,7 @@ export function ZeroFactoryKanbanApp() {
     };
 
     // Stop / Abort AI Session
-    const handleStopTaskSession = async (taskId, sessionId) => {
+    const stopTaskSession = async (taskId, sessionId, expectedExecutionId) => {
       const targetLabel = taskId ? ("Task " + taskId) : ("Session " + (sessionId ? sessionId.slice(0, 8) + "..." : ""));
       const ok = await confirmAction({
         title: "Stop AI Session",
@@ -1893,7 +1861,8 @@ export function ZeroFactoryKanbanApp() {
       try {
         let res;
         if (taskId) {
-          res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop", { method: "POST" });
+          const query = expectedExecutionId ? "?expected_execution_id=" + encodeURIComponent(expectedExecutionId) : "";
+          res = await fetchJSON(API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/stop" + query, { method: "POST" });
         } else if (sessionId) {
           res = await fetchJSON(API_BASE + "/sessions/" + encodeURIComponent(sessionId) + "/stop", { method: "POST" });
         }
@@ -1914,6 +1883,8 @@ export function ZeroFactoryKanbanApp() {
         setStoppingSessionId(null);
       }
     };
+    const handleStopTaskSession = (taskId, sessionId) => stopTaskSession(taskId, sessionId);
+    const handleStopProjectedWorker = (taskId, executionId) => stopTaskSession(taskId, null, executionId);
 
     // Run Dispatcher (single cycle)
     const handleRunDispatcher = async () => {
@@ -2130,12 +2101,13 @@ export function ZeroFactoryKanbanApp() {
                     selectedBoard,
                     currentBoard: boards.find(b => b.slug === selectedBoard),
                     stoppingSessionId,
-                    handleStopTaskSession,
+                    handleStopProjectedWorker,
                     handleAdvanceTask,
                     handleTriageTask
                   })
                 ),
       React.createElement(TaskDetailModal, {
+        key: selectedTask?.id,
         selectedTask,
         closeTaskDetails,
         detailVersion,
@@ -2144,9 +2116,8 @@ export function ZeroFactoryKanbanApp() {
         boards,
         tasks,
         handleDeleteTask,
-        handleStopTaskSession,
+        handleStopProjectedWorker,
         stoppingSessionId,
-        activeRunningTaskId,
         newCommentText,
         setNewCommentText,
         handleAddCommentSubmit,

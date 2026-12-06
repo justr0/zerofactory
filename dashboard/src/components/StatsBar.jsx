@@ -27,7 +27,7 @@ export function StatsBar(props) {
           "div",
           { className: "flex flex-col min-w-0" },
           React.createElement("span", { className: "text-lg font-bold text-white tracking-tight leading-none" }, (stats.columns && stats.columns.running) || 0),
-          React.createElement("span", { className: "text-[11px] text-slate-400 font-medium truncate mt-1" }, "Active In Progress")
+          React.createElement("span", { className: "text-[11px] text-slate-400 font-medium truncate mt-1" }, "Running Lane")
         )
       ),
       React.createElement(

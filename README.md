@@ -114,6 +114,12 @@ hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
 
+Board cards and task details in both dashboards show the same pipeline status,
+reason, and suggested next action. The Running lane does not prove that a
+worker is active, and an approval or auto-merge policy does not prove a PR is
+ready. Expired worker or packaging activity becomes unconfirmed; expired merge
+observations fall back to **Check PR**. Verify the current PR on GitHub.
+
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
 comments** to prepend earlier pages without losing the latest messages. The
@@ -212,7 +218,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 
 | UI Column | Purpose | Stages (`task.stage`) |
 |---|---|---|
-| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by urgency) | `awaiting_merge` (PR ready to merge) ➔ `spec_approval` ➔ `interview` ➔ `blocked` ➔ `triage` |
+| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by urgency) | `awaiting_merge` (check PR on GitHub) ➔ `spec_approval` ➔ `interview` ➔ `blocked` ➔ `triage` |
 | **`Todo`** | AI execution queue waiting for concurrency slots | `grill` (`zf-orchestrator`), `spec_draft` (`zf-orchestrator`), `spec_audit` (`zf-goldfish`), `building` (`zf-builder`), `review` (`zf-reviewer`), `recovery` (`zf-orchestrator`) |
 | **`Running`** | Active AI worker sessions & deterministic packaging | `grill`, `spec_draft`, `spec_audit`, `building`, `packaging` (precommit & PR, 0 LLM tokens), `review`, `recovery` |
 | **`Done`** | Terminal completed & merged tasks | `done` |

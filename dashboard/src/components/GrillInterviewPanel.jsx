@@ -1,34 +1,56 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { parseActiveGrillQuestion } from "../utils/grillParser.js";
 import { MarkdownView } from "./MarkdownView.jsx";
 import { API_BASE } from "../constants.js";
 import { fetchJSON } from "../sdk.js";
 
+const STALE_QUESTION_MESSAGE =
+  "The interview question changed. Refresh the task and review the current question before answering.";
+
 export function GrillInterviewPanel({
   task,
+  detailVersion,
+  lastInterviewReply,
   canStartTriage,
   loadTaskDetails,
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  const taskId = task.id;
+  const { id: taskId, stage, interview_question_id: projectedQuestionId = null, sessionVersion } = task;
+  const isInterview = stage === "interview";
+  const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
   const [read, setRead] = useState(null);
-  const [attempt, setAttempt] = useState(0);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
 
-  // The modal remounts this panel on a fresh detail load, not on session polling.
+  const detail = useMemo(
+    () => ({ taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, sessionVersion }),
+    [taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, sessionVersion]
+  );
+  const [{ seen, request }, setLookup] = useState(() => ({ seen: detail, request: detail }));
+  if (seen !== detail) {
+    // Compare each new receipt against the displayed read, not the last poll:
+    // a conflict refresh may have already shown a different question.
+    const questionId = read?.request === request && read.pair
+      ? read.pair.question_id : request.projectedQuestionId;
+    const changed = detail.projectedQuestionId !== questionId || detail.taskId !== seen.taskId
+      || detail.isInterview !== seen.isInterview || detail.repliedAt !== seen.repliedAt
+      || detail.selection !== seen.selection || detail.notes !== seen.notes
+      || detail.detailVersion !== seen.detailVersion;
+    setLookup({ seen: detail, request: changed ? detail : request });
+  }
+  const refresh = () => setLookup(current => ({ seen: current.seen, request: { ...current.seen } }));
   useEffect(() => {
     let active = true;
-    fetchJSON(`${API_BASE}/tasks/${taskId}/interview`)
-      .then(pair => { if (active) setRead({ taskId, pair }); })
-      .catch(() => { if (active) setRead({ taskId, failed: true }); });
+    fetchJSON(`${API_BASE}/tasks/${request.taskId}/interview`)
+      .then(pair => { if (active) setRead({ request, pair }); })
+      .catch(() => { if (active) setRead({ request, failed: true }); });
     return () => { active = false; };
-  }, [taskId, attempt]);
+  }, [request]);
 
-  if (read?.taskId !== taskId) return null;
+  if (read?.request !== request) return null;
   if (read.failed) {
     return (
       <div role="alert" className="rounded-lg border border-red-500/40 p-3 text-xs text-red-300">
@@ -36,17 +58,27 @@ export function GrillInterviewPanel({
         <button
           type="button"
           className="font-semibold underline"
-          onClick={() => {
-            setRead(null);
-            setAttempt(current => current + 1);
-          }}
+          onClick={refresh}
         >
           Retry
         </button>
       </div>
     );
   }
-  const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
+  const { question, reply, question_id: questionId, active_interview: activeInterview } = read.pair;
+  const interview = parseActiveGrillQuestion(question, reply, activeInterview);
+  const canAnswer = isInterview && questionId != null;
+
+  const handleReplyError = (err, action) => {
+    // Preserve other conflicts' details (e.g. checkout provisioning), but
+    // handle a status-only response when no detail is available.
+    if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
+      refresh();
+      showToast(STALE_QUESTION_MESSAGE, "warning");
+      return;
+    }
+    showToast(`Failed to ${action}: ${err.message}`, "error");
+  };
 
   // Trigger Grill-with-Docs or Sequential EGM triage dispatch
   const handleStartTriage = async (mode = "grill") => {
@@ -77,6 +109,7 @@ export function GrillInterviewPanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          question_id: questionId,
           selection: opt.label,
           notes: "",
           advance: true
@@ -86,7 +119,7 @@ export function GrillInterviewPanel({
       await loadTaskDetails(task.id);
       loadTasksAndStats();
     } catch (err) {
-      showToast(`Failed to submit response: ${err.message}`, "error");
+      handleReplyError(err, "submit response");
     } finally {
       setIsSubmitting(false);
       setSubmittingKey(null);
@@ -108,6 +141,7 @@ export function GrillInterviewPanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          question_id: questionId,
           selection: `Custom / Other: ${customNotes.trim()}`,
           notes: customNotes.trim(),
           advance: true
@@ -118,7 +152,7 @@ export function GrillInterviewPanel({
       await loadTaskDetails(task.id);
       loadTasksAndStats();
     } catch (err) {
-      showToast(`Failed to submit custom answer: ${err.message}`, "error");
+      handleReplyError(err, "submit custom answer");
     } finally {
       setIsSubmitting(false);
       setSubmittingKey(null);
@@ -157,14 +191,16 @@ export function GrillInterviewPanel({
               "inline-flex items-center gap-1.5 text-[0.6875rem] font-semibold px-2.5 py-0.5 rounded-full border " +
               (interview.hasReplied
                 ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-                : "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse")
+                : canAnswer
+                  ? "bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse"
+                  : "bg-slate-800 border-slate-700 text-slate-300")
           },
           React.createElement("span", {
             className:
               "w-2 h-2 rounded-full " +
-              (interview.hasReplied ? "bg-emerald-400" : "bg-amber-400")
+              (interview.hasReplied ? "bg-emerald-400" : canAnswer ? "bg-amber-400" : "bg-slate-400")
           }),
-          interview.hasReplied ? "Decision Recorded" : "Awaiting Human Input"
+          interview.hasReplied ? "Decision Recorded" : canAnswer ? "Awaiting Human Input" : "Not Accepting Answers"
         )
       ),
 
@@ -244,7 +280,7 @@ export function GrillInterviewPanel({
         ),
 
       // When awaiting input: render interactive option buttons & custom other input
-      !interview.hasReplied &&
+      canAnswer && !interview.hasReplied &&
         React.createElement(
           "div",
           { className: "space-y-3" },
