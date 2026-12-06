@@ -11,6 +11,8 @@ from dispatcher import process_manager as pm
 from dispatcher.pipeline_observation import approved_park, digest, packaging_active
 from dispatcher.reaper import _valid_worker_identity
 
+from .db import TERMINAL_ACTIVITY_ID_SQL
+
 AGENT_STAGES = {
     "building": ("Queued for implementation", "Implementing"),
     "review": ("Review queued", "Reviewing PR"),
@@ -427,27 +429,38 @@ def read_facts(
         task = ids.get(row["task_id"])
         if task is not None and task["stage"] != "done":
             events.setdefault(row["task_id"], []).append(dict(row))
+    # Keep the global tail for the active-attempt fence. Retry proof instead
+    # needs the latest audit for this task, which may be outside that tail.
+    packaging_ids = tuple(
+        task_id
+        for task_id, task in ids.items()
+        if task["stage"] == "packaging" and task_id not in events
+    )
+    if packaging_ids:
+        packaging_placeholders = ",".join("?" for _ in packaging_ids)
+        for row in cursor.execute(
+            f"""
+            SELECT a.id, a.task_id, a.actor, a.action, substr(a.details, 1, 1024) AS details
+            FROM tasks t JOIN task_activity a ON a.id = (
+                SELECT MAX(id) FROM task_activity WHERE task_id = t.id
+            )
+            WHERE t.id IN ({packaging_placeholders})
+            """,
+            packaging_ids,
+        ):
+            events[row["task_id"]] = [dict(row)]
     done_ids = tuple(
         task_id for task_id, task in ids.items() if task["stage"] == "done"
     )
     if done_ids:
         done_placeholders = ",".join("?" for _ in done_ids)
-        outcomes = ",".join("?" for _ in TERMINAL_OUTCOMES)
-        # Dispatcher outcomes are emitted after the status write. A later move
-        # or other lifecycle transition wins over an outcome from a previous run.
         for row in cursor.execute(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action
-            FROM tasks t JOIN task_activity a ON a.id = (
-                SELECT MAX(id) FROM task_activity WHERE task_id = t.id AND (
-                    (actor = 'dispatcher' AND action IN ({outcomes}))
-                    OR action IN ('status_change', 'move', 'manual_done', 'recover_task',
-                                  'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
-                )
-            )
+            FROM tasks t JOIN task_activity a ON a.id = ({TERMINAL_ACTIVITY_ID_SQL})
             WHERE t.id IN ({done_placeholders})
             """,
-            (*TERMINAL_OUTCOMES, *done_ids),
+            done_ids,
         ):
             events[row["task_id"]] = [dict(row)]
     try:

@@ -1,5 +1,6 @@
 """Pipeline display is a projection, not a second task-state machine."""
 
+import json
 import sqlite3
 from contextlib import closing
 from typing import Any
@@ -333,13 +334,56 @@ def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
         assert at(189) == "approved"
 
 
-def _completion_status(conn, db_path):
+def _task_pipeline_status(conn, db_path):
     task = row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone())
     tasks = [task]
     facts = pipeline_status.read_facts(conn.cursor(), tasks)
     pipeline_status.apply_status(tasks, facts, db_path)
     status = task["pipeline_status"]
     return status["key"], status["label"]
+
+
+def test_packaging_retry_survives_activity_tail_cutoff(initialized_db):
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, workspace_path, metadata, created_at, updated_at)
+            VALUES ('task', 'Packaging', 'running', '/checkout', '{"awaiting_pr":true}', 99, 99),
+                   ('other', 'Unrelated', 'todo', NULL, '{}', 99, 99);
+        """)
+        row = conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
+        metadata = {
+            "awaiting_pr": True,
+            "last_packaging_error": "raw failure",
+            "packaging_retries": 1,
+        }
+        conn.execute(
+            "UPDATE tasks SET metadata = ?, updated_at = 100 WHERE id = 'task'",
+            (json.dumps(metadata),),
+        )
+        observation.record_packaging_retry(conn.cursor(), row, metadata, 100)
+
+        other_comment = (
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('other', 'user', 'comment', 100)"
+        )
+        expected = ("packaging_retry", "Packaging retry queued")
+        conn.executemany(other_comment, [()] * 511)
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        conn.execute(other_comment)
+        assert _task_pipeline_status(conn, initialized_db) == expected
+
+        # A newer same-task audit invalidates the proof even without changing
+        # the row fingerprint, and even when that audit is outside the tail.
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('task', 'user', 'comment', 100)"
+        )
+        conn.executemany(other_comment, [()] * 512)
+        assert _task_pipeline_status(conn, initialized_db) == (
+            "packaging_failed",
+            "Packaging failed",
+        )
 
 
 @pytest.mark.parametrize(
@@ -369,14 +413,14 @@ def test_completion_survives_activity_tail_cutoff(initialized_db, action, expect
             "VALUES ('other', 'user', 'comment', 101)"
         )
         conn.executemany(other_comment, [()] * 511)
-        assert _completion_status(conn, initialized_db) == expected
+        assert _task_pipeline_status(conn, initialized_db) == expected
         conn.execute(other_comment)
-        assert _completion_status(conn, initialized_db) == expected
+        assert _task_pipeline_status(conn, initialized_db) == expected
         conn.execute(
             "INSERT INTO task_activity (task_id, actor, action, created_at) "
             "VALUES ('task', 'user', 'comment', 101)"
         )
-        assert _completion_status(conn, initialized_db) == expected
+        assert _task_pipeline_status(conn, initialized_db) == expected
 
 
 @pytest.mark.parametrize(
@@ -410,7 +454,7 @@ def test_completion_does_not_reuse_previous_lifecycle_outcome(
             INSERT INTO task_activity (task_id, actor, action, created_at)
             VALUES ('task', 'dispatcher', 'merged', 100);
         """)
-        assert _completion_status(conn, initialized_db) == ("merged", "Merged")
+        assert _task_pipeline_status(conn, initialized_db) == ("merged", "Merged")
 
         # Reopen and complete within the same timestamp: audit IDs, not the
         # row's update time, distinguish these transitions from the old merge.
@@ -423,4 +467,4 @@ def test_completion_does_not_reuse_previous_lifecycle_outcome(
                 "VALUES ('task', 'user', ?, ?, 100)",
                 (action, details),
             )
-        assert _completion_status(conn, initialized_db) == ("done", "Done")
+        assert _task_pipeline_status(conn, initialized_db) == ("done", "Done")
