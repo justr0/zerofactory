@@ -27,6 +27,7 @@ STOP_FLAGS = (
     "worker_teardown_unconfirmed",
 )
 INSPECT = "Inspect the task activity."
+RESTORE_PR = "Restore the PR link on this task."
 
 
 def execution_id(task: dict) -> str | None:
@@ -50,6 +51,8 @@ def project(
     meta = meta if isinstance(meta, dict) else {}
     parents = task.get("blocking_parent_count", 0)
     held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
+    # Dispatch enters PR polling and handoff recovery only with a nonempty link.
+    has_pr = bool(task.get("pr_url"))
 
     def result(
         key, label, reason=None, next_action=None, activity=None, sid=None, expires=None
@@ -133,7 +136,7 @@ def project(
                     pass
         # The parked reason can survive relinking. It indicates where to look,
         # not what GitHub says about the currently linked PR.
-        if approval_park or (kind == "changes-requested" and task.get("pr_url")):
+        if approval_park or (kind == "changes-requested" and has_pr):
             return result("check_pr", "Check PR", next_action="Check the PR on GitHub.")
         if stage == "awaiting_merge":
             return result(
@@ -151,7 +154,11 @@ def project(
                 "The worker stop or transition is unconfirmed.",
                 INSPECT,
             )
-        if meta.get("reviewer_handoff_pending") is True:
+        if meta.get("reviewer_handoff_pending"):
+            if not has_pr:
+                return result(
+                    "pr_link_missing", "PR link missing", next_action=RESTORE_PR
+                )
             return result(
                 "reviewer_handoff",
                 "Reviewer handoff pending",
@@ -180,8 +187,12 @@ def project(
         if (
             stage == "review"
             and status == "todo"
-            and meta.get("reviewer_orphan_recovered") is True
+            and meta.get("reviewer_orphan_recovered")
         ):
+            if not has_pr:
+                return result(
+                    "pr_link_missing", "PR link missing", next_action=RESTORE_PR
+                )
             return result(
                 "verdict_pending",
                 "Waiting for PR verdict",

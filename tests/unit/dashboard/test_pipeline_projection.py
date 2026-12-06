@@ -274,14 +274,15 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     assert project(task, 100)["key"] == "dependencies"
 
 
-def test_packaging_handoff_takes_precedence_over_live_attempt():
+@pytest.mark.parametrize("pending", [True, {"phase": "stopping"}])
+def test_packaging_handoff_takes_precedence_over_live_attempt(pending):
     task = dict(
         stage="packaging",
         status="running",
         workspace_path="/checkout",
         pr_url="https://github.com/org/repo/pull/2",
         metadata={
-            "reviewer_handoff_pending": True,
+            "reviewer_handoff_pending": pending,
         },
     )
     assert project(task, 100, packaging=True)["label"] == "Reviewer handoff pending"
@@ -376,6 +377,65 @@ def _read_task_pipeline_status(conn, db_path):
     facts = pipeline_status.read_facts(conn.cursor(), tasks)
     pipeline_status.apply_status(tasks, facts, db_path)
     return task["pipeline_status"]
+
+
+@pytest.mark.parametrize(
+    "status,assignee,metadata,pending_key,pending_label",
+    [
+        pytest.param(
+            "todo",
+            "zf-reviewer",
+            {"reviewer_orphan_recovered": True},
+            "verdict_pending",
+            "Waiting for PR verdict",
+            id="recovered-reviewer",
+        ),
+        pytest.param(
+            "running",
+            "zf-builder",
+            {"awaiting_pr": True, "reviewer_handoff_pending": True},
+            "reviewer_handoff",
+            "Reviewer handoff pending",
+            id="pending-handoff",
+        ),
+    ],
+)
+def test_clearing_pr_link_pauses_pending_review_projection(
+    initialized_db, api_client, status, assignee, metadata, pending_key, pending_label
+):
+    original_pr = "https://github.com/org/repo/pull/1"
+    replacement_pr = "https://github.com/org/repo/pull/2"
+    endpoint = "/api/plugins/zerofactory/tasks/task"
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, "
+                "created_at, updated_at) VALUES ('task', 'Pending review', ?, ?, ?, ?, 1, 1)",
+                (status, assignee, original_pr, json.dumps(metadata)),
+            )
+
+        linked = _read_task_pipeline_status(conn, initialized_db)
+        assert (linked["key"], linked["label"]) == (pending_key, pending_label)
+        missing = {
+            "key": "pr_link_missing",
+            "label": "PR link missing",
+            "reason": None,
+            "next_action": "Restore the PR link on this task.",
+            "activity": None,
+            "active_session_id": None,
+            "valid_until": None,
+        }
+        for pr_url, expected in (("", missing), (replacement_pr, linked)):
+            response = api_client.patch(endpoint, json={"pr_url": pr_url})
+            assert response.status_code == 200, response.text
+            row = conn.execute(
+                "SELECT status, pr_url, metadata FROM tasks WHERE id = 'task'"
+            ).fetchone()
+            assert (row["status"], row["pr_url"]) == (status, pr_url)
+            saved_metadata = json.loads(row["metadata"])
+            assert all(saved_metadata[key] == value for key, value in metadata.items())
+            assert _read_task_pipeline_status(conn, initialized_db) == expected
 
 
 def test_precommit_failure_does_not_identify_queued_or_active_builder(
