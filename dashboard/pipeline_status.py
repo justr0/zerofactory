@@ -1,0 +1,471 @@
+"""Read-only status projection shared by the task API representations."""
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from time import time
+from typing import Any
+
+from dispatcher import process_manager as pm
+from dispatcher.pipeline_observation import approved_park, digest, packaging_active
+from dispatcher.reaper import _valid_worker_identity
+
+AGENT_STAGES = {
+    "building": ("Queued for implementation", "Implementing"),
+    "review": ("Review queued", "Reviewing PR"),
+    "grill": ("Interview preparation queued", "Preparing interview"),
+    "spec_draft": ("Spec drafting queued", "Drafting specification"),
+    "spec_audit": ("Spec audit queued", "Auditing specification"),
+    "recovery": ("Recovery queued", "Diagnosing failure"),
+}
+RUNTIME_TTL = 15
+STOP_FLAGS = (
+    "pending_worker_transition",
+    "pending_worker_timeout",
+    "reviewer_handoff_worker_stop_unconfirmed",
+    "worker_teardown_unconfirmed",
+)
+INSPECT = "Inspect the task activity."
+
+
+def execution_id(task: dict) -> str | None:
+    meta = task.get("metadata")
+    value = meta.get("worker_execution_id") if isinstance(meta, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def project(
+    task: dict,
+    events: list[dict],
+    now: float,
+    *,
+    worker=False,
+    packaging=False,
+    pr_details: str | None = None,
+) -> dict:
+    """Classify current facts, never an assignee, session heuristic or PR link alone."""
+    stage, status = task.get("stage"), task.get("status")
+    stage = stage if isinstance(stage, str) else ""
+    meta = task.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    latest = events[0] if events else {}
+    action = latest.get("action") if latest.get("actor") == "dispatcher" else None
+    parents = task.get("blocking_parent_count", 0)
+    precommit, package_error = (
+        isinstance(meta.get(key), str) and bool(meta[key].strip())
+        for key in ("last_precommit_error", "last_packaging_error")
+    )
+    held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
+
+    def result(
+        key, label, reason=None, next_action=None, activity=None, sid=None, expires=None
+    ):
+        return dict(
+            key=key,
+            label=label,
+            reason=reason,
+            next_action=next_action,
+            activity=activity,
+            active_session_id=sid,
+            valid_until=expires,
+        )
+
+    if stage == "done":
+        key, label = {
+            "merged": ("merged", "Merged"),
+            "automerged": ("merged", "Merged"),
+            "closed": ("pr_closed", "PR closed"),
+            "completed_no_diff": ("no_changes", "Completed without changes"),
+        }.get(action, ("done", "Done"))
+        return result(key, label)
+    if stage in ("blocked", "awaiting_merge"):
+        kind = meta.get("blocked_reason_type")
+        if meta.get("review_cap_reached"):
+            return result(
+                "review_cap",
+                "Review cap",
+                "The review limit was reached.",
+                "Review the PR feedback and decide how to proceed.",
+            )
+        if approved_park(task):
+            if pr_details is not None:
+                try:
+                    fact = json.loads(pr_details)
+                    observed = fact["observed"]
+                    valid = (
+                        fact["version"] == 1
+                        and fact["park"] == digest(task)
+                        and type(observed) is int
+                        and observed <= now < observed + 90
+                        and isinstance(fact["node"], str)
+                        and 0 < len(fact["node"]) <= 128
+                        and re.fullmatch(r"[a-fA-F0-9]{40}", fact["head"])
+                    )
+                    if valid and fact["result"] == "manual":
+                        return result(
+                            "waiting_for_merge",
+                            "Waiting for Merge",
+                            next_action="Verify the PR on GitHub, then merge if it isn’t already queued.",
+                            expires=observed + 90,
+                        )
+                    if valid and fact["result"] == "queue":
+                        return result(
+                            "github_queue",
+                            "Queued for GitHub merge",
+                            next_action="Check the GitHub merge queue or auto-merge request.",
+                            expires=observed + 90,
+                        )
+                    if valid and fact["result"] == "blocked":
+                        return result(
+                            "merge_blocked",
+                            "Approved · merge blocked",
+                            "GitHub reported a merge hold.",
+                            "Check the PR on GitHub.",
+                            expires=observed + 90,
+                        )
+                except (KeyError, TypeError, ValueError):
+                    pass
+            return result(
+                "approved", "Approved · check PR", next_action="Check the PR on GitHub."
+            )
+        if held:
+            return result(
+                "blocked",
+                "Blocked",
+                "The worker stop or transition is unconfirmed.",
+                INSPECT,
+            )
+        if kind == "changes-requested":
+            return result(
+                "changes_requested",
+                "Changes requested",
+                next_action="Review the PR feedback.",
+            )
+        if kind == "human-gate" or meta.get("operator_pr_hold"):
+            return result(
+                "human_gate",
+                "Human action required",
+                "Conflict resolution needs attention."
+                if meta.get("conflict_retries")
+                else "This task is parked for human attention.",
+                INSPECT,
+            )
+        if action in (
+            "conflict_unverifiable",
+            "merge_conflict",
+            "merge_conflict_failed",
+        ) or meta.get("conflict_retries"):
+            return result(
+                "conflict",
+                "Merge conflict",
+                "Conflict resolution needs attention.",
+                INSPECT,
+            )
+        if precommit or package_error:
+            reason = "Precommit checks failed." if precommit else "PR packaging failed."
+            return result("packaging_failed", "Packaging failed", reason, INSPECT)
+        if kind == "stuck" or meta.get("permanently_blocked"):
+            return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
+        if (
+            parents
+            and kind not in ("human-gate", "approved")
+            and not meta.get("operator_pr_hold")
+        ):
+            return result(
+                "dependencies",
+                "Waiting on dependencies",
+                next_action="Inspect the linked blocking tasks.",
+            )
+        if stage == "awaiting_merge":
+            return result(
+                "human_gate",
+                "Human action required",
+                "This task is parked for human attention.",
+                INSPECT,
+            )
+        return result("blocked", "Blocked", next_action=INSPECT)
+    if stage == "packaging" and status == "running":
+        reason = (
+            "Precommit checks failed."
+            if precommit
+            else "A packaging attempt failed."
+            if package_error
+            else None
+        )
+        if held:
+            return result(
+                "awaiting_packaging",
+                "Awaiting packaging",
+                "The worker stop or transition is unconfirmed.",
+                INSPECT,
+            )
+        if meta.get("reviewer_handoff_pending") is True:
+            return result(
+                "reviewer_handoff",
+                "Reviewer handoff pending",
+                next_action=INSPECT,
+            )
+        if packaging:
+            return result(
+                "packaging_active",
+                "Retrying packaging" if reason else "Packaging in progress",
+                reason,
+                activity="dispatcher",
+                expires=int(now) + RUNTIME_TTL,
+            )
+        retries = meta.get("packaging_retries")
+        if (
+            package_error
+            and not precommit
+            and type(retries) is int
+            and 1 <= retries <= 2
+            and action == "pipeline_packaging_retry"
+            and latest.get("details") == digest(task)
+            and task.get("workspace_path")
+            and "pending_checkout_add" not in meta
+            and not (meta.get("permanently_blocked") or meta.get("operator_pr_hold"))
+        ):
+            return result("packaging_retry", "Packaging retry queued", reason)
+        if reason:
+            return result("packaging_failed", "Packaging failed", reason, INSPECT)
+        return result("awaiting_packaging", "Awaiting packaging")
+    if stage in AGENT_STAGES:
+        queued, active = AGENT_STAGES[stage]
+        if status == "running" and (not worker or held):
+            return result(
+                "worker_unconfirmed", "No active worker confirmed", next_action=INSPECT
+            )
+        if status != "running" and parents:
+            return result(
+                "dependencies",
+                "Waiting on dependencies",
+                next_action="Inspect the linked blocking tasks.",
+            )
+        if (
+            stage == "review"
+            and status == "todo"
+            and meta.get("reviewer_orphan_recovered") is True
+        ):
+            return result(
+                "verdict_pending",
+                "Waiting for PR verdict",
+                next_action="Check the PR on GitHub.",
+            )
+        predecessor = (
+            events[1]
+            if worker and latest.get("action") == "start" and len(events) > 1
+            else latest
+        )
+        routed = (
+            predecessor.get("action")
+            if predecessor.get("actor") == "dispatcher"
+            else None
+        )
+        reason = None
+        if stage == "building" and (status == "todo" or worker):
+            if (
+                routed == "precommit_failed_retry"
+                and precommit
+                and meta.get("precommit_retries")
+            ):
+                queued, active, reason = (
+                    "Precommit fixes queued",
+                    "Implementing fixes",
+                    "Precommit checks failed.",
+                )
+            elif routed == "changes_requested" and task.get("pr_url"):
+                queued, active, reason = (
+                    "Changes requested",
+                    "Implementing fixes",
+                    "PR review requested changes.",
+                )
+        if worker and status == "running":
+            return result(
+                stage + "_active",
+                active,
+                reason,
+                activity="worker",
+                sid=attached_session(task, meta),
+                expires=int(now) + RUNTIME_TTL,
+            )
+        return result(stage + "_queued", queued, reason)
+    key, label, next_action = {
+        "triage": ("triage", "Triage", "Start Grill Me or Run EGM Spec."),
+        "interview": ("interview", "Waiting for your answer", "Answer the interview."),
+        "spec_approval": (
+            "spec_approval",
+            "Waiting for spec approval",
+            "Review the specification.",
+        ),
+    }.get(stage, ("unknown", "Status unconfirmed", INSPECT))
+    return result(key, label, next_action=next_action)
+
+
+def attached_session(task: dict, meta: dict) -> str | None:
+    sessions = meta.get("sessions")
+    if not isinstance(sessions, list):
+        return None
+    current = [
+        s
+        for s in sessions
+        if isinstance(s, dict)
+        and s.get("status") == "ongoing"
+        and s.get("pid") == task.get("worker_pid")
+        and s.get("started_at") == task.get("started_at")
+    ]
+    sid = current[0].get("session_id") if len(current) == 1 else None
+    return (
+        sid
+        if isinstance(sid, str)
+        and sid
+        and sum(isinstance(s, dict) and s.get("session_id") == sid for s in sessions)
+        == 1
+        else None
+    )
+
+
+def worker_active(task: dict, db_path: Path) -> bool:
+    if task.get("status") != "running" or task.get("stage") not in AGENT_STAGES:
+        return False
+    meta, pid, started = (
+        task.get("metadata"),
+        task.get("worker_pid"),
+        task.get("started_at"),
+    )
+    if (
+        not isinstance(meta, dict)
+        or type(pid) is not int
+        or pid <= 1
+        or not started
+        or type(started) is not int
+        or started <= 0
+        or pid != meta.get("worker_pid")
+        or started != meta.get("started_at")
+        or any(meta.get(flag) is not None for flag in STOP_FLAGS)
+    ):
+        return False
+    execution = execution_id(task)
+    identity = _valid_worker_identity(meta.get("worker_process_identity"), pid, db_path)
+    if not identity or not execution:
+        return False
+    task_id = task["id"]
+    if not re.fullmatch(r"[\w.-]+", task_id) or task_id in (".", ".."):
+        return False
+    try:
+        prefix = pm._identity_artifact_prefix(task_id, identity, db_path)
+        if prefix is None:
+            return False
+        try:
+            Path(f"{prefix}.exit").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        root, directory = pm._stop_marker_locations(db_path)
+        if any(p.is_symlink() or pm._is_junction(p) for p in (root, directory)):
+            return False
+        marker_hash = pm._task_marker_hash(task_id)
+        stops = pm._read_marker_record(
+            directory / f"task-{marker_hash}.stop", marker_hash
+        )
+        if any(
+            s.get("execution_id") == execution or s["pid"] == pid for s in stops or ()
+        ):
+            return False
+        if pm.IS_WINDOWS:
+            return pm.observe_windows_worker(pid, identity)
+        fields = pm._identity_fields(identity)
+        if (
+            not fields
+            or pm._kernel_boot_id() != fields[3]
+            or pm._pid_namespace_identity(pid) != pm._identity_pid_namespace(identity)
+        ):
+            return False
+        expected = (fields[2], fields[1], fields[1])
+
+        def attached():
+            current = pm._proc_stat(pid)
+            return (
+                isinstance(current, tuple)
+                and current[0] == expected
+                and current[1] not in (b"Z", b"X", b"x")
+            )
+
+        if not attached():
+            return False
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return (
+            f"{pm._WORKER_GROUP_TOKEN_ENV}={fields[4]}".encode() in env
+            and f"ZEROFACTORY_WORKER_EXECUTION_ID={execution}".encode() in env
+            and attached()
+        )
+    except (OSError, ValueError, pm.StopMarkerError):
+        return False
+
+
+def read_facts(
+    cursor: sqlite3.Cursor, tasks: list[dict]
+) -> tuple[dict, set, int | None, dict[str, str]]:
+    """Read bounded activity and batched dependency, quarantine and PR facts."""
+    if not tasks:
+        return {}, set(), None, {}
+    ids = {task["id"]: task for task in tasks}
+    placeholders = ",".join("?" for _ in ids)
+    for task in tasks:
+        task["blocking_parent_count"] = 0
+    for row in cursor.execute(
+        f"""
+        SELECT l.child_id, COUNT(*) FROM task_links l JOIN tasks p ON p.id = l.parent_id
+        WHERE l.child_id IN ({placeholders}) AND p.status != 'done'
+        AND (l.link_type = 'blocks' OR l.link_type IS NULL) GROUP BY l.child_id
+    """,
+        tuple(ids),
+    ):
+        ids[row[0]]["blocking_parent_count"] = row[1]
+    events: dict[str, list[dict[str, Any]]] = {}
+    tail = cursor.execute(
+        "SELECT id, task_id, actor, action, substr(details, 1, 1024) AS details FROM task_activity ORDER BY id DESC LIMIT 512"
+    ).fetchall()
+    for row in tail:
+        if row["task_id"] in ids:
+            events.setdefault(row["task_id"], []).append(dict(row))
+    try:
+        stopped = {
+            (r[0], r[1])
+            for r in cursor.execute(
+                f"SELECT task_id, worker_execution_id FROM superseded_worker_stops WHERE task_id IN ({placeholders})",
+                tuple(ids),
+            )
+        }
+    except sqlite3.Error:
+        stopped = {(task["id"], execution_id(task)) for task in tasks}
+    # Check for invalidating audit activity even beyond the bounded tail.
+    pr_details = dict(
+        cursor.execute(
+            "SELECT o.task_id, o.details FROM task_pr_observations o "
+            f"WHERE o.task_id IN ({placeholders}) AND NOT EXISTS ("
+            "SELECT 1 FROM task_activity a WHERE a.task_id = o.task_id "
+            "AND a.id > o.audit_watermark)",
+            tuple(ids),
+        )
+    )
+    return events, stopped, tail[-1]["id"] if len(tail) == 512 else None, pr_details
+
+
+def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
+    events, stopped, floor, pr_details = facts
+    now = time()
+    for task in tasks:
+        task_id = task["id"]
+        execution = execution_id(task)
+        history = events.get(task_id, [])
+        task["pipeline_status"] = project(
+            task,
+            history,
+            now,
+            worker=(task_id, execution) not in stopped and worker_active(task, db_path),
+            packaging=task["stage"] == "packaging"
+            and packaging_active(task, db_path, history, floor),
+            pr_details=pr_details.get(task_id),
+        )

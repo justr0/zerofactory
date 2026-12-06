@@ -1,0 +1,333 @@
+"""Pipeline display is a projection, not a second task-state machine."""
+
+import sqlite3
+from contextlib import closing
+from typing import Any
+
+import pytest
+
+from dashboard import pipeline_status
+from dashboard.db import row_to_dict
+from dashboard.pipeline_status import project
+from dispatcher import pipeline_observation as observation
+
+
+@pytest.mark.parametrize(
+    "stage,status,metadata,worker,packaging,key,label,activity",
+    [
+        ("triage", "triage", {}, False, False, "triage", "Triage", None),
+        (
+            "interview",
+            "triage",
+            {},
+            False,
+            False,
+            "interview",
+            "Waiting for your answer",
+            None,
+        ),
+        (
+            "spec_approval",
+            "triage",
+            {},
+            False,
+            False,
+            "spec_approval",
+            "Waiting for spec approval",
+            None,
+        ),
+        (
+            "grill",
+            "todo",
+            {},
+            False,
+            False,
+            "grill_queued",
+            "Interview preparation queued",
+            None,
+        ),
+        (
+            "spec_draft",
+            "running",
+            {},
+            True,
+            False,
+            "spec_draft_active",
+            "Drafting specification",
+            "worker",
+        ),
+        (
+            "spec_audit",
+            "todo",
+            {},
+            False,
+            False,
+            "spec_audit_queued",
+            "Spec audit queued",
+            None,
+        ),
+        (
+            "recovery",
+            "running",
+            {},
+            True,
+            False,
+            "recovery_active",
+            "Diagnosing failure",
+            "worker",
+        ),
+        (
+            "building",
+            "todo",
+            {},
+            False,
+            False,
+            "building_queued",
+            "Queued for implementation",
+            None,
+        ),
+        (
+            "building",
+            "running",
+            {},
+            False,
+            False,
+            "worker_unconfirmed",
+            "No active worker confirmed",
+            None,
+        ),
+        (
+            "building",
+            "running",
+            {},
+            True,
+            False,
+            "building_active",
+            "Implementing",
+            "worker",
+        ),
+        (
+            "building",
+            "running",
+            {"pending_worker_timeout": {}},
+            False,
+            False,
+            "worker_unconfirmed",
+            "No active worker confirmed",
+            None,
+        ),
+        (
+            "packaging",
+            "running",
+            {},
+            True,
+            False,
+            "awaiting_packaging",
+            "Awaiting packaging",
+            None,
+        ),
+        (
+            "packaging",
+            "running",
+            {},
+            False,
+            True,
+            "packaging_active",
+            "Packaging in progress",
+            "dispatcher",
+        ),
+        (
+            "packaging",
+            "running",
+            {"last_precommit_error": "raw failure"},
+            False,
+            False,
+            "packaging_failed",
+            "Packaging failed",
+            None,
+        ),
+        (
+            "packaging",
+            "running",
+            {"last_packaging_error": "raw failure", "packaging_retries": 1},
+            False,
+            False,
+            "packaging_failed",
+            "Packaging failed",
+            None,
+        ),
+        (
+            "packaging",
+            "running",
+            {"last_packaging_error": "raw failure"},
+            False,
+            True,
+            "packaging_active",
+            "Retrying packaging",
+            "dispatcher",
+        ),
+        ("review", "todo", {}, False, False, "review_queued", "Review queued", None),
+        (
+            "review",
+            "running",
+            {},
+            True,
+            False,
+            "review_active",
+            "Reviewing PR",
+            "worker",
+        ),
+        (
+            "review",
+            "todo",
+            {"reviewer_orphan_recovered": True},
+            False,
+            False,
+            "verdict_pending",
+            "Waiting for PR verdict",
+            None,
+        ),
+        ("blocked", "blocked", {}, False, False, "blocked", "Blocked", None),
+        (
+            "blocked",
+            "blocked",
+            {"blocked_reason_type": "changes-requested"},
+            False,
+            False,
+            "changes_requested",
+            "Changes requested",
+            None,
+        ),
+        (
+            "awaiting_merge",
+            "blocked",
+            {"blocked_reason_type": "approved"},
+            False,
+            False,
+            "approved",
+            "Approved · check PR",
+            None,
+        ),
+        (
+            "awaiting_merge",
+            "blocked",
+            {"blocked_reason_type": "human-gate"},
+            False,
+            False,
+            "human_gate",
+            "Human action required",
+            None,
+        ),
+        ("done", "done", {}, True, True, "done", "Done", None),
+        (None, "running", [], True, True, "unknown", "Status unconfirmed", None),
+    ],
+)
+def test_status_matrix(
+    stage, status, metadata, worker, packaging, key, label, activity
+):
+    task = dict(
+        stage=stage,
+        status=status,
+        metadata=metadata,
+        assignee="human",
+        pr_url="https://github.com/org/repo/pull/1",
+    )
+    result = project(task, [], 100, worker=worker, packaging=packaging)
+    assert (result["key"], result["label"], result["activity"]) == (
+        key,
+        label,
+        activity,
+    )
+    assert set(result) == set(
+        "key label reason next_action activity active_session_id valid_until".split()
+    )
+    assert result["active_session_id"] is None
+    assert result["valid_until"] == (115 if activity else None)
+    assert "raw failure" not in str(result)
+
+
+def test_fixed_blocker_reason_and_dependency_precedence():
+    task = dict(
+        stage="awaiting_merge",
+        status="blocked",
+        blocking_parent_count=2,
+        metadata={"blocked_reason_type": "human-gate", "conflict_retries": 1},
+        blocked_reason="Resolve the conflict before publishing.",
+    )
+    audit = dict(actor="user", action="blocked", details=task["blocked_reason"])
+    status = project(task, [audit], 100)
+    assert status["key"] == "human_gate"
+    assert status["reason"] == "Conflict resolution needs attention."
+    assert status["next_action"] == "Inspect the task activity."
+    audit.update(actor="dispatcher")
+    assert project(task, [audit], 100)["reason"] != task["blocked_reason"]
+    task["blocked_reason"] = "password=private-value"
+    audit.update(actor="user", details=task["blocked_reason"])
+    assert "private-value" not in str(project(task, [audit], 100))
+    task.update(stage="building", status="todo")
+    assert project(task, [], 100)["key"] == "dependencies"
+
+
+def test_packaging_retry_and_handoff_do_not_inherit_pr_or_retry_proof(initialized_db):
+    metadata: dict[str, Any] = {
+        "last_packaging_error": "raw failure",
+        "packaging_retries": 1,
+    }
+    task = dict(
+        id="task",
+        stage="packaging",
+        status="running",
+        workspace_path="/checkout",
+        metadata=metadata,
+        updated_at=100,
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) "
+            "VALUES ('task', 'Task', 'running', 100, 100)"
+        )
+        observation.record_packaging_retry(conn.cursor(), task, metadata, 100)
+        conn.row_factory = sqlite3.Row
+        events = [dict(conn.execute("SELECT * FROM task_activity").fetchone())]
+    assert project(task, events, 100)["key"] == "packaging_retry"
+    assert project(dict(task, updated_at=101), events, 101)["key"] == "packaging_failed"
+    metadata["reviewer_handoff_pending"] = True
+    task["pr_url"] = "https://github.com/org/repo/pull/2"
+    assert project(task, events, 101)["label"] == "Reviewer handoff pending"
+
+
+def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            INSERT INTO boards (slug, created_at, updated_at) VALUES ('test', 1, 1);
+            INSERT INTO tasks (id, board_slug, title, status, assignee, pr_url,
+                               metadata, created_at, updated_at)
+            VALUES ('park', 'test', 'Parked', 'blocked', 'human',
+                    'https://github.com/example/repo/pull/1',
+                    '{"blocked_reason_type":"approved"}', 1, 1);
+        """)
+        row = conn.execute("SELECT * FROM tasks WHERE id = 'park'").fetchone()
+        tasks = [row_to_dict(row)]
+        fence = observation.begin_pr_observation(row, initialized_db)
+        assert fence is not None
+        observation.publish_pr_observation(
+            "park",
+            initialized_db,
+            fence,
+            dict(result="manual", node="PR_example", head="a" * 40, observed=100),
+        )
+
+        def at(now):
+            monkeypatch.setattr(pipeline_status, "time", lambda: now)
+            facts = pipeline_status.read_facts(conn.cursor(), tasks)
+            pipeline_status.apply_status(tasks, facts, initialized_db)
+            return tasks[0]["pipeline_status"]["key"]
+
+        assert at(189) == "waiting_for_merge"
+        assert at(190) == "approved"
+        conn.executescript(
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('park', 'user', 'comment', 100);"
+        )
+        assert at(189) == "approved"
