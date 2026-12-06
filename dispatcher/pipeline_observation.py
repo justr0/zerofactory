@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, suppress
 from errno import EEXIST, ENOTEMPTY
 from itertools import islice
@@ -396,15 +396,61 @@ def _remove_packaging_pointer(folder: Path, payload_hash: str) -> None:
         pass
 
 
+_PACKAGING_SWEEP_BATCH = 16
+_packaging_scan: tuple[Path, Generator[os.DirEntry[str], None, None]] | None = None
+
+
+def _packaging_entries(root: Path) -> Generator[os.DirEntry[str], None, None]:
+    with os.scandir(root) as entries:
+        yield from entries
+
+
+def _reap_abandoned_packaging_attempts(root: Path) -> None:
+    # Resume across cycles so live attempts cannot starve later entries.
+    global _packaging_scan
+    if _packaging_scan is None or _packaging_scan[0] != root:
+        if _packaging_scan is not None:
+            _packaging_scan[1].close()
+        _packaging_scan = root, _packaging_entries(root)
+    _, entries = _packaging_scan
+    for _ in range(_PACKAGING_SWEEP_BATCH):
+        entry = next(entries, None)
+        if entry is None:
+            _packaging_scan = None
+            break
+        if re.fullmatch(r"[0-9a-f]{64}", entry.name):
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                _reap_abandoned_packaging_attempt(Path(entry.path))
+
+
+def _reap_abandoned_packaging_attempt(folder: Path) -> None:
+    if not _private_dir(folder):
+        return
+    raw, data = _read_packaging_attempt(folder / "current")
+    if not re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]):
+        return
+    leaf = folder / _nonce(data)
+    # Publication holds the exclusive leaf handle before installing current.
+    # Under the store lock, a missing leaf or successful probe proves this
+    # attempt cannot be live. Contention and all other errors leave it alone.
+    try:
+        if not _regular_leaf(leaf):
+            return
+        _open_leaf(leaf, publish=False)()
+        leaf.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    _remove_packaging_pointer(folder, hashlib.sha256(raw).hexdigest())
+
+
 def _reap_retired_packaging_pointers(root: Path) -> None:
-    # Only contended/failed teardowns write tickets. Scan a bounded batch
-    # under the store lock, not the potentially large set of task directories.
+    # Contended/failed teardowns write tickets for exact payload hashes.
     retired = root / ".retired"
     with suppress(OSError):
         if not _private_dir(retired):
             return
         with os.scandir(retired) as entries:
-            for entry in islice(entries, 16):
+            for entry in islice(entries, _PACKAGING_SWEEP_BATCH):
                 match = re.fullmatch(r"([0-9a-f]{64})\.([0-9a-f]{64})", entry.name)
                 if match:
                     with suppress(OSError):
@@ -413,12 +459,13 @@ def _reap_retired_packaging_pointers(root: Path) -> None:
 
 
 def sweep_retired_packaging_pointers() -> None:
-    """Retry deferred pointer cleanup without waiting on a publisher."""
+    """Reap retired and abandoned pointers without waiting on a publisher."""
     with suppress(OSError, ValueError, RuntimeError, ImportError, AttributeError):
         root = _packaging_root()
-        if _private_dir(root) and _private_dir(root / ".retired"):
+        if _private_dir(root):
             with _try_packaging_store_lock(root):
                 _reap_retired_packaging_pointers(root)
+                _reap_abandoned_packaging_attempts(root)
 
 
 def begin_packaging(row, db: Path, conn: sqlite3.Connection):
@@ -530,6 +577,17 @@ def _regular_leaf(path: Path) -> bool:
     )
 
 
+def _read_packaging_attempt(pointer: Path) -> tuple[bytes, dict]:
+    raw = _read_pointer(pointer)
+    if len(raw) > 512:
+        raise ValueError("Oversized packaging observation")
+    data = json.loads(raw)
+    after = data["audit_watermark"]
+    if data["version"] != 1 or type(after) is not int or after < 0:
+        raise ValueError("Invalid packaging observation")
+    return raw, data
+
+
 def packaging_active(
     row: dict, db: Path, events: list[dict], floor: int | None
 ) -> bool:
@@ -538,15 +596,10 @@ def packaging_active(
         pointer = folder / "current"
         if not _private_dir(folder.parent) or not _private_dir(folder):
             return False
-        raw = _read_pointer(pointer)
-        data = json.loads(raw)
+        raw, data = _read_packaging_attempt(pointer)
         after = data["audit_watermark"]
         if (
-            len(raw) > 512
-            or data["version"] != 1
-            or type(after) is not int
-            or after < 0
-            or (floor is not None and floor > after)
+            (floor is not None and floor > after)
             or (events and events[0]["id"] > after)
             or data["fingerprint"] != digest(row)
         ):

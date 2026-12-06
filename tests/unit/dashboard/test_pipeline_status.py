@@ -12,22 +12,37 @@ import pytest
 from dispatcher import pipeline_observation as observation
 
 
-def _packaging_child(row, db, channel):
+def _packaging_child(rows, db, channel):
     with sqlite3.connect(db) as conn:
-        finish = observation.begin_packaging(row, db, conn)
-        channel.send(finish is not None)
-        if channel.recv() and finish is not None:
-            finish()
+        finishes = [observation.begin_packaging(row, db, conn) for row in rows]
+        channel.send(all(finish is not None for finish in finishes))
+        if not channel.recv():
+            os._exit(17)
+        for finish in finishes:
+            if finish is not None:
+                finish()
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
-@pytest.mark.parametrize("crash", [False, True])
-def test_packaging_attempt_across_processes(initialized_db, crash):
+@pytest.mark.parametrize(
+    ("crash", "attempt_count"),
+    [(False, 1), (True, 1), (True, observation._PACKAGING_SWEEP_BATCH + 1)],
+)
+def test_packaging_attempt_across_processes(initialized_db, crash, attempt_count):
+    from dispatcher.scheduler import run_dispatch_cycle
+
     context = get_context("spawn")
     parent, child = context.Pipe()
-    row = dict(id="test-packaging", status="running", metadata={"awaiting_pr": True})
+    rows = [
+        dict(id=f"test-packaging-{i}", status="running", metadata={"awaiting_pr": True})
+        for i in range(attempt_count)
+    ]
+    row = rows[0]
+    folders = [observation._attempt_dir(row["id"], initialized_db) for row in rows]
+    folder = folders[0]
+    pointer = folder / "current"
     process = context.Process(
-        target=_packaging_child, args=(row, initialized_db, child)
+        target=_packaging_child, args=(rows, initialized_db, child)
     )
     process.start()
     child.close()
@@ -51,15 +66,30 @@ def test_packaging_attempt_across_processes(initialized_db, crash):
         assert not observation.packaging_active(
             row, initialized_db, [{"id": 500}], None
         )
-        if crash:
-            process.terminate()
-        else:
-            parent.send(True)
+        payload = pointer.read_bytes()
+        leaf = folder / json.loads(payload)["nonce"]
+        result = run_dispatch_cycle(initialized_db)
+        assert result["ok"] and result["dispatched"] == 0, result
+        assert pointer.read_bytes() == payload
+        assert leaf.is_file()
+
+        parent.send(not crash)
         process.join(10)
-        assert not process.is_alive()
+        assert process.exitcode == (17 if crash else 0)
         assert not observation.packaging_active(row, initialized_db, [], None)
-        if not crash:
-            assert not observation._attempt_dir(row["id"], initialized_db).exists()
+        if crash:
+            assert all((folder / "current").is_file() for folder in folders)
+            assert pointer.read_bytes() == payload
+            assert leaf.is_file()
+            assert not (folder.parent / ".retired").exists()
+            result = run_dispatch_cycle(initialized_db)
+            assert result["ok"] and result["dispatched"] == 0, result
+            if attempt_count > 1:
+                assert 0 < sum(folder.exists() for folder in folders) < attempt_count
+                for _ in range(2):
+                    result = run_dispatch_cycle(initialized_db)
+                    assert result["ok"] and result["dispatched"] == 0, result
+        assert not any(folder.exists() for folder in folders)
     finally:
         if process.is_alive():
             process.terminate()
