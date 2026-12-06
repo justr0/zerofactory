@@ -385,7 +385,7 @@ def test_pr_projection_expires_and_fences_audit(
 
         def at(now):
             monkeypatch.setattr(pipeline_status, "time", lambda: now)
-            facts = pipeline_status.read_facts(conn.cursor(), tasks)
+            facts = pipeline_status.read_facts(conn.cursor(), tasks, initialized_db)
             pipeline_status.apply_status(tasks, facts, initialized_db)
             status = tasks[0]["pipeline_status"]
             return status["key"], status["label"], status["valid_until"]
@@ -412,7 +412,7 @@ def test_pr_projection_expires_and_fences_audit(
 def _read_task_pipeline_status(conn, db_path):
     task = row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone())
     tasks = [task]
-    facts = pipeline_status.read_facts(conn.cursor(), tasks)
+    facts = pipeline_status.read_facts(conn.cursor(), tasks, db_path)
     pipeline_status.apply_status(tasks, facts, db_path)
     return task["pipeline_status"]
 
@@ -589,8 +589,11 @@ def test_live_packaging_uses_latest_same_task_audit(initialized_db, prior_audit)
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize(
+    "retain_newer_audit", [False, True], ids=["trailing", "interior"]
+)
 def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
-    initialized_db, api_client, monkeypatch
+    initialized_db, api_client, monkeypatch, retain_newer_audit
 ):
     retry_at = 1_700_000_000
     rolled_back_at = retry_at - 2 * 86400
@@ -607,6 +610,13 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
         "active_session_id": None,
         "valid_until": None,
     }
+    active = {
+        **expected,
+        "key": "packaging_active",
+        "label": "Packaging in progress",
+        "activity": "dispatcher",
+        "valid_until": retry_at + pipeline_status.RUNTIME_TTL,
+    }
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -616,6 +626,20 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             "'{\"awaiting_pr\":true}', ?, ?)",
             (original_pr, retry_at - 1, retry_at - 1),
         )
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) "
+            "VALUES ('other', 'Unrelated', 'todo', ?, ?)",
+            (retry_at, retry_at),
+        )
+
+        def append_retained_audit():
+            with conn:
+                conn.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, created_at) "
+                    "VALUES ('other', 'user', 'update', ?)",
+                    (retry_at,),
+                )
+
         task_sql = "SELECT * FROM tasks WHERE id = 'task'"
         row = conn.execute(task_sql).fetchone()
         _handle_packaging_failure(
@@ -639,50 +663,62 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             )
         ]
 
-        # PATCH saves its timestamp before writing the audit, which samples
-        # the wall clock again. Restore the PR at the original retry timestamp
-        # while both ownership audits land on the rolled-back clock.
-        with monkeypatch.context() as rollback:
-            rollback.setattr(
-                "dashboard.routes.tasks.time", SimpleNamespace(time=lambda: retry_at)
-            )
-            rollback.setattr(
-                "dashboard.db.time", SimpleNamespace(time=lambda: rolled_back_at)
-            )
-            for pr_url in (replacement_pr, original_pr):
-                response = api_client.patch(endpoint, json={"pr_url": pr_url})
-                assert response.status_code == 200, response.text
-                assert _read_task_pipeline_status(conn, initialized_db) == expected
+        finish = observation.begin_packaging(retry_row, initialized_db, conn)
+        assert finish is not None
+        try:
+            assert _read_task_pipeline_status(conn, initialized_db) == active
+            # PATCH saves the restored task timestamp before sampling the clock
+            # again for the audit. Only the ownership audits become eligible
+            # for retention, while the original attempt still holds its lock.
+            with monkeypatch.context() as rollback:
+                rollback.setattr(
+                    "dashboard.routes.tasks.time",
+                    SimpleNamespace(time=lambda: retry_at),
+                )
+                rollback.setattr(
+                    "dashboard.db.time", SimpleNamespace(time=lambda: rolled_back_at)
+                )
+                for pr_url in (replacement_pr, original_pr):
+                    response = api_client.patch(endpoint, json={"pr_url": pr_url})
+                    assert response.status_code == 200, response.text
+                    assert _read_task_pipeline_status(conn, initialized_db) == expected
 
-        replayed_row = row_to_dict(conn.execute(task_sql).fetchone())
-        assert observation.digest(replayed_row) == observation.digest(retry_row)
-        updates = [tuple(row) for row in conn.execute(audit_sql)][1:]
-        assert len(updates) == 2
-        assert all(
-            actor == "user"
-            and action == "update"
-            and "checkout ownership changed" in details
-            and at == rolled_back_at
-            for actor, action, details, at in updates
-        )
-        with monkeypatch.context() as retention:
-            retention.setattr("dashboard.db.time.time", lambda: retry_at + 1)
-            assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
-        conn.commit()
-        assert [tuple(row) for row in conn.execute(audit_sql)] == retry_audit
-        assert replayed_row["metadata"]["last_packaging_error"] == "git push failed"
-        assert _read_task_pipeline_status(conn, initialized_db) == expected
+            replayed_row = row_to_dict(conn.execute(task_sql).fetchone())
+            assert observation.digest(replayed_row) == observation.digest(retry_row)
+            updates = [tuple(row) for row in conn.execute(audit_sql)][1:]
+            assert len(updates) == 2
+            assert all(
+                actor == "user"
+                and action == "update"
+                and "checkout ownership changed" in details
+                and at == rolled_back_at
+                for actor, action, details, at in updates
+            )
+            if retain_newer_audit:
+                append_retained_audit()
+            with conn, monkeypatch.context() as retention:
+                retention.setattr("dashboard.db.time.time", lambda: retry_at + 1)
+                assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
+            assert [tuple(row) for row in conn.execute(audit_sql)] == retry_audit
+            assert _read_task_pipeline_status(conn, initialized_db) == expected
+        finally:
+            finish()
+
+        if not retain_newer_audit:
+            finish = observation.begin_packaging(replayed_row, initialized_db, conn)
+            assert finish is not None
+            try:
+                # The new lock has the same retained MAX(id), so it cannot
+                # establish whether it was published before the missing tail.
+                assert _read_task_pipeline_status(conn, initialized_db) == expected
+            finally:
+                finish()
+            append_retained_audit()
 
         finish = observation.begin_packaging(replayed_row, initialized_db, conn)
         assert finish is not None
         try:
-            assert _read_task_pipeline_status(conn, initialized_db) == {
-                **expected,
-                "key": "packaging_active",
-                "label": "Packaging in progress",
-                "activity": "dispatcher",
-                "valid_until": retry_at + pipeline_status.RUNTIME_TTL,
-            }
+            assert _read_task_pipeline_status(conn, initialized_db) == active
         finally:
             finish()
         assert _read_task_pipeline_status(conn, initialized_db) == expected
@@ -814,7 +850,12 @@ def test_blocked_review_move_then_relink_projects_no_verdict(
         park_audits = [tuple(row) for row in conn.execute(audit_sql)]
         assert ("blocked", reason, parked_at) in park_audits
         with monkeypatch.context() as rollback:
-            rollback.setattr("dashboard.routes.tasks.time.time", lambda: rolled_back_at)
+            rollback.setattr(
+                "dashboard.routes.tasks.time", SimpleNamespace(time=lambda: parked_at)
+            )
+            rollback.setattr(
+                "dashboard.db.time", SimpleNamespace(time=lambda: rolled_back_at)
+            )
             relinked = api_client.patch(endpoint, json={"pr_url": replacement_pr})
         assert relinked.status_code == 200, relinked.text
         current = conn.execute(task_sql).fetchone()
@@ -831,8 +872,20 @@ def test_blocked_review_move_then_relink_projects_no_verdict(
         assert at == rolled_back_at
         assert _read_task_pipeline_status(conn, initialized_db) == neutral
 
+        with monkeypatch.context() as rollback:
+            rollback.setattr(
+                "dashboard.routes.tasks.time", SimpleNamespace(time=lambda: parked_at)
+            )
+            rollback.setattr(
+                "dashboard.db.time", SimpleNamespace(time=lambda: rolled_back_at)
+            )
+            restored = api_client.patch(endpoint, json={"pr_url": original_pr})
+        assert restored.status_code == 200, restored.text
+        restored_row = conn.execute(task_sql).fetchone()
+        assert observation.digest(restored_row) == observation.digest(parked)
+        assert _read_task_pipeline_status(conn, initialized_db) == neutral
         with conn, monkeypatch.context() as retention:
             retention.setattr("dashboard.db.time.time", lambda: parked_at + 1)
-            assert prune_old_activity(conn, retention_days=1, vacuum=False) == 1
+            assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
         assert [tuple(row) for row in conn.execute(audit_sql)] == park_audits
         assert _read_task_pipeline_status(conn, initialized_db) == neutral

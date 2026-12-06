@@ -11,7 +11,7 @@ from dashboard.pipeline_status import apply_status, read_facts
 def _completion_status(conn, db_path):
     task = row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone())
     tasks = [task]
-    apply_status(tasks, read_facts(conn.cursor(), tasks), db_path)
+    apply_status(tasks, read_facts(conn.cursor(), tasks, db_path), db_path)
     status = task["pipeline_status"]
     return status["key"], status["label"]
 

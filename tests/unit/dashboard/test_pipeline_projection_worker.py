@@ -115,7 +115,7 @@ def test_pipeline_projects_only_current_unstopped_worker(
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()
             )
             tasks = [task]
-            facts = pipeline_status.read_facts(conn.cursor(), tasks)
+            facts = pipeline_status.read_facts(conn.cursor(), tasks, initialized_db)
             pipeline_status.apply_status(tasks, facts, initialized_db)
             return task["pipeline_status"]
 

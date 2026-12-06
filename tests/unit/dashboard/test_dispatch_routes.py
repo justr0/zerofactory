@@ -2056,7 +2056,7 @@ def test_recovered_legacy_cap_packages_and_routes_fresh_review_without_replacing
             ).fetchone()
             task = row_to_dict(row)
             tasks = [task]
-            apply_status(tasks, read_facts(cursor, tasks), db_path)
+            apply_status(tasks, read_facts(cursor, tasks, db_path), db_path)
         assert task["pr_url"] == replacement_pr
         status = task["pipeline_status"]
         assert (status["key"], status["label"], status["reason"]) == (

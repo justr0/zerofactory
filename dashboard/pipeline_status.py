@@ -3,11 +3,20 @@
 import json
 import re
 import sqlite3
+from itertools import chain
 from pathlib import Path
 from time import time
 
 from dispatcher import process_manager as pm
-from dispatcher.pipeline_observation import approved_park, digest, packaging_active
+from dispatcher.pipeline_observation import (
+    _attempt_dir,
+    _private_dir,
+    _read_packaging_attempt,
+    _read_pointer,
+    approved_park,
+    digest,
+    packaging_active,
+)
 from dispatcher.reaper import _valid_worker_identity
 
 AGENT_STAGES = {
@@ -19,6 +28,7 @@ AGENT_STAGES = {
     "recovery": ("Recovery queued", "Diagnosing failure"),
 }
 RUNTIME_TTL = 15
+PR_OBSERVATION_TTL = 90
 STOP_FLAGS = (
     "pending_worker_transition",
     "pending_worker_timeout",
@@ -116,7 +126,7 @@ def project(
                         fact["version"] == 1
                         and fact["park"] == digest(task)
                         and type(observed) is int
-                        and observed <= now < observed + 90
+                        and observed <= now < observed + PR_OBSERVATION_TTL
                         and isinstance(fact["node"], str)
                         and 0 < len(fact["node"]) <= 128
                         and re.fullmatch(r"[a-fA-F0-9]{40}", fact["head"])
@@ -126,14 +136,14 @@ def project(
                             "waiting_for_merge",
                             "Waiting for Merge",
                             next_action="Verify the PR on GitHub, then merge if it isn’t already queued.",
-                            expires=observed + 90,
+                            expires=observed + PR_OBSERVATION_TTL,
                         )
                     if valid and fact["result"] == "queue":
                         return result(
                             "github_queue",
                             "Queued for GitHub merge",
                             next_action="Check the GitHub merge queue or auto-merge request.",
-                            expires=observed + 90,
+                            expires=observed + PR_OBSERVATION_TTL,
                         )
                     if valid and fact["result"] == "blocked":
                         return result(
@@ -141,7 +151,7 @@ def project(
                             "GitHub merge blocked",
                             "GitHub reported a merge hold.",
                             "Check the PR on GitHub.",
-                            expires=observed + 90,
+                            expires=observed + PR_OBSERVATION_TTL,
                         )
                 except (KeyError, TypeError, ValueError):
                     pass
@@ -329,12 +339,54 @@ def worker_active(task: dict, db_path: Path) -> bool:
         return False
 
 
+def _packaging_candidate(task: dict, db_path: Path) -> tuple[Path, bytes, int] | None:
+    try:
+        folder = _attempt_dir(task["id"], db_path)
+        if _private_dir(folder.parent) and _private_dir(folder):
+            pointer = folder / "current"
+            raw, data = _read_packaging_attempt(pointer)
+            after = data["audit_watermark"]
+            if after < 2**63 and data["fingerprint"] == digest(task):
+                return pointer, raw, after
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _audit_coverage(cursor: sqlite3.Cursor, after: int) -> tuple[int, int]:
+    """Return the inclusive range of watermarks with a provably complete tail."""
+    # ID allocation and pruning order differ. Seek the newest hole in the
+    # indexed suffix once for the batch, stopping at the first missing ID.
+    floor, seq = cursor.execute(
+        """
+        WITH bounds AS (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence
+                             WHERE name = 'task_activity'), 0) AS seq,
+                   (SELECT COALESCE(MAX(id), 0) FROM task_activity) AS retained
+        )
+        SELECT CASE
+            -- The publisher records retained MAX(id), not sqlite_sequence.
+            -- A fresh publication cannot be distinguished from a stale one.
+            WHEN seq > retained THEN seq
+            ELSE COALESCE((
+                SELECT a.id - 1 FROM task_activity a
+                WHERE a.id > :after + 1
+                  AND NOT EXISTS (SELECT 1 FROM task_activity WHERE id = a.id - 1)
+                ORDER BY a.id DESC LIMIT 1
+            ), :after)
+        END, seq FROM bounds
+        """,
+        {"after": after},
+    ).fetchone()
+    return floor, seq
+
+
 def read_facts(
-    cursor: sqlite3.Cursor, tasks: list[dict]
-) -> tuple[dict[str, int], set[tuple[str, str | None]], dict[str, str]]:
+    cursor: sqlite3.Cursor, tasks: list[dict], db_path: Path
+) -> tuple[set[str], set[tuple[str, str | None]], dict[str, str]]:
     """Read batched dependency, packaging activity, quarantine, and PR facts."""
     if not tasks:
-        return {}, set(), {}
+        return set(), set(), {}
     ids = {task["id"]: task for task in tasks}
     placeholders = ",".join("?" for _ in ids)
     for task in tasks:
@@ -348,19 +400,23 @@ def read_facts(
         tuple(ids),
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
-    packaging_ids = tuple(
-        task_id for task_id, task in ids.items() if task["stage"] == "packaging"
-    )
-    latest_activity = {}
-    if packaging_ids:
-        packaging_placeholders = ",".join("?" for _ in packaging_ids)
-        latest_activity = dict(
-            cursor.execute(
-                "SELECT t.id, (SELECT MAX(a.id) FROM task_activity a WHERE a.task_id = t.id) "
-                f"FROM tasks t WHERE t.id IN ({packaging_placeholders})",
-                packaging_ids,
-            )
-        )
+    attempts = {}
+    for task_id, task in ids.items():
+        if (
+            task["stage"] == "packaging"
+            and task["status"] == "running"
+            and (attempt := _packaging_candidate(task, db_path)) is not None
+        ):
+            attempts[task_id] = attempt
+    if attempts:
+        packaging_placeholders = ",".join("?" for _ in attempts)
+        for task_id, activity_id in cursor.execute(
+            "SELECT t.id, (SELECT MAX(a.id) FROM task_activity a WHERE a.task_id = t.id) "
+            f"FROM tasks t WHERE t.id IN ({packaging_placeholders})",
+            tuple(attempts),
+        ):
+            if activity_id is not None and activity_id > attempts[task_id][2]:
+                del attempts[task_id]
     try:
         stopped = {
             (r[0], r[1])
@@ -371,35 +427,73 @@ def read_facts(
         }
     except sqlite3.Error:
         stopped = {(task["id"], execution_id(task)) for task in tasks}
-    pr_details = dict(
-        cursor.execute(
-            "SELECT o.task_id, o.details FROM task_pr_observations o "
-            f"WHERE o.task_id IN ({placeholders}) AND NOT EXISTS ("
-            "SELECT 1 FROM task_activity a WHERE a.task_id = o.task_id "
-            "AND a.id > o.audit_watermark)",
-            tuple(ids),
-        )
+    pr_candidates = {}
+    parked_ids = tuple(
+        task_id
+        for task_id, task in ids.items()
+        if task["stage"] in ("blocked", "awaiting_merge") and approved_park(task)
     )
-    return latest_activity, stopped, pr_details
+    if parked_ids:
+        parked_placeholders = ",".join("?" for _ in parked_ids)
+        now = time()
+        pr_candidates = {
+            task_id: (after, details)
+            for task_id, after, details in cursor.execute(
+                "SELECT o.task_id, o.audit_watermark, o.details FROM task_pr_observations o "
+                f"WHERE o.task_id IN ({parked_placeholders}) "
+                "AND CASE WHEN json_valid(o.details) THEN "
+                "json_type(o.details, '$.observed') = 'integer' "
+                "AND json_extract(o.details, '$.observed') > ? "
+                "AND json_extract(o.details, '$.observed') <= ? END "
+                "AND NOT EXISTS (SELECT 1 FROM task_activity a WHERE a.task_id = o.task_id "
+                "AND a.id > o.audit_watermark)",
+                (*parked_ids, now - PR_OBSERVATION_TTL, now),
+            )
+        }
+    oldest = min(
+        chain(
+            (after for _, _, after in attempts.values()),
+            (after for after, _ in pr_candidates.values()),
+        ),
+        default=None,
+    )
+    active_packaging = set()
+    pr_details = {}
+    if oldest is not None:
+        floor, ceiling = _audit_coverage(cursor, oldest)
+        for task_id, (pointer, raw, after) in attempts.items():
+            if not floor <= after <= ceiling:
+                continue
+            if packaging_active(ids[task_id], db_path, [], floor):
+                # The continuity proof belongs to the pointer we inspected
+                # before querying SQLite, not a concurrently published one.
+                try:
+                    if (
+                        _private_dir(pointer.parent.parent)
+                        and _private_dir(pointer.parent)
+                        and _read_pointer(pointer) == raw
+                    ):
+                        active_packaging.add(task_id)
+                except (OSError, ValueError):
+                    pass
+        pr_details = {
+            task_id: details
+            for task_id, (after, details) in pr_candidates.items()
+            if floor <= after <= ceiling
+        }
+    return active_packaging, stopped, pr_details
 
 
 def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
-    latest_activity, stopped, pr_details = facts
+    active_packaging, stopped, pr_details = facts
     now = time()
     for task in tasks:
         task_id = task["id"]
         execution = execution_id(task)
-        activity_id = latest_activity.get(task_id)
         task["pipeline_status"] = project(
             task,
             now,
             worker=(task_id, execution) not in stopped and worker_active(task, db_path),
-            packaging=task["stage"] == "packaging"
-            and packaging_active(
-                task,
-                db_path,
-                [{"id": activity_id}] if activity_id is not None else [],
-                None,
-            ),
+            packaging=task_id in active_packaging,
             pr_details=pr_details.get(task_id),
         )
