@@ -167,11 +167,7 @@ def project(
             return result("packaging_failed", "Packaging failed", reason, INSPECT)
         if kind == "stuck" or meta.get("permanently_blocked"):
             return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
-        if (
-            parents
-            and kind not in ("human-gate", "approved")
-            and not meta.get("operator_pr_hold")
-        ):
+        if parents and kind != "approved":
             return result(
                 "dependencies",
                 "Waiting on dependencies",
@@ -337,7 +333,6 @@ def worker_active(task: dict, db_path: Path) -> bool:
         not isinstance(meta, dict)
         or type(pid) is not int
         or pid <= 1
-        or not started
         or type(started) is not int
         or started <= 0
         or pid != meta.get("worker_pid")
