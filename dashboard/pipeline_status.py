@@ -11,8 +11,6 @@ from dispatcher import process_manager as pm
 from dispatcher.pipeline_observation import approved_park, digest, packaging_active
 from dispatcher.reaper import _valid_worker_identity
 
-from .db import TERMINAL_ACTIVITY_ID_SQL
-
 AGENT_STAGES = {
     "building": ("Queued for implementation", "Implementing"),
     "review": ("Review queued", "Reviewing PR"),
@@ -36,11 +34,49 @@ TERMINAL_OUTCOMES = {
     "completed_no_diff": ("no_changes", "Completed without changes"),
 }
 
+# Audit IDs distinguish successive transitions even within the same second.
+LIFECYCLE_ACTIONS_SQL = """
+    ('status_change', 'move', 'manual_done', 'recover_task',
+     'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
+"""
+TERMINAL_ACTIVITY_ID_SQL = f"""
+    SELECT MAX(id) FROM task_activity WHERE task_id = t.id AND (
+        (actor = 'dispatcher' AND action IN ('merged', 'automerged', 'closed', 'completed_no_diff'))
+        OR action IN {LIFECYCLE_ACTIONS_SQL}
+    )
+"""
+
 
 def execution_id(task: dict) -> str | None:
     meta = task.get("metadata")
     value = meta.get("worker_execution_id") if isinstance(meta, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+def _build_route(task: dict, events: list[dict]) -> str | None:
+    if not events:
+        return None
+    candidate = events[0]
+    if task.get("status") == "running":
+        # A route applies to the first worker attached after it. The start
+        # audit has no execution ID, so bind it to the confirmed worker's
+        # attachment time, assignee and PID as emitted by the scheduler.
+        pid, assignee = task.get("worker_pid"), task.get("assignee")
+        if (
+            len(events) < 2
+            or candidate.get("actor") != "dispatcher"
+            or candidate.get("action") != "start"
+            or candidate.get("created_at") != task.get("started_at")
+            or not (candidate.get("details") or "").startswith(
+                (
+                    f"Agent {assignee} dispatched to work on task (PID: {pid},",
+                    f"Agent {assignee} spawned as PID {pid};",
+                )
+            )
+        ):
+            return None
+        candidate = events[1]
+    return candidate.get("action") if candidate.get("actor") == "dispatcher" else None
 
 
 def project(
@@ -251,18 +287,9 @@ def project(
                 "Waiting for PR verdict",
                 next_action="Check the PR on GitHub.",
             )
-        predecessor = (
-            events[1]
-            if worker and latest.get("action") == "start" and len(events) > 1
-            else latest
-        )
-        routed = (
-            predecessor.get("action")
-            if predecessor.get("actor") == "dispatcher"
-            else None
-        )
         reason = None
         if stage == "building" and (status == "todo" or worker):
+            routed = _build_route(task, events)
             if (
                 routed == "precommit_failed_retry"
                 and precommit
@@ -427,7 +454,7 @@ def read_facts(
     ).fetchall()
     for row in tail:
         task = ids.get(row["task_id"])
-        if task is not None and task["stage"] != "done":
+        if task is not None and task["stage"] not in ("building", "done"):
             events.setdefault(row["task_id"], []).append(dict(row))
     # Keep the global tail for the active-attempt fence. Retry proof instead
     # needs the latest audit for this task, which may be outside that tail.
@@ -449,6 +476,32 @@ def read_facts(
             packaging_ids,
         ):
             events[row["task_id"]] = [dict(row)]
+    # Look past unrelated traffic and commentary, not later transitions or
+    # previous executions. Only the two newest relevant rows can prove a
+    # route (with one start in front of it for an attached worker).
+    building_ids = tuple(
+        task_id for task_id, task in ids.items() if task["stage"] == "building"
+    )
+    if building_ids:
+        building_placeholders = ",".join("?" for _ in building_ids)
+        for row in cursor.execute(
+            f"""
+            SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
+                   substr(a.details, 1, 1024) AS details
+            FROM tasks t JOIN task_activity a ON a.id IN (
+                SELECT id FROM task_activity WHERE task_id = t.id AND (
+                    (actor = 'dispatcher' AND action NOT IN
+                        ('comment', 'review_comment', 'worktree_provisioned'))
+                    OR action IN {LIFECYCLE_ACTIONS_SQL}
+                    OR action IN ('update', 'session_aborted', 'review_builder_route_retired')
+                )
+                ORDER BY id DESC LIMIT 2
+            )
+            WHERE t.id IN ({building_placeholders}) ORDER BY a.id DESC
+            """,
+            building_ids,
+        ):
+            events.setdefault(row["task_id"], []).append(dict(row))
     done_ids = tuple(
         task_id for task_id, task in ids.items() if task["stage"] == "done"
     )

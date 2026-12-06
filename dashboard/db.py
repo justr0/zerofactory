@@ -47,16 +47,6 @@ except (ImportError, ValueError):
 
 _log = logging.getLogger(__name__)
 
-# Projection and retention must agree on the newest outcome or lifecycle fence,
-# including when audit ID order differs from wall-clock order.
-TERMINAL_ACTIVITY_ID_SQL = """
-    SELECT MAX(id) FROM task_activity WHERE task_id = t.id AND (
-        (actor = 'dispatcher' AND action IN ('merged', 'automerged', 'closed', 'completed_no_diff'))
-        OR action IN ('status_change', 'move', 'manual_done', 'recover_task',
-                      'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
-    )
-"""
-
 # --- Scanner state file helpers -----------------------------------------------
 
 
@@ -195,7 +185,7 @@ def prune_old_activity(
     retention_days: int | None = None,
     vacuum: bool = True,
 ) -> int:
-    """Delete expired activity, preserving the audit rows needed by current state."""
+    """Delete expired activity except active recovery journals and checkout lineage cutoffs."""
     _close = False
     if conn is None:
         db_path = Path(get_db_path()).expanduser()
@@ -224,7 +214,6 @@ def prune_old_activity(
         cutoff = int(time.time()) - days * 86400
         # Keep one retirement boundary per task, even before its replacement
         # checkout is provisioned. Older boundaries remain ordinary history.
-        # Keep the same single terminal outcome or fence that projection reads.
         cur = conn.execute(
             "DELETE FROM task_activity WHERE created_at < ? AND ("
             "actor IS NOT 'dispatcher' OR NOT EXISTS (SELECT 1 FROM tasks "
@@ -241,9 +230,7 @@ def prune_old_activity(
             "JOIN tasks ON tasks.id = activity.task_id "
             "WHERE activity.action IN ('review_park_cleanup_retired', 'terminal_checkout_cleanup_retired') "
             "OR (activity.action = 'move' AND activity.details LIKE 'Moved from done to %') "
-            "GROUP BY activity.task_id) "
-            "AND id NOT IN (SELECT a.id FROM tasks AS t JOIN task_activity AS a "
-            f"ON a.id = ({TERMINAL_ACTIVITY_ID_SQL}) WHERE t.status = 'done')",
+            "GROUP BY activity.task_id)",
             (cutoff,),
         )
         deleted = cur.rowcount if cur.rowcount is not None else 0

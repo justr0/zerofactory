@@ -11,6 +11,8 @@ from dashboard import pipeline_status
 from dashboard.db import row_to_dict
 from dashboard.pipeline_status import project
 from dispatcher import pipeline_observation as observation
+from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+from dispatcher.worktree import _handle_precommit_failure
 
 
 @pytest.mark.parametrize(
@@ -341,6 +343,111 @@ def _task_pipeline_status(conn, db_path):
     pipeline_status.apply_status(tasks, facts, db_path)
     status = task["pipeline_status"]
     return status["key"], status["label"]
+
+
+@pytest.mark.parametrize(
+    "route,queued_label",
+    [
+        ("precommit", "Precommit fixes queued"),
+        ("review", "Changes requested"),
+    ],
+)
+def test_build_route_survives_comments_and_cutoff_only_for_its_work(
+    initialized_db, monkeypatch, route, queued_label
+):
+    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
+    # Worker identity is checked separately; exercise which audit history may
+    # explain an already confirmed worker, without spawning a process here.
+    monkeypatch.setattr(
+        pipeline_status, "worker_active", lambda task, _: task["status"] == "running"
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, assignee, pr_url, metadata, created_at, updated_at)
+            VALUES ('task', 'Build', 'running', 'zf-builder', 'https://github.com/org/repo/pull/1',
+                    '{"awaiting_pr":true}', 99, 99),
+                   ('other', 'Unrelated', 'todo', 'zf-builder', NULL, '{}', 99, 99);
+        """)
+
+        def audit(action, details="", *, actor="dispatcher", at=100):
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("task", actor, action, details, at),
+            )
+
+        def route_to_builder():
+            if route == "precommit":
+                _handle_precommit_failure(conn.cursor(), "task", "", "Lint failed", 100)
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status = 'todo', metadata = '{}' WHERE id = 'task'"
+                )
+                audit(
+                    "changes_requested",
+                    "Changes requested by reviewer, routed back to zf-builder",
+                )
+
+        route_to_builder()
+
+        expected = ("building_queued", queued_label)
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        audit("comment", actor="user")
+        audit("review_comment", actor="reviewer")
+        assert _task_pipeline_status(conn, initialized_db) == expected
+
+        other_comments = (
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('other', 'user', 'comment', 101)"
+        )
+        conn.executemany(other_comments, [()] * 512)
+        assert _task_pipeline_status(conn, initialized_db) == expected
+
+        conn.execute(
+            "UPDATE tasks SET status = 'running', worker_pid = 123, started_at = 101 "
+            "WHERE id = 'task'"
+        )
+        audit(
+            "start",
+            "Agent zf-builder dispatched to work on task (PID: 123, Session: one)",
+            at=101,
+        )
+        audit("comment", actor="user", at=101)
+        conn.executemany(other_comments, [()] * 512)
+        assert _task_pipeline_status(conn, initialized_db) == (
+            "building_active",
+            "Implementing fixes",
+        )
+
+        # A different attachment cannot inherit the first start, even if its
+        # audit is not visible yet. Once published, the old start is a fence.
+        conn.execute("UPDATE tasks SET worker_pid = 456 WHERE id = 'task'")
+        ordinary = ("building_active", "Implementing")
+        assert _task_pipeline_status(conn, initialized_db) == ordinary
+        audit(
+            "start",
+            "Agent zf-builder dispatched to work on task (PID: 456, Session: two)",
+            at=101,
+        )
+        assert _task_pipeline_status(conn, initialized_db) == ordinary
+
+        # With no start after the fresh route, only the lifecycle audit can
+        # retire it while the task still has the same PR and failure metadata.
+        conn.execute(
+            "UPDATE tasks SET worker_pid = NULL, started_at = NULL WHERE id = 'task'"
+        )
+        route_to_builder()
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        for before, after in (("todo", "triage"), ("triage", "todo")):
+            conn.execute("UPDATE tasks SET status = ? WHERE id = 'task'", (after,))
+            audit("status_change", f"{before} -> {after}", actor="user")
+        conn.executemany(other_comments, [()] * 512)
+        assert _task_pipeline_status(conn, initialized_db) == (
+            "building_queued",
+            "Queued for implementation",
+        )
 
 
 def test_packaging_retry_survives_activity_tail_cutoff(initialized_db):

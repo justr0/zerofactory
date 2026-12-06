@@ -1,8 +1,8 @@
-"""Expired audit history must not change a task's displayed completion outcome."""
+"""Completion labels reflect only the evidence left by normal audit retention."""
 
 import sqlite3
 from contextlib import closing
-from time import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,11 +14,10 @@ from dashboard.pipeline_status import apply_status, read_facts
 def retention_db(initialized_db):
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.executescript("""
-            INSERT INTO tasks (id, title, status, created_at, updated_at)
-            VALUES ('task', 'Completed', 'done', 100, 100),
-                   ('other', 'Reopened', 'todo', 100, 100);
-        """)
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, pr_url, created_at, updated_at) "
+            "VALUES ('task', 'Completed', 'done', 'https://github.com/org/repo/pull/1', 100, 100)"
+        )
         yield conn, initialized_db
 
 
@@ -30,22 +29,7 @@ def _completion_status(conn, db_path):
     return status["key"], status["label"]
 
 
-def _activity(conn, *events):
-    conn.executemany(
-        "INSERT INTO task_activity (task_id, actor, action, created_at) VALUES (?, ?, ?, ?)",
-        events,
-    )
-
-
-def _retained_activity(conn):
-    return [
-        tuple(row)
-        for row in conn.execute(
-            "SELECT task_id, actor, action FROM task_activity ORDER BY id"
-        )
-    ]
-
-
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "at-cutoff"])
 @pytest.mark.parametrize(
     ("action", "expected"),
     [
@@ -55,43 +39,21 @@ def _retained_activity(conn):
         ("completed_no_diff", ("no_changes", "Completed without changes")),
     ],
 )
-def test_pruning_keeps_only_current_terminal_outcome(retention_db, action, expected):
+def test_completion_after_pruning(retention_db, monkeypatch, action, expected, expired):
     conn, db_path = retention_db
-    expired = int(time()) - 8 * 86400
-    _activity(
-        conn,
-        ("task", "dispatcher", "merged", expired),
-        ("task", "user", "status_change", expired),
-        ("task", "dispatcher", action, expired),
-        ("task", "user", "closed", expired),
-        ("task", "user", "comment", expired),
-        ("other", "dispatcher", "automerged", expired),
+    now = 1_700_000_000
+    cutoff = now - 7 * 86400
+    monkeypatch.setattr("dashboard.db.time", SimpleNamespace(time=lambda: now))
+    conn.execute(
+        "INSERT INTO task_activity (task_id, actor, action, created_at) VALUES (?, ?, ?, ?)",
+        ("task", "dispatcher", action, cutoff - int(expired)),
     )
     assert _completion_status(conn, db_path) == expected
 
     prune_old_activity(conn, retention_days=7, vacuum=False)
 
-    assert _completion_status(conn, db_path) == expected
-    assert _retained_activity(conn) == [("task", "dispatcher", action)]
-
-
-@pytest.mark.parametrize("outcome_age", [8, 1], ids=["expired", "clock-skew"])
-def test_pruning_does_not_resurrect_previous_outcome(retention_db, outcome_age):
-    conn, db_path = retention_db
-    now = int(time())
-    expired = now - 8 * 86400
-    _activity(
-        conn,
-        ("task", "dispatcher", "automerged", now - outcome_age * 86400),
-        ("task", "user", "status_change", expired),
-        ("task", "user", "manual_done", expired),
-    )
-    assert _completion_status(conn, db_path) == ("done", "Done")
-
-    prune_old_activity(conn, retention_days=7, vacuum=False)
-
-    assert _completion_status(conn, db_path) == ("done", "Done")
-    retained = [("task", "user", "manual_done")]
-    if outcome_age < 7:
-        retained.insert(0, ("task", "dispatcher", "automerged"))
-    assert _retained_activity(conn) == retained
+    retained = conn.execute("SELECT action FROM task_activity").fetchall()
+    assert [row["action"] for row in retained] == ([] if expired else [action])
+    # A PR link remains on the task even when no outcome evidence survives.
+    expected_after_prune = ("done", "Done") if expired else expected
+    assert _completion_status(conn, db_path) == expected_after_prune
