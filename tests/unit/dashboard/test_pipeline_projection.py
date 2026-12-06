@@ -353,9 +353,9 @@ def _task_pipeline_status(conn, db_path):
     ],
 )
 def test_build_route_survives_comments_and_cutoff_only_for_its_work(
-    initialized_db, monkeypatch, route, queued_label
+    initialized_db, api_client, monkeypatch, route, queued_label
 ):
-    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
+    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "4")
     # Worker identity is checked separately; exercise which audit history may
     # explain an already confirmed worker, without spawning a process here.
     monkeypatch.setattr(
@@ -378,6 +378,13 @@ def test_build_route_survives_comments_and_cutoff_only_for_its_work(
                 ("task", actor, action, details, at),
             )
 
+        def patch_task(**fields):
+            conn.commit()
+            response = api_client.patch(
+                "/api/plugins/zerofactory/tasks/task", json=fields
+            )
+            assert response.status_code == 200, response.text
+
         def route_to_builder():
             if route == "precommit":
                 _handle_precommit_failure(conn.cursor(), "task", "", "Lint failed", 100)
@@ -397,6 +404,10 @@ def test_build_route_survives_comments_and_cutoff_only_for_its_work(
         audit("comment", actor="user")
         audit("review_comment", actor="reviewer")
         assert _task_pipeline_status(conn, initialized_db) == expected
+        patch_task(title="Clarified title")
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        patch_task(description="Clarified description")
+        assert _task_pipeline_status(conn, initialized_db) == expected
 
         other_comments = (
             "INSERT INTO task_activity (task_id, actor, action, created_at) "
@@ -415,6 +426,7 @@ def test_build_route_survives_comments_and_cutoff_only_for_its_work(
             at=101,
         )
         audit("comment", actor="user", at=101)
+        patch_task(title="Builder title", description="Builder description")
         conn.executemany(other_comments, [()] * 512)
         assert _task_pipeline_status(conn, initialized_db) == (
             "building_active",
@@ -444,10 +456,20 @@ def test_build_route_survives_comments_and_cutoff_only_for_its_work(
             conn.execute("UPDATE tasks SET status = ? WHERE id = 'task'", (after,))
             audit("status_change", f"{before} -> {after}", actor="user")
         conn.executemany(other_comments, [()] * 512)
-        assert _task_pipeline_status(conn, initialized_db) == (
-            "building_queued",
-            "Queued for implementation",
-        )
+        ordinary_queued = ("building_queued", "Queued for implementation")
+        assert _task_pipeline_status(conn, initialized_db) == ordinary_queued
+
+        route_to_builder()
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        patch_task(title="Replacement PR", pr_url="https://github.com/org/repo/pull/2")
+        assert _task_pipeline_status(conn, initialized_db) == ordinary_queued
+
+        route_to_builder()
+        assert _task_pipeline_status(conn, initialized_db) == expected
+        # Before PATCH emitted an explicit marker, this audit could also
+        # represent a title edit that moved checkout ownership.
+        audit("update", "title updated", actor="user")
+        assert _task_pipeline_status(conn, initialized_db) == ordinary_queued
 
 
 def test_packaging_retry_survives_activity_tail_cutoff(initialized_db):

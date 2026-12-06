@@ -479,6 +479,8 @@ def read_facts(
     # Look past unrelated traffic and commentary, not later transitions or
     # previous executions. Only the two newest relevant rows can prove a
     # route (with one start in front of it for an attached worker).
+    # PATCH marks title/description-only edits explicitly. Legacy updates can
+    # hide checkout changes, so keep them as fences even if the text looks safe.
     building_ids = tuple(
         task_id for task_id, task in ids.items() if task["stage"] == "building"
     )
@@ -495,6 +497,11 @@ def read_facts(
                     OR action IN {LIFECYCLE_ACTIONS_SQL}
                     OR action IN ('update', 'session_aborted', 'review_builder_route_retired')
                 )
+                AND NOT (action = 'update' AND COALESCE(details, '') IN (
+                    'title updated; checkout ownership unchanged',
+                    'description updated; checkout ownership unchanged',
+                    'title updated; description updated; checkout ownership unchanged'
+                ))
                 ORDER BY id DESC LIMIT 2
             )
             WHERE t.id IN ({building_placeholders}) ORDER BY a.id DESC
