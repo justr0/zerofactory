@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -110,9 +111,12 @@ def test_packaging_finish_preserves_replacement_published_during_teardown(
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
-@pytest.mark.parametrize("with_replacement", [False, True])
+@pytest.mark.parametrize(
+    ("with_replacement", "retry_finish"),
+    [(False, True), (False, False), (True, True), (True, False)],
+)
 def test_packaging_marker_operations_skip_contended_store_lock(
-    initialized_db, with_replacement
+    initialized_db, with_replacement, retry_finish
 ):
     from dispatcher.process_manager import _stop_marker_lock
 
@@ -120,7 +124,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
     folder = observation._attempt_dir(row["id"], initialized_db)
     pointer = folder / "current"
 
-    def try_publish():
+    def try_publish(row):
         with closing(sqlite3.connect(initialized_db)) as conn:
             new_finish = observation.begin_packaging(row, initialized_db, conn)
         if new_finish is not None:
@@ -144,7 +148,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
 
             # Release the lock before joining the executor if a regression blocks.
             with ThreadPoolExecutor(1) as executor, _stop_marker_lock(folder.parent):
-                assert executor.submit(try_publish).result(timeout=3) is False
+                assert executor.submit(try_publish, row).result(timeout=3) is False
                 executor.submit(finish).result(timeout=3)
 
                 assert pointer.read_bytes() == payload
@@ -153,13 +157,60 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                     observation.packaging_active(row, initialized_db, [], None)
                     is with_replacement
                 )
+
+            if retry_finish:
+                finish()
+                if with_replacement:
+                    assert pointer.read_bytes() == payload
+                else:
+                    assert not folder.exists()
+
+            assert try_publish(dict(row, id="different-task"))
+            if with_replacement:
+                assert pointer.read_bytes() == payload
+                assert observation.packaging_active(row, initialized_db, [], None)
+            else:
+                assert not pointer.exists()
+                assert not folder.exists()
         finally:
             finish()
             if replacement_finish is not None:
                 replacement_finish()
 
-    assert try_publish()
     assert not folder.exists()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_idle_dispatch_cycle_reaps_ticket_written_after_drain(initialized_db):
+    from dispatcher.process_manager import _stop_marker_lock
+    from dispatcher.scheduler import run_dispatch_cycle
+
+    row = dict(id="test-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    root = folder.parent
+    pointer = folder / "current"
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        finish = observation.begin_packaging(row, initialized_db, conn)
+    assert finish is not None
+    payload = pointer.read_bytes()
+    leaf = folder / json.loads(payload)["nonce"]
+    retired = root / ".retired"
+    ticket = retired / f"{folder.name}.{hashlib.sha256(payload).hexdigest()}"
+
+    retired.mkdir(mode=0o700)
+    with ThreadPoolExecutor(1) as executor, _stop_marker_lock(root):
+        observation._reap_retired_packaging_pointers(root)
+        executor.submit(finish).result(timeout=3)
+        assert not leaf.exists()
+        assert not observation.packaging_active(row, initialized_db, [], None)
+        assert pointer.read_bytes() == payload
+        assert ticket.is_file()
+
+    result = run_dispatch_cycle(initialized_db)
+    assert result["ok"] and result["dispatched"] == 0, result
+    assert not pointer.exists()
+    assert not folder.exists()
+    assert not ticket.exists()
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")

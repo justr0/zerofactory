@@ -4264,6 +4264,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                     os.close(lock_fd)
                 except Exception:
                     pass
+            _pipeline.sweep_retired_packaging_pointers()
 
 
 def _zf_board_git_url(cursor: "sqlite3.Cursor | None", board_slug: str | None) -> str:

@@ -10,6 +10,8 @@ import stat
 import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager, suppress
+from errno import EEXIST, ENOTEMPTY
+from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -245,13 +247,15 @@ def pr_observation(
     )
 
 
+def _packaging_root() -> Path:
+    return get_zerofactory_stop_marker_root().with_name("zerofactory-pipeline")
+
+
 def _attempt_dir(task_id: str, db: Path) -> Path:
     namespace = hashlib.sha256(
         os.fsencode(db.resolve()) + b"\0" + task_id.encode()
     ).hexdigest()
-    return (
-        get_zerofactory_stop_marker_root().with_name("zerofactory-pipeline") / namespace
-    )
+    return _packaging_root() / namespace
 
 
 def _private_dir(path: Path) -> bool:
@@ -367,6 +371,56 @@ def _nonce(data: dict) -> str:
     return value
 
 
+def _remove_packaging_pointer(folder: Path, payload_hash: str) -> None:
+    """Remove only the retired pointer, with the store lock held."""
+    try:
+        if not _private_dir(folder):
+            return
+        pointer = folder / "current"
+        try:
+            current = _read_pointer(pointer)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            return
+        else:
+            if hashlib.sha256(current).hexdigest() != payload_hash:
+                return
+            pointer.unlink()
+        try:
+            folder.rmdir()
+        except OSError as exc:
+            if exc.errno not in (EEXIST, ENOTEMPTY):
+                raise
+    except FileNotFoundError:
+        pass
+
+
+def _reap_retired_packaging_pointers(root: Path) -> None:
+    # Only contended/failed teardowns write tickets. Scan a bounded batch
+    # under the store lock, not the potentially large set of task directories.
+    retired = root / ".retired"
+    with suppress(OSError):
+        if not _private_dir(retired):
+            return
+        with os.scandir(retired) as entries:
+            for entry in islice(entries, 16):
+                match = re.fullmatch(r"([0-9a-f]{64})\.([0-9a-f]{64})", entry.name)
+                if match:
+                    with suppress(OSError):
+                        _remove_packaging_pointer(root / match[1], match[2])
+                        os.unlink(entry.path)
+
+
+def sweep_retired_packaging_pointers() -> None:
+    """Retry deferred pointer cleanup without waiting on a publisher."""
+    with suppress(OSError, ValueError, RuntimeError, ImportError, AttributeError):
+        root = _packaging_root()
+        if _private_dir(root) and _private_dir(root / ".retired"):
+            with _try_packaging_store_lock(root):
+                _reap_retired_packaging_pointers(root)
+
+
 def begin_packaging(row, db: Path, conn: sqlite3.Connection):
     """Publish only after the exclusive attempt handle is held; return cleanup."""
     release = None
@@ -392,6 +446,7 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         # Lock the stable store, not the removable task directory, so reading
         # and unlinking current cannot straddle another publisher's replace.
         with _try_packaging_store_lock(root):
+            _reap_retired_packaging_pointers(root)
             folder.mkdir(mode=0o700, exist_ok=True)
             if not _private_dir(folder):
                 return None
@@ -425,32 +480,44 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
                 release()
         return None
 
+    pending = True
+    ticket = None
+
     def finish():
-        nonlocal release
-        if release is None:
+        nonlocal release, pending, ticket
+        if not pending:
             return
-        teardown, release = release, None
-        with suppress(OSError):
-            teardown()
-        # Only this attempt owns its nonce. Retire it even if current is locked.
-        with suppress(OSError):
-            if _private_dir(root) and _private_dir(folder) and _regular_leaf(leaf):
-                leaf.unlink(missing_ok=True)
-        with suppress(OSError, ValueError, ImportError, AttributeError):
+        if release is not None:
+            teardown, release = release, None
+            with suppress(OSError):
+                teardown()
+            # Only this attempt owns its nonce. Retire it even if current is locked.
+            with suppress(OSError):
+                if _private_dir(root) and _private_dir(folder) and _regular_leaf(leaf):
+                    leaf.unlink(missing_ok=True)
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        try:
             if not _private_dir(root):
                 return
             with _try_packaging_store_lock(root):
-                if not _private_dir(folder):
-                    return
-                try:
-                    current = _read_pointer(pointer)
-                except FileNotFoundError:
-                    pass
-                else:
-                    if current != payload:
-                        return
-                    pointer.unlink()
-                folder.rmdir()
+                _remove_packaging_pointer(folder, payload_hash)
+                if ticket is not None:
+                    with suppress(FileNotFoundError):
+                        if _private_dir(ticket.parent):
+                            ticket.unlink(missing_ok=True)
+            pending = False
+        except (ValueError, ImportError, AttributeError):
+            pass
+        except OSError:
+            # This is not a pointer update: record the exact retired payload
+            # for a later cycle or publisher, even if finish is never retried.
+            with suppress(OSError):
+                retired = root / ".retired"
+                if _private_dir(root):
+                    retired.mkdir(mode=0o700, exist_ok=True)
+                    if _private_dir(retired):
+                        ticket = retired / f"{folder.name}.{payload_hash}"
+                        ticket.touch(mode=0o600, exist_ok=False)
 
     return finish
 
