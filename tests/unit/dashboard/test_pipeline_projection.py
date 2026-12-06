@@ -3,12 +3,13 @@
 import json
 import sqlite3
 from contextlib import closing
+from time import time
 from typing import Any
 
 import pytest
 
 from dashboard import pipeline_status
-from dashboard.db import row_to_dict
+from dashboard.db import prune_old_activity, row_to_dict
 from dashboard.pipeline_status import project
 from dispatcher import pipeline_observation as observation
 from dispatcher.block_reason import park_task_with_reason
@@ -749,10 +750,22 @@ def test_current_packaging_failure_does_not_explain_an_operator_repark(
         )
 
 
-def test_review_cap_survives_replaying_its_reason_but_not_an_operator_repark(
-    initialized_db, api_client
+@pytest.mark.parametrize("arbitration", [False, True], ids=["plain", "arbitrated"])
+def test_review_cap_requires_retained_proof_of_the_current_park(
+    initialized_db, api_client, arbitration
 ):
-    reason = "Review cap reached (2 rounds); escalating to human review."
+    delegated = "merge decision delegated to arbiter (arbitration attempt 1/1)"
+    reason = (
+        f"Review cap reached (2 rounds on commit aa11bb2); {delegated}."
+        if arbitration
+        else "Review cap reached (2 rounds); escalating to human review."
+    )
+    cap_detail = "Review cap reached (2 review rounds on PR); " + (
+        delegated if arbitration else "escalating to human review and merge decision"
+    )
+    now = int(time())
+    cap = ("review_cap", "Review cap")
+    human_gate = ("human_gate", "Human action required")
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -760,36 +773,47 @@ def test_review_cap_survives_replaying_its_reason_but_not_an_operator_repark(
             "VALUES ('task', 'Review', 'running', 'zf-reviewer', "
             "'https://github.com/org/repo/pull/1', 99, 99)"
         )
-        park_task_with_reason(
-            conn.cursor(),
-            "task",
-            actor="dispatcher",
-            now=100,
-            previous_status="running",
-            previous_reason=None,
-            reason=reason,
-            metadata_json=json.dumps(
-                {
-                    "blocked_reason": reason,
-                    "blocked_reason_type": "human-gate",
-                    "review_cap_reached": True,
-                }
-            ),
-        )
+
+        def park(reason, previous_status, previous_reason=None):
+            park_task_with_reason(
+                conn.cursor(),
+                "task",
+                actor="dispatcher",
+                now=now,
+                previous_status=previous_status,
+                previous_reason=previous_reason,
+                reason=reason,
+                metadata_json=json.dumps(
+                    {
+                        "blocked_reason": reason,
+                        "blocked_reason_type": "human-gate",
+                        "review_cap_reached": True,
+                    }
+                ),
+            )
+
+        park(reason, "running")
         conn.execute(
             "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
-            "VALUES ('task', 'dispatcher', 'review_cap_reached', 'Escalating to human review', 100)"
+            "VALUES ('task', 'dispatcher', 'review_cap_reached', ?, ?)",
+            (cap_detail, now),
         )
+        assert _task_pipeline_status(conn, initialized_db) == cap
+        if arbitration:
+            old_reason = reason
+            reason = (
+                "Review cap reached; arbiter escalated to human: Check the feedback."
+            )
+            park(reason, "blocked", old_reason)
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES ('task', 'dispatcher', 'review_cap_arbitration', ?, ?)",
+                ("Arbiter verdict ESCALATE: Check the feedback.", now),
+            )
+            assert _task_pipeline_status(conn, initialized_db) == cap
         conn.commit()
-        assert _task_pipeline_status(conn, initialized_db) == (
-            "review_cap",
-            "Review cap",
-        )
-        for new_reason, expected in (
-            (reason, ("review_cap", "Review cap")),
-            ("Check an unrelated issue", ("human_gate", "Human action required")),
-            (reason, ("human_gate", "Human action required")),
-        ):
+
+        def move(new_reason, expected):
             response = api_client.post(
                 "/api/plugins/zerofactory/tasks/task/move",
                 json={"status": "blocked", "reason": new_reason},
@@ -801,6 +825,41 @@ def test_review_cap_survives_replaying_its_reason_but_not_an_operator_repark(
             assert row["blocked_reason"] == new_reason
             assert json.loads(row["metadata"])["review_cap_reached"] is True
             assert _task_pipeline_status(conn, initialized_db) == expected
+
+        move(reason, cap)
+        if not arbitration:
+            move("Check an unrelated issue", human_gate)
+            move(reason, human_gate)
+
+        conn.execute("UPDATE task_activity SET created_at = 100 WHERE task_id = 'task'")
+        assert prune_old_activity(conn, retention_days=1, vacuum=False) > 0
+        conn.commit()
+        assert _task_pipeline_status(conn, initialized_db) == human_gate
+        move(reason, human_gate)
+
+
+def test_cap_flag_and_reason_without_activity_are_only_a_human_gate():
+    reason = "Review cap reached (2 rounds); escalating to human review."
+    result = project(
+        {
+            "stage": "blocked",
+            "status": "blocked",
+            "assignee": "human",
+            "blocked_reason": reason,
+            "metadata": {
+                "review_cap_reached": True,
+                "blocked_reason": reason,
+                "blocked_reason_type": "human-gate",
+            },
+        },
+        [],
+        100,
+    )
+    assert (result["key"], result["label"], result["reason"]) == (
+        "human_gate",
+        "Human action required",
+        "This task is parked for human attention.",
+    )
 
 
 @pytest.mark.parametrize(

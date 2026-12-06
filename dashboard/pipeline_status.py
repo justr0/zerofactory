@@ -120,7 +120,16 @@ def project(
         return result(key, label)
     if stage in ("blocked", "awaiting_merge"):
         kind = meta.get("blocked_reason_type")
-        if meta.get("review_cap_reached") and not latest.get("review_cap_replaced"):
+        reason = task.get("blocked_reason")
+        if (
+            latest.get("review_cap_current")
+            and meta.get("review_cap_reached")
+            and status == "blocked"
+            and task.get("assignee") == "human"
+            and kind == "human-gate"
+            and isinstance(reason, str)
+            and reason.startswith(("Review cap reached (", "Review cap reached; "))
+        ):
             return result(
                 "review_cap",
                 "Review cap",
@@ -496,8 +505,9 @@ def read_facts(
     # a build can use one more row for the route before its attached start.
     # Only explicitly ownership-preserving PATCH audits can be skipped. Legacy
     # updates can hide checkout changes even if the text looks safe.
-    # A replacement park can retain a cap flag. Compare it to cap entry, not
-    # arbitration bookkeeping; repeating the current reason isn't a replacement.
+    # A flag can outlive the park and its audit history. Require a retained
+    # cap entry and the dispatcher-authored reason (which arbitration may
+    # update); an exact operator replay is not a new park.
     transition_ids = tuple(
         task_id for task_id, task in ids.items() if task["stage"] in transition_stages
     )
@@ -507,25 +517,31 @@ def read_facts(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
                    substr(a.details, 1, 1024) AS details,
-                   CASE WHEN json_extract(
-                       CASE WHEN t.status = 'blocked' AND json_valid(t.metadata)
-                            THEN t.metadata END, '$.review_cap_reached'
-                   ) THEN EXISTS (
-                       SELECT 1 FROM task_activity b WHERE b.task_id = t.id
-                       AND b.id > COALESCE((
-                           SELECT MAX(id) FROM task_activity WHERE task_id = t.id
-                           AND actor = 'dispatcher' AND action = 'review_cap_reached'
-                       ), 0)
+                   CASE WHEN cap.id IS NOT NULL THEN t.blocked_reason = (
+                       SELECT details FROM task_activity WHERE task_id = t.id
+                       AND actor = 'dispatcher' AND action = 'blocked'
+                       ORDER BY id DESC LIMIT 1
+                   ) AND NOT EXISTS (
+                       SELECT 1 FROM task_activity b WHERE b.task_id = t.id AND b.id > cap.id
                        AND (
                            b.action IN {LIFECYCLE_ACTIONS_SQL}
+                           OR (b.action = 'update' AND b.details LIKE '%checkout ownership changed%')
                            OR (b.action = 'blocked' AND b.actor IS NOT 'dispatcher'
                                AND b.details IS NOT (
                                    SELECT details FROM task_activity WHERE task_id = t.id
                                    AND action = 'blocked' AND id < b.id ORDER BY id DESC LIMIT 1
                                ))
                        )
-                   ) END AS review_cap_replaced
-            FROM tasks t JOIN task_activity a ON a.id IN (
+                   ) END AS review_cap_current
+            FROM tasks t LEFT JOIN task_activity cap ON t.status = 'blocked'
+                AND t.assignee = 'human'
+                AND json_extract(CASE WHEN json_valid(t.metadata) THEN t.metadata END,
+                                 '$.review_cap_reached')
+                AND cap.id = (
+                    SELECT MAX(id) FROM task_activity WHERE task_id = t.id
+                    AND actor = 'dispatcher' AND action = 'review_cap_reached'
+                )
+            JOIN task_activity a ON a.id IN (
                 SELECT id FROM task_activity WHERE task_id = t.id AND (
                     (actor = 'dispatcher' AND action NOT IN ('comment', 'review_comment')
                         AND (action <> 'worktree_provisioned' OR t.status = 'blocked'))
