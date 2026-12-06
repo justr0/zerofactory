@@ -931,6 +931,30 @@ def _read_comment_page(
     }
 
 
+def _read_task_links(cursor: sqlite3.Cursor, task: dict[str, Any]) -> None:
+    cursor.execute(
+        """
+        SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
+        FROM task_links tl
+        JOIN tasks t ON t.id = tl.parent_id
+        WHERE tl.child_id = ?
+        """,
+        (task["id"],),
+    )
+    task["parents"] = [dict(row) for row in cursor.fetchall()]
+
+    cursor.execute(
+        """
+        SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
+        FROM task_links tl
+        JOIN tasks t ON t.id = tl.child_id
+        WHERE tl.parent_id = ?
+        """,
+        (task["id"],),
+    )
+    task["children"] = [dict(row) for row in cursor.fetchall()]
+
+
 @router.get("/tasks/{task_id}")
 def get_task(
     task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
@@ -947,27 +971,7 @@ def get_task(
 
         task = row_to_dict(task_row)
 
-        cursor.execute(
-            """
-            SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
-            FROM task_links tl
-            JOIN tasks t ON t.id = tl.parent_id
-            WHERE tl.child_id = ?
-        """,
-            (task_id,),
-        )
-        task["parents"] = [dict(r) for r in cursor.fetchall()]
-
-        cursor.execute(
-            """
-            SELECT t.id, t.title, t.status, t.assignee, t.priority, t.repo_alias, tl.link_type
-            FROM task_links tl
-            JOIN tasks t ON t.id = tl.child_id
-            WHERE tl.parent_id = ?
-        """,
-            (task_id,),
-        )
-        task["children"] = [dict(r) for r in cursor.fetchall()]
+        _read_task_links(cursor, task)
 
         task.update(_read_comment_page(conn, task_id, limit))
 
@@ -1007,6 +1011,7 @@ def _get_task_sessions(task_id: str):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(task_row)
+        _read_task_links(cursor, task)
         db_path = database_path_for_connection(conn)
         facts = read_facts(cursor, [task], db_path)
     apply_status([task], facts, db_path)
@@ -1023,6 +1028,8 @@ def _get_task_sessions(task_id: str):
                 "pipeline_status",
                 "metadata",
                 "assignee",
+                "parents",
+                "children",
             )
         },
         "session_progress": prog,

@@ -147,7 +147,7 @@ def test_pipeline_status_prefers_current_pr_observation(
     assert statuses()["key"] == "check_pr"
 
 
-@pytest.mark.parametrize("endpoint", ["collection", "detail"])
+@pytest.mark.parametrize("endpoint", ["collection", "detail", "session", "sessions"])
 def test_pipeline_status_reads_dependencies_in_task_snapshot(
     api_client, create_task, monkeypatch, endpoint
 ):
@@ -155,29 +155,40 @@ def test_pipeline_status_reads_dependencies_in_task_snapshot(
 
     parent, _ = create_task("Parent", status="todo", assignee="zf-builder")
     child, url = create_task("Child", status="todo", assignee="zf-builder")
+    downstream, _ = create_task("Downstream", status="todo", assignee="zf-builder")
     _post(api_client, f"{url}/dependencies", parent_id=parent, link_type="blocks")
+    _post(api_client, f"{url}/dependencies", child_id=downstream, link_type="relates_to")
     read_facts = tasks.read_facts
     batches = []
 
-    def finish_parent_after_task_read(cursor, rows, db_path):
+    def change_links_after_task_read(cursor, rows, db_path):
         batches.append({row["id"] for row in rows})
         with get_db_conn() as writer, writer:
             writer.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+            writer.execute(
+                "DELETE FROM task_links WHERE parent_id=? AND child_id=?",
+                (child, downstream),
+            )
         return read_facts(cursor, rows, db_path)
 
-    monkeypatch.setattr(tasks, "read_facts", finish_parent_after_task_read)
+    monkeypatch.setattr(tasks, "read_facts", change_links_after_task_read)
     if endpoint == "collection":
         response = api_client.get(TASKS_URL).raise_for_status().json()
         by_id = {task["id"]: task for task in response["tasks"]}
-        assert batches == [{parent, child}]
+        assert batches == [{parent, child, downstream}]
         assert by_id[parent]["status"] == "todo"
         assert by_id[child]["blocking_parent_count"] == 1
         status = by_id[child]["pipeline_status"]
     else:
-        response = api_client.get(url).raise_for_status().json()
+        path = url if endpoint == "detail" else f"{url}/{endpoint}"
+        response = api_client.get(path).raise_for_status().json()
+        task = response["task"] if endpoint == "detail" else response
         assert batches == [{child}]
-        assert response["task"]["parents"][0]["status"] == "todo"
-        status = response["task"]["pipeline_status"]
+        assert [(link["id"], link["status"]) for link in task["parents"]] == [
+            (parent, "todo")
+        ]
+        assert [link["id"] for link in task["children"]] == [downstream]
+        status = task["pipeline_status"]
     assert status["key"] == "dependencies"
     assert status["next_action"] == "Inspect the linked blocking tasks."
 
@@ -1578,6 +1589,8 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
             "title": "Child Task",
             "board_slug": default_board,
             "repo_alias": "order-service",
+            "status": "todo",
+            "assignee": "zf-builder",
         },
     ).json()["id"]
 
@@ -1593,17 +1606,6 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
     assert link_res.status_code == 200
     assert link_res.json()["ok"] is True
     assert link_res.json()["link_type"] == "blocks"
-
-    # Check child task shows parent dependency with link_type and repo_alias
-    child_details = api_client.get(f"/api/plugins/zerofactory/tasks/{t2_id}").json()[
-        "task"
-    ]
-    matching_parent = next(
-        (p for p in child_details.get("parents", []) if p["id"] == t1_id), None
-    )
-    assert matching_parent is not None
-    assert matching_parent["link_type"] == "blocks"
-    assert matching_parent["repo_alias"] == "common-lib"
 
     # Test peer link relates_to
     t3_id = api_client.post(
@@ -1621,6 +1623,31 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
     assert peer_link_res.status_code == 200
     assert peer_link_res.json()["link_type"] == "relates_to"
 
+    child_url = f"{TASKS_URL}/{t2_id}"
+
+    def assert_session_links(expected_blockers):
+        detail = api_client.get(child_url).raise_for_status().json()["task"]
+        assert detail["blocking_parent_count"] == expected_blockers
+        assert (detail["pipeline_status"]["key"] == "dependencies") == bool(
+            expected_blockers
+        )
+        for route in ("session", "sessions"):
+            session = api_client.get(f"{child_url}/{route}").raise_for_status().json()
+            assert session["parents"] == detail["parents"]
+            assert session["children"] == detail["children"]
+            assert session["pipeline_status"] == detail["pipeline_status"]
+        return detail
+
+    child_details = assert_session_links(expected_blockers=1)
+    (matching_parent,) = child_details["parents"]
+    assert matching_parent["id"] == t1_id
+    assert matching_parent["link_type"] == "blocks"
+    assert matching_parent["repo_alias"] == "common-lib"
+    (matching_child,) = child_details["children"]
+    assert matching_child["id"] == t3_id
+    assert matching_child["link_type"] == "relates_to"
+    assert matching_child["repo_alias"] == "api-gateway"
+
     # Delete link
     del_res = api_client.delete(
         f"/api/plugins/zerofactory/tasks/{t2_id}/dependencies/{t1_id}"
@@ -1629,10 +1656,9 @@ def test_task_dependencies(api_client: TestClient, default_board: str):
     assert del_res.json()["ok"] is True
 
     # Check child task no longer has parent
-    child_after = api_client.get(f"/api/plugins/zerofactory/tasks/{t2_id}").json()[
-        "task"
-    ]
-    assert not any(parent["id"] == t1_id for parent in child_after.get("parents", []))
+    child_after = assert_session_links(expected_blockers=0)
+    assert child_after["parents"] == []
+    assert child_after["children"] == child_details["children"]
 
 
 def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task):

@@ -76,6 +76,11 @@ by a cross-origin GET.
 `GET /tasks`, `GET /tasks/{task_id}` and the task session reads expose the
 additive `pipeline_status` projection: `key`, `label`, `reason`, `next_action`,
 `activity`, `active_session_id`, and `valid_until` (Unix seconds or `null`).
+Timed snapshots also include `observed_at` (Unix seconds), the server time used
+to compute the projection. Use `valid_until - observed_at` as the remaining
+lifetime at projection time, not `valid_until` against the client's wall clock.
+Measure elapsed time from request start with a monotonic clock so response
+latency cannot extend the displayed lifetime.
 Task rows and SQLite facts are read in one snapshot, with batched fact queries
 on the board and no live GitHub request. Existing lane fields and session
 history remain available; neither proves worker activity or merge readiness.

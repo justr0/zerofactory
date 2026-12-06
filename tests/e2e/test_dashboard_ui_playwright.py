@@ -542,6 +542,103 @@ def test_task_pr_url_poll_preserves_draft_playwright(api_client, default_board, 
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_open_task_polls_linked_blockers_playwright(api_client, default_board, bundle):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    from dashboard.db import get_db_conn
+
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    base = "/api/plugins/zerofactory/tasks"
+    child_title, parent_title = "Queued dependent task", "Prerequisite task"
+
+    def create_task(title):
+        return (
+            api_client.post(
+                base,
+                json={
+                    "title": title,
+                    "board_slug": default_board,
+                    "status": "todo",
+                    "assignee": "zf-builder",
+                },
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+
+    child_id, parent_id = create_task(child_title), create_task(parent_title)
+    dependency_path = f"{base}/{child_id}/dependencies"
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            [(child_id, "human", f"Discussion note {i}", i) for i in range(100)],
+        )
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            browser_now = datetime.now(timezone.utc)
+            page.clock.install(time=browser_now - timedelta(seconds=1))
+            page.clock.pause_at(browser_now)
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.get_by_role("button", name=f"Open task {child_id}:").click()
+
+            dialog = page.get_by_role("dialog")
+            status = dialog.locator("[data-pipeline-status]")
+            upstream_heading = dialog.get_by_text("Upstream Dependencies:", exact=True)
+            upstream = upstream_heading.locator("..")
+            parent = upstream.get_by_text(parent_title, exact=True)
+            oldest_comment = dialog.get_by_text("Discussion note 0", exact=True)
+            draft = dialog.get_by_placeholder("Write a note or comment...")
+            draft_text = "Keep this discussion draft while links change."
+
+            expect(status).to_contain_text("Queued for implementation")
+            expect(upstream_heading).to_have_count(0)
+            expect(oldest_comment).to_have_count(0)
+            dialog.get_by_role("button", name="Load older comments").click()
+            expect(oldest_comment).to_be_visible()
+            draft.fill(draft_text)
+
+            api_client.post(
+                dependency_path, json={"parent_id": parent_id, "link_type": "blocks"}
+            ).raise_for_status()
+            page.clock.fast_forward(8_000)
+            expect(status).to_contain_text("Waiting on dependencies")
+            expect(status).to_contain_text("Inspect the linked blocking tasks.")
+            expect(parent).to_be_visible()
+            expect(upstream.get_by_text(f"#{parent_id}", exact=True)).to_be_visible()
+            expect(upstream.get_by_text("🔴 Blocks", exact=True)).to_be_visible()
+
+            api_client.post(
+                f"{base}/{parent_id}/move", json={"status": "done", "actor": "user"}
+            ).raise_for_status()
+            page.clock.fast_forward(8_000)
+            expect(status).to_contain_text("Queued for implementation")
+            expect(parent).to_be_visible()
+            expect(upstream.get_by_text("done", exact=True)).to_be_visible()
+
+            api_client.delete(f"{dependency_path}/{parent_id}").raise_for_status()
+            page.clock.fast_forward(8_000)
+            expect(upstream_heading).to_have_count(0)
+            expect(status).to_contain_text("Queued for implementation")
+            expect(oldest_comment).to_be_visible()
+            expect(draft).to_have_value(draft_text)
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
 def test_pipeline_status_on_cards_and_details(
     api_client, default_board, initialized_db, bundle, monkeypatch, request
 ):

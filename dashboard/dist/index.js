@@ -6041,7 +6041,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
 				}
 				if (!task || detailRequestRef.current !== request) return false;
-				const { status, stage, ui_column, pr_url, metadata, assignee, pipeline_status, session_progress } = task;
+				const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, pipeline_status, session_progress } = task;
 				setSelectedTask((prev) => prev?.id === taskId ? {
 					...prev,
 					...stage ? {
@@ -6051,6 +6051,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						pr_url,
 						metadata,
 						assignee,
+						parents,
+						children,
 						pipeline_status,
 						pipelineStatusRequestedAt
 					} : {},
