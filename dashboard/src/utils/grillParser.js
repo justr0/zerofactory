@@ -2,19 +2,15 @@
  * Parser for Grill-with-Docs interview questions and human replies.
  */
 
-export function parseActiveGrillQuestion(question, reply, task = {}) {
+export function parseActiveGrillQuestion(question, reply, activeInterview) {
   if (!question) {
-    // Check if task metadata has an active interview state
-    const meta = typeof task.metadata === "string" ? safeJsonParse(task.metadata) : (task.metadata || {});
-    if (meta.active_interview && !meta.last_interview_reply) {
-      return {
-        questionText: meta.active_interview.question || "Technical Decision Required",
-        options: meta.active_interview.options || [],
-        contextText: meta.active_interview.context || "",
-        hasReplied: false
-      };
-    }
-    return null;
+    if (!activeInterview) return null;
+    return {
+      questionText: activeInterview.question || "Technical Decision Required",
+      options: activeInterview.options || [],
+      contextText: activeInterview.context || "",
+      hasReplied: false
+    };
   }
 
   const body = question.body || "";
@@ -92,12 +88,4 @@ export function parseActiveGrillQuestion(question, reply, task = {}) {
     hasReplied: Boolean(reply),
     lastReply: reply?.body ?? null
   };
-}
-
-function safeJsonParse(val) {
-  try {
-    return JSON.parse(val);
-  } catch {
-    return {};
-  }
 }

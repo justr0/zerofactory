@@ -11,7 +11,14 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 try:
     from ..paths import (  # type: ignore
@@ -388,8 +395,8 @@ class InterviewReply(BaseModel):
     advance: bool | None = Field(
         default=True, description="Whether to immediately resume triage dispatch"
     )
-    question_id: int | None = Field(
-        default=None, strict=True, description="ID of the interview question being answered"
+    question_id: StrictInt | StrictStr | None = Field(
+        default=None, description="ID of the comment or metadata question being answered"
     )
 
 

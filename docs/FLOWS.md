@@ -73,28 +73,21 @@ by a cross-origin GET.
 
 ### Dashboard Pipeline Status
 
-`GET /tasks`, `GET /tasks/{task_id}` and the task session reads expose the
-additive `pipeline_status` projection: `key`, `label`, `reason`, `next_action`,
-`activity`, `active_session_id`, and `valid_until` (Unix seconds or `null`).
-Timed snapshots also include `observed_at` (Unix seconds), the server time used
-to compute the projection. Use `valid_until - observed_at` as the remaining
-lifetime at projection time, not `valid_until` against the client's wall clock.
-Measure elapsed time from request start with a monotonic clock so response
-latency cannot extend the displayed lifetime.
-Task rows and SQLite facts are read in one snapshot, with batched fact queries
-on the board and no live GitHub request. Existing lane fields and session
-history remain available; neither proves worker activity or merge readiness.
+Task list, detail and session reads expose `pipeline_status`: `key`, `label`,
+`reason`, `next_action`, `activity`, `active_session_id`, and `valid_until`.
+For timed snapshots, subtract server `observed_at` from `valid_until` (Unix
+seconds), then subtract monotonic time elapsed since request start. Both
+dashboards stop claiming active work or merge readiness after expiry, even
+when refresh fails. Task rows and batched SQLite facts share a snapshot; the
+projection makes no live GitHub request.
 
-Both dashboards use the same status on cards and in task detail. Only fresh
-`activity: "worker"` with `worker_execution_id` shows the task-scoped stop
-control. `POST /tasks/{task_id}/stop` accepts that ID as the optional
-`expected_execution_id` query parameter. If the execution is no longer confirmed
-and current, the API returns 409 without stopping it; refresh before retrying.
-Omitting the parameter retains the existing stop behavior.
-Only a matching `active_session_id` marks a session ongoing. Dispatcher packaging
-has no worker stop control. When observations expire, the UI stops claiming
-active work or merge readiness even if a refresh fails. **Check PR** asks the
-operator to verify current GitHub state; an auto-merge badge is policy only.
+Only a matching `active_session_id` marks a session ongoing. Fresh
+`activity: "worker"` with `worker_execution_id` exposes Stop; dispatcher
+packaging does not. `POST /tasks/{task_id}/stop` accepts that ID as optional
+`expected_execution_id`. A stale or unconfirmed execution returns 409 without
+stopping it; refresh before retrying. Omission retains legacy behavior.
+Existing lanes, session history and auto-merge badges do not prove activity
+or merge readiness; **Check PR** asks the operator to verify GitHub state.
 
 ### Dashboard Discussion and Interview Reads
 
@@ -113,18 +106,17 @@ comments** prepends to the loaded history; comments inserted ahead of the cursor
 appear after reopening or refreshing task details, not while paging backwards.
 Session polling does not reset the discussion.
 
-`GET /tasks/{task_id}/interview` selects the latest Grill-with-Docs question and
-its earliest marked reply (or a legacy human/user reply) independently of the
-discussion page. It returns `{ok, question, reply}`, with absent records set to
-`null`. None of these reads changes or removes comments.
+`GET /tasks/{task_id}/interview` returns `{ok, question, reply, active_interview,
+question_id}` independently of discussion pagination, without changing comments.
+It selects the latest Grill-with-Docs question and earliest matching reply, or
+the metadata fallback when neither a question comment nor a recorded reply
+exists. Absent fields are `null`.
 
-Task details (inside `task`) and session status return `interview_question_id`:
-the same question's ID while the task awaits interview input, or `null` if there
-is no pending question. Clients can send that ID as `question_id` with
-`POST /tasks/{task_id}/interview-reply`. If that question is no longer current,
-the API returns 409 without recording a reply; refresh and review the current
-question before trying again. Clients that omit `question_id` retain the
-existing reply behavior.
+`question_id` (`interview_question_id` in details and session status) is the
+comment ID or an opaque `metadata:` token while awaiting input, otherwise
+`null`. Send it with `POST /tasks/{task_id}/interview-reply` to reject stale
+answers with 409 and no changes; refresh and review before retrying. Omission
+retains legacy behavior.
 
 ---
 

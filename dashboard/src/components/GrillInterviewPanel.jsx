@@ -56,8 +56,8 @@ export function GrillInterviewPanel({
       </div>
     );
   }
-  const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
-  const questionId = read.pair.question?.id;
+  const { question, reply, question_id: questionId, active_interview: activeInterview } = read.pair;
+  const interview = parseActiveGrillQuestion(question, reply, activeInterview);
   const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
 
   const handleReplyError = (err, action) => {

@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import time
 from contextlib import ExitStack, closing
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -3201,28 +3202,50 @@ def _latest_interview_question(
     ).fetchone()
 
 
+def _interview_binding(
+    task: dict[str, Any], question: sqlite3.Row | None
+) -> tuple[int | str | None, dict[str, Any] | None]:
+    pending = task["stage"] == "interview"
+    if question is not None:
+        return question["id"] if pending else None, None
+    meta = task.get("metadata")
+    if not isinstance(meta, dict):
+        return None, None
+    active, reply = meta.get("active_interview"), meta.get("last_interview_reply")
+    # The legacy JavaScript parser treats even empty objects and arrays as truthy.
+    if not isinstance(active, dict) or reply or isinstance(reply, (dict, list)):
+        return None, None
+    if not pending:
+        return None, active
+    canonical = json.dumps(active, sort_keys=True, separators=(",", ":"))
+    return f"metadata:{sha256(canonical.encode()).hexdigest()}", active
+
+
 def _pending_interview_question_id(
     conn: sqlite3.Connection, task: dict[str, Any]
-) -> int | None:
+) -> int | str | None:
     if task["stage"] != "interview":
         return None
     question = _latest_interview_question(conn, task["id"], id_only=True)
-    return question["id"] if question is not None else None
+    return _interview_binding(task, question)[0]
 
 
 @router.get("/tasks/{task_id}/interview")
 def get_interview(task_id: str):
-    """Read the latest Grill-with-Docs question and its first matching reply."""
+    """Read the latest Grill-with-Docs question or metadata fallback and its reply."""
     init_db()
     with get_db_conn() as conn:
         conn.execute("BEGIN")
-        task = conn.execute(
-            "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+        row = conn.execute(
+            "SELECT status, assignee, pr_url, metadata FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
-        if task is None:
+        if row is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+        task = row_to_dict(row)
 
         question = _latest_interview_question(conn, task_id)
+        question_id, active_interview = _interview_binding(task, question)
         reply = None
         if question is not None:
             params = (task_id, question["created_at"], question["id"])
@@ -3236,7 +3259,7 @@ def get_interview(task_id: str):
                 params,
             ).fetchone()
             # Only historical interviews may have an unmarked reply.
-            if reply is None and row_to_dict(task)["stage"] != "interview":
+            if reply is None and task["stage"] != "interview":
                 reply = conn.execute(
                     f"""{after_question} AND author IN ('human', 'user')
                         AND instr(body, '{_INTERVIEW_REPLY_MARKER}') = 0
@@ -3246,6 +3269,8 @@ def get_interview(task_id: str):
                 ).fetchone()
         return {
             "ok": True,
+            "question_id": question_id,
+            "active_interview": active_interview,
             "question": dict(question) if question is not None else None,
             "reply": dict(reply) if reply is not None else None,
         }

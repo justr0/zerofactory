@@ -81,12 +81,8 @@ def test_pipeline_status_prefers_current_pr_observation(
     observed = now = int(time.time())
     monkeypatch.setattr(pipeline_status, "time", lambda: now)
     pr = "https://github.com/example/repo/pull/1"
-    task_id, url = create_task("Approved pull request")
-    with get_db_conn() as conn, conn:
-        conn.execute(
-            "UPDATE tasks SET status='blocked', assignee='human', pr_url=?, metadata=? WHERE id=?",
-            (pr, '{"blocked_reason_type": "approved"}', task_id),
-        )
+    task_id, url = create_task("Approved pull request", status="blocked", pr_url=pr)
+    _set_block_reason(task_id, None, {"blocked_reason_type": "approved"})
 
     def statuses():
         listed = api_client.get(TASKS_URL).raise_for_status().json()
@@ -105,7 +101,8 @@ def test_pipeline_status_prefers_current_pr_observation(
     unchecked = statuses()
     assert unchecked["key"] == "check_pr"
     assert "observed_at" not in unchecked
-    fence = pipeline_observation.begin_pr_observation(_persisted_task(task_id), initialized_db)
+    task = _persisted_task(task_id)
+    fence = pipeline_observation.begin_pr_observation(task, initialized_db)
     assert fence is not None
     pipeline_observation.publish_pr_observation(
         task_id,
@@ -171,9 +168,8 @@ def test_pipeline_status_reads_dependencies_in_task_snapshot(
     else:
         task = body["task"] if endpoint == "detail" else body
         assert batches == [{child}]
-        assert [(link["id"], link["status"]) for link in task["parents"]] == [
-            (parent, "todo")
-        ]
+        (link,) = task["parents"]
+        assert (link["id"], link["status"]) == (parent, "todo")
         assert [link["id"] for link in task["children"]] == [downstream]
     status = task["pipeline_status"]
     assert status["key"] == "dependencies"
@@ -253,11 +249,8 @@ def _persisted_activity(task_id):
 
 
 def _task_snapshot(api_client, task_id, url):
-    return (
-        _persisted_task(task_id),
-        _persisted_activity(task_id),
-        api_client.get(f"{url}/comments").raise_for_status().json(),
-    )
+    comments = api_client.get(f"{url}/comments").raise_for_status().json()
+    return _persisted_task(task_id), _persisted_activity(task_id), comments
 
 
 def _set_block_reason(task_id, reason, metadata):
@@ -626,7 +619,9 @@ def test_interview_reads_old_question_and_reply_outside_discussion(
     task_id, detail = create_task("Interview")
     url = f"{detail}/interview"
     assert api_client.get(f"{TASKS_URL}/missing/interview").status_code == 404
-    assert api_client.get(url).json() == {"ok": True, "question": None, "reply": None}
+    assert api_client.get(url).json() == dict.fromkeys(
+        ("question", "reply", "question_id", "active_interview")
+    ) | {"ok": True}
 
     insert_sql = "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)"
     with get_db_conn() as conn:
@@ -1572,47 +1567,35 @@ def test_task_dependencies(api_client, default_board, create_task):
         "Child Task", repo_alias="order-service", status="todo", assignee="zf-builder"
     )
     peer, peer_url = create_task("Peer Task", repo_alias="api-gateway")
-    parent_task = api_client.get(parent_url).raise_for_status().json()["task"]
-    assert parent_task["repo_alias"] == "common-lib"
+    assert api_client.get(parent_url).json()["task"]["repo_alias"] == "common-lib"
     blocker = _post(
         api_client, f"{child_url}/dependencies", parent_id=parent, link_type="blocks"
     )
-    assert blocker["ok"] is True
-    assert blocker["link_type"] == "blocks"
-    peer_link = _post(
-        api_client, f"{peer_url}/dependencies", parent_id=child, link_type="relates_to"
-    )
+    assert (blocker["ok"], blocker["link_type"]) == (True, "blocks")
+    peer_links = f"{peer_url}/dependencies"
+    peer_link = _post(api_client, peer_links, parent_id=child, link_type="relates_to")
     assert peer_link["link_type"] == "relates_to"
 
-    def assert_session_links(expected_blockers):
+    def assert_session_links(count):
         detail = api_client.get(child_url).raise_for_status().json()["task"]
-        assert detail["blocking_parent_count"] == expected_blockers
-        assert (detail["pipeline_status"]["key"] == "dependencies") == bool(
-            expected_blockers
-        )
+        assert detail["blocking_parent_count"] == count
+        assert (detail["pipeline_status"]["key"] == "dependencies") == bool(count)
         for route in ("session", "sessions"):
             session = api_client.get(f"{child_url}/{route}").raise_for_status().json()
-            assert session["parents"] == detail["parents"]
-            assert session["children"] == detail["children"]
-            assert session["pipeline_status"] == detail["pipeline_status"]
+            for field in ("parents", "children", "pipeline_status"):
+                assert session[field] == detail[field]
         return detail
 
-    details = assert_session_links(expected_blockers=1)
-    (upstream,) = details["parents"]
-    (downstream,) = details["children"]
-    assert (upstream["id"], upstream["link_type"], upstream["repo_alias"]) == (
-        parent,
-        "blocks",
-        "common-lib",
-    )
-    assert (downstream["id"], downstream["link_type"], downstream["repo_alias"]) == (
-        peer,
-        "relates_to",
-        "api-gateway",
-    )
+    details = assert_session_links(1)
+    for field, expected in (
+        ("parents", (parent, "blocks", "common-lib")),
+        ("children", (peer, "relates_to", "api-gateway")),
+    ):
+        (link,) = details[field]
+        assert (link["id"], link["link_type"], link["repo_alias"]) == expected
     delete = api_client.delete(f"{child_url}/dependencies/{parent}").raise_for_status()
     assert delete.json()["ok"] is True
-    child_after = assert_session_links(expected_blockers=0)
+    child_after = assert_session_links(0)
     assert child_after["parents"] == []
     assert child_after["children"] == details["children"]
 
@@ -1664,42 +1647,46 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     assert reply["ok"] is True
     assert reply["status"] == "triage"
     task_after = api_client.get(url).json()["task"]
-    comments = task_after.get("comments", [])
-    assert any("[Grill-with-Docs Human Response]" in c["body"] for c in comments)
-    assert any("Option A" in c["body"] for c in comments)
-    assert any("consistent hashing" in c["body"] for c in comments)
     pair = api_client.get(f"{url}/interview").json()
     assert pair["question"]["body"] == question_body
     assert pair["reply"]["id"] == reply["comment_id"]
-    assert "consistent hashing" in pair["reply"]["body"]
+    text = pair["reply"]["body"]
+    assert "[Grill-with-Docs Human Response]" in text
+    assert "Option A" in text and "consistent hashing" in text
     assert "awaiting_interview" not in task_after["metadata"]
     _assert_no_block_reason(task_after)
 
 
+@pytest.mark.parametrize("takeover", [False, True], ids=["metadata", "comment"])
 def test_interview_reply_requires_current_question_when_bound(
-    api_client, create_task, monkeypatch
+    api_client, create_task, monkeypatch, takeover
 ):
     from dashboard.routes import tasks
 
     task_id, url = create_task("Pending interview", status="triage", assignee="human")
-    _set_human_gate(task_id, "Awaiting a decision", awaiting_interview=True)
+    reply_url = f"{url}/interview-reply"
+
+    def set_metadata(**metadata):
+        _set_human_gate(task_id, "Pending", awaiting_interview=True, **metadata)
+
     monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
     monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
     dispatch = Mock()
     monkeypatch.setattr(tasks, "_trigger_async_dispatch", dispatch)
 
-    def assert_projected_question(stage, question_id):
+    def interview(stage="interview"):
+        pair = api_client.get(f"{url}/interview").raise_for_status().json()
         for suffix in ("", "/session", "/sessions"):
             body = api_client.get(url + suffix).raise_for_status().json()
             task = body if suffix else body["task"]
-            assert (task["stage"], task["interview_question_id"]) == (stage, question_id)
+            assert task["stage"] == stage
+            assert task["interview_question_id"] == pair["question_id"]
+        return pair
 
     def reject_stale(question_id):
         before = _task_snapshot(api_client, task_id, url)
-        response = api_client.post(
-            f"{url}/interview-reply",
-            json={"selection": "Option A", "question_id": question_id},
-        )
+        payload = {"selection": "Option A", "question_id": question_id}
+        response = api_client.post(reply_url, json=payload)
         assert response.status_code == 409
         assert "Refresh the task" in response.json()["detail"]
         assert _task_snapshot(api_client, task_id, url) == before
@@ -1714,30 +1701,54 @@ def test_interview_reply_requires_current_question_when_bound(
                 (task_id, body),
             ).lastrowid
 
-    assert_projected_question("interview", None)
-    reject_stale(1)
-    initial = insert_comment("Grill-with-Docs: Decision Required\nOption A: Stable keys")
-    assert_projected_question("interview", initial)
-    current = insert_comment("Grill-with-Docs **Question:** What about composite keys?")
-    insert_comment("Discussion quoting Grill-with-Docs: Decision Required")
-    pair = api_client.get(f"{url}/interview").raise_for_status().json()
-    assert pair["question"]["id"] == current
-    assert pair["reply"] is None
-    assert_projected_question("interview", current)
-    reject_stale(initial)
+    def fallback(spec):
+        set_metadata(active_interview=spec)
+        pair = interview()
+        assert pair["question"] is pair["reply"] is None
+        assert pair["active_interview"] == spec
+        token = pair["question_id"]
+        assert token.startswith("metadata:")
+        return token
 
-    reply = _post(
-        api_client,
-        f"{url}/interview-reply",
-        selection="Use composite keys",
-        question_id=current,
-    )
+    set_metadata()
+    assert interview()["question_id"] is None
+    reject_stale(1)
+    spec = {"question": "Stable keys?", "options": [{"id": "A", "title": "Stable"}]}
+    set_metadata(active_interview=spec, last_interview_reply={"selection": "Earlier"})
+    pair = interview()
+    assert pair["active_interview"] is pair["question_id"] is None
+    observed = fallback(spec)
+    spec = {"options": [{"title": "Stable", "id": "A"}], "question": "Stable keys?"}
+    assert fallback(spec) == observed
+    spec["question"] = "Composite keys?"
+    current = fallback(spec)
+    reject_stale(observed)
+
+    if takeover:
+        initial = insert_comment("Grill-with-Docs: Decision Required\nOption A: Stable")
+        reject_stale(current)
+        assert interview()["question_id"] == initial
+        current = insert_comment("Grill-with-Docs **Question:** What about composite keys?")
+        insert_comment("Discussion quoting Grill-with-Docs: Decision Required")
+        pair = interview()
+        assert pair["question"]["id"] == pair["question_id"] == current
+        assert pair["reply"] is pair["active_interview"] is None
+        reject_stale(initial)
+
+    selection = "Use composite keys"
+    reply = _post(api_client, reply_url, selection=selection, question_id=current)
     dispatch.assert_called_once_with("interview_reply")
-    assert_projected_question("grill", None)
-    pair = api_client.get(f"{url}/interview").raise_for_status().json()
-    assert pair["question"]["id"] == current
-    assert pair["reply"]["id"] == reply["comment_id"]
-    assert "Use composite keys" in pair["reply"]["body"]
+    pair = interview("grill")
+    assert pair["active_interview"] is pair["question_id"] is None
+    comments = api_client.get(f"{url}/comments").raise_for_status().json()["comments"]
+    if takeover:
+        assert pair["question"]["id"] == current
+        assert pair["reply"]["id"] == reply["comment_id"]
+    else:
+        assert pair["question"] is pair["reply"] is None
+        assert len(comments) == 1
+    comment = comments[0]
+    assert comment["id"] == reply["comment_id"] and selection in comment["body"]
 
 
 @pytest.mark.parametrize("status", ["done", "running", "triage"])
@@ -1818,8 +1829,7 @@ def test_stop_requires_current_confirmed_execution(
     before = _task_snapshot(api_client, task_id, url)
     response = api_client.post(f"{url}/stop", params={"expected_execution_id": expected})
     if change == "current":
-        stopped = response.raise_for_status().json()
-        assert stopped["stopped"] is True
+        assert response.raise_for_status().json()["stopped"] is True
         saved = _persisted_task(task_id)
         assert (saved["status"], saved["worker_pid"]) == ("blocked", None)
         terminate.assert_called_once()

@@ -2653,16 +2653,15 @@ var ZeroFactoryDashboard = (function(exports) {
 	/**
 	* Parser for Grill-with-Docs interview questions and human replies.
 	*/
-	function parseActiveGrillQuestion(question, reply, task = {}) {
+	function parseActiveGrillQuestion(question, reply, activeInterview) {
 		if (!question) {
-			const meta = typeof task.metadata === "string" ? safeJsonParse(task.metadata) : task.metadata || {};
-			if (meta.active_interview && !meta.last_interview_reply) return {
-				questionText: meta.active_interview.question || "Technical Decision Required",
-				options: meta.active_interview.options || [],
-				contextText: meta.active_interview.context || "",
+			if (!activeInterview) return null;
+			return {
+				questionText: activeInterview.question || "Technical Decision Required",
+				options: activeInterview.options || [],
+				contextText: activeInterview.context || "",
 				hasReplied: false
 			};
-			return null;
 		}
 		const body = question.body || "";
 		let questionText = "";
@@ -2717,13 +2716,6 @@ var ZeroFactoryDashboard = (function(exports) {
 			hasReplied: Boolean(reply),
 			lastReply: reply?.body ?? null
 		};
-	}
-	function safeJsonParse(val) {
-		try {
-			return JSON.parse(val);
-		} catch {
-			return {};
-		}
 	}
 	//#endregion
 	//#region dashboard/src/components/MarkdownView.jsx
@@ -2919,8 +2911,8 @@ var ZeroFactoryDashboard = (function(exports) {
 			className: "font-semibold underline",
 			onClick: () => setAttempt((current) => current + 1)
 		}, "Retry"));
-		const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
-		const questionId = read.pair.question?.id;
+		const { question, reply, question_id: questionId, active_interview: activeInterview } = read.pair;
+		const interview = parseActiveGrillQuestion(question, reply, activeInterview);
 		const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
 		const handleReplyError = (err, action) => {
 			if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
