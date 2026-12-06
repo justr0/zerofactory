@@ -449,12 +449,14 @@ def read_facts(
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
     events: dict[str, list[dict[str, Any]]] = {}
+    transition_stages = ("building", "blocked", "awaiting_merge")
+    task_local_stages = (*transition_stages, "done")
     tail = cursor.execute(
         "SELECT id, task_id, actor, action, substr(details, 1, 1024) AS details FROM task_activity ORDER BY id DESC LIMIT 512"
     ).fetchall()
     for row in tail:
         task = ids.get(row["task_id"])
-        if task is not None and task["stage"] not in ("building", "done"):
+        if task is not None and task["stage"] not in task_local_stages:
             events.setdefault(row["task_id"], []).append(dict(row))
     # Keep the global tail for the active-attempt fence. Retry proof instead
     # needs the latest audit for this task, which may be outside that tail.
@@ -476,26 +478,27 @@ def read_facts(
             packaging_ids,
         ):
             events[row["task_id"]] = [dict(row)]
-    # Look past unrelated traffic and commentary, not later transitions or
-    # previous executions. Only the two newest relevant rows can prove a
-    # route (with one start in front of it for an attached worker).
-    # PATCH marks title/description-only edits explicitly. Legacy updates can
-    # hide checkout changes, so keep them as fences even if the text looks safe.
-    building_ids = tuple(
-        task_id for task_id, task in ids.items() if task["stage"] == "building"
+    # Look past unrelated traffic and commentary, not later parks, ownership
+    # changes or lifecycle transitions. A block uses the newest relevant row;
+    # a build can use one more row for the route before its attached start.
+    # Only explicitly ownership-preserving PATCH audits can be skipped. Legacy
+    # updates can hide checkout changes even if the text looks safe.
+    transition_ids = tuple(
+        task_id for task_id, task in ids.items() if task["stage"] in transition_stages
     )
-    if building_ids:
-        building_placeholders = ",".join("?" for _ in building_ids)
+    if transition_ids:
+        transition_placeholders = ",".join("?" for _ in transition_ids)
         for row in cursor.execute(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
                    substr(a.details, 1, 1024) AS details
             FROM tasks t JOIN task_activity a ON a.id IN (
                 SELECT id FROM task_activity WHERE task_id = t.id AND (
-                    (actor = 'dispatcher' AND action NOT IN
-                        ('comment', 'review_comment', 'worktree_provisioned'))
+                    (actor = 'dispatcher' AND action NOT IN ('comment', 'review_comment')
+                        AND (action <> 'worktree_provisioned' OR t.status = 'blocked'))
                     OR action IN {LIFECYCLE_ACTIONS_SQL}
                     OR action IN ('update', 'session_aborted', 'review_builder_route_retired')
+                    OR (t.status = 'blocked' AND action = 'blocked')
                 )
                 AND NOT (action = 'update' AND COALESCE(details, '') IN (
                     'title updated; checkout ownership unchanged',
@@ -504,9 +507,9 @@ def read_facts(
                 ))
                 ORDER BY id DESC LIMIT 2
             )
-            WHERE t.id IN ({building_placeholders}) ORDER BY a.id DESC
+            WHERE t.id IN ({transition_placeholders}) ORDER BY a.id DESC
             """,
-            building_ids,
+            transition_ids,
         ):
             events.setdefault(row["task_id"], []).append(dict(row))
     done_ids = tuple(

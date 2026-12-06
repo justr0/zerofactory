@@ -11,7 +11,11 @@ from dashboard import pipeline_status
 from dashboard.db import row_to_dict
 from dashboard.pipeline_status import project
 from dispatcher import pipeline_observation as observation
-from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+from dispatcher.block_reason import park_task_with_reason
+from dispatcher.scheduler import (
+    _ensure_superseded_worker_stop_table,
+    _package_and_open_pr,
+)
 from dispatcher.worktree import _handle_precommit_failure
 
 
@@ -513,6 +517,123 @@ def test_packaging_retry_survives_activity_tail_cutoff(initialized_db):
             "packaging_failed",
             "Packaging failed",
         )
+
+
+@pytest.fixture
+def conflict_park_db(initialized_db, monkeypatch, tmp_path):
+    monkeypatch.setattr("dispatcher.clean_stale_git_locks", lambda _: None)
+    monkeypatch.setattr("dispatcher.get_git_dir", lambda _: None)
+    monkeypatch.setattr("dispatcher.get_status_files", lambda _: ([], []))
+    monkeypatch.setattr(
+        "dispatcher.check_unresolved_conflicts_safe",
+        lambda _: (False, [], "git index unavailable"),
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, workspace_path, metadata, created_at, updated_at) "
+            "VALUES ('task', 'Packaging', 'running', 'zf-builder', ?, ?, 99, 99), "
+            "('other', 'Unrelated', 'todo', 'zf-builder', NULL, '{}', 99, 99)",
+            (str(tmp_path), '{"awaiting_pr":true}'),
+        )
+        conn.commit()
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
+        _package_and_open_pr(
+            conn,
+            cursor,
+            row,
+            json.loads(row["metadata"]),
+            row["workspace_path"],
+            tmp_path,
+            None,
+            None,
+            initialized_db,
+            100,
+        )
+        yield conn, initialized_db
+
+
+CONFLICT_STATUS = ("conflict", "Merge conflict")
+OTHER_TASK_COMMENT = (
+    "INSERT INTO task_activity (task_id, actor, action, created_at) "
+    "VALUES ('other', 'user', 'comment', 100)"
+)
+
+
+def test_conflict_park_survives_activity_tail_cutoff(conflict_park_db):
+    conn, db_path = conflict_park_db
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+    conn.executemany(OTHER_TASK_COMMENT, ((),) * 511)
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+    conn.execute(OTHER_TASK_COMMENT)
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+
+
+def test_conflict_park_survives_commentary_and_safe_edits(conflict_park_db, api_client):
+    conn, db_path = conflict_park_db
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+
+    conn.execute(
+        "INSERT INTO task_activity (task_id, actor, action, created_at) VALUES "
+        "('task', 'user', 'comment', 100), ('task', 'dispatcher', 'review_comment', 100)"
+    )
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+    conn.commit()
+    response = api_client.patch(
+        "/api/plugins/zerofactory/tasks/task",
+        json={"title": "Clarified title", "description": "Clarified description"},
+    )
+    assert response.status_code == 200, response.text
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+
+
+@pytest.mark.parametrize(
+    "fence", ["new-park", "owner-edit", "legacy-edit", "lifecycle", "new-worktree"]
+)
+def test_conflict_park_does_not_reuse_stale_evidence(
+    conflict_park_db, api_client, fence
+):
+    conn, db_path = conflict_park_db
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+    if fence == "new-park":
+        previous = conn.execute(
+            "SELECT status, blocked_reason FROM tasks WHERE id = 'task'"
+        ).fetchone()
+        reason = "Paused for an unrelated problem"
+        park_task_with_reason(
+            conn.cursor(),
+            "task",
+            actor="human",
+            now=100,
+            previous_status=previous["status"],
+            previous_reason=previous["blocked_reason"],
+            reason=reason,
+            metadata_json=json.dumps(
+                {"blocked_reason": reason, "blocked_reason_type": "stuck"}
+            ),
+        )
+    elif fence == "owner-edit":
+        response = api_client.patch(
+            "/api/plugins/zerofactory/tasks/task", json={"branch_name": "replacement"}
+        )
+        assert response.status_code == 200, response.text
+    else:
+        # These audits distinguish ownership/lifecycle changes even when the
+        # final row still looks like the original conflict park.
+        actor, action, details = {
+            "legacy-edit": ("user", "update", "title updated"),
+            "lifecycle": ("user", "status_change", "running -> blocked"),
+            "new-worktree": ("dispatcher", "worktree_provisioned", "{}"),
+        }[fence]
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES ('task', ?, ?, ?, 100)",
+            (actor, action, details),
+        )
+    assert _task_pipeline_status(conn, db_path) == ("blocked", "Blocked")
+    conn.executemany(OTHER_TASK_COMMENT, ((),) * 512)
+    assert _task_pipeline_status(conn, db_path) == ("blocked", "Blocked")
 
 
 @pytest.mark.parametrize(
