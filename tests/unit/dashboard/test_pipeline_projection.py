@@ -14,6 +14,7 @@ from dispatcher import pipeline_observation as observation
 from dispatcher.block_reason import park_task_with_reason
 from dispatcher.scheduler import (
     _ensure_superseded_worker_stop_table,
+    _handle_packaging_failure,
     _package_and_open_pr,
 )
 from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_failure
@@ -690,6 +691,116 @@ def test_exhausted_conflict_retries_do_not_explain_an_operator_repark(
         assert json.loads(row["metadata"])["conflict_retries"] == 4
         status = _read_task_pipeline_status(conn, initialized_db)
         assert (status["key"], status["label"], status["reason"]) == expected
+
+
+@pytest.mark.parametrize(
+    "source,error_key,reason",
+    [
+        ("precommit", "last_precommit_error", "Precommit checks failed."),
+        ("packaging", "last_packaging_error", "PR packaging failed."),
+    ],
+)
+def test_current_packaging_failure_does_not_explain_an_operator_repark(
+    initialized_db, api_client, monkeypatch, source, error_key, reason
+):
+    monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at)
+            VALUES ('task', 'Packaging', 'running', 'zf-builder',
+                    '{"awaiting_pr":true,"precommit_retries":3,"packaging_retries":2,
+                      "orchestrator_recovery_count":1,"last_precommit_error":"earlier precommit failure",
+                      "last_packaging_error":"earlier packaging failure"}', 99, 99),
+                   ('other', 'Unrelated', 'todo', 'zf-builder', '{}', 99, 99);
+        """)
+        cursor = conn.cursor()
+        if source == "precommit":
+            _handle_precommit_failure(cursor, "task", "", "raw failure", 100)
+        else:
+            row = cursor.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
+            _handle_packaging_failure(
+                cursor, row, "raw failure", 100, json.loads(row["metadata"])
+            )
+        conn.executemany(OTHER_TASK_COMMENT, ((),) * 512)
+        conn.commit()
+        status = _read_task_pipeline_status(conn, initialized_db)
+        assert (status["key"], status["label"], status["reason"]) == (
+            "packaging_failed",
+            "Packaging failed",
+            reason,
+        )
+
+        response = api_client.post(
+            "/api/plugins/zerofactory/tasks/task/move",
+            json={"status": "blocked", "reason": "stuck"},
+        )
+        assert response.status_code == 200, response.text
+        row = conn.execute(
+            "SELECT blocked_reason, metadata FROM tasks WHERE id = 'task'"
+        ).fetchone()
+        assert row["blocked_reason"] == "stuck"
+        assert json.loads(row["metadata"])[error_key] == "raw failure"
+        status = _read_task_pipeline_status(conn, initialized_db)
+        assert (status["key"], status["label"], status["reason"]) == (
+            "blocked",
+            "Blocked",
+            "The task could not proceed.",
+        )
+
+
+def test_review_cap_survives_replaying_its_reason_but_not_an_operator_repark(
+    initialized_db, api_client
+):
+    reason = "Review cap reached (2 rounds); escalating to human review."
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, pr_url, created_at, updated_at) "
+            "VALUES ('task', 'Review', 'running', 'zf-reviewer', "
+            "'https://github.com/org/repo/pull/1', 99, 99)"
+        )
+        park_task_with_reason(
+            conn.cursor(),
+            "task",
+            actor="dispatcher",
+            now=100,
+            previous_status="running",
+            previous_reason=None,
+            reason=reason,
+            metadata_json=json.dumps(
+                {
+                    "blocked_reason": reason,
+                    "blocked_reason_type": "human-gate",
+                    "review_cap_reached": True,
+                }
+            ),
+        )
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES ('task', 'dispatcher', 'review_cap_reached', 'Escalating to human review', 100)"
+        )
+        conn.commit()
+        assert _task_pipeline_status(conn, initialized_db) == (
+            "review_cap",
+            "Review cap",
+        )
+        for new_reason, expected in (
+            (reason, ("review_cap", "Review cap")),
+            ("Check an unrelated issue", ("human_gate", "Human action required")),
+            (reason, ("human_gate", "Human action required")),
+        ):
+            response = api_client.post(
+                "/api/plugins/zerofactory/tasks/task/move",
+                json={"status": "blocked", "reason": new_reason},
+            )
+            assert response.status_code == 200, response.text
+            row = conn.execute(
+                "SELECT blocked_reason, metadata FROM tasks WHERE id = 'task'"
+            ).fetchone()
+            assert row["blocked_reason"] == new_reason
+            assert json.loads(row["metadata"])["review_cap_reached"] is True
+            assert _task_pipeline_status(conn, initialized_db) == expected
 
 
 @pytest.mark.parametrize(

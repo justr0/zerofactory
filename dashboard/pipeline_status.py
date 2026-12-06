@@ -120,7 +120,7 @@ def project(
         return result(key, label)
     if stage in ("blocked", "awaiting_merge"):
         kind = meta.get("blocked_reason_type")
-        if meta.get("review_cap_reached"):
+        if meta.get("review_cap_reached") and not latest.get("review_cap_replaced"):
             return result(
                 "review_cap",
                 "Review cap",
@@ -204,9 +204,19 @@ def project(
                 "Conflict resolution needs attention.",
                 INSPECT,
             )
-        if precommit or package_error:
-            reason = "Precommit checks failed." if precommit else "PR packaging failed."
-            return result("packaging_failed", "Packaging failed", reason, INSPECT)
+        if action == "precommit_failed" and (latest.get("details") or "").endswith(
+            ". Moved to blocked for inspection."
+        ):
+            return result(
+                "packaging_failed",
+                "Packaging failed",
+                "Precommit checks failed.",
+                INSPECT,
+            )
+        if action == "packaging_failed":
+            return result(
+                "packaging_failed", "Packaging failed", "PR packaging failed.", INSPECT
+            )
         if kind == "stuck" or meta.get("permanently_blocked"):
             return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
         if parents and kind != "approved":
@@ -486,6 +496,8 @@ def read_facts(
     # a build can use one more row for the route before its attached start.
     # Only explicitly ownership-preserving PATCH audits can be skipped. Legacy
     # updates can hide checkout changes even if the text looks safe.
+    # A replacement park can retain a cap flag. Compare it to cap entry, not
+    # arbitration bookkeeping; repeating the current reason isn't a replacement.
     transition_ids = tuple(
         task_id for task_id, task in ids.items() if task["stage"] in transition_stages
     )
@@ -494,7 +506,25 @@ def read_facts(
         for row in cursor.execute(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
-                   substr(a.details, 1, 1024) AS details
+                   substr(a.details, 1, 1024) AS details,
+                   CASE WHEN json_extract(
+                       CASE WHEN t.status = 'blocked' AND json_valid(t.metadata)
+                            THEN t.metadata END, '$.review_cap_reached'
+                   ) THEN EXISTS (
+                       SELECT 1 FROM task_activity b WHERE b.task_id = t.id
+                       AND b.id > COALESCE((
+                           SELECT MAX(id) FROM task_activity WHERE task_id = t.id
+                           AND actor = 'dispatcher' AND action = 'review_cap_reached'
+                       ), 0)
+                       AND (
+                           b.action IN {LIFECYCLE_ACTIONS_SQL}
+                           OR (b.action = 'blocked' AND b.actor IS NOT 'dispatcher'
+                               AND b.details IS NOT (
+                                   SELECT details FROM task_activity WHERE task_id = t.id
+                                   AND action = 'blocked' AND id < b.id ORDER BY id DESC LIMIT 1
+                               ))
+                       )
+                   ) END AS review_cap_replaced
             FROM tasks t JOIN task_activity a ON a.id IN (
                 SELECT id FROM task_activity WHERE task_id = t.id AND (
                     (actor = 'dispatcher' AND action NOT IN ('comment', 'review_comment')
