@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import sqlite3
@@ -98,7 +97,6 @@ def test_packaging_attempt_across_processes(initialized_db, crash, attempt_count
             assert all((folder / "current").is_file() for folder in folders)
             assert pointer.read_bytes() == payload
             assert leaf.is_file()
-            assert not (folder.parent / ".retired").exists()
             result = run_dispatch_cycle(initialized_db)
             assert result["ok"] and result["dispatched"] == 0, result
             if attempt_count > 1:
@@ -229,6 +227,62 @@ def test_packaging_sweep_requires_unpublished_attempt_leaf_to_be_unlocked(
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize(
+    "corruption", ["malformed", "invalid_fingerprint", "oversized", "unreadable"]
+)
+def test_packaging_sweep_reaps_only_abandoned_nonces_with_corrupt_current(
+    initialized_db, monkeypatch, corruption
+):
+    folder = observation._attempt_dir("corrupt-packaging-pointer", initialized_db)
+    folder.parent.mkdir(mode=0o700, parents=True)
+    folder.mkdir(mode=0o700)
+    pointer = folder / "current"
+    locked = folder / ("1" * 32)
+    abandoned = folder / ("2" * 32)
+    orphan_temp = (folder / ("3" * 32)).with_suffix(".tmp")
+    payload = json.dumps(
+        dict(
+            version=1,
+            nonce=abandoned.name,
+            fingerprint="invalid" if corruption == "invalid_fingerprint" else "a" * 64,
+            audit_watermark=0,
+        )
+    ).encode()
+    if corruption == "malformed":
+        payload = b"not a packaging pointer"
+    elif corruption == "oversized":
+        payload = payload.ljust(513)
+    elif corruption == "unreadable":
+        read_pointer = observation._read_pointer
+
+        def deny_pointer(path):
+            if path == pointer:
+                raise PermissionError(path)
+            return read_pointer(path)
+
+        monkeypatch.setattr(observation, "_read_pointer", deny_pointer)
+    pointer.write_bytes(payload)
+    locked_temp = locked.with_suffix(".tmp")
+    abandoned_temp = abandoned.with_suffix(".tmp")
+    abandoned.touch()
+    abandoned_temp.touch()
+    orphan_temp.touch()
+    release = observation._open_leaf(locked, publish=True)
+    try:
+        locked_temp.touch()
+        observation.sweep_retired_packaging_pointers()
+
+        assert pointer.read_bytes() == payload
+        assert locked.is_file()
+        assert locked_temp.is_file()
+        assert not abandoned.exists()
+        assert not abandoned_temp.exists()
+        assert not orphan_temp.exists()
+    finally:
+        release()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
 @pytest.mark.parametrize("with_pointer", [False, True])
 def test_packaging_sweep_reaps_artifacts_without_attempt_leaf(
     initialized_db, with_pointer
@@ -307,6 +361,7 @@ def test_packaging_marker_operations_skip_contended_store_lock(
     initialized_db, with_replacement, retry_finish
 ):
     from dispatcher.process_manager import _stop_marker_lock
+    from dispatcher.scheduler import run_dispatch_cycle
 
     row = dict(id="test-packaging", status="running")
     folder = observation._attempt_dir(row["id"], initialized_db)
@@ -345,6 +400,11 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                     observation.packaging_active(row, initialized_db, [], None)
                     is with_replacement
                 )
+                result = executor.submit(run_dispatch_cycle, initialized_db).result(
+                    timeout=3
+                )
+                assert result["ok"] and result["dispatched"] == 0, result
+                assert pointer.read_bytes() == payload
 
             if retry_finish:
                 finish()
@@ -353,7 +413,8 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                 else:
                     assert not folder.exists()
 
-            assert try_publish(dict(row, id="different-task"))
+            result = run_dispatch_cycle(initialized_db)
+            assert result["ok"] and result["dispatched"] == 0, result
             if with_replacement:
                 assert pointer.read_bytes() == payload
                 assert observation.packaging_active(row, initialized_db, [], None)
@@ -366,39 +427,6 @@ def test_packaging_marker_operations_skip_contended_store_lock(
                 replacement_finish()
 
     assert not folder.exists()
-
-
-@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
-def test_idle_dispatch_cycle_reaps_ticket_written_after_drain(initialized_db):
-    from dispatcher.process_manager import _stop_marker_lock
-    from dispatcher.scheduler import run_dispatch_cycle
-
-    row = dict(id="test-packaging", status="running")
-    folder = observation._attempt_dir(row["id"], initialized_db)
-    root = folder.parent
-    pointer = folder / "current"
-    with closing(sqlite3.connect(initialized_db)) as conn:
-        finish = observation.begin_packaging(row, initialized_db, conn)
-    assert finish is not None
-    payload = pointer.read_bytes()
-    leaf = folder / json.loads(payload)["nonce"]
-    retired = root / ".retired"
-    ticket = retired / f"{folder.name}.{hashlib.sha256(payload).hexdigest()}"
-
-    retired.mkdir(mode=0o700)
-    with ThreadPoolExecutor(1) as executor, _stop_marker_lock(root):
-        observation._reap_retired_packaging_pointers(root)
-        executor.submit(finish).result(timeout=3)
-        assert not leaf.exists()
-        assert not observation.packaging_active(row, initialized_db, [], None)
-        assert pointer.read_bytes() == payload
-        assert ticket.is_file()
-
-    result = run_dispatch_cycle(initialized_db)
-    assert result["ok"] and result["dispatched"] == 0, result
-    assert not pointer.exists()
-    assert not folder.exists()
-    assert not ticket.exists()
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")

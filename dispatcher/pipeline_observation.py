@@ -12,7 +12,6 @@ from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, suppress
 from errno import EEXIST, ENOTEMPTY
-from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -402,8 +401,8 @@ _packaging_scan: tuple[Path, Generator[None, None, None]] | None = None
 
 
 def _scan_packaging_attempts(root: Path) -> Generator[None, None, None]:
-    # These are traversal cursors, not retirement tickets. Rotate through a
-    # bounded set of folders so a large one cannot monopolize a cycle.
+    # Rotate through a bounded set of folders so a large one cannot monopolize
+    # a cycle.
     folders: deque[Generator[None, None, None]] = deque()
     with os.scandir(root) as entries:
         root_exhausted = False
@@ -466,18 +465,18 @@ def _reap_packaging_attempt(folder: Path, nonce: str | None = None) -> None:
     if not _private_dir(folder):
         return
     payload_hash = None
-    try:
+    # A corrupt pointer cannot identify an attempt, but a nonce from a leaf or
+    # temp filename is independent evidence. Never unlink an invalid pointer.
+    with suppress(OSError, ValueError, KeyError, TypeError):
         raw, data = _read_packaging_attempt(folder / "current")
-    except FileNotFoundError:
-        if nonce is None:
-            return
-    else:
         current = _nonce(data)
-        if nonce is None or nonce == current:
-            if not re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]):
-                return
+        if (nonce is None or nonce == current) and re.fullmatch(
+            r"[0-9a-f]{64}", data["fingerprint"]
+        ):
             nonce = current
             payload_hash = hashlib.sha256(raw).hexdigest()
+    if nonce is None:
+        return
 
     # With publication excluded by the store lock, a missing leaf proves the
     # attempt is inactive. An existing leaf must be regular and unlocked.
@@ -501,28 +500,12 @@ def _reap_packaging_attempt(folder: Path, nonce: str | None = None) -> None:
         _remove_packaging_pointer(folder, payload_hash)
 
 
-def _reap_retired_packaging_pointers(root: Path) -> None:
-    # Contended/failed teardowns write tickets for exact payload hashes.
-    retired = root / ".retired"
-    with suppress(OSError):
-        if not _private_dir(retired):
-            return
-        with os.scandir(retired) as entries:
-            for entry in islice(entries, _PACKAGING_SWEEP_BATCH):
-                match = re.fullmatch(r"([0-9a-f]{64})\.([0-9a-f]{64})", entry.name)
-                if match:
-                    with suppress(OSError):
-                        _remove_packaging_pointer(root / match[1], match[2])
-                        os.unlink(entry.path)
-
-
 def sweep_retired_packaging_pointers() -> None:
-    """Reap retired pointers and abandoned attempts without waiting on a publisher."""
+    """Reap abandoned attempts and pointers without waiting on a publisher."""
     with suppress(OSError, ValueError, RuntimeError, ImportError, AttributeError):
         root = _packaging_root()
         if _private_dir(root):
             with _try_packaging_store_lock(root):
-                _reap_retired_packaging_pointers(root)
                 _reap_abandoned_packaging_attempts(root)
 
 
@@ -551,7 +534,6 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         # Lock the stable store, not the removable task directory, so reading
         # and unlinking current cannot straddle another publisher's replace.
         with _try_packaging_store_lock(root):
-            _reap_retired_packaging_pointers(root)
             folder.mkdir(mode=0o700, exist_ok=True)
             if not _private_dir(folder):
                 return None
@@ -586,10 +568,9 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
         return None
 
     pending = True
-    ticket = None
 
     def finish():
-        nonlocal release, pending, ticket
+        nonlocal release, pending
         if not pending:
             return
         if release is not None:
@@ -606,23 +587,10 @@ def begin_packaging(row, db: Path, conn: sqlite3.Connection):
                 return
             with _try_packaging_store_lock(root):
                 _remove_packaging_pointer(folder, payload_hash)
-                if ticket is not None:
-                    with suppress(FileNotFoundError):
-                        if _private_dir(ticket.parent):
-                            ticket.unlink(missing_ok=True)
             pending = False
-        except (ValueError, ImportError, AttributeError):
+        except (OSError, ValueError, ImportError, AttributeError):
+            # The bounded dispatch sweep can reap the pointer on a later cycle.
             pass
-        except OSError:
-            # This is not a pointer update: record the exact retired payload
-            # for a later cycle or publisher, even if finish is never retried.
-            with suppress(OSError):
-                retired = root / ".retired"
-                if _private_dir(root):
-                    retired.mkdir(mode=0o700, exist_ok=True)
-                    if _private_dir(retired):
-                        ticket = retired / f"{folder.name}.{payload_hash}"
-                        ticket.touch(mode=0o600, exist_ok=False)
 
     return finish
 
