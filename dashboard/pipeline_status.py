@@ -5,7 +5,6 @@ import re
 import sqlite3
 from pathlib import Path
 from time import time
-from typing import Any
 
 from dispatcher import process_manager as pm
 from dispatcher.pipeline_observation import approved_park, digest, packaging_active
@@ -51,8 +50,8 @@ def project(
     meta = meta if isinstance(meta, dict) else {}
     parents = task.get("blocking_parent_count", 0)
     held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
-    # Dispatch enters PR polling and handoff recovery only with a nonempty link.
-    has_pr = bool(task.get("pr_url"))
+    pr_url = task.get("pr_url")
+    has_pr = bool(pr_url and str(pr_url).strip())
 
     def result(
         key, label, reason=None, next_action=None, activity=None, sid=None, expires=None
@@ -95,7 +94,7 @@ def project(
                 "Waiting on dependencies",
                 next_action="Inspect the linked blocking tasks.",
             )
-        approval_park = approved_park(task)
+        approval_park = has_pr and approved_park(task)
         if approval_park:
             if pr_details is not None:
                 try:
@@ -324,10 +323,10 @@ def worker_active(task: dict, db_path: Path) -> bool:
 
 def read_facts(
     cursor: sqlite3.Cursor, tasks: list[dict]
-) -> tuple[dict, set, int | None, dict[str, str]]:
-    """Read bounded activity and batched dependency, quarantine and PR facts."""
+) -> tuple[dict[str, int], set[tuple[str, str | None]], dict[str, str]]:
+    """Read batched dependency, packaging activity, quarantine, and PR facts."""
     if not tasks:
-        return {}, set(), None, {}
+        return {}, set(), {}
     ids = {task["id"]: task for task in tasks}
     placeholders = ",".join("?" for _ in ids)
     for task in tasks:
@@ -341,23 +340,19 @@ def read_facts(
         tuple(ids),
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
-    events: dict[str, list[dict[str, Any]]] = {}
-    floor = None
-    if any(task["stage"] == "packaging" for task in tasks):
-        tail = cursor.execute(
-            "SELECT id, task_id FROM task_activity ORDER BY id DESC LIMIT 512"
-        ).fetchall()
-        if len(tail) == 512:
-            floor = tail[-1]["id"]
-        for row in tail:
-            task_id = row["task_id"]
-            task = ids.get(task_id)
-            if (
-                task is not None
-                and task["stage"] == "packaging"
-                and task_id not in events
-            ):
-                events[task_id] = [dict(row)]
+    packaging_ids = tuple(
+        task_id for task_id, task in ids.items() if task["stage"] == "packaging"
+    )
+    latest_activity = {}
+    if packaging_ids:
+        packaging_placeholders = ",".join("?" for _ in packaging_ids)
+        latest_activity = dict(
+            cursor.execute(
+                "SELECT t.id, (SELECT MAX(a.id) FROM task_activity a WHERE a.task_id = t.id) "
+                f"FROM tasks t WHERE t.id IN ({packaging_placeholders})",
+                packaging_ids,
+            )
+        )
     try:
         stopped = {
             (r[0], r[1])
@@ -368,7 +363,6 @@ def read_facts(
         }
     except sqlite3.Error:
         stopped = {(task["id"], execution_id(task)) for task in tasks}
-    # Check for invalidating audit activity even beyond the bounded tail.
     pr_details = dict(
         cursor.execute(
             "SELECT o.task_id, o.details FROM task_pr_observations o "
@@ -378,21 +372,26 @@ def read_facts(
             tuple(ids),
         )
     )
-    return events, stopped, floor, pr_details
+    return latest_activity, stopped, pr_details
 
 
 def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
-    events, stopped, floor, pr_details = facts
+    latest_activity, stopped, pr_details = facts
     now = time()
     for task in tasks:
         task_id = task["id"]
         execution = execution_id(task)
-        history = events.get(task_id, [])
+        activity_id = latest_activity.get(task_id)
         task["pipeline_status"] = project(
             task,
             now,
             worker=(task_id, execution) not in stopped and worker_active(task, db_path),
             packaging=task["stage"] == "packaging"
-            and packaging_active(task, db_path, history, floor),
+            and packaging_active(
+                task,
+                db_path,
+                [{"id": activity_id}] if activity_id is not None else [],
+                None,
+            ),
             pr_details=pr_details.get(task_id),
         )

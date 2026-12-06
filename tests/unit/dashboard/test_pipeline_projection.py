@@ -274,6 +274,22 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     assert project(task, 100)["key"] == "dependencies"
 
 
+@pytest.mark.parametrize("reason", ["approved", "changes-requested"])
+def test_blank_pr_link_does_not_offer_blocked_pr_check(reason):
+    task = dict(
+        stage="blocked",
+        status="blocked",
+        assignee="human",
+        pr_url=" \t ",
+        metadata={"blocked_reason_type": reason},
+    )
+    result = project(task, 100)
+    assert (result["key"], result["next_action"]) == (
+        "blocked",
+        "Inspect the task activity.",
+    )
+
+
 @pytest.mark.parametrize("pending", [True, {"phase": "stopping"}])
 def test_packaging_handoff_takes_precedence_over_live_attempt(pending):
     task = dict(
@@ -426,7 +442,11 @@ def test_clearing_pr_link_pauses_pending_review_projection(
             "active_session_id": None,
             "valid_until": None,
         }
-        for pr_url, expected in (("", missing), (replacement_pr, linked)):
+        for pr_url, expected in (
+            (" \t ", missing),
+            ("", missing),
+            (replacement_pr, linked),
+        ):
             response = api_client.patch(endpoint, json={"pr_url": pr_url})
             assert response.status_code == 200, response.text
             row = conn.execute(
@@ -479,6 +499,56 @@ def test_precommit_failure_does_not_identify_queued_or_active_builder(
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize(
+    "prior_audit", [True, False], ids=["retained-audit", "no-audit"]
+)
+def test_live_packaging_uses_latest_same_task_audit(initialized_db, prior_audit):
+    activity_sql = (
+        "INSERT INTO task_activity (task_id, actor, action, created_at) "
+        "VALUES (?, 'user', 'update', ?)"
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, metadata, "
+                "created_at, updated_at) "
+                "VALUES ('task', 'Packaging', 'running', 'zf-builder', "
+                "'{\"awaiting_pr\":true}', 1, 1), "
+                "('other', 'Unrelated', 'todo', 'zf-builder', '{}', 1, 1)"
+            )
+            if prior_audit:
+                conn.execute(activity_sql, ("task", 2))
+        row = conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
+        finish = observation.begin_packaging(row, initialized_db, conn)
+        assert finish is not None
+        try:
+            assert (
+                _read_task_pipeline_status(conn, initialized_db)["key"]
+                == "packaging_active"
+            )
+            for unrelated_count in (511, 1):
+                with conn:
+                    conn.executemany(activity_sql, [("other", 3)] * unrelated_count)
+                assert (
+                    _read_task_pipeline_status(conn, initialized_db)["key"]
+                    == "packaging_active"
+                )
+
+            with conn:
+                # A newer audit ID invalidates the attempt even with an older
+                # timestamp and another full tail of unrelated events.
+                conn.execute(activity_sql, ("task", 1))
+                conn.executemany(activity_sql, [("other", 3)] * 512)
+            assert (
+                _read_task_pipeline_status(conn, initialized_db)["key"]
+                == "awaiting_packaging"
+            )
+        finally:
+            finish()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
 def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
     initialized_db, api_client, monkeypatch
 ):
@@ -505,11 +575,6 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             "VALUES ('task', 'Packaging', 'running', 'zf-builder', '/checkout', ?, "
             "'{\"awaiting_pr\":true}', ?, ?)",
             (original_pr, retry_at - 1, retry_at - 1),
-        )
-        conn.execute(
-            "INSERT INTO tasks (id, title, status, created_at, updated_at) "
-            "VALUES ('other', 'Unrelated', 'todo', ?, ?)",
-            (retry_at - 1, retry_at - 1),
         )
         task_sql = "SELECT * FROM tasks WHERE id = 'task'"
         row = conn.execute(task_sql).fetchone()
@@ -560,13 +625,6 @@ def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
             and at == rolled_back_at
             for actor, action, details, at in updates
         )
-        # Put the retained retry audit outside the global observation window.
-        conn.executemany(
-            "INSERT INTO task_activity (task_id, actor, action, created_at) "
-            "VALUES ('other', 'user', 'comment', ?)",
-            [(retry_at,)] * 512,
-        )
-        conn.commit()
         with monkeypatch.context() as retention:
             retention.setattr("dashboard.db.time.time", lambda: retry_at + 1)
             assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
