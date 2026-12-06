@@ -190,8 +190,17 @@ def project(
                 "Changes requested",
                 next_action="Review the PR feedback.",
             )
-        # Only the newest relevant dispatcher audit can explain this park.
-        conflict_park = action in (
+        # Failure handlers append their diagnostic after the dispatcher records
+        # the park's exact reason. A later re-park audit can expire first after
+        # a clock rollback, so the diagnostic alone does not explain this row.
+        failure_action = (
+            action
+            if status == "blocked"
+            and len(events) > 1
+            and events[1].get("matches_dispatcher_block_reason")
+            else None
+        )
+        conflict_park = failure_action in (
             "conflict_unverifiable",
             "merge_conflict",
             "merge_conflict_failed",
@@ -213,16 +222,16 @@ def project(
                 "Conflict resolution needs attention.",
                 INSPECT,
             )
-        if action == "precommit_failed" and (latest.get("details") or "").endswith(
-            ". Moved to blocked for inspection."
-        ):
+        if failure_action == "precommit_failed" and (
+            latest.get("details") or ""
+        ).endswith(". Moved to blocked for inspection."):
             return result(
                 "packaging_failed",
                 "Packaging failed",
                 "Precommit checks failed.",
                 INSPECT,
             )
-        if action == "packaging_failed":
+        if failure_action == "packaging_failed":
             return result(
                 "packaging_failed", "Packaging failed", "PR packaging failed.", INSPECT
             )
@@ -517,6 +526,9 @@ def read_facts(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
                    substr(a.details, 1, 1024) AS details,
+                   CASE WHEN a.action = 'blocked' AND a.actor = 'dispatcher'
+                        THEN a.details = t.blocked_reason
+                   END AS matches_dispatcher_block_reason,
                    CASE WHEN cap.id IS NOT NULL THEN t.blocked_reason = (
                        SELECT details FROM task_activity WHERE task_id = t.id
                        AND actor = 'dispatcher' AND action = 'blocked'

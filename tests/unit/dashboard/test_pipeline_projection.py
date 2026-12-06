@@ -270,9 +270,9 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     assert status["next_action"] == "Inspect the task activity."
     audit.update(actor="dispatcher")
     assert project(task, [audit], 100)["reason"] != task["blocked_reason"]
-    conflict_audit = dict(actor="dispatcher", action="conflict_unverifiable")
-    assert project(task, [conflict_audit], 100)["reason"] == (
-        "Conflict resolution needs attention."
+    diagnostic = dict(actor="dispatcher", action="conflict_unverifiable")
+    assert project(task, [diagnostic], 100)["reason"] == (
+        "This task is parked for human attention."
     )
     task["blocked_reason"] = "password=private-value"
     audit.update(actor="user", details=task["blocked_reason"])
@@ -597,6 +597,12 @@ def test_conflict_park_survives_commentary_and_safe_edits(conflict_park_db, api_
     assert response.status_code == 200, response.text
     assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
 
+    response = api_client.post(
+        "/api/plugins/zerofactory/tasks/task/move", json={"status": "blocked"}
+    )
+    assert response.status_code == 200, response.text
+    assert _task_pipeline_status(conn, db_path) == CONFLICT_STATUS
+
 
 @pytest.mark.parametrize(
     "fence", ["new-park", "owner-edit", "legacy-edit", "lifecycle", "new-worktree"]
@@ -646,12 +652,27 @@ def test_conflict_park_does_not_reuse_stale_evidence(
     assert _task_pipeline_status(conn, db_path) == ("blocked", "Blocked")
 
 
+def _prune_repark_but_keep_failure(conn, action):
+    assert prune_old_activity(conn, retention_days=1, vacuum=False) > 0
+    conn.commit()
+    # Prove the reason-changing audit is gone while both pieces of the older
+    # dispatcher park still survive. Their IDs, not their timestamps, sort first.
+    latest = conn.execute(
+        "SELECT actor, action FROM task_activity WHERE task_id = 'task' "
+        "ORDER BY id DESC LIMIT 2"
+    ).fetchall()
+    assert [tuple(row) for row in latest] == [
+        ("dispatcher", action),
+        ("dispatcher", "blocked"),
+    ]
+
+
 @pytest.mark.parametrize(
     "reason,expected",
     [
         ("stuck", ("blocked", "Blocked", "The task could not proceed.")),
         (
-            "Needs an operator to verify credentials",
+            "Merge conflict resolution exceeded 3 attempts in: different.py",
             (
                 "human_gate",
                 "Human action required",
@@ -664,6 +685,7 @@ def test_exhausted_conflict_retries_do_not_explain_an_operator_repark(
     initialized_db, api_client, monkeypatch, reason, expected
 ):
     monkeypatch.setenv("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3")
+    now = int(time())
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -672,7 +694,7 @@ def test_exhausted_conflict_retries_do_not_explain_an_operator_repark(
             ('{"conflict_retries":3,"orchestrator_recovery_count":1}',),
         )
         conn.commit()
-        _handle_local_merge_conflict(conn.cursor(), "task", ["file.py"], now=100)
+        _handle_local_merge_conflict(conn.cursor(), "task", ["file.py"], now=now)
         conn.commit()
         status = _read_task_pipeline_status(conn, initialized_db)
         assert (status["key"], status["label"], status["reason"]) == (
@@ -680,16 +702,23 @@ def test_exhausted_conflict_retries_do_not_explain_an_operator_repark(
             "Conflict resolution needs attention.",
         )
 
-        response = api_client.post(
-            "/api/plugins/zerofactory/tasks/task/move",
-            json={"status": "blocked", "reason": reason},
-        )
+        with monkeypatch.context() as rollback:
+            rollback.setattr(
+                "dashboard.routes.tasks.time.time", lambda: now - 2 * 86400
+            )
+            response = api_client.post(
+                "/api/plugins/zerofactory/tasks/task/move",
+                json={"status": "blocked", "reason": reason},
+            )
         assert response.status_code == 200, response.text
         row = conn.execute(
             "SELECT blocked_reason, metadata FROM tasks WHERE id = 'task'"
         ).fetchone()
         assert row["blocked_reason"] == reason
         assert json.loads(row["metadata"])["conflict_retries"] == 4
+        status = _read_task_pipeline_status(conn, initialized_db)
+        assert (status["key"], status["label"], status["reason"]) == expected
+        _prune_repark_but_keep_failure(conn, "pr_conflict_failed")
         status = _read_task_pipeline_status(conn, initialized_db)
         assert (status["key"], status["label"], status["reason"]) == expected
 
@@ -705,6 +734,8 @@ def test_current_packaging_failure_does_not_explain_an_operator_repark(
     initialized_db, api_client, monkeypatch, source, error_key, reason
 ):
     monkeypatch.setenv("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3")
+    now = int(time())
+    error = "raw failure " * 30
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.executescript("""
@@ -717,11 +748,11 @@ def test_current_packaging_failure_does_not_explain_an_operator_repark(
         """)
         cursor = conn.cursor()
         if source == "precommit":
-            _handle_precommit_failure(cursor, "task", "", "raw failure", 100)
+            _handle_precommit_failure(cursor, "task", "", error, now)
         else:
             row = cursor.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone()
             _handle_packaging_failure(
-                cursor, row, "raw failure", 100, json.loads(row["metadata"])
+                cursor, row, error, now, json.loads(row["metadata"])
             )
         conn.executemany(OTHER_TASK_COMMENT, ((),) * 512)
         conn.commit()
@@ -732,22 +763,28 @@ def test_current_packaging_failure_does_not_explain_an_operator_repark(
             reason,
         )
 
-        response = api_client.post(
-            "/api/plugins/zerofactory/tasks/task/move",
-            json={"status": "blocked", "reason": "stuck"},
-        )
+        with monkeypatch.context() as rollback:
+            rollback.setattr(
+                "dashboard.routes.tasks.time.time", lambda: now - 2 * 86400
+            )
+            response = api_client.post(
+                "/api/plugins/zerofactory/tasks/task/move",
+                json={"status": "blocked", "reason": "stuck"},
+            )
         assert response.status_code == 200, response.text
         row = conn.execute(
             "SELECT blocked_reason, metadata FROM tasks WHERE id = 'task'"
         ).fetchone()
         assert row["blocked_reason"] == "stuck"
-        assert json.loads(row["metadata"])[error_key] == "raw failure"
+        assert json.loads(row["metadata"])[error_key] == error
         status = _read_task_pipeline_status(conn, initialized_db)
         assert (status["key"], status["label"], status["reason"]) == (
             "blocked",
             "Blocked",
             "The task could not proceed.",
         )
+        _prune_repark_but_keep_failure(conn, f"{source}_failed")
+        assert _read_task_pipeline_status(conn, initialized_db) == status
 
 
 @pytest.mark.parametrize("arbitration", [False, True], ids=["plain", "arbitrated"])
