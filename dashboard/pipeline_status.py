@@ -312,7 +312,17 @@ def worker_active(task: dict, db_path: Path) -> bool:
         ):
             return False
         if pm.IS_WINDOWS:
-            return pm.observe_windows_worker(pid, identity)
+            # The Windows observation pins liveness, not the dispatch token.
+            # Only the launcher's in-process handle independently carries both.
+            proc = pm._active_workers.get(task_id)
+            return (
+                getattr(proc, "_zerofactory_worker_execution_id", None) == execution
+                and getattr(proc, "pid", None) == pid
+                and getattr(proc, pm._WORKER_IDENTITY_ATTR, None) == identity
+                and pm._active_worker_db_identity(proc)
+                == pm._effective_marker_db_path(db_path)
+                and pm.observe_windows_worker(pid, identity)
+            )
         fields = pm._identity_fields(identity)
         if (
             not fields
@@ -384,6 +394,33 @@ def _audit_coverage(cursor: sqlite3.Cursor, after: int) -> tuple[int, int]:
     return floor, seq
 
 
+def _windows_worker_pin(
+    identity: dict | None, pid: int, db_path: Path
+) -> tuple[int, int, str, str | None] | None:
+    fields = pm._windows_identity_fields(identity)
+    if fields and fields[0] == pid and pm._identity_matches_database(identity, db_path):
+        # The database is checked canonically. Extra metadata (e.g. Job
+        # membership confirmation) is not part of the process pin.
+        return (*fields[:3], pm._windows_identity_boot_id(identity))
+    return None
+
+
+def _matches_windows_quarantine(
+    task: dict, pid: int, raw_identity: str | None, db_path: Path
+) -> bool:
+    meta = task.get("metadata")
+    if pid != task.get("worker_pid") or not raw_identity or not isinstance(meta, dict):
+        return False
+    try:
+        recorded = json.loads(raw_identity)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    pin = _windows_worker_pin(recorded, pid, db_path)
+    return pin is not None and pin == _windows_worker_pin(
+        meta.get("worker_process_identity"), pid, db_path
+    )
+
+
 def read_facts(
     cursor: sqlite3.Cursor, tasks: list[dict], db_path: Path
 ) -> tuple[set[str], set[str], set[tuple[str, str | None]], dict[str, str]]:
@@ -430,13 +467,29 @@ def read_facts(
             if retry_digest is not None and retry_digest == digest(ids[task_id]):
                 retry_candidates[task_id] = activity_id
     try:
-        stopped = {
-            (r[0], r[1])
-            for r in cursor.execute(
-                f"SELECT task_id, worker_execution_id FROM superseded_worker_stops WHERE task_id IN ({placeholders})",
-                tuple(ids),
-            )
-        }
+        columns = "task_id, worker_execution_id"
+        if pm.IS_WINDOWS:
+            columns += ", pid, identity"
+        stopped = set()
+        # The ledger's (task_id, worker_execution_id) primary key bounds this
+        # batch to the selected tasks, including any superseded executions.
+        for row in cursor.execute(
+            f"SELECT {columns} FROM superseded_worker_stops WHERE task_id IN ({placeholders})",
+            tuple(ids),
+        ):
+            task_id, stopped_execution = row[0], row[1]
+            stopped.add((task_id, stopped_execution))
+            if pm.IS_WINDOWS:
+                task = ids[task_id]
+                execution = execution_id(task)
+                if (
+                    execution
+                    and execution != stopped_execution
+                    and task["status"] == "running"
+                    and task["stage"] in AGENT_STAGES
+                    and _matches_windows_quarantine(task, row[2], row[3], db_path)
+                ):
+                    stopped.add((task_id, execution))
     except sqlite3.Error:
         stopped = {(task["id"], execution_id(task)) for task in tasks}
     pr_candidates = {}
