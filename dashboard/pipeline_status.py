@@ -28,12 +28,6 @@ STOP_FLAGS = (
 )
 INSPECT = "Inspect the task activity."
 
-# Audit IDs distinguish successive transitions even within the same second.
-LIFECYCLE_ACTIONS_SQL = """
-    ('status_change', 'move', 'manual_done', 'recover_task',
-     'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
-"""
-
 
 def execution_id(task: dict) -> str | None:
     meta = task.get("metadata")
@@ -41,35 +35,8 @@ def execution_id(task: dict) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _build_route(task: dict, events: list[dict]) -> str | None:
-    if not events:
-        return None
-    candidate = events[0]
-    if task.get("status") == "running":
-        # A route applies to the first worker attached after it. The start
-        # audit has no execution ID, so bind it to the confirmed worker's
-        # attachment time, assignee and PID as emitted by the scheduler.
-        pid, assignee = task.get("worker_pid"), task.get("assignee")
-        if (
-            len(events) < 2
-            or candidate.get("actor") != "dispatcher"
-            or candidate.get("action") != "start"
-            or candidate.get("created_at") != task.get("started_at")
-            or not (candidate.get("details") or "").startswith(
-                (
-                    f"Agent {assignee} dispatched to work on task (PID: {pid},",
-                    f"Agent {assignee} spawned as PID {pid};",
-                )
-            )
-        ):
-            return None
-        candidate = events[1]
-    return candidate.get("action") if candidate.get("actor") == "dispatcher" else None
-
-
 def project(
     task: dict,
-    events: list[dict],
     now: float,
     *,
     worker=False,
@@ -81,8 +48,6 @@ def project(
     stage = stage if isinstance(stage, str) else ""
     meta = task.get("metadata")
     meta = meta if isinstance(meta, dict) else {}
-    latest = events[0] if events else {}
-    action = latest.get("action") if latest.get("actor") == "dispatcher" else None
     parents = task.get("blocking_parent_count", 0)
     precommit, package_error = (
         isinstance(meta.get(key), str) and bool(meta[key].strip())
@@ -108,23 +73,9 @@ def project(
         # outcome. No audit entry is bound to this row's current completion.
         return result("done", "Done")
     if stage in ("blocked", "awaiting_merge"):
+        # Ownership edits can preserve the parked reason and expire before the
+        # dispatcher diagnosis. Only current row facts can explain this park.
         kind = meta.get("blocked_reason_type")
-        reason = task.get("blocked_reason")
-        if (
-            latest.get("review_cap_current")
-            and meta.get("review_cap_reached")
-            and status == "blocked"
-            and task.get("assignee") == "human"
-            and kind == "human-gate"
-            and isinstance(reason, str)
-            and reason.startswith(("Review cap reached (", "Review cap reached; "))
-        ):
-            return result(
-                "review_cap",
-                "Review cap",
-                "The review limit was reached.",
-                "Review the PR feedback and decide how to proceed.",
-            )
         if approved_park(task):
             if pr_details is not None:
                 try:
@@ -179,50 +130,12 @@ def project(
                 "Changes requested",
                 next_action="Review the PR feedback.",
             )
-        # Failure handlers append their diagnostic after the dispatcher records
-        # the park's exact reason. A later re-park audit can expire first after
-        # a clock rollback, so the diagnostic alone does not explain this row.
-        failure_action = (
-            action
-            if status == "blocked"
-            and len(events) > 1
-            and events[1].get("matches_dispatcher_block_reason")
-            else None
-        )
-        conflict_park = failure_action in (
-            "conflict_unverifiable",
-            "merge_conflict",
-            "merge_conflict_failed",
-            "pr_conflict_failed",
-        )
         if kind == "human-gate" or meta.get("operator_pr_hold"):
             return result(
                 "human_gate",
                 "Human action required",
-                "Conflict resolution needs attention."
-                if conflict_park
-                else "This task is parked for human attention.",
+                "This task is parked for human attention.",
                 INSPECT,
-            )
-        if conflict_park:
-            return result(
-                "conflict",
-                "Merge conflict",
-                "Conflict resolution needs attention.",
-                INSPECT,
-            )
-        if failure_action == "precommit_failed" and (
-            latest.get("details") or ""
-        ).endswith(". Moved to blocked for inspection."):
-            return result(
-                "packaging_failed",
-                "Packaging failed",
-                "Precommit checks failed.",
-                INSPECT,
-            )
-        if failure_action == "packaging_failed":
-            return result(
-                "packaging_failed", "Packaging failed", "PR packaging failed.", INSPECT
             )
         if kind == "stuck" or meta.get("permanently_blocked"):
             return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
@@ -269,19 +182,8 @@ def project(
                 activity="dispatcher",
                 expires=int(now) + RUNTIME_TTL,
             )
-        retries = meta.get("packaging_retries")
-        if (
-            package_error
-            and not precommit
-            and type(retries) is int
-            and 1 <= retries <= 2
-            and action == "pipeline_packaging_retry"
-            and latest.get("details") == digest(task)
-            and task.get("workspace_path")
-            and "pending_checkout_add" not in meta
-            and not (meta.get("permanently_blocked") or meta.get("operator_pr_hold"))
-        ):
-            return result("packaging_retry", "Packaging retry queued", reason)
+        # An old retry audit can match a reused row after ownership audits
+        # expire. The saved error alone does not establish that a retry is queued.
         if reason:
             return result("packaging_failed", "Packaging failed", reason, INSPECT)
         return result("awaiting_packaging", "Awaiting packaging")
@@ -307,35 +209,17 @@ def project(
                 "Waiting for PR verdict",
                 next_action="Check the PR on GitHub.",
             )
-        reason = None
-        if stage == "building" and (status == "todo" or worker):
-            routed = _build_route(task, events)
-            if (
-                routed == "precommit_failed_retry"
-                and precommit
-                and meta.get("precommit_retries")
-            ):
-                queued, active, reason = (
-                    "Precommit fixes queued",
-                    "Implementing fixes",
-                    "Precommit checks failed.",
-                )
-            elif routed == "changes_requested" and task.get("pr_url"):
-                queued, active, reason = (
-                    "Changes requested",
-                    "Implementing fixes",
-                    "PR review requested changes.",
-                )
+        # Build route audits describe the previous transition, not the
+        # current checkout or PR. Retention can remove later ownership edits.
         if worker and status == "running":
             return result(
                 stage + "_active",
                 active,
-                reason,
                 activity="worker",
                 sid=attached_session(task, meta),
                 expires=int(now) + RUNTIME_TTL,
             )
-        return result(stage + "_queued", queued, reason)
+        return result(stage + "_queued", queued)
     key, label, next_action = {
         "triage": ("triage", "Triage", "Start Grill Me or Run EGM Spec."),
         "interview": ("interview", "Waiting for your answer", "Answer the interview."),
@@ -469,99 +353,22 @@ def read_facts(
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
     events: dict[str, list[dict[str, Any]]] = {}
-    transition_stages = ("building", "blocked", "awaiting_merge")
-    task_local_stages = (*transition_stages, "done")
-    tail = cursor.execute(
-        "SELECT id, task_id, actor, action, substr(details, 1, 1024) AS details FROM task_activity ORDER BY id DESC LIMIT 512"
-    ).fetchall()
-    for row in tail:
-        task = ids.get(row["task_id"])
-        if task is not None and task["stage"] not in task_local_stages:
-            events.setdefault(row["task_id"], []).append(dict(row))
-    # Keep the global tail for the active-attempt fence. Retry proof instead
-    # needs the latest audit for this task, which may be outside that tail.
-    packaging_ids = tuple(
-        task_id
-        for task_id, task in ids.items()
-        if task["stage"] == "packaging" and task_id not in events
-    )
-    if packaging_ids:
-        packaging_placeholders = ",".join("?" for _ in packaging_ids)
-        for row in cursor.execute(
-            f"""
-            SELECT a.id, a.task_id, a.actor, a.action, substr(a.details, 1, 1024) AS details
-            FROM tasks t JOIN task_activity a ON a.id = (
-                SELECT MAX(id) FROM task_activity WHERE task_id = t.id
-            )
-            WHERE t.id IN ({packaging_placeholders})
-            """,
-            packaging_ids,
-        ):
-            events[row["task_id"]] = [dict(row)]
-    # Look past unrelated traffic and commentary, not later parks, ownership
-    # changes or lifecycle transitions. A block uses the newest relevant row;
-    # a build can use one more row for the route before its attached start.
-    # Only explicitly ownership-preserving PATCH audits can be skipped. Legacy
-    # updates can hide checkout changes even if the text looks safe.
-    # A flag can outlive the park and its audit history. Require a retained
-    # cap entry and the dispatcher-authored reason (which arbitration may
-    # update); an exact operator replay is not a new park.
-    transition_ids = tuple(
-        task_id for task_id, task in ids.items() if task["stage"] in transition_stages
-    )
-    if transition_ids:
-        transition_placeholders = ",".join("?" for _ in transition_ids)
-        for row in cursor.execute(
-            f"""
-            SELECT a.id, a.task_id, a.actor, a.action, a.created_at,
-                   substr(a.details, 1, 1024) AS details,
-                   CASE WHEN a.action = 'blocked' AND a.actor = 'dispatcher'
-                        THEN a.details = t.blocked_reason
-                   END AS matches_dispatcher_block_reason,
-                   CASE WHEN cap.id IS NOT NULL THEN t.blocked_reason = (
-                       SELECT details FROM task_activity WHERE task_id = t.id
-                       AND actor = 'dispatcher' AND action = 'blocked'
-                       ORDER BY id DESC LIMIT 1
-                   ) AND NOT EXISTS (
-                       SELECT 1 FROM task_activity b WHERE b.task_id = t.id AND b.id > cap.id
-                       AND (
-                           b.action IN {LIFECYCLE_ACTIONS_SQL}
-                           OR (b.action = 'update' AND b.details LIKE '%checkout ownership changed%')
-                           OR (b.action = 'blocked' AND b.actor IS NOT 'dispatcher'
-                               AND b.details IS NOT (
-                                   SELECT details FROM task_activity WHERE task_id = t.id
-                                   AND action = 'blocked' AND id < b.id ORDER BY id DESC LIMIT 1
-                               ))
-                       )
-                   ) END AS review_cap_current
-            FROM tasks t LEFT JOIN task_activity cap ON t.status = 'blocked'
-                AND t.assignee = 'human'
-                AND json_extract(CASE WHEN json_valid(t.metadata) THEN t.metadata END,
-                                 '$.review_cap_reached')
-                AND cap.id = (
-                    SELECT MAX(id) FROM task_activity WHERE task_id = t.id
-                    AND actor = 'dispatcher' AND action = 'review_cap_reached'
-                )
-            JOIN task_activity a ON a.id IN (
-                SELECT id FROM task_activity WHERE task_id = t.id AND (
-                    (actor = 'dispatcher' AND action NOT IN ('comment', 'review_comment')
-                        AND (action <> 'worktree_provisioned' OR t.status = 'blocked'))
-                    OR action IN {LIFECYCLE_ACTIONS_SQL}
-                    OR action IN ('update', 'session_aborted', 'review_builder_route_retired')
-                    OR (t.status = 'blocked' AND action = 'blocked')
-                )
-                AND NOT (action = 'update' AND COALESCE(details, '') IN (
-                    'title updated; checkout ownership unchanged',
-                    'description updated; checkout ownership unchanged',
-                    'title updated; description updated; checkout ownership unchanged'
-                ))
-                ORDER BY id DESC LIMIT 2
-            )
-            WHERE t.id IN ({transition_placeholders}) ORDER BY a.id DESC
-            """,
-            transition_ids,
-        ):
-            events.setdefault(row["task_id"], []).append(dict(row))
+    floor = None
+    if any(task["stage"] == "packaging" for task in tasks):
+        tail = cursor.execute(
+            "SELECT id, task_id FROM task_activity ORDER BY id DESC LIMIT 512"
+        ).fetchall()
+        if len(tail) == 512:
+            floor = tail[-1]["id"]
+        for row in tail:
+            task_id = row["task_id"]
+            task = ids.get(task_id)
+            if (
+                task is not None
+                and task["stage"] == "packaging"
+                and task_id not in events
+            ):
+                events[task_id] = [dict(row)]
     try:
         stopped = {
             (r[0], r[1])
@@ -582,7 +389,7 @@ def read_facts(
             tuple(ids),
         )
     )
-    return events, stopped, tail[-1]["id"] if len(tail) == 512 else None, pr_details
+    return events, stopped, floor, pr_details
 
 
 def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
@@ -594,7 +401,6 @@ def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
         history = events.get(task_id, [])
         task["pipeline_status"] = project(
             task,
-            history,
             now,
             worker=(task_id, execution) not in stopped and worker_active(task, db_path),
             packaging=task["stage"] == "packaging"
