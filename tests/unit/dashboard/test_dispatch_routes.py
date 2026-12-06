@@ -1893,7 +1893,8 @@ def test_recovered_legacy_cap_packages_and_routes_fresh_review_without_replacing
     from unittest.mock import Mock
 
     import dispatcher
-    from dashboard.db import get_db_conn
+    from dashboard.db import get_db_conn, prune_old_activity, row_to_dict
+    from dashboard.pipeline_status import apply_status, read_facts
     from dispatcher import scheduler
     from dispatcher.worktree import _terminal_worktree_identity
 
@@ -2023,9 +2024,14 @@ def test_recovered_legacy_cap_packages_and_routes_fresh_review_without_replacing
         assert routed_meta["terminal_pr_cleanup"] is False
         assert routed_meta["processed_review_comment_ids"] == [feedback["comment_id"]]
         assert "pending_review_builder_route" not in routed_meta
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ? AND action = 'changes_requested'", (task_id,),
-        ).fetchone()[0] == 1
+        audit_sql = (
+            "SELECT action, details, created_at FROM task_activity "
+            "WHERE task_id = ? AND action IN ('changes_requested', 'update') ORDER BY id"
+        )
+        before_relink = [tuple(row) for row in conn.execute(audit_sql, (task_id,))]
+        (feedback_at,) = [
+            at for action, _, at in before_relink if action == "changes_requested"
+        ]
         assert not conn.execute(
             "SELECT 1 FROM task_activity WHERE task_id = ? AND action = 'review_refresh_checkout_captured'",
             (task_id,),
@@ -2033,6 +2039,47 @@ def test_recovered_legacy_cap_packages_and_routes_fresh_review_without_replacing
     assert unpublished.read_text() == "local work to keep"
     remove.assert_not_called()
     assert _terminal_worktree_identity(str(checkout), strict=True) == original
+
+    endpoint = f"/api/plugins/zerofactory/tasks/{task_id}"
+    replacement_pr = "https://github.com/example/repo/pull/2"
+    rolled_back_at = feedback_at - 2 * 86400
+    with monkeypatch.context() as rollback:
+        rollback.setattr("dashboard.routes.tasks.time.time", lambda: rolled_back_at)
+        relinked = api_client.patch(endpoint, json={"pr_url": replacement_pr})
+    assert relinked.status_code == 200, relinked.text
+
+    def assert_ordinary_build():
+        with get_db_conn() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            task = row_to_dict(row)
+            tasks = [task]
+            apply_status(tasks, read_facts(cursor, tasks, db_path), db_path)
+        assert task["pr_url"] == replacement_pr
+        status = task["pipeline_status"]
+        assert (status["key"], status["label"], status["reason"]) == (
+            "building_queued",
+            "Queued for implementation",
+            None,
+        )
+
+    assert_ordinary_build()
+    with get_db_conn() as conn:
+        after_relink = [tuple(row) for row in conn.execute(audit_sql, (task_id,))]
+        ((action, details, at),) = after_relink[len(before_relink) :]
+        assert action == "update"
+        assert "checkout ownership changed" in details
+        assert at == rolled_back_at
+        with monkeypatch.context() as retention:
+            retention.setattr("dashboard.db.time.time", lambda: feedback_at + 1)
+            assert prune_old_activity(conn, retention_days=1, vacuum=False) >= 1
+        conn.commit()
+        assert [
+            tuple(row) for row in conn.execute(audit_sql, (task_id,))
+        ] == before_relink
+    assert_ordinary_build()
 
 
 @pytest.mark.parametrize(
