@@ -561,7 +561,8 @@ def test_pipeline_status_on_cards_and_details(
         app = _build_test_app()
 
     now = int(time.time())
-    monkeypatch.setattr(pipeline_status, "time", lambda: now)
+    server_now = now
+    monkeypatch.setattr(pipeline_status, "time", lambda: server_now)
     base = "/api/plugins/zerofactory/tasks"
 
     def create(title):
@@ -623,7 +624,7 @@ def test_pipeline_status_on_cards_and_details(
             "pr": ["example", "repo", 1],
             "node": "PR_test",
             "head": "a" * 40,
-            "observed": now - pipeline_status.PR_OBSERVATION_TTL + 5,
+            "observed": now - pipeline_status.PR_OBSERVATION_TTL + 9,
         },
     )
     # The legacy progress data claims both sessions are live, but only one has proof.
@@ -645,10 +646,13 @@ def test_pipeline_status_on_cards_and_details(
         with sync_api.sync_playwright() as p:
             browser = p.chromium.launch(executable_path=_find_chromium_executable())
             page = browser.new_page()
-            page.clock.install(time=datetime.fromtimestamp(now, timezone.utc))
-            page.clock.pause_at(datetime.fromtimestamp(now + 1, timezone.utc))
+            browser_now = now - 300
+            page.clock.install(
+                time=datetime.fromtimestamp(browser_now - 1, timezone.utc)
+            )
+            page.clock.pause_at(datetime.fromtimestamp(browser_now, timezone.utc))
             page.goto(f"http://127.0.0.1:{port}/")
-            assert page.evaluate("Date.now()") == now * 1000 + 1000
+            assert page.evaluate("Date.now()") == browser_now * 1000
             dialog = page.get_by_role("dialog")
 
             def card(task):
@@ -659,15 +663,39 @@ def test_pipeline_status_on_cards_and_details(
             def stop(scope):
                 return scope.get_by_role("button", name="Stop current task worker")
 
+            def fail_refreshes(*paths):
+                page.route(
+                    lambda url: urlparse(url).path in paths,
+                    lambda route: route.fulfill(status=503),
+                )
+
+            def failed_refresh(path):
+                return page.expect_response(
+                    lambda response: urlparse(response.url).path == path
+                    and response.status == 503
+                )
+
             status = "[data-pipeline-status]"
             expect(card(parked).locator(status)).to_contain_text("Waiting for Merge")
             card(parked).click()
             expect(dialog.locator(status)).to_contain_text("Verify the PR on GitHub")
-            page.clock.fast_forward(5000)
+            parked_path = f"{base}/{parked}"
+            parked_session = f"{parked_path}/session"
+            fail_refreshes(base, parked_path, parked_session)
+            # Polls fail before the observation expires; the cached projection
+            # must age out without a fresh server response.
+            with (
+                failed_refresh(base),
+                failed_refresh(parked_session),
+                failed_refresh(parked_path),
+            ):
+                page.clock.fast_forward(8000)
+            expect(card(parked).locator(status)).to_contain_text("Waiting for Merge")
+            expect(dialog.locator(status)).to_contain_text("Verify the PR on GitHub")
+            page.clock.fast_forward(2000)
+            server_now += 10
             expect(dialog.locator(status)).to_contain_text("Check the PR on GitHub.")
-            expect(card(parked).locator(status)).not_to_contain_text(
-                "Waiting for Merge"
-            )
+            expect(card(parked).locator(status)).to_contain_text("Check PR")
             dialog.get_by_role("button", name="Close dialog").click()
 
             expect(card(stale).locator(status)).to_contain_text(
@@ -695,13 +723,20 @@ def test_pipeline_status_on_cards_and_details(
             card(worker).get_by_role("heading", name="Verified worker").click()
             expect(stop(dialog)).to_be_visible()
             expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_be_visible()
-            page.clock.fast_forward(10_000)
+            worker_path = f"{base}/{worker}"
+            worker_session = f"{worker_path}/session"
+            fail_refreshes(worker_path, worker_session)
+            with failed_refresh(worker_session), failed_refresh(worker_path):
+                page.clock.fast_forward(3500)
+            expect(stop(dialog)).to_be_visible()
+            page.clock.fast_forward(pipeline_status.RUNTIME_TTL * 1000 - 2500)
             expect(dialog.locator(status)).to_contain_text("Status unconfirmed")
             expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_have_count(
                 0
             )
             expect(stop(dialog)).to_have_count(0)
             dialog.get_by_role("button", name="Close dialog").click()
+            expect(card(worker).locator(status)).to_contain_text("Status unconfirmed")
             expect(stop(card(worker))).to_have_count(0)
             expect(card(packaging).locator(status)).to_contain_text(
                 "Status unconfirmed"

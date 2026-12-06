@@ -5,15 +5,32 @@ const UNCONFIRMED = { key: "unknown", label: "Status unconfirmed", next_action: 
 const CHECK_PR = { key: "check_pr", label: "Check PR", next_action: "Check the PR on GitHub." };
 
 export function usePipelineStatus(task) {
-  const status = task?.pipeline_status || UNCONFIRMED;
-  const deadline = status.valid_until == null ? null : status.valid_until * 1000;
+  const status = task?.pipeline_status;
+  const { valid_until: validUntil, observed_at: observedAt } = status || UNCONFIRMED;
+  const requestedAt = task?.pipelineStatusRequestedAt;
+  // Start the server's remaining lifetime at request start so network delay
+  // can only shorten the display, never keep a stale claim visible longer.
+  const deadline = Number.isFinite(validUntil) && Number.isFinite(observedAt) && Number.isFinite(requestedAt)
+    ? requestedAt + (validUntil - observedAt) * 1000
+    : NaN;
   const [, refresh] = React.useState(0);
   React.useEffect(() => {
-    if (deadline === null) return;
-    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, deadline - Date.now()));
+    if (!Number.isFinite(deadline)) return;
+    let timer;
+    const expire = () => {
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        timer = setTimeout(expire, Math.min(Math.ceil(remaining), 2 ** 31 - 1));
+      } else {
+        refresh(n => n + 1);
+      }
+    };
+    expire();
     return () => clearTimeout(timer);
   }, [deadline]);
-  if (deadline === null || deadline > Date.now()) return status;
+  if (!status) return UNCONFIRMED;
+  if (validUntil === null && !status.activity) return status;
+  if (Number.isFinite(deadline) && deadline > performance.now()) return status;
   return status.activity ? UNCONFIRMED : CHECK_PR;
 }
 

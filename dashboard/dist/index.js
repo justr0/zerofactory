@@ -728,15 +728,25 @@ var ZeroFactoryDashboard = (function(exports) {
 		next_action: "Check the PR on GitHub."
 	};
 	function usePipelineStatus(task) {
-		const status = task?.pipeline_status || UNCONFIRMED;
-		const deadline = status.valid_until == null ? null : status.valid_until * 1e3;
+		const status = task?.pipeline_status;
+		const { valid_until: validUntil, observed_at: observedAt } = status || UNCONFIRMED;
+		const requestedAt = task?.pipelineStatusRequestedAt;
+		const deadline = Number.isFinite(validUntil) && Number.isFinite(observedAt) && Number.isFinite(requestedAt) ? requestedAt + (validUntil - observedAt) * 1e3 : NaN;
 		const [, refresh] = React.useState(0);
 		React.useEffect(() => {
-			if (deadline === null) return;
-			const timer = setTimeout(() => refresh((n) => n + 1), Math.max(0, deadline - Date.now()));
+			if (!Number.isFinite(deadline)) return;
+			let timer;
+			const expire = () => {
+				const remaining = deadline - performance.now();
+				if (remaining > 0) timer = setTimeout(expire, Math.min(Math.ceil(remaining), 2 ** 31 - 1));
+				else refresh((n) => n + 1);
+			};
+			expire();
 			return () => clearTimeout(timer);
 		}, [deadline]);
-		if (deadline === null || deadline > Date.now()) return status;
+		if (!status) return UNCONFIRMED;
+		if (validUntil === null && !status.activity) return status;
+		if (Number.isFinite(deadline) && deadline > performance.now()) return status;
 		return status.activity ? UNCONFIRMED : CHECK_PR;
 	}
 	function PipelineStatus({ task, onStop, stopping }) {
@@ -5207,8 +5217,12 @@ var ZeroFactoryDashboard = (function(exports) {
 			}
 			try {
 				const bParam = bSlug && bSlug !== "all" ? "?board=" + encodeURIComponent(bSlug) : "";
+				const pipelineStatusRequestedAt = performance.now();
 				const [tasksData, statsData] = await Promise.all([fetchJSON(API_BASE + "/tasks" + bParam), fetchJSON(API_BASE + "/stats" + bParam)]);
-				if (tasksData && tasksData.tasks) setTasks(tasksData.tasks);
+				if (tasksData && tasksData.tasks) setTasks(tasksData.tasks.map((task) => ({
+					...task,
+					pipelineStatusRequestedAt
+				})));
 				if (statsData) setStats(statsData);
 				if (bSlug && bSlug !== "all") {
 					loadPrecommitStatus(bSlug);
@@ -5960,11 +5974,13 @@ var ZeroFactoryDashboard = (function(exports) {
 			detailRequestRef.current = request;
 			setCommentPageBusy(true);
 			try {
+				const pipelineStatusRequestedAt = performance.now();
 				const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
 				if (detailRequestRef.current === request && res?.task) {
 					setSelectedSessionIdx(0);
 					setSelectedTask({
 						...res.task,
+						pipelineStatusRequestedAt,
 						comments: [...res.task.comments].reverse()
 					});
 					setDetailVersion((version) => version + 1);
@@ -6016,10 +6032,12 @@ var ZeroFactoryDashboard = (function(exports) {
 			request.readingSession = true;
 			try {
 				let task;
+				let pipelineStatusRequestedAt = performance.now();
 				try {
 					task = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
 				} catch (err) {
 					if (detailRequestRef.current !== request) return false;
+					pipelineStatusRequestedAt = performance.now();
 					task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
 				}
 				if (!task || detailRequestRef.current !== request) return false;
@@ -6033,7 +6051,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						pr_url,
 						metadata,
 						assignee,
-						pipeline_status
+						pipeline_status,
+						pipelineStatusRequestedAt
 					} : {},
 					session_progress: session_progress || prev.session_progress
 				} : prev);

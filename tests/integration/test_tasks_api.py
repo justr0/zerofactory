@@ -78,7 +78,7 @@ def test_pipeline_status_prefers_current_pr_observation(
     from dashboard import pipeline_status
     from dispatcher import pipeline_observation
 
-    now = int(time.time())
+    observed = now = int(time.time())
     monkeypatch.setattr(pipeline_status, "time", lambda: now)
     task_id, url = create_task("Approved pull request")
     pr = "https://github.com/example/repo/pull/1"
@@ -110,7 +110,9 @@ def test_pipeline_status_prefers_current_pr_observation(
         )
         return status
 
-    assert statuses()["key"] == "check_pr"
+    unchecked = statuses()
+    assert unchecked["key"] == "check_pr"
+    assert "observed_at" not in unchecked
     fence = pipeline_observation.begin_pr_observation(row, initialized_db)
     assert fence is not None
     pipeline_observation.publish_pr_observation(
@@ -122,18 +124,25 @@ def test_pipeline_status_prefers_current_pr_observation(
             "pr": ["example", "repo", 1],
             "node": "PR_test",
             "head": "a" * 40,
-            "observed": now,
+            "observed": observed,
         },
     )
+    deadline = observed + pipeline_status.PR_OBSERVATION_TTL
+    now = deadline - 0.5
     fresh = statuses()
     assert fresh["key"] == "waiting_for_merge"
     assert fresh["activity"] is None
-    assert fresh["valid_until"] == now + pipeline_status.PR_OBSERVATION_TTL
+    assert fresh["valid_until"] == deadline
+    assert fresh["observed_at"] == now
+    assert fresh["valid_until"] - fresh["observed_at"] == 0.5
     assert "Verify the PR on GitHub" in fresh["next_action"]
 
-    now += pipeline_status.PR_OBSERVATION_TTL
-    assert statuses()["key"] == "check_pr"
-    now -= pipeline_status.PR_OBSERVATION_TTL
+    now = deadline
+    expired = statuses()
+    assert expired["key"] == "check_pr"
+    assert expired["valid_until"] is None
+    assert "observed_at" not in expired
+    now = observed
     api_client.patch(url, json={"pr_url": pr[:-1] + "2"}).raise_for_status()
     assert statuses()["key"] == "check_pr"
 

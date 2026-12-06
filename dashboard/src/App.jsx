@@ -630,13 +630,14 @@ export function ZeroFactoryKanbanApp() {
       }
       try {
         const bParam = (bSlug && bSlug !== "all") ? ("?board=" + encodeURIComponent(bSlug)) : "";
+        const pipelineStatusRequestedAt = performance.now();
         const [tasksData, statsData] = await Promise.all([
           fetchJSON(API_BASE + "/tasks" + bParam),
           fetchJSON(API_BASE + "/stats" + bParam)
         ]);
 
         if (tasksData && tasksData.tasks) {
-          setTasks(tasksData.tasks);
+          setTasks(tasksData.tasks.map(task => ({ ...task, pipelineStatusRequestedAt })));
         }
         if (statsData) {
           setStats(statsData);
@@ -1393,10 +1394,11 @@ export function ZeroFactoryKanbanApp() {
       detailRequestRef.current = request;
       setCommentPageBusy(true);
       try {
+        const pipelineStatusRequestedAt = performance.now();
         const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
         if (detailRequestRef.current === request && res?.task) {
           setSelectedSessionIdx(0);
-          setSelectedTask({ ...res.task, comments: [...res.task.comments].reverse() });
+          setSelectedTask({ ...res.task, pipelineStatusRequestedAt, comments: [...res.task.comments].reverse() });
           setDetailVersion(version => version + 1);
         }
       } catch (err) {
@@ -1449,17 +1451,19 @@ export function ZeroFactoryKanbanApp() {
       request.readingSession = true;
       try {
         let task;
+        let pipelineStatusRequestedAt = performance.now();
         try {
           task = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
         } catch (err) {
           if (detailRequestRef.current !== request) return false;
+          pipelineStatusRequestedAt = performance.now();
           task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
         }
         if (!task || detailRequestRef.current !== request) return false;
         const { status, stage, ui_column, pr_url, metadata, assignee, pipeline_status, session_progress } = task;
         setSelectedTask(prev => prev?.id === taskId ? {
           ...prev,
-          ...(stage ? { status, stage, ui_column, pr_url, metadata, assignee, pipeline_status } : {}),
+          ...(stage ? { status, stage, ui_column, pr_url, metadata, assignee, pipeline_status, pipelineStatusRequestedAt } : {}),
           session_progress: session_progress || prev.session_progress,
         } : prev);
         return Boolean(session_progress);

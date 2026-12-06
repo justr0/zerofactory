@@ -569,7 +569,7 @@ def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
     for task in tasks:
         task_id = task["id"]
         execution = execution_id(task)
-        task["pipeline_status"] = project(
+        status = project(
             task,
             now,
             worker=(task_id, execution) not in stopped and worker_active(task, db_path),
@@ -577,3 +577,6 @@ def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
             packaging_retry=task_id in queued_retries,
             pr_details=pr_details.get(task_id),
         )
+        if status["valid_until"] is not None:
+            status["observed_at"] = now
+        task["pipeline_status"] = status
