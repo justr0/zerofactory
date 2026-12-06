@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { parseActiveGrillQuestion } from "../utils/grillParser.js";
 import { MarkdownView } from "./MarkdownView.jsx";
 import { API_BASE } from "../constants.js";
@@ -6,12 +6,15 @@ import { fetchJSON } from "../sdk.js";
 
 export function GrillInterviewPanel({
   task,
+  lastInterviewReply,
   canStartTriage,
   loadTaskDetails,
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  const taskId = task.id;
+  const { id: taskId, stage } = task;
+  const isInterview = stage === "interview";
+  const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
   const [read, setRead] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [customNotes, setCustomNotes] = useState("");
@@ -19,16 +22,21 @@ export function GrillInterviewPanel({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
 
-  // The modal remounts this panel on a fresh detail load, not on session polling.
+  // The session projection can skip the exit from one interview and see the
+  // next in the same stage. The recorded reply still changes between rounds.
+  const request = useMemo(
+    () => ({ taskId, isInterview, repliedAt, selection, notes, attempt }),
+    [taskId, isInterview, repliedAt, selection, notes, attempt]
+  );
   useEffect(() => {
     let active = true;
-    fetchJSON(`${API_BASE}/tasks/${taskId}/interview`)
-      .then(pair => { if (active) setRead({ taskId, pair }); })
-      .catch(() => { if (active) setRead({ taskId, failed: true }); });
+    fetchJSON(`${API_BASE}/tasks/${request.taskId}/interview`)
+      .then(pair => { if (active) setRead({ request, pair }); })
+      .catch(() => { if (active) setRead({ request, failed: true }); });
     return () => { active = false; };
-  }, [taskId, attempt]);
+  }, [request]);
 
-  if (read?.taskId !== taskId) return null;
+  if (read?.request !== request) return null;
   if (read.failed) {
     return (
       <div role="alert" className="rounded-lg border border-red-500/40 p-3 text-xs text-red-300">
@@ -36,10 +44,7 @@ export function GrillInterviewPanel({
         <button
           type="button"
           className="font-semibold underline"
-          onClick={() => {
-            setRead(null);
-            setAttempt(current => current + 1);
-          }}
+          onClick={() => setAttempt(current => current + 1)}
         >
           Retry
         </button>

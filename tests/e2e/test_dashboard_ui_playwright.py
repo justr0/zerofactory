@@ -879,6 +879,102 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_open_task_refreshes_interview_playwright(api_client, default_board, bundle):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    tasks_path = "/api/plugins/zerofactory/tasks"
+    title = "Task with a live design interview"
+    task_id = (
+        api_client.post(
+            tasks_path,
+            json={
+                "title": title,
+                "board_slug": default_board,
+                "status": "triage",
+                "assignee": "human",
+            },
+        )
+        .raise_for_status()
+        .json()["id"]
+    )
+    task_path = f"{tasks_path}/{task_id}"
+    discussion_note = "Keep existing integrations working."
+    api_client.post(
+        f"{task_path}/comments", json={"author": "user", "body": discussion_note}
+    ).raise_for_status()
+
+    def publish_question(question, option_a, option_b):
+        body = (
+            "Grill-with-Docs: Decision Required\n"
+            f"**Question:** {question}\n"
+            f"- **Option A:** {option_a}\n"
+            f"- **Option B:** {option_b}"
+        )
+        api_client.post(
+            f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
+        ).raise_for_status()
+        api_client.patch(
+            task_path,
+            json={"assignee": "human", "metadata": {"awaiting_interview": True}},
+        ).raise_for_status()
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            now = datetime.now(timezone.utc)
+            page.clock.install(time=now)
+            page.clock.pause_at(now + timedelta(seconds=1))
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.locator(f'[role="button"][aria-label$="{title}"]').click()
+            dialog = page.get_by_role("dialog")
+            choose_a = dialog.get_by_role("button", name="Choose Option A")
+            expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
+            expect(choose_a).to_have_count(0)
+            draft = dialog.get_by_placeholder("Write a note or comment...")
+            draft.fill("Check the migration plan with customers.")
+
+            first_question = "Which key format should we use?"
+            publish_question(first_question, "Stable keys", "Generated keys")
+            page.clock.fast_forward(9_000)
+            expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+                "Answer the interview."
+            )
+            expect(dialog.get_by_text(first_question, exact=True)).to_be_visible()
+            expect(choose_a).to_be_visible()
+            expect(choose_a).to_be_enabled()
+
+            # Another operator can answer and the orchestrator can reach its next
+            # interview before the open dashboard sees the intervening triage state.
+            api_client.post(
+                f"{task_path}/interview-reply",
+                json={"selection": "Option A: Stable keys", "advance": False},
+            ).raise_for_status()
+            next_question = "How should existing keys migrate?"
+            publish_question(next_question, "Migrate on read", "Migrate in batches")
+            page.clock.fast_forward(9_000)
+            expect(dialog.get_by_text(next_question, exact=True)).to_be_visible()
+            expect(dialog.get_by_text(first_question, exact=True)).to_have_count(0)
+            expect(choose_a).to_be_visible()
+            expect(choose_a).to_be_enabled()
+            expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
+            expect(draft).to_have_value("Check the migration plan with customers.")
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
 def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeypatch):
     sync_api = pytest.importorskip("playwright.sync_api")
     if not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):

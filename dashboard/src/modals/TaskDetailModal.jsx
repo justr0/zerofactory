@@ -550,6 +550,7 @@ export function TaskDetailModal(props) {
                 React.createElement(GrillInterviewPanel, {
                   key: detailVersion,
                   task: selectedTask,
+                  lastInterviewReply: taskMeta?.last_interview_reply,
                   canStartTriage: selectedTask.status === "triage" &&
                     !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval &&
                     taskMeta?.triage_phase !== "human_approval",

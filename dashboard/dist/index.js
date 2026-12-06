@@ -2851,42 +2851,56 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	//#endregion
 	//#region dashboard/src/components/GrillInterviewPanel.jsx
-	function GrillInterviewPanel({ task, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
-		const taskId = task.id;
+	function GrillInterviewPanel({ task, lastInterviewReply, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
+		const { id: taskId, stage } = task;
+		const isInterview = stage === "interview";
+		const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
 		const [read, setRead] = useState(null);
 		const [attempt, setAttempt] = useState(0);
 		const [customNotes, setCustomNotes] = useState("");
 		const [submittingKey, setSubmittingKey] = useState(null);
 		const [isSubmitting, setIsSubmitting] = useState(false);
 		const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
+		const request = useMemo(() => ({
+			taskId,
+			isInterview,
+			repliedAt,
+			selection,
+			notes,
+			attempt
+		}), [
+			taskId,
+			isInterview,
+			repliedAt,
+			selection,
+			notes,
+			attempt
+		]);
 		useEffect(() => {
 			let active = true;
-			fetchJSON(`${API_BASE}/tasks/${taskId}/interview`).then((pair) => {
+			fetchJSON(`${API_BASE}/tasks/${request.taskId}/interview`).then((pair) => {
 				if (active) setRead({
-					taskId,
+					request,
 					pair
 				});
 			}).catch(() => {
 				if (active) setRead({
-					taskId,
+					request,
 					failed: true
 				});
 			});
 			return () => {
 				active = false;
 			};
-		}, [taskId, attempt]);
-		if (read?.taskId !== taskId) return null;
+		}, [request]);
+		if (read?.request !== request) return null;
 		if (read.failed) return /* @__PURE__ */ React.createElement("div", {
 			role: "alert",
 			className: "rounded-lg border border-red-500/40 p-3 text-xs text-red-300"
 		}, "Could not load the interview.", " ", /* @__PURE__ */ React.createElement("button", {
 			type: "button",
 			className: "font-semibold underline",
-			onClick: () => {
-				setRead(null);
-				setAttempt((current) => current + 1);
-			}
+			onClick: () => setAttempt((current) => current + 1)
 		}, "Retry"));
 		const interview = parseActiveGrillQuestion(read.pair.question, read.pair.reply, task);
 		const handleStartTriage = async (mode = "grill") => {
@@ -3285,6 +3299,7 @@ var ZeroFactoryDashboard = (function(exports) {
 		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
 			key: detailVersion,
 			task: selectedTask,
+			lastInterviewReply: taskMeta?.last_interview_reply,
 			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
 			loadTaskDetails,
 			loadTasksAndStats,
