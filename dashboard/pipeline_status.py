@@ -69,10 +69,31 @@ def project(
         # outcome. No audit entry is bound to this row's current completion.
         return result("done", "Done")
     if stage in ("blocked", "awaiting_merge"):
-        # Ownership edits can preserve the parked reason and expire before the
-        # dispatcher diagnosis. Only current row facts can explain this park.
         kind = meta.get("blocked_reason_type")
-        if approved_park(task):
+        if held:
+            return result(
+                "blocked",
+                "Blocked",
+                "The worker stop or transition is unconfirmed.",
+                INSPECT,
+            )
+        if kind == "human-gate" or meta.get("operator_pr_hold"):
+            return result(
+                "human_gate",
+                "Human action required",
+                "This task is parked for human attention.",
+                INSPECT,
+            )
+        if kind == "stuck" or meta.get("permanently_blocked"):
+            return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
+        if parents:
+            return result(
+                "dependencies",
+                "Waiting on dependencies",
+                next_action="Inspect the linked blocking tasks.",
+            )
+        approval_park = approved_park(task)
+        if approval_park:
             if pr_details is not None:
                 try:
                     fact = json.loads(pr_details)
@@ -103,44 +124,17 @@ def project(
                     if valid and fact["result"] == "blocked":
                         return result(
                             "merge_blocked",
-                            "Approved · merge blocked",
+                            "GitHub merge blocked",
                             "GitHub reported a merge hold.",
                             "Check the PR on GitHub.",
                             expires=observed + 90,
                         )
                 except (KeyError, TypeError, ValueError):
                     pass
-            return result(
-                "approved", "Approved · check PR", next_action="Check the PR on GitHub."
-            )
-        if held:
-            return result(
-                "blocked",
-                "Blocked",
-                "The worker stop or transition is unconfirmed.",
-                INSPECT,
-            )
-        if kind == "changes-requested":
-            return result(
-                "changes_requested",
-                "Changes requested",
-                next_action="Review the PR feedback.",
-            )
-        if kind == "human-gate" or meta.get("operator_pr_hold"):
-            return result(
-                "human_gate",
-                "Human action required",
-                "This task is parked for human attention.",
-                INSPECT,
-            )
-        if kind == "stuck" or meta.get("permanently_blocked"):
-            return result("blocked", "Blocked", "The task could not proceed.", INSPECT)
-        if parents and kind != "approved":
-            return result(
-                "dependencies",
-                "Waiting on dependencies",
-                next_action="Inspect the linked blocking tasks.",
-            )
+        # The parked reason can survive relinking. It indicates where to look,
+        # not what GitHub says about the currently linked PR.
+        if approval_park or (kind == "changes-requested" and task.get("pr_url")):
+            return result("check_pr", "Check PR", next_action="Check the PR on GitHub.")
         if stage == "awaiting_merge":
             return result(
                 "human_gate",

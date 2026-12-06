@@ -192,8 +192,8 @@ from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_
             {"blocked_reason_type": "changes-requested"},
             False,
             False,
-            "changes_requested",
-            "Changes requested",
+            "check_pr",
+            "Check PR",
             None,
         ),
         (
@@ -202,8 +202,18 @@ from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_
             {"blocked_reason_type": "approved"},
             False,
             False,
-            "approved",
-            "Approved · check PR",
+            "check_pr",
+            "Check PR",
+            None,
+        ),
+        (
+            "blocked",
+            "blocked",
+            {"blocked_reason_type": "changes-requested", "operator_pr_hold": True},
+            False,
+            False,
+            "human_gate",
+            "Human action required",
             None,
         ),
         (
@@ -277,7 +287,38 @@ def test_packaging_handoff_takes_precedence_over_live_attempt():
     assert project(task, 100, packaging=True)["label"] == "Reviewer handoff pending"
 
 
-def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
+def _open_pr(url, **overrides):
+    return {
+        "url": url,
+        "id": "PR_example",
+        "headRefOid": "a" * 40,
+        "state": "OPEN",
+        "isDraft": False,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": "APPROVED",
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(
+    "queue_pending, github, head_approved, key, label",
+    [
+        (False, {}, True, "waiting_for_merge", "Waiting for Merge"),
+        (True, {}, True, "github_queue", "Queued for GitHub merge"),
+        (
+            None,
+            {"reviewDecision": "CHANGES_REQUESTED"},
+            False,
+            "merge_blocked",
+            "GitHub merge blocked",
+        ),
+        (False, {}, False, "check_pr", "Check PR"),
+    ],
+)
+def test_pr_projection_expires_and_fences_audit(
+    initialized_db, monkeypatch, queue_pending, github, head_approved, key, label
+):
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.executescript("""
@@ -292,26 +333,41 @@ def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
         tasks = [row_to_dict(row)]
         fence = observation.begin_pr_observation(row, initialized_db)
         assert fence is not None
-        observation.publish_pr_observation(
-            "park",
-            initialized_db,
-            fence,
-            dict(result="manual", node="PR_example", head="a" * 40, observed=100),
-        )
+        with monkeypatch.context() as poll_clock:
+            poll_clock.setattr(observation.time, "time", lambda: 100)
+            fact = observation.pr_observation(
+                row,
+                tasks[0]["metadata"],
+                _open_pr(row["pr_url"], **github),
+                head_approved=head_approved,
+                probe_queue=lambda: queue_pending,
+            )
+        observation.publish_pr_observation("park", initialized_db, fence, fact)
 
         def at(now):
             monkeypatch.setattr(pipeline_status, "time", lambda: now)
             facts = pipeline_status.read_facts(conn.cursor(), tasks)
             pipeline_status.apply_status(tasks, facts, initialized_db)
-            return tasks[0]["pipeline_status"]["key"]
+            status = tasks[0]["pipeline_status"]
+            return status["key"], status["label"], status["valid_until"]
 
-        assert at(189) == "waiting_for_merge"
-        assert at(190) == "approved"
+        neutral = ("check_pr", "Check PR", None)
+        assert at(189) == (key, label, 190 if key != "check_pr" else None)
+        assert at(190) == neutral
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, created_at, updated_at)
+            VALUES ('parent', 'Blocking task', 'todo', 1, 1);
+            INSERT INTO task_links (parent_id, child_id, link_type, created_at)
+            VALUES ('parent', 'park', 'blocks', 1);
+        """)
+        assert at(189) == ("dependencies", "Waiting on dependencies", None)
+        conn.executescript("UPDATE tasks SET status = 'done' WHERE id = 'parent';")
+        assert at(189) == (key, label, 190 if key != "check_pr" else None)
         conn.executescript(
             "INSERT INTO task_activity (task_id, actor, action, created_at) "
             "VALUES ('park', 'user', 'comment', 100);"
         )
-        assert at(189) == "approved"
+        assert at(189) == neutral
 
 
 def _read_task_pipeline_status(conn, db_path):
@@ -592,3 +648,98 @@ def test_blocked_checkout_patch_cannot_revive_dispatcher_diagnosis_after_prune(
             assert prune_old_activity(conn, retention_days=1, vacuum=False) == 1
         assert [tuple(row) for row in cursor.execute(audit_sql)] == original_audits
         assert _read_task_pipeline_status(conn, initialized_db) == status
+
+
+@pytest.mark.parametrize("reason", ["approved", "changes-requested"])
+def test_blocked_review_move_then_relink_projects_no_verdict(
+    initialized_db, api_client, monkeypatch, reason
+):
+    parked_at = 1_700_000_000
+    rolled_back_at = parked_at - 2 * 86400
+    original_pr = "https://github.com/example/repo/pull/1"
+    replacement_pr = "https://github.com/example/repo/pull/2"
+    endpoint = "/api/plugins/zerofactory/tasks/task"
+    monkeypatch.setattr(pipeline_status, "time", lambda: parked_at + 1)
+
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, pr_url, created_at, updated_at) "
+                "VALUES ('task', 'Review park', 'todo', 'zf-reviewer', ?, ?, ?)",
+                (original_pr, parked_at - 1, parked_at - 1),
+            )
+        with monkeypatch.context() as park_clock:
+            park_clock.setattr("dashboard.routes.tasks.time.time", lambda: parked_at)
+            moved = api_client.post(
+                endpoint + "/move",
+                json={"status": "blocked", "assignee": "human", "reason": reason},
+            )
+        assert moved.status_code == 200, moved.text
+        task_sql = "SELECT * FROM tasks WHERE id = 'task'"
+        parked = conn.execute(task_sql).fetchone()
+        assert (parked["status"], parked["assignee"], parked["blocked_reason"]) == (
+            "blocked",
+            "human" if reason == "approved" else "zf-builder",
+            reason,
+        )
+        metadata = json.loads(parked["metadata"])
+        assert metadata["blocked_reason_type"] == reason
+
+        neutral = {
+            "key": "check_pr",
+            "label": "Check PR",
+            "reason": None,
+            "next_action": "Check the PR on GitHub.",
+            "activity": None,
+            "active_session_id": None,
+            "valid_until": None,
+        }
+        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+        if reason == "approved":
+            with monkeypatch.context() as poll_clock:
+                poll_clock.setattr(observation.time, "time", lambda: parked_at)
+                fact = observation.pr_observation(
+                    parked,
+                    metadata,
+                    _open_pr(original_pr),
+                    head_approved=True,
+                    probe_queue=lambda: False,
+                )
+            fence = observation.begin_pr_observation(parked, initialized_db)
+            assert fence is not None
+            observation.publish_pr_observation("task", initialized_db, fence, fact)
+            assert (
+                _read_task_pipeline_status(conn, initialized_db)["key"]
+                == "waiting_for_merge"
+            )
+
+        audit_sql = (
+            "SELECT action, details, created_at FROM task_activity "
+            "WHERE task_id = 'task' ORDER BY id"
+        )
+        park_audits = [tuple(row) for row in conn.execute(audit_sql)]
+        assert ("blocked", reason, parked_at) in park_audits
+        with monkeypatch.context() as rollback:
+            rollback.setattr("dashboard.routes.tasks.time.time", lambda: rolled_back_at)
+            relinked = api_client.patch(endpoint, json={"pr_url": replacement_pr})
+        assert relinked.status_code == 200, relinked.text
+        current = conn.execute(task_sql).fetchone()
+        assert (current["status"], current["blocked_reason"], current["pr_url"]) == (
+            "blocked",
+            reason,
+            replacement_pr,
+        )
+        assert json.loads(current["metadata"])["blocked_reason_type"] == reason
+        audits = [tuple(row) for row in conn.execute(audit_sql)]
+        [(action, details, at)] = audits[len(park_audits) :]
+        assert action == "update"
+        assert "checkout ownership changed" in details
+        assert at == rolled_back_at
+        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+
+        with conn, monkeypatch.context() as retention:
+            retention.setattr("dashboard.db.time.time", lambda: parked_at + 1)
+            assert prune_old_activity(conn, retention_days=1, vacuum=False) == 1
+        assert [tuple(row) for row in conn.execute(audit_sql)] == park_audits
+        assert _read_task_pipeline_status(conn, initialized_db) == neutral
