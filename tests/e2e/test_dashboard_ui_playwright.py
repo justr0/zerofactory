@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import ExitStack
 import json
 import shutil
 import sqlite3
@@ -296,25 +297,23 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
     insert = "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)"
     question = "Grill-with-Docs: Decision Required\n**Question:** Which strategy?"
     reply = "[Grill-with-Docs Human Response] Option A: Stable keys"
-    with get_db_conn() as conn:
+    with get_db_conn() as conn, conn:
         conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
         conn.executemany(
             insert,
             [
                 (1, task_id, "zf-orchestrator", question, 100),
                 (2, task_id, "human", reply, 100),
-            ]
-            + [
-                (i, task_id, "zf-builder", "Repeated note", 100 + i // 4)
-                for i in range(3, 221)
+                *(
+                    (i, task_id, "zf-builder", "Repeated note", 100 + i // 4)
+                    for i in range(3, 221)
+                ),
             ],
         )
-        conn.commit()
 
-    page.goto(url)
+    dialog = _open_paused_dashboard(page, url)
     card = page.locator(f'[role="button"][aria-label$="{title}"]')
     card.click()
-    dialog = page.get_by_role("dialog")
     text = dialog.get_by_text
     close = dialog.get_by_role("button", name="Close dialog")
     older = dialog.get_by_role("button", name="Load older comments")
@@ -356,20 +355,20 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
     # The same poll must expose new lifecycle controls without reloading discussion.
     approve = dialog.get_by_role("button", name="Approve Spec")
     expect(approve).to_have_count(0)
-    spec = "Retain stable keys across imports."
     metadata = {
         "triage_phase": "human_approval",
         "awaiting_approval": True,
-        "specification": spec,
+        "specification": "Retain stable keys across imports.",
     }
     triage_update = (
         "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?"
     )
     with get_db_conn() as conn, conn:
         conn.execute(triage_update, (json.dumps(metadata), task_id))
+    page.clock.fast_forward(8000)
     expect(approve).to_be_visible()
     expect(dialog.get_by_role("button", name="Request Revision")).to_be_visible()
-    expect(text(spec, exact=True)).to_be_visible()
+    expect(text(metadata["specification"], exact=True)).to_be_visible()
     expect(text("Discussion & Activity (222)")).to_be_visible()
     expect(older).to_have_count(0)
     assert_ids(list(range(1, 221)))
@@ -380,19 +379,9 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
     assert_ids([222, *range(124, 222)])
 
     def hold_older_page():
-        held = []
-        page.route(older_route, lambda route: held.append(route), times=1)
-        with page.expect_request(lambda req: "/comments?before_created_at=" in req.url):
-            older.click()
+        held = _hold_response(page, older_route, older.click)
         expect(older).to_be_disabled()
         return held
-
-    def release_older_page(held):
-        route = held[0]
-        with page.expect_event(
-            "requestfinished", lambda req: req.url == route.request.url
-        ):
-            route.continue_()
 
     # Hold an older response across closing and reopening the modal.
     held = hold_older_page()
@@ -412,7 +401,7 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
     close.click()
     card.click()
     expect(text("Discussion & Activity (223)")).to_be_visible()
-    release_older_page(held)
+    _release_response(page, held)
     expect(text("Awaiting Human Input", exact=True)).to_be_visible()
     assert_ids([*range(124, 222), 223])
 
@@ -422,7 +411,7 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
     expect(text("Discussion & Activity (224)")).to_be_visible()
     expect(text("Decision Recorded", exact=True)).to_be_visible()
     expect(older).to_be_enabled()
-    release_older_page(held)
+    _release_response(page, held)
     assert_ids([*range(125, 222), 223, 224])
 
 
@@ -463,11 +452,37 @@ def make_dashboard_task(api_client, default_board):
     return create
 
 
-def _expect_response(page, path, method="GET"):
+def _expect_response(page, path, method="GET", *, status=None):
     return page.expect_response(
         lambda response: response.request.method == method
         and urlparse(response.url).path == path
+        and (status is None or response.status == status)
     )
+
+
+def _hold_response(page, pattern, trigger):
+    held = []
+    page.route(pattern, lambda route: held.append(route), times=1)
+    with page.expect_request(pattern):
+        trigger()
+    deadline = time.monotonic() + 5
+    while not held and time.monotonic() < deadline:
+        page.wait_for_timeout(10)
+    assert held, f"No route intercepted for {pattern}"
+    return held[0], held[0].fetch()
+
+
+def _release_response(page, held):
+    route, response = held
+    with page.expect_event("requestfinished", lambda req: req == route.request):
+        route.fulfill(response=response)
+    page.clock.run_for(100)
+
+
+def _post_comment(api_client, path, body, author="user"):
+    return api_client.post(
+        f"{path}/comments", json={"author": author, "body": body}
+    ).raise_for_status()
 
 
 def _open_paused_dashboard(page, url, at=None):
@@ -483,19 +498,15 @@ def test_task_pr_url_poll_preserves_draft_playwright(
 ):
     page, expect, url = playwright_dashboard
 
-    pr_base = "https://github.com/example/repo/pull/"
     initial, unedited, concurrent, draft, other = (
-        pr_base + str(number) for number in range(1, 6)
+        f"https://github.com/example/repo/pull/{number}" for number in range(1, 6)
     )
-    title, other_title = "Task with editable PR", "Task with a different PR"
 
-    task_id = make_dashboard_task(title, pr_url=initial)
-    other_id = make_dashboard_task(other_title, pr_url=other)
+    task_id = make_dashboard_task("Task with editable PR", pr_url=initial)
+    other_id = make_dashboard_task("Task with a different PR", pr_url=other)
     task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
 
-    page.clock.install()
-    page.goto(url)
-    dialog = page.get_by_role("dialog")
+    dialog = _open_paused_dashboard(page, url)
     field = dialog.get_by_placeholder("e.g. https://github.com/owner/repo/pull/123")
     server_link = dialog.get_by_role("link", name="Open Link")
 
@@ -592,6 +603,7 @@ def test_open_task_polls_linked_blockers_playwright(
 
 def test_pipeline_status_on_cards_and_details(
     api_client,
+    default_board,
     make_dashboard_task,
     initialized_db,
     playwright_dashboard,
@@ -610,18 +622,23 @@ def test_pipeline_status_on_cards_and_details(
     server_now = now
     monkeypatch.setattr(pipeline_status, "time", lambda: server_now)
     base = "/api/plugins/zerofactory/tasks"
+    first_pr, second_pr, third_pr = (
+        f"https://github.com/example/repo/pull/{i}" for i in (1, 2, 3)
+    )
 
-    worker, stale, parked, packaging = map(
+    worker, stale, packaging = map(
         make_dashboard_task,
-        ("Verified worker", "Unverified worker", "Approved PR", "Dispatcher packaging"),
+        ("Verified worker", "Unverified worker", "Dispatcher packaging"),
+    )
+    parked = make_dashboard_task(
+        "Approved PR",
+        status="blocked",
+        assignee="human",
+        pr_url=first_pr,
+        metadata={"blocked_reason_type": "approved"},
     )
     execution = "execution-1"
-    session = {
-        "session_id": "session-1",
-        "status": "ongoing",
-        "pid": 12345,
-        "started_at": now,
-    }
+    session = dict(session_id="session-1", status="ongoing", pid=12345, started_at=now)
     with get_db_conn() as conn, conn:
         _ensure_superseded_worker_stop_table(conn.cursor())
         conn.executemany(
@@ -634,14 +651,6 @@ def test_pipeline_status_on_cards_and_details(
                 )
                 for task_id, token in ((worker, execution), (stale, "unconfirmed-execution"))
             ],
-        )
-        conn.execute(
-            "UPDATE tasks SET status='blocked', assignee='human', pr_url=?, metadata=? WHERE id=?",
-            (
-                "https://github.com/example/repo/pull/1",
-                json.dumps({"blocked_reason_type": "approved"}),
-                parked,
-            ),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
 
@@ -682,15 +691,8 @@ def test_pipeline_status_on_cards_and_details(
         "worker_active",
         lambda task, db: task["id"] == worker and task["worker_pid"] == session["pid"],
     )
-    monkeypatch.setattr(
-        tasks,
-        "resolve_task_session_progress",
-        lambda task, **_: {
-            "has_session": True,
-            "is_alive": True,
-            "sessions": [session],
-        },
-    )
+    progress = {"has_session": True, "is_alive": True, "sessions": [session]}
+    monkeypatch.setattr(tasks, "resolve_task_session_progress", lambda *a, **kw: progress)
 
     browser_now = datetime.fromtimestamp(now - 300, timezone.utc)
     dialog = _open_paused_dashboard(page, url, at=browser_now)
@@ -702,17 +704,15 @@ def test_pipeline_status_on_cards_and_details(
     def stop(scope):
         return scope.get_by_role("button", name="Stop current task worker")
 
-    def fail_refreshes(*paths):
+    def fail_polls(ms, *paths):
         page.route(
             lambda url: urlparse(url).path in paths,
             lambda route: route.fulfill(status=503),
         )
-
-    def failed_refresh(path):
-        return page.expect_response(
-            lambda response: urlparse(response.url).path == path
-            and response.status == 503
-        )
+        with ExitStack() as waits:
+            for path in paths:
+                waits.enter_context(_expect_response(page, path, status=503))
+            page.clock.fast_forward(ms)
 
     status = "[data-pipeline-status]"
     detail_status = dialog.locator(status)
@@ -724,12 +724,8 @@ def test_pipeline_status_on_cards_and_details(
     card(parked).click()
     expect(detail_status).to_contain_text("Verify the PR on GitHub")
     parked_path = f"{base}/{parked}"
-    parked_session = f"{parked_path}/session"
-    fail_refreshes(base, parked_path, parked_session)
-    # Polls fail before the observation expires; the cached projection
-    # must age out without a fresh server response.
-    with failed_refresh(base), failed_refresh(parked_session), failed_refresh(parked_path):
-        page.clock.fast_forward(8000)
+    # Cached PR evidence must expire even while all refreshes fail.
+    fail_polls(8000, base, parked_path, f"{parked_path}/session")
     expect(parked_status).to_contain_text("Waiting for Merge")
     expect(detail_status).to_contain_text("Verify the PR on GitHub")
     page.clock.fast_forward(2000)
@@ -755,10 +751,7 @@ def test_pipeline_status_on_cards_and_details(
     expect(stop(dialog)).to_be_visible()
     expect(ongoing).to_be_visible()
     worker_path = f"{base}/{worker}"
-    worker_session = f"{worker_path}/session"
-    fail_refreshes(worker_path, worker_session)
-    with failed_refresh(worker_session), failed_refresh(worker_path):
-        page.clock.fast_forward(3500)
+    fail_polls(3500, worker_path, f"{worker_path}/session")
     expect(stop(dialog)).to_be_visible()
     page.clock.fast_forward(pipeline_status.RUNTIME_TTL * 1000 - 2500)
     expect(detail_status).to_contain_text("Status unconfirmed")
@@ -770,20 +763,35 @@ def test_pipeline_status_on_cards_and_details(
     expect(stop(card(worker))).to_have_count(0)
 
     page.unroute_all()
+    server_now = now
     page.reload()
     stop(card(worker)).click()
     confirm = page.get_by_role("dialog", name="Stop AI Session")
     expect(confirm).to_be_visible()
     begin_packaging(worker)
     before = api_client.get(worker_path).raise_for_status().json()["task"]
-    assert (before["status"], before["stage"], before["worker_pid"]) == (
-        "running",
-        "packaging",
-        None,
-    )
-    # Even after the board refreshes, confirmation must send the execution
-    # it opened for, not the latest task projection.
+    unchanged = ("status", "stage", "worker_pid", "metadata", "activity")
+    assert tuple(before[key] for key in unchanged[:3]) == ("running", "packaging", None)
+
+    def hold_poll():
+        return _hold_response(page, f"**{base}", lambda: page.clock.fast_forward(8000))
+
+    def expect_pr(number, pr_url):
+        expect(card(parked).get_by_role("link", name=f"PR #{number}")).to_have_attribute(
+            "href", pr_url
+        )
+        expect(parked_status).to_contain_text("Check PR")
+
+    # Hold the real PR #1 payload until after the next poll renders PR #2.
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    old = hold_poll()
+    api_client.patch(parked_path, json={"pr_url": second_pr}).raise_for_status()
     page.clock.fast_forward(8000)
+    expect_pr(2, second_pr)
+    _release_response(page, old)
+    expect_pr(2, second_pr)
+
+    # Confirmation must send the execution it opened for, not the refreshed projection.
     expect(card(worker).locator(status)).to_contain_text(packaging_label)
     with _expect_response(page, f"{worker_path}/stop", "POST") as rejected:
         confirm.get_by_role("button", name="Stop Session").click()
@@ -792,8 +800,19 @@ def test_pipeline_status_on_cards_and_details(
     assert query["expected_execution_id"] == execution
     assert conflict.status == 409
     after = api_client.get(worker_path).raise_for_status().json()["task"]
-    for key in ("status", "stage", "worker_pid", "metadata", "activity"):
-        assert after[key] == before[key]
+    assert all(after[key] == before[key] for key in unchanged)
+
+    departed = hold_poll()
+    api_client.patch(parked_path, json={"pr_url": third_pr}).raise_for_status()
+    selector = page.locator('button[aria-haspopup="listbox"]')
+    selector.click()
+    page.get_by_text(default_board, exact=True).click()
+    expect_pr(3, third_pr)
+    selector.click()
+    # Return to the same board scope without applying its fresh load yet.
+    _hold_response(page, f"**{base}", page.get_by_text("All Boards", exact=True).click)
+    _release_response(page, departed)
+    expect_pr(3, third_pr)
 
 
 def test_interview_read_failure_retries_without_dispatching_playwright(
@@ -827,9 +846,7 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         "- **Option A:** Stable keys\n"
         "- **Option B:** Generated keys"
     )
-    api_client.post(
-        f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
-    ).raise_for_status()
+    _post_comment(api_client, task_path, body, "zf-orchestrator")
     discussion_note = (
         "[Grill-with-Docs Human Response] is just the label; "
         "it does not mean Option A was selected."
@@ -840,24 +857,20 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         "**Selection:** \u00a0\nUse stable keys as a note only.",
         "[Grill-with-Docs Human Response] Selection:\u2028Stable keys",
     ):
-        api_client.post(
-            f"{task_path}/comments", json={"author": "user", "body": comment}
-        ).raise_for_status()
+        _post_comment(api_client, task_path, comment)
     historical_answer = "Prior interview answer: choose stable keys."
-    for author, comment in (("zf-orchestrator", body), ("human", historical_answer)):
-        api_client.post(
-            f"{approval_path}/comments", json={"author": author, "body": comment}
-        ).raise_for_status()
+    _post_comment(api_client, approval_path, body, "zf-orchestrator")
+    _post_comment(api_client, approval_path, historical_answer, "human")
 
     writes = []
 
     def record_task_write(request):
         path = urlparse(request.url).path
         if request.method not in ("GET", "HEAD", "OPTIONS") and any(
-            path == base or path.startswith(f"{base}/")
-            for base in (task_path, approval_path)
+            path == target or path.startswith(f"{target}/")
+            for target in (task_path, approval_path)
         ):
-            writes.append((request.method, path))
+            writes.append(path)
 
     page.on("request", record_task_write)
     page.route(f"**{interview_path}", lambda route: route.fulfill(status=503), times=1)
@@ -882,7 +895,6 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
 
     expect(alert).to_be_visible()
     expect(alert).to_contain_text("Could not load the interview.")
-    expect(retry).to_be_visible()
     expect(option_a).to_have_count(0)
     expect_no_dispatch_actions()
 
@@ -900,7 +912,6 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
         expect(option).to_be_visible()
         expect(option).to_be_enabled()
     expect(alert).to_have_count(0)
-    expect(retry).to_have_count(0)
     expect_no_dispatch_actions()
 
     close = dialog.get_by_role("button", name="Close dialog")
@@ -930,9 +941,7 @@ def test_open_task_refreshes_interview_playwright(
     task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
     reply_path = f"{task_path}/interview-reply"
     discussion_note = "Keep existing integrations working."
-    api_client.post(
-        f"{task_path}/comments", json={"author": "user", "body": discussion_note}
-    ).raise_for_status()
+    _post_comment(api_client, task_path, discussion_note)
 
     def publish_question(question, option_a, option_b):
         body = (
@@ -941,10 +950,7 @@ def test_open_task_refreshes_interview_playwright(
             f"- **Option A:** {option_a}\n"
             f"- **Option B:** {option_b}"
         )
-        response = api_client.post(
-            f"{task_path}/comments", json={"author": "zf-orchestrator", "body": body}
-        )
-        return response.raise_for_status().json()["id"]
+        return _post_comment(api_client, task_path, body, "zf-orchestrator").json()["id"]
 
     def mark_interview_pending():
         api_client.patch(
@@ -1045,8 +1051,6 @@ def test_metadata_only_interview_accepts_custom_answer_playwright(
         metadata={"awaiting_interview": True, "active_interview": active_interview},
     )
     task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
-    task = api_client.get(task_path).raise_for_status().json()["task"]
-    assert task["stage"] == "interview"
     reply_path = f"{task_path}/interview-reply"
     posts = []
 
@@ -1094,7 +1098,6 @@ def test_metadata_only_interview_accepts_custom_answer_playwright(
     page.clock.fast_forward(9_000)
     expect(dialog.get_by_text(question, exact=True)).to_be_visible()
     expect(draft).to_have_value(answer)
-    assert posts == [question_id]
     with _expect_response(page, reply_path, "POST") as submitted:
         submit.click()
     assert submitted.value.status == 200

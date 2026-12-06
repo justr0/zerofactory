@@ -23,11 +23,13 @@ import { AddMemoryModal } from "./modals/AddMemoryModal.jsx";
 
 export function ZeroFactoryKanbanApp() {
     const [boards, setBoards] = useState([]);
-    const [selectedBoard, setSelectedBoard] = useState("all");
+    const [boardSelection, setBoardSelection] = useState(() => ({ slug: "all" }));
+    const selectedBoard = boardSelection.slug;
     const boardsRef = useRef(boards);
     boardsRef.current = boards;
-    const selectedBoardRef = useRef(selectedBoard);
-    selectedBoardRef.current = selectedBoard;
+    const selectedBoardRef = useRef(boardSelection);
+    const collectionSequence = useRef(0);
+    const lastAppliedCollection = useRef(0);
     const [tasks, setTasks] = useState([]);
     const [stats, setStats] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -412,33 +414,41 @@ export function ZeroFactoryKanbanApp() {
       if (resolve) resolve(result);
     }, []);
 
+    const selectBoard = useCallback((slug) => {
+      if (selectedBoardRef.current.slug === slug) return;
+      // Invalidate the old visit immediately, even if React batches a switch away and back.
+      const selection = { slug };
+      selectedBoardRef.current = selection;
+      setBoardSelection(selection);
+      if (!slug) {
+        setTasks([]);
+        setStats(null);
+        setLoading(false);
+      }
+    }, []);
+
     // Load Boards
     const loadBoards = useCallback(async () => {
       try {
         const data = await fetchJSON(API_BASE + "/boards");
         if (data && data.boards) {
           setBoards(data.boards);
-          if (data.boards.length > 0) {
-            setSelectedBoard(prev => {
-              if (prev === "all") return "all";
-              if (prev && data.boards.some(b => b.slug === prev)) return prev;
-              return "all";
-            });
-          } else {
-            setSelectedBoard("");
-            setTasks([]);
-            setStats(null);
+          const slug = selectedBoardRef.current.slug;
+          if (data.boards.length === 0) {
+            selectBoard("");
             setShowNewBoardModal(true);
+          } else if (slug !== "all" && !data.boards.some(b => b.slug === slug)) {
+            selectBoard("all");
           }
         }
       } catch (err) {
         console.error("Failed to fetch boards:", err);
       }
-    }, [fetchJSON]);
+    }, [fetchJSON, selectBoard]);
 
     // Precommit status loader
     const loadPrecommitStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setPrecommitStatus(null);
         return;
@@ -491,7 +501,7 @@ export function ZeroFactoryKanbanApp() {
 
     // OpenWiki status loader
     const loadOpenwikiStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setOpenwikiStatus(null);
         return;
@@ -544,7 +554,7 @@ export function ZeroFactoryKanbanApp() {
 
     // GitHub Issues status loader
     const loadGhIssuesStatus = useCallback(async (boardSlug, repoAlias) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       if (!bSlug || bSlug === "all") {
         setGhIssuesStatus(null);
         return;
@@ -620,29 +630,25 @@ export function ZeroFactoryKanbanApp() {
     };
 
     // Load Tasks & Stats
-    const loadTasksAndStats = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
-      if (!bSlug) {
-        setLoading(false);
-        setTasks([]);
-        setStats(null);
-        return;
-      }
+    const loadTasksAndStats = useCallback(async (bSlug = selectedBoardRef.current.slug) => {
+      const selection = selectedBoardRef.current;
+      if (!bSlug || bSlug !== selection.slug) return;
+      const request = ++collectionSequence.current;
       try {
-        const bParam = (bSlug && bSlug !== "all") ? ("?board=" + encodeURIComponent(bSlug)) : "";
+        const bParam = bSlug === "all" ? "" : "?board=" + encodeURIComponent(bSlug);
         const pipelineStatusRequestedAt = performance.now();
         const [tasksData, statsData] = await Promise.all([
           fetchJSON(API_BASE + "/tasks" + bParam),
           fetchJSON(API_BASE + "/stats" + bParam)
         ]);
 
-        if (tasksData && tasksData.tasks) {
-          setTasks(tasksData.tasks.map(task => ({ ...task, pipelineStatusRequestedAt })));
-        }
-        if (statsData) {
-          setStats(statsData);
-        }
-        if (bSlug && bSlug !== "all") {
+        // Compare with the last applied result, not the last poll started.
+        if (selection !== selectedBoardRef.current || request < lastAppliedCollection.current) return;
+        const nextTasks = tasksData?.tasks?.map(task => ({ ...task, pipelineStatusRequestedAt }));
+        if (nextTasks || statsData) lastAppliedCollection.current = request;
+        if (nextTasks) setTasks(nextTasks);
+        if (statsData) setStats(statsData);
+        if (bSlug !== "all") {
           loadPrecommitStatus(bSlug);
           loadOpenwikiStatus(bSlug);
           loadGhIssuesStatus(bSlug);
@@ -652,11 +658,13 @@ export function ZeroFactoryKanbanApp() {
           setGhIssuesStatus(null);
         }
       } catch (err) {
-        console.error("Failed to load kanban data:", err);
+        if (selection === selectedBoardRef.current && request >= lastAppliedCollection.current) {
+          console.error("Failed to load kanban data:", err);
+        }
       } finally {
-        setLoading(false);
+        if (selection === selectedBoardRef.current && request >= lastAppliedCollection.current) setLoading(false);
       }
-    }, [fetchJSON, loadPrecommitStatus, loadOpenwikiStatus]);
+    }, [fetchJSON, loadPrecommitStatus, loadOpenwikiStatus, loadGhIssuesStatus]);
 
     // Cron management handlers
     const loadCronJobs = useCallback(async () => {
@@ -911,7 +919,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load AI Agent Sessions
     const loadSessions = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       try {
         setSessionsLoading(true);
         const query = (bSlug && bSlug !== "all") ? ("?limit=15&board_slug=" + encodeURIComponent(bSlug)) : "?limit=15";
@@ -928,7 +936,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load Specialist Agents Status
     const loadAgents = useCallback(async (boardSlug) => {
-      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current;
+      const bSlug = (typeof boardSlug === "string" && boardSlug) ? boardSlug : selectedBoardRef.current.slug;
       try {
         setAgentsLoading(true);
         const query = (bSlug && bSlug !== "all") ? ("?board_slug=" + encodeURIComponent(bSlug)) : "";
@@ -945,7 +953,7 @@ export function ZeroFactoryKanbanApp() {
 
     // Load Board Memories
     const loadMemories = useCallback(async (slug) => {
-      const bSlug = (typeof slug === "string" && slug) ? slug : selectedBoardRef.current;
+      const bSlug = (typeof slug === "string" && slug) ? slug : selectedBoardRef.current.slug;
       if (!bSlug) return;
       try {
         setMemoriesLoading(true);
@@ -1018,12 +1026,12 @@ export function ZeroFactoryKanbanApp() {
     }, [loadTasksAndStats, loadMemories, loadSessions, loadAgents]);
 
     const handleSelectBoard = useCallback((boardSlug) => {
-      if (boardSlug === selectedBoardRef.current) {
+      if (boardSlug === selectedBoardRef.current.slug) {
         loadBoardData(boardSlug);
       } else {
-        setSelectedBoard(boardSlug);
+        selectBoard(boardSlug);
       }
-    }, [loadBoardData]);
+    }, [loadBoardData, selectBoard]);
 
     const handleDeleteMemory = useCallback(async (memId) => {
       const ok = await confirmAction({
@@ -1102,14 +1110,14 @@ export function ZeroFactoryKanbanApp() {
     }, [loadBoards, loadTasksAndStats, loadCronJobs, loadSettings, loadActivities, loadSessions, loadAgents, loadMemories, loadSetupStatus]);
 
     // On selectedBoard change: reload board-specific data (tasks, stats, memories, sessions, agents)
-    const prevSelectedBoard = useRef(selectedBoard);
+    const prevBoardSelection = useRef(boardSelection);
     useEffect(() => {
-      if (prevSelectedBoard.current === selectedBoard) return;
-      prevSelectedBoard.current = selectedBoard;
-      if (selectedBoard) {
+      if (prevBoardSelection.current === boardSelection) return;
+      prevBoardSelection.current = boardSelection;
+      if (boardSelection === selectedBoardRef.current && selectedBoard) {
         loadBoardData(selectedBoard);
       }
-    }, [selectedBoard, loadBoardData]);
+    }, [boardSelection, selectedBoard, loadBoardData]);
 
     // Fetch activities on view switch or filter changes
     useEffect(() => {
@@ -1121,12 +1129,12 @@ export function ZeroFactoryKanbanApp() {
     // Load session/agent data when entering the view; board changes are handled above.
     useEffect(() => {
       if (activeView !== "sessions" && activeView !== "agents") return;
-      const boardSlug = selectedBoardRef.current;
+      const boardSlug = selectedBoardRef.current.slug;
       loadSessions(boardSlug);
       loadAgents(boardSlug);
       loadMemories(boardSlug);
       const sTimer = setInterval(() => {
-        const currentBoard = selectedBoardRef.current;
+        const currentBoard = selectedBoardRef.current.slug;
         loadSessions(currentBoard);
         loadAgents(currentBoard);
       }, 3500);
@@ -1633,7 +1641,7 @@ export function ZeroFactoryKanbanApp() {
         });
         setCreateBoardError("");
         await loadBoards();
-        setSelectedBoard(createdSlug);
+        selectBoard(createdSlug);
       } catch (err) {
         const msg = (err && err.message) ? err.message : "Failed to create board";
         setCreateBoardError(msg);
@@ -1792,13 +1800,8 @@ export function ZeroFactoryKanbanApp() {
         setShowEditBoardModal(false);
         const remaining = boards.filter((b) => b.slug !== selectedBoard);
         setBoards(remaining);
-        const nextSlug = remaining.length > 0 ? "all" : "";
-        setSelectedBoard(nextSlug);
-        if (remaining.length === 0) {
-          setTasks([]);
-          setStats(null);
-          setShowNewBoardModal(true);
-        }
+        selectBoard(remaining.length > 0 ? "all" : "");
+        if (remaining.length === 0) setShowNewBoardModal(true);
         await loadBoards();
       } catch (err) {
         showToast("Failed to delete board: " + err.message, "error");
