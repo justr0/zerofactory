@@ -16,7 +16,7 @@ from dispatcher.scheduler import (
     _ensure_superseded_worker_stop_table,
     _package_and_open_pr,
 )
-from dispatcher.worktree import _handle_precommit_failure
+from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_failure
 
 
 @pytest.mark.parametrize(
@@ -264,10 +264,14 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     audit = dict(actor="user", action="blocked", details=task["blocked_reason"])
     status = project(task, [audit], 100)
     assert status["key"] == "human_gate"
-    assert status["reason"] == "Conflict resolution needs attention."
+    assert status["reason"] == "This task is parked for human attention."
     assert status["next_action"] == "Inspect the task activity."
     audit.update(actor="dispatcher")
     assert project(task, [audit], 100)["reason"] != task["blocked_reason"]
+    conflict_audit = dict(actor="dispatcher", action="conflict_unverifiable")
+    assert project(task, [conflict_audit], 100)["reason"] == (
+        "Conflict resolution needs attention."
+    )
     task["blocked_reason"] = "password=private-value"
     audit.update(actor="user", details=task["blocked_reason"])
     assert "private-value" not in str(project(task, [audit], 100))
@@ -340,12 +344,16 @@ def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
         assert at(189) == "approved"
 
 
-def _task_pipeline_status(conn, db_path):
+def _read_task_pipeline_status(conn, db_path):
     task = row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone())
     tasks = [task]
     facts = pipeline_status.read_facts(conn.cursor(), tasks)
     pipeline_status.apply_status(tasks, facts, db_path)
-    status = task["pipeline_status"]
+    return task["pipeline_status"]
+
+
+def _task_pipeline_status(conn, db_path):
+    status = _read_task_pipeline_status(conn, db_path)
     return status["key"], status["label"]
 
 
@@ -634,6 +642,54 @@ def test_conflict_park_does_not_reuse_stale_evidence(
     assert _task_pipeline_status(conn, db_path) == ("blocked", "Blocked")
     conn.executemany(OTHER_TASK_COMMENT, ((),) * 512)
     assert _task_pipeline_status(conn, db_path) == ("blocked", "Blocked")
+
+
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("stuck", ("blocked", "Blocked", "The task could not proceed.")),
+        (
+            "Needs an operator to verify credentials",
+            (
+                "human_gate",
+                "Human action required",
+                "This task is parked for human attention.",
+            ),
+        ),
+    ],
+)
+def test_exhausted_conflict_retries_do_not_explain_an_operator_repark(
+    initialized_db, api_client, monkeypatch, reason, expected
+):
+    monkeypatch.setenv("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3")
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+            "VALUES ('task', 'Packaging', 'running', 'zf-builder', ?, 99, 99)",
+            ('{"conflict_retries":3,"orchestrator_recovery_count":1}',),
+        )
+        conn.commit()
+        _handle_local_merge_conflict(conn.cursor(), "task", ["file.py"], now=100)
+        conn.commit()
+        status = _read_task_pipeline_status(conn, initialized_db)
+        assert (status["key"], status["label"], status["reason"]) == (
+            *CONFLICT_STATUS,
+            "Conflict resolution needs attention.",
+        )
+
+        response = api_client.post(
+            "/api/plugins/zerofactory/tasks/task/move",
+            json={"status": "blocked", "reason": reason},
+        )
+        assert response.status_code == 200, response.text
+        row = conn.execute(
+            "SELECT blocked_reason, metadata FROM tasks WHERE id = 'task'"
+        ).fetchone()
+        assert row["blocked_reason"] == reason
+        assert json.loads(row["metadata"])["conflict_retries"] == 4
+        status = _read_task_pipeline_status(conn, initialized_db)
+        assert (status["key"], status["label"], status["reason"]) == expected
 
 
 @pytest.mark.parametrize(

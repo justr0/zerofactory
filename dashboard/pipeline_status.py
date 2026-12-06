@@ -181,20 +181,23 @@ def project(
                 "Changes requested",
                 next_action="Review the PR feedback.",
             )
+        # Only the newest relevant dispatcher audit can explain this park.
+        conflict_park = action in (
+            "conflict_unverifiable",
+            "merge_conflict",
+            "merge_conflict_failed",
+            "pr_conflict_failed",
+        )
         if kind == "human-gate" or meta.get("operator_pr_hold"):
             return result(
                 "human_gate",
                 "Human action required",
                 "Conflict resolution needs attention."
-                if meta.get("conflict_retries")
+                if conflict_park
                 else "This task is parked for human attention.",
                 INSPECT,
             )
-        if action in (
-            "conflict_unverifiable",
-            "merge_conflict",
-            "merge_conflict_failed",
-        ) or meta.get("conflict_retries"):
+        if conflict_park:
             return result(
                 "conflict",
                 "Merge conflict",
