@@ -71,6 +71,22 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Pipeline Status
+
+`GET /tasks`, `GET /tasks/{task_id}` and the task session reads expose the
+additive `pipeline_status` projection: `key`, `label`, `reason`, `next_action`,
+`activity`, `active_session_id`, and `valid_until` (Unix seconds or `null`).
+Task rows and SQLite facts are read in one snapshot, with batched fact queries
+on the board and no live GitHub request. Existing lane fields and session
+history remain available; neither proves worker activity or merge readiness.
+
+Both dashboards use the same status on cards and in task detail. Only fresh
+`activity: "worker"` shows the task-scoped stop control, and only a matching
+`active_session_id` marks a session ongoing. Dispatcher packaging has no worker
+stop control. When observations expire, the UI stops claiming active work or
+merge readiness even if a refresh fails. **Check PR** asks the operator to
+verify current GitHub state; an auto-merge badge is policy only.
+
 ### Dashboard Discussion and Interview Reads
 
 The embedded and standalone dashboards share the same task router.

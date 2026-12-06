@@ -1,0 +1,34 @@
+import React from "react";
+import { STAGE_META } from "../constants.js";
+
+const UNCONFIRMED = { key: "unknown", label: "Status unconfirmed", next_action: "Refresh the task status." };
+const CHECK_PR = { key: "check_pr", label: "Check PR", next_action: "Check the PR on GitHub." };
+
+export function usePipelineStatus(task) {
+  const status = task?.pipeline_status || UNCONFIRMED;
+  const deadline = status.valid_until == null ? null : status.valid_until * 1000;
+  const [, refresh] = React.useState(0);
+  React.useEffect(() => {
+    if (deadline === null) return;
+    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [deadline]);
+  if (deadline === null || deadline > Date.now()) return status;
+  return status.activity ? UNCONFIRMED : CHECK_PR;
+}
+
+export function PipelineStatus({ task, onStop, stopping }) {
+  const shown = usePipelineStatus(task);
+  const style = STAGE_META[task.stage] || STAGE_META.triage;
+  return React.createElement(
+    "div", { className: "p-1.5 rounded-md border text-xs space-y-1 " + style.badgeClass, "data-pipeline-status": shown.key },
+    React.createElement("div", { className: "flex items-center justify-between gap-2" },
+      React.createElement("span", { className: "font-semibold" }, style.icon + " " + shown.label),
+      shown.activity === "worker" && React.createElement("button", {
+        type: "button", disabled: stopping, className: "px-1 rounded border cursor-pointer",
+        onClick: e => { e.stopPropagation(); onStop(task.id); },
+      }, stopping ? "Stopping…" : "Stop current task worker")),
+    shown.reason && React.createElement("p", { className: "break-words" }, shown.reason),
+    shown.next_action && React.createElement("p", null, shown.next_action),
+  );
+}

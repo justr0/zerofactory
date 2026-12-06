@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
@@ -442,6 +442,178 @@ def test_task_discussion_pages_playwright(api_client, default_board, bundle):
 
 
 @pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_pipeline_status_on_cards_and_details(
+    api_client, default_board, initialized_db, bundle, monkeypatch, request
+):
+    from dashboard import pipeline_status
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks
+    from dispatcher import pipeline_observation
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    now = int(time.time())
+    monkeypatch.setattr(pipeline_status, "time", lambda: now)
+    base = "/api/plugins/zerofactory/tasks"
+
+    def create(title):
+        return (
+            api_client.post(base, json={"title": title, "board_slug": default_board})
+            .raise_for_status()
+            .json()["id"]
+        )
+
+    worker = create("Verified worker")
+    stale = create("Unverified worker")
+    parked = create("Approved PR")
+    packaging = create("Dispatcher packaging")
+    session = {
+        "session_id": "session-1",
+        "status": "ongoing",
+        "pid": 12345,
+        "started_at": now,
+    }
+    with get_db_conn() as conn, conn:
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.executemany(
+            "UPDATE tasks SET status='running', assignee='zf-builder', worker_pid=12345, started_at=?, metadata=? WHERE id=?",
+            [
+                (now, json.dumps({"sessions": [session]}), task)
+                for task in (worker, stale)
+            ],
+        )
+        conn.execute(
+            "UPDATE tasks SET status='blocked', assignee='human', pr_url=?, metadata=? WHERE id=?",
+            (
+                "https://github.com/example/repo/pull/1",
+                json.dumps({"blocked_reason_type": "approved"}),
+                parked,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
+        conn.execute(
+            "UPDATE tasks SET status='running', assignee='zf-builder', metadata=? WHERE id=?",
+            (json.dumps({"awaiting_pr": True}), packaging),
+        )
+    with get_db_conn() as conn:
+        packaging_row = conn.execute(
+            "SELECT * FROM tasks WHERE id=?", (packaging,)
+        ).fetchone()
+        finish = pipeline_observation.begin_packaging(
+            packaging_row, initialized_db, conn
+        )
+        assert finish is not None
+        request.addfinalizer(finish)
+    fence = pipeline_observation.begin_pr_observation(row, initialized_db)
+    assert fence is not None
+    pipeline_observation.publish_pr_observation(
+        parked,
+        initialized_db,
+        fence,
+        {
+            "result": "manual",
+            "pr": ["example", "repo", 1],
+            "node": "PR_test",
+            "head": "a" * 40,
+            "observed": now - pipeline_status.PR_OBSERVATION_TTL + 5,
+        },
+    )
+    # The legacy progress data claims both sessions are live, but only one has proof.
+    monkeypatch.setattr(
+        pipeline_status, "worker_active", lambda task, db: task["id"] == worker
+    )
+    monkeypatch.setattr(
+        tasks,
+        "resolve_task_session_progress",
+        lambda task, **_: {
+            "has_session": True,
+            "is_alive": True,
+            "sessions": [session],
+        },
+    )
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            page.clock.install(time=datetime.fromtimestamp(now, timezone.utc))
+            page.clock.pause_at(datetime.fromtimestamp(now + 1, timezone.utc))
+            page.goto(f"http://127.0.0.1:{port}/")
+            assert page.evaluate("Date.now()") == now * 1000 + 1000
+            dialog = page.get_by_role("dialog")
+
+            def card(task):
+                return page.get_by_role(
+                    "button", name=f"Open task {task}:", exact=False
+                )
+
+            def stop(scope):
+                return scope.get_by_role("button", name="Stop current task worker")
+
+            status = "[data-pipeline-status]"
+            expect(card(parked).locator(status)).to_contain_text("Waiting for Merge")
+            card(parked).click()
+            expect(dialog.locator(status)).to_contain_text("Verify the PR on GitHub")
+            page.clock.fast_forward(5000)
+            expect(dialog.locator(status)).to_contain_text("Check the PR on GitHub.")
+            expect(card(parked).locator(status)).not_to_contain_text(
+                "Waiting for Merge"
+            )
+            dialog.get_by_role("button", name="Close dialog").click()
+
+            expect(card(stale).locator(status)).to_contain_text(
+                "No active worker confirmed"
+            )
+            expect(stop(card(stale))).to_have_count(0)
+            card(stale).click()
+            expect(dialog.locator(status)).to_contain_text("Inspect the task activity.")
+            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_have_count(
+                0
+            )
+            expect(stop(dialog)).to_have_count(0)
+            dialog.get_by_role("button", name="Close dialog").click()
+
+            expect(card(packaging).locator(status)).to_contain_text(
+                "Packaging in progress"
+            )
+            expect(stop(card(packaging))).to_have_count(0)
+            card(packaging).click()
+            expect(dialog.locator(status)).to_contain_text("Packaging in progress")
+            expect(stop(dialog)).to_have_count(0)
+            dialog.get_by_role("button", name="Close dialog").click()
+
+            expect(stop(card(worker))).to_be_visible()
+            card(worker).get_by_role("heading", name="Verified worker").click()
+            expect(stop(dialog)).to_be_visible()
+            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_be_visible()
+            page.clock.fast_forward(10_000)
+            expect(dialog.locator(status)).to_contain_text("Status unconfirmed")
+            expect(dialog.get_by_text("Ongoing Execution", exact=False)).to_have_count(
+                0
+            )
+            expect(stop(dialog)).to_have_count(0)
+            dialog.get_by_role("button", name="Close dialog").click()
+            expect(stop(card(worker))).to_have_count(0)
+            expect(card(packaging).locator(status)).to_contain_text(
+                "Status unconfirmed"
+            )
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
 def test_interview_read_failure_retries_without_dispatching_playwright(
     api_client, default_board, bundle
 ):
@@ -565,7 +737,9 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
             pair = recovered.value.json()
             assert pair["question"]["body"] == body
             assert pair["reply"] is None
-            expect(dialog.get_by_text("Awaiting Human Input", exact=True)).to_be_visible()
+            expect(
+                dialog.get_by_text("Awaiting Human Input", exact=True)
+            ).to_be_visible()
             expect(dialog.get_by_text(question, exact=True)).to_be_visible()
             expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
             expect(dialog.get_by_text("Decision Recorded", exact=True)).to_have_count(0)
@@ -718,7 +892,7 @@ def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeyp
                 task_card.click()
                 dialog = page.get_by_role("dialog")
                 dialog.wait_for(timeout=10000)
-                badge = dialog.get_by_title("Auto-Merge Active")
+                badge = dialog.get_by_title("Auto-merge policy (not merge readiness)")
                 banner = dialog.get_by_text("Zero Factory Defect Tracked on GitHub")
                 assert badge.count() == int(has_badge), case_name
                 assert banner.count() == int(has_defect_banner), (

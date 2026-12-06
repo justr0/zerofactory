@@ -1148,52 +1148,14 @@ export function ZeroFactoryKanbanApp() {
       return () => clearInterval(timer);
     }, [autoRefresh, activeView, selectedBoard, loadTasksAndStats, loadActivities, loadSessions, loadAgents]);
 
-    const liveAgents = useMemo(() => {
-      const baseAgents = activitiesAgents.length > 0 ? activitiesAgents : [
+    const liveAgents = useMemo(() => activitiesAgents.length > 0 ? activitiesAgents : [
         { id: "zf-orchestrator", name: "zf-orchestrator", role: "Architecture & Scanner", status: "idle" },
         { id: "zf-builder", name: "zf-builder", role: "Implementation & Tests", status: "idle" },
         { id: "zf-reviewer", name: "zf-reviewer", role: "PR & Quality Gate", status: "idle" },
         { id: "dispatcher", name: "dispatcher", role: "Supervisor Engine", status: "active" }
-      ];
+      ], [activitiesAgents]);
 
-      return baseAgents.map((agent) => {
-        // Look up running task from tasks state matching this agent
-        const runningTask = tasks.find((t) => {
-          if (t.status !== "running") return false;
-          const ass = (t.assignee || "").toLowerCase();
-          const aid = agent.id.toLowerCase();
-          return (
-            ass === aid ||
-            ass.includes(aid)
-          );
-        });
-
-        if (runningTask && !agent.current_task) {
-          const startedAt = runningTask.metadata?.started_at;
-          const runningSec = startedAt ? Math.max(0, Math.floor(Date.now() / 1000) - startedAt) : 0;
-          return {
-            ...agent,
-            status: "active",
-            current_task: {
-              id: runningTask.id,
-              title: runningTask.title,
-              board_slug: runningTask.board_slug || selectedBoard,
-              priority: runningTask.priority,
-              running_seconds: runningSec
-            }
-          };
-        }
-
-        return agent;
-      });
-    }, [activitiesAgents, tasks, selectedBoard]);
-
-    const hasActiveAgents = useMemo(() => {
-      return (
-        liveAgents.some((a) => a.status === "active" && a.id !== "dispatcher") ||
-        tasks.some((t) => t.status === "running")
-      );
-    }, [liveAgents, tasks]);
+    const hasActiveAgents = liveAgents.some((a) => a.status === "active" && a.id !== "dispatcher");
 
     const effectiveActivities = useMemo(() => {
       let list = activities || [];
@@ -1359,7 +1321,7 @@ export function ZeroFactoryKanbanApp() {
 
       // Optimistic update
       setTasks((prev) =>
-        prev.map((t) => (t.id === taskId ? { ...t, ui_column: targetStatus } : t))
+        prev.map((t) => (t.id === taskId ? { ...t, ui_column: targetStatus, pipeline_status: null } : t))
       );
 
       try {
@@ -1481,25 +1443,34 @@ export function ZeroFactoryKanbanApp() {
       }
     };
 
-    // Refresh Session Progress
+    const readSessionProgress = async (taskId) => {
+      const request = detailRequestRef.current;
+      if (request?.taskId !== taskId || request.busy || request.readingSession) return false;
+      request.readingSession = true;
+      try {
+        let task;
+        try {
+          task = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
+        } catch (err) {
+          if (detailRequestRef.current !== request) return false;
+          task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
+        }
+        if (!task || detailRequestRef.current !== request) return false;
+        const { status, stage, ui_column, pr_url, pipeline_status, session_progress } = task;
+        setSelectedTask(prev => prev?.id === taskId ? {
+          ...prev,
+          ...(stage ? { status, stage, ui_column, pr_url, pipeline_status } : {}),
+          session_progress: session_progress || prev.session_progress,
+        } : prev);
+        return Boolean(session_progress);
+      } finally {
+        request.readingSession = false;
+      }
+    };
+
     const refreshSessionProgress = async (taskId) => {
       try {
-        let prog = null;
-        try {
-          const res = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
-          if (res && res.session_progress) {
-            prog = res.session_progress;
-          }
-        } catch (subErr) {
-          // Fallback to task details if /session endpoint is unavailable
-          const tRes = await fetchJSON(API_BASE + "/tasks/" + taskId);
-          if (tRes && tRes.task && tRes.task.session_progress) {
-            prog = tRes.task.session_progress;
-          }
-        }
-
-        if (prog) {
-          setSelectedTask(prev => prev && prev.id === taskId ? { ...prev, session_progress: prog } : prev);
+        if (await readSessionProgress(taskId)) {
           showToast("Session progress updated", "success");
         } else {
           showToast("No active session details found", "info");
@@ -1509,28 +1480,14 @@ export function ZeroFactoryKanbanApp() {
       }
     };
 
-    // Auto-poll session progress while modal is open for a running task
-    const activeRunningTaskId = (selectedTask && selectedTask.status === "running") ? selectedTask.id : null;
+    // Refresh the projection without replacing paginated discussion or form state.
+    const openTaskId = selectedTask?.id;
+    const runningTaskOpen = selectedTask?.status === "running";
     useEffect(() => {
-      if (!activeRunningTaskId) return;
-      const timer = setInterval(async () => {
-        try {
-          const res = await fetchJSON(API_BASE + "/tasks/" + activeRunningTaskId + "/session");
-          if (res && res.session_progress) {
-            setSelectedTask(prev => prev && prev.id === activeRunningTaskId ? { ...prev, session_progress: res.session_progress } : prev);
-          }
-        } catch (e) {
-          // Fallback poll
-          try {
-            const tRes = await fetchJSON(API_BASE + "/tasks/" + activeRunningTaskId);
-            if (tRes && tRes.task && tRes.task.session_progress) {
-              setSelectedTask(prev => prev && prev.id === activeRunningTaskId ? { ...prev, session_progress: tRes.task.session_progress } : prev);
-            }
-          } catch (_) { }
-        }
-      }, 3500);
+      if (!openTaskId || (!runningTaskOpen && !autoRefresh)) return;
+      const timer = setInterval(() => readSessionProgress(openTaskId).catch(() => {}), runningTaskOpen ? 3500 : 8000);
       return () => clearInterval(timer);
-    }, [activeRunningTaskId]);
+    }, [openTaskId, runningTaskOpen, autoRefresh]);
 
     // Create Task
     const handleCreateTaskSubmit = async (e) => {
@@ -2146,7 +2103,6 @@ export function ZeroFactoryKanbanApp() {
         handleDeleteTask,
         handleStopTaskSession,
         stoppingSessionId,
-        activeRunningTaskId,
         newCommentText,
         setNewCommentText,
         handleAddCommentSubmit,

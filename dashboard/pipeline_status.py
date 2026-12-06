@@ -7,7 +7,6 @@ from itertools import chain
 from pathlib import Path
 from time import time
 
-from dispatcher import process_manager as pm
 from dispatcher.pipeline_observation import (
     _attempt_dir,
     _private_dir,
@@ -17,7 +16,14 @@ from dispatcher.pipeline_observation import (
     digest,
     packaging_active,
 )
-from dispatcher.reaper import _valid_worker_identity
+
+# Use the embedded plugin's dispatcher registry when loaded as a plugin package.
+try:
+    from ..dispatcher import process_manager as pm
+    from ..dispatcher.reaper import _valid_worker_identity
+except ImportError:
+    from dispatcher import process_manager as pm
+    from dispatcher.reaper import _valid_worker_identity
 
 AGENT_STAGES = {
     "building": ("Queued for implementation", "Implementing"),
@@ -316,7 +322,8 @@ def worker_active(task: dict, db_path: Path) -> bool:
             # Only the launcher's in-process handle independently carries both.
             proc = pm._active_workers.get(task_id)
             return (
-                getattr(proc, "_zerofactory_worker_execution_id", None) == execution
+                proc is not None
+                and getattr(proc, "_zerofactory_worker_execution_id", None) == execution
                 and getattr(proc, "pid", None) == pid
                 and getattr(proc, pm._WORKER_IDENTITY_ATTR, None) == identity
                 and pm._active_worker_db_identity(proc)
