@@ -149,8 +149,9 @@ def _validate_database_path(db_path: str | Path) -> None:
 
 @contextmanager
 def get_db_conn():
-    # If get_db_conn is mocked on dashboard.plugin_api, defer to that mock
-    disp = sys.modules.get("dashboard.plugin_api") or sys.modules.get("plugin_api")
+    # Honor API-level mocks only within this dashboard package.
+    api_name = f"{__package__}.plugin_api" if __package__ else "plugin_api"
+    disp = sys.modules.get(api_name)
     if disp is not None:
         target = getattr(disp, "get_db_conn", None)
         if target is not None and target is not get_db_conn:

@@ -47,7 +47,11 @@ from .worktree_provision import (
     plan_checkout_add,
     supports_durable_checkout_add,
 )
-from paths import resolve_local_git_checkout
+
+if __package__ == "dispatcher":
+    from paths import resolve_local_git_checkout
+else:
+    from ..paths import resolve_local_git_checkout
 
 
 def _find_checked_out_worktree(repo_path: Path, branch_name: str) -> Path | None:

@@ -43,11 +43,18 @@ _WINDOWS_WRAPPER_WAIT_JOB_IDLE_ENV = "ZEROFACTORY_WORKER_WRAPPER_WAIT_JOB_IDLE"
 _WINDOWS_JOB_GUARDIANS: dict[str, subprocess.Popen] = {}
 _active_workers_lock = threading.Lock()
 
-from paths import (
-    get_hermes_home,
-    get_zerofactory_db_path,
-    get_zerofactory_stop_marker_root,
-)
+if __package__ == "dispatcher":
+    from paths import (
+        get_hermes_home,
+        get_zerofactory_db_path,
+        get_zerofactory_stop_marker_root,
+    )
+else:
+    from ..paths import (
+        get_hermes_home,
+        get_zerofactory_db_path,
+        get_zerofactory_stop_marker_root,
+    )
 
 from .config import _active_workers, _log
 

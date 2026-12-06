@@ -29,8 +29,12 @@ if os.name == "nt":
 else:
     import fcntl
 
-from paths import get_hermes_home
-from settings import _clamp_int, _parse_bool
+if __package__ == "dispatcher":
+    from paths import get_hermes_home
+    from settings import _clamp_int, _parse_bool
+else:
+    from ..paths import get_hermes_home
+    from ..settings import _clamp_int, _parse_bool
 
 from .config import (
     DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,

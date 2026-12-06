@@ -21,11 +21,18 @@ _DASHBOARD_ROOT = str(Path(__file__).resolve().parent.parent)
 if _DASHBOARD_ROOT not in sys.path:
     sys.path.insert(0, _DASHBOARD_ROOT)
 
-from settings import (
-    DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-    DEFAULT_IDLE_SCAN_MAX_TODO,
-    _parse_bool,
-)
+if __package__ in ("dashboard.routes", "routes"):
+    from settings import (
+        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
+        DEFAULT_IDLE_SCAN_MAX_TODO,
+        _parse_bool,
+    )
+else:
+    from ...settings import (
+        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
+        DEFAULT_IDLE_SCAN_MAX_TODO,
+        _parse_bool,
+    )
 
 from fastapi import APIRouter, HTTPException
 
@@ -37,22 +44,18 @@ except (ImportError, ValueError):
     from models import CronJobUpdate, CronToggleRequest  # type: ignore
 
 try:
-    from dispatcher.scanner import (
-        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-        DEFAULT_IDLE_SCAN_MAX_TODO,
-        get_active_scanner_pids,
-        get_scanner_cron_config,
-        kill_board_scanner,
-        spawn_board_scanner,
-    )
-    from dispatcher.scheduler import run_dispatch_cycle
-    from dispatcher.worktree import resolve_task_repo_path
-    from settings import load_settings
-except Exception:
-    try:
+    if __package__ in ("dashboard.routes", "routes"):
+        from dispatcher.scanner import (
+            get_active_scanner_pids,
+            get_scanner_cron_config,
+            kill_board_scanner,
+            spawn_board_scanner,
+        )
+        from dispatcher.scheduler import run_dispatch_cycle
+        from dispatcher.worktree import resolve_task_repo_path
+        from settings import load_settings
+    else:
         from ...dispatcher.scanner import (
-            DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-            DEFAULT_IDLE_SCAN_MAX_TODO,
             get_active_scanner_pids,
             get_scanner_cron_config,
             kill_board_scanner,
@@ -61,15 +64,14 @@ except Exception:
         from ...dispatcher.scheduler import run_dispatch_cycle
         from ...dispatcher.worktree import resolve_task_repo_path
         from ...settings import load_settings
-    except Exception:
-        get_active_scanner_pids = lambda **kwargs: {}  # type: ignore
-        kill_board_scanner = lambda slug: True  # type: ignore
-        get_scanner_cron_config = None  # type: ignore
-        spawn_board_scanner = None  # type: ignore
-        resolve_task_repo_path = None  # type: ignore
-        run_dispatch_cycle = None  # type: ignore
-        load_settings = None  # type: ignore
-
+except Exception:
+    get_active_scanner_pids = lambda **kwargs: {}  # type: ignore
+    kill_board_scanner = lambda slug: True  # type: ignore
+    get_scanner_cron_config = None  # type: ignore
+    spawn_board_scanner = None  # type: ignore
+    resolve_task_repo_path = None  # type: ignore
+    run_dispatch_cycle = None  # type: ignore
+    load_settings = None  # type: ignore
 
 _log = logging.getLogger(__name__)
 
