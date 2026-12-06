@@ -68,6 +68,7 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
+from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
     _identity_is_valid,
@@ -95,6 +96,42 @@ from .worktree import (
     _task_checkout_lock_path,
 )
 from .worktree_provision import supports_durable_checkout_add
+
+
+class _DisplayQueueProbeBudget:
+    # Optional synchronous GitHub reads must not scale with the number of parks.
+    MAX_PER_CYCLE = 2
+
+    def __init__(self, waiting: list[str] | None) -> None:
+        self._remaining = self.MAX_PER_CYCLE
+        self._waiting = waiting or ()
+        # Reserve turns in wait order without reordering the routing scan.
+        self._reserved = set(self._waiting[: self.MAX_PER_CYCLE])
+        self._deferred: dict[str, None] = {}
+
+    def try_consume(self, task_id: str) -> bool:
+        if task_id in self._reserved:
+            self._reserved.remove(task_id)
+        elif self._remaining <= len(self._reserved):
+            self._deferred[task_id] = None
+            return False
+        self._remaining -= 1
+        return True
+
+    def next_waiting(self) -> list[str]:
+        # Keep still-eligible waiters ahead of newcomers and tasks that just
+        # had a turn. Drop tasks that no longer reached the optional probe.
+        waiting = []
+        for task_id in self._waiting:
+            if task_id in self._deferred:
+                del self._deferred[task_id]
+                waiting.append(task_id)
+        waiting.extend(self._deferred)
+        return waiting
+
+
+# Display-only scheduling state, isolated per database and guarded by _dispatcher_lock.
+_display_queue_probe_waiting: dict[str, list[str]] = {}
 
 
 def _apply_child_free_spawn_failure(
@@ -3538,6 +3575,10 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                 # 3. Handle Blocked / Completed Tasks (PR generation & Reviewer handoff)
                 if not os.environ.get("ZEROFACTORY_SKIP_GIT"):
                     conn.commit()
+                    display_db_identity = _database_identity(db_path)
+                    display_queue_budget = _DisplayQueueProbeBudget(
+                        _display_queue_probe_waiting.get(display_db_identity)
+                    )
                     cursor.execute("""
                         SELECT * FROM tasks
                         WHERE (status != 'done' AND pr_url IS NOT NULL AND pr_url != '')
@@ -3846,6 +3887,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                     now,
                                     terminal_only=True,
                                     siblings_remain=siblings_remain,
+                                    display_queue_budget=display_queue_budget,
                                 )
                             continue
 
@@ -3887,6 +3929,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 tenant,
                                 db_path,
                                 now,
+                                display_queue_budget=display_queue_budget,
                             ):
                                 continue
                             if conn.in_transaction:
@@ -3978,6 +4021,11 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                                 "skip",
                                 f"no candidate (assignee={assignee}, status={row['status']}, pr={bool(row['pr_url'])}, awaiting_pr={bool(meta.get('awaiting_pr'))})",
                             )
+
+                    if waiting := display_queue_budget.next_waiting():
+                        _display_queue_probe_waiting[display_db_identity] = waiting
+                    else:
+                        _display_queue_probe_waiting.pop(display_db_identity, None)
 
                 # 4. Capacity-driven / Idle Improvement Scanner Check
                 _disp.reap_active_scanners(db_path=db_path)
@@ -4216,6 +4264,7 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
                     os.close(lock_fd)
                 except Exception:
                     pass
+            _pipeline.sweep_retired_packaging_pointers()
 
 
 def _zf_board_git_url(cursor: "sqlite3.Cursor | None", board_slug: str | None) -> str:
@@ -5711,6 +5760,52 @@ def _poll_pr_and_route_review(
     terminal_only: bool = False,
     *,
     siblings_remain: bool = False,
+    display_queue_budget: _DisplayQueueProbeBudget | None = None,
+) -> bool:
+    fence = (
+        None
+        if terminal_only or conn.in_transaction
+        else _pipeline.begin_pr_observation(row, db_path)
+    )
+    observation = {"result": "unknown"} if fence is not None else None
+    try:
+        return _poll_pr_and_route_review_impl(
+            conn,
+            cursor,
+            row,
+            meta,
+            workspace_path,
+            repo_path,
+            board_slug,
+            tenant,
+            db_path,
+            now,
+            terminal_only,
+            siblings_remain=siblings_remain,
+            observation=observation,
+            display_queue_budget=display_queue_budget,
+        )
+    finally:
+        if fence is not None and observation is not None:
+            _pipeline.publish_pr_observation(row["id"], db_path, fence, observation)
+
+
+def _poll_pr_and_route_review_impl(
+    conn: sqlite3.Connection,
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row | dict[str, Any],
+    meta: dict[str, Any],
+    workspace_path: str | None,
+    repo_path: Path,
+    board_slug: str | None,
+    tenant: str | None,
+    db_path: Path,
+    now: int,
+    terminal_only: bool = False,
+    *,
+    siblings_remain: bool = False,
+    observation: dict | None = None,
+    display_queue_budget: _DisplayQueueProbeBudget | None = None,
 ) -> bool:
     """Poll the task's PR and route on its state and review verdicts.
 
@@ -6372,7 +6467,7 @@ def _poll_pr_and_route_review(
                 ref,
                 "--json",
                 "id,reviewDecision,state,url,mergeable,headRefOid,headRefName,isCrossRepository,"
-                "headRepository,reviews,updatedAt",
+                "headRepository,reviews,updatedAt,mergeStateStatus,isDraft",
             ],
             capture_output=True,
             text=True,
@@ -6768,6 +6863,7 @@ def _poll_pr_and_route_review(
                 row = dict(row, metadata=json.dumps(meta), updated_at=now)
 
         automerge_canceled = False
+        merge_pending = None
         if queued_approval is not None and pr_state not in ("OPEN", "MERGED", "CLOSED"):
             return True
         if isinstance(pending_park, dict):
@@ -6816,7 +6912,28 @@ def _poll_pr_and_route_review(
                 )
                 automerge_canceled = isinstance(pending_park, dict) and pending_park.get("automerge_canceled") is True
             if not automerge_canceled and (queued_approval is not None or legacy_queue):
-                if terminal_only or operator_hold or not queue_matches or _github_merge_pending(pr_data) is not False:
+                if terminal_only or operator_hold or not queue_matches:
+                    return True
+                merge_pending = _github_merge_pending(pr_data)
+                if merge_pending is not False:
+                    if (
+                        observation is not None
+                        and merge_pending is True
+                        and renamed_from is None
+                        and not branch_pr_conflicts
+                        and not checkout_probe_failed
+                    ):
+                        observation.update(
+                            _pipeline.pr_observation(
+                                row,
+                                meta,
+                                pr_data,
+                                head_approved=_cap_arb.approval_on_head(
+                                    pr_data.get("reviews"), pr_data.get("headRefOid")
+                                ),
+                                probe_queue=lambda: merge_pending,
+                            )
+                        )
                     return True
                 # Retire the lease, not the original checkout pin. A standing
                 # approval cannot silently re-enable auto-merge.
@@ -7313,6 +7430,10 @@ def _poll_pr_and_route_review(
             return int(meta.get("conflict_retries", 0)) <= limit
 
         def _route_conflict() -> bool:
+            if observation is not None and renamed_from is None and not branch_pr_conflicts:
+                fact = _pipeline.pr_observation(row, meta, pr_data, head_approved=False)
+                if fact["result"] == "blocked":
+                    observation.update(fact)
             if not _within_conflict_retry_limit():
                 return True
             repository = _polled_conflict_repository()
@@ -7997,6 +8118,33 @@ def _poll_pr_and_route_review(
                         record_followup=_record_approved_poll,
                         validate=validate_local_approval,
                     )
+                elif (
+                    observation is not None
+                    and renamed_from is None
+                    and not branch_pr_conflicts
+                    and not checkout_probe_failed
+                ):
+
+                    def _probe_display_queue() -> bool | None:
+                        # Reuse the routing result; only optional reads spend the budget.
+                        if merge_pending is not None:
+                            return merge_pending
+                        if (
+                            display_queue_budget is not None
+                            and not display_queue_budget.try_consume(task_id)
+                        ):
+                            return None
+                        return _github_merge_pending(pr_data)
+
+                    observation.update(
+                        _pipeline.pr_observation(
+                            row,
+                            meta,
+                            pr_data,
+                            head_approved=head_approved,
+                            probe_queue=_probe_display_queue,
+                        )
+                    )
                 log_step_state(
                     "pr_poll",
                     task_id,
@@ -8125,6 +8273,8 @@ def _handle_packaging_failure(
             "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
             (json.dumps(next_meta), now, task_id),
         )
+        if cursor.rowcount == 1:
+            _pipeline.record_packaging_retry(cursor, row, next_meta, now)
     meta.clear()
     meta.update(next_meta)
 
@@ -8824,6 +8974,8 @@ def _package_and_open_pr(
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
 
+    finish_observation = None
+
     def _park_unverifiable_conflicts(reason: str, details: str) -> None:
         try:
             with conn:
@@ -8855,6 +9007,7 @@ def _package_and_open_pr(
                 bool(meta.get("conflict_retries")),
                 steps,
             )
+        finish_observation = _pipeline.begin_packaging(row, db_path, conn)
         steps.start("package.precheck", f"worktree={workspace_path}")
         _disp.clean_stale_git_locks(Path(workspace_path))
         git_dir = _disp.get_git_dir(Path(workspace_path))
@@ -8959,6 +9112,8 @@ def _package_and_open_pr(
             Path(workspace_path), target_branch=target_branch or None
         )
         if not precommit_ok:
+            if finish_observation is not None:
+                finish_observation()
             _log.warning(
                 "Task %s deterministic precommit check failed (code %s): %s",
                 task_id,
@@ -8992,6 +9147,8 @@ def _package_and_open_pr(
             skip_untested_check=skip_untested,
         )
         if not slop_ok:
+            if finish_observation is not None:
+                finish_observation()
             _log.warning(
                 "Task %s deterministic slop gate failed (code %s): %s",
                 task_id,
@@ -9028,6 +9185,10 @@ def _package_and_open_pr(
             meta = next_meta
             # Advance only the fields that this packaging attempt just changed.
             row = dict(row, metadata=metadata_json, updated_at=now)
+            replacement = _pipeline.begin_packaging(row, db_path, conn)
+            if finish_observation is not None:
+                finish_observation()
+            finish_observation = replacement
 
         steps.start("package.commit")
         subject, commit_body = _disp.format_conventional_message(title, task_id)
@@ -9265,6 +9426,8 @@ def _package_and_open_pr(
                 )
                 pr_url = pr_res.stdout.strip()
 
+        if finish_observation is not None:
+            finish_observation()
         return _route_pr_to_reviewer(
             conn,
             cursor,
@@ -9280,6 +9443,8 @@ def _package_and_open_pr(
             steps,
         )
     except subprocess.CalledProcessError as e:
+        if finish_observation is not None:
+            finish_observation()
         raw_err = e.stderr or b""
         if isinstance(raw_err, bytes):
             err_msg = raw_err.decode("utf-8", errors="replace").strip()
@@ -9469,6 +9634,9 @@ def _package_and_open_pr(
         steps.end("error", f"{type(e).__name__}: {e}")
         _log.warning("Task %s commit/PR failed: %s", task_id, e)
         err_msg = str(e)
+    finally:
+        if finish_observation is not None:
+            finish_observation()
 
     # Commit the retry and its audit before another connection needs them.
     try:

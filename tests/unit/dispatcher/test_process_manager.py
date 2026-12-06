@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -34,6 +35,7 @@ from dispatcher.process_manager import (
     _windows_assign_process_to_job,
     _effective_marker_db_path,
     _identity_group_state,
+    _windows_pinned_process_has_exited,
     _windows_process_exit_is_stable,
     _kernel_boot_id,
     _open_windows_stop_marker_lock,
@@ -60,6 +62,7 @@ from dispatcher.process_manager import (
     inspect_process_identity,
     is_pid_alive,
     mark_deliberate_stop,
+    observe_windows_worker,
     process_matches_identity,
     scanner_process_tree_state,
     stop_task_worker,
@@ -824,6 +827,66 @@ def test_windows_pinned_handle_confirms_exit_when_pid_still_resolves():
     pinned_exit.assert_called_once_with(proc, 123)
     assert proc._handle is pinned_handle
     close_handle.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("creation_high", "wait_result", "live", "exited"),
+    [
+        pytest.param(3, 0x102, False, False, id="recycled-pid"),
+        pytest.param(2, 0x102, True, False, id="matching-live"),
+        pytest.param(2, 0, False, True, id="matching-exited"),
+        pytest.param(2, 0xFFFFFFFF, False, None, id="wait-failed"),
+        pytest.param(None, 0x102, False, None, id="query-failed"),
+    ],
+)
+def test_observe_windows_worker_requires_matching_live_pinned_handle(
+    creation_high, wait_result, live, exited
+):
+    pid, handle = 42152, 150
+    identity = {
+        "version": 5,
+        "platform": "windows",
+        "pid": pid,
+        "creation_time": (2 << 32) | 123,
+        "token": "a" * 32,
+        "boot_id": "b" * 16,
+    }
+
+    def get_process_times(_handle, created, _exit, _kernel, _user):
+        if creation_high is None:
+            return False
+        created._obj.dwHighDateTime = creation_high
+        created._obj.dwLowDateTime = 123
+        return True
+
+    kernel32 = MagicMock()
+    kernel32.OpenProcess.return_value = handle
+    kernel32.GetProcessTimes.side_effect = get_process_times
+    kernel32.WaitForSingleObject.return_value = wait_result
+    with (
+        patch("ctypes.WinDLL", return_value=kernel32, create=True),
+        patch("dispatcher.process_manager.IS_WINDOWS", True),
+        patch(
+            "dispatcher.process_manager._windows_boot_identity",
+            return_value=identity["boot_id"],
+        ),
+    ):
+        assert observe_windows_worker(pid, identity) is live
+        # Observation must not open a second handle to check a PID that may
+        # have been recycled. Query, wait and close must use the opened handle.
+        kernel32.OpenProcess.assert_called_once_with(0x101000, False, pid)
+        kernel32.GetProcessTimes.assert_called_once_with(handle, ANY, ANY, ANY, ANY)
+        if creation_high == 2:
+            kernel32.WaitForSingleObject.assert_called_once_with(handle, 0)
+        else:
+            kernel32.WaitForSingleObject.assert_not_called()
+        kernel32.CloseHandle.assert_called_once_with(handle)
+
+        proc = SimpleNamespace(pid=pid, _handle=handle)
+        assert (
+            _windows_pinned_process_has_exited(proc, identity["creation_time"])
+            is exited
+        )
 
 
 def test_unregistered_windows_worker_is_not_signalled_by_command_line():
