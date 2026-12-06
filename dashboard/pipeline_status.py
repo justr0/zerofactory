@@ -27,23 +27,11 @@ STOP_FLAGS = (
     "worker_teardown_unconfirmed",
 )
 INSPECT = "Inspect the task activity."
-TERMINAL_OUTCOMES = {
-    "merged": ("merged", "Merged"),
-    "automerged": ("merged", "Merged"),
-    "closed": ("pr_closed", "PR closed"),
-    "completed_no_diff": ("no_changes", "Completed without changes"),
-}
 
 # Audit IDs distinguish successive transitions even within the same second.
 LIFECYCLE_ACTIONS_SQL = """
     ('status_change', 'move', 'manual_done', 'recover_task',
      'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
-"""
-TERMINAL_ACTIVITY_ID_SQL = f"""
-    SELECT MAX(id) FROM task_activity WHERE task_id = t.id AND (
-        (actor = 'dispatcher' AND action IN ('merged', 'automerged', 'closed', 'completed_no_diff'))
-        OR action IN {LIFECYCLE_ACTIONS_SQL}
-    )
 """
 
 
@@ -116,8 +104,9 @@ def project(
         )
 
     if stage == "done":
-        key, label = TERMINAL_OUTCOMES.get(action, ("done", "Done"))
-        return result(key, label)
+        # Retention can erase a later lifecycle without erasing an older
+        # outcome. No audit entry is bound to this row's current completion.
+        return result("done", "Done")
     if stage in ("blocked", "awaiting_merge"):
         kind = meta.get("blocked_reason_type")
         reason = task.get("blocked_reason")
@@ -573,24 +562,6 @@ def read_facts(
             transition_ids,
         ):
             events.setdefault(row["task_id"], []).append(dict(row))
-    done_ids = tuple(
-        task_id for task_id, task in ids.items() if task["stage"] == "done"
-    )
-    if done_ids:
-        # Terminal writers stamp the row and outcome together. Later edits can
-        # advance updated_at, but an outcome newer than the row is not proof
-        # of this completion: a clock rollback can leave it after newer audit
-        # IDs were pruned. Apply the check after selecting the last audit by ID.
-        done_placeholders = ",".join("?" for _ in done_ids)
-        for row in cursor.execute(
-            f"""
-            SELECT a.id, a.task_id, a.actor, a.action
-            FROM tasks t JOIN task_activity a ON a.id = ({TERMINAL_ACTIVITY_ID_SQL})
-            WHERE t.id IN ({done_placeholders}) AND a.created_at <= t.updated_at
-            """,
-            done_ids,
-        ):
-            events[row["task_id"]] = [dict(row)]
     try:
         stopped = {
             (r[0], r[1])

@@ -1,4 +1,4 @@
-"""Completion labels reflect only the evidence left by normal audit retention."""
+"""Historical outcomes cannot identify the current completion after retention."""
 
 import json
 import sqlite3
@@ -142,78 +142,76 @@ def _completion_status(conn, db_path):
     return status["key"], status["label"]
 
 
-@pytest.mark.parametrize("expired", [True, False], ids=["expired", "at-cutoff"])
 @pytest.mark.parametrize(
-    ("action", "expected"),
-    [
-        ("merged", ("merged", "Merged")),
-        ("automerged", ("merged", "Merged")),
-        ("closed", ("pr_closed", "PR closed")),
-        ("completed_no_diff", ("no_changes", "Completed without changes")),
-    ],
+    "action", ["merged", "automerged", "closed", "completed_no_diff"]
 )
-def test_completion_after_pruning(
-    retention_db, initialized_db, api_client, monkeypatch, action, expected, expired
-):
-    conn, complete = retention_db
-    now = 1_700_000_000
-    cutoff = now - 7 * 86400
-    completed_at = cutoff - int(expired)
-    complete(action, completed_at)
-    assert _completion_status(conn, initialized_db) == expected
-
-    with monkeypatch.context() as clock:
-        clock.setattr("dashboard.routes.tasks.time.time", lambda: completed_at + 1)
-        response = api_client.patch(
-            "/api/plugins/zerofactory/tasks/task",
-            json={"title": "Edited after completion"},
-        )
-    assert response.status_code == 200, response.text
-    assert _completion_status(conn, initialized_db) == expected
-    monkeypatch.setattr("dashboard.db.time", SimpleNamespace(time=lambda: now))
-
-    prune_old_activity(conn, retention_days=7, vacuum=False)
-
-    retained = conn.execute(
-        "SELECT action FROM task_activity WHERE actor = 'dispatcher'"
-    )
-    assert [row["action"] for row in retained] == ([] if expired else [action])
-    # A linked PR alone is not outcome evidence once the audit expires.
-    expected_after_prune = ("done", "Done") if expired else expected
-    assert _completion_status(conn, initialized_db) == expected_after_prune
-
-
-def test_manual_done_after_rollback_cannot_inherit_pruned_lifecycle_outcome(
-    retention_db, initialized_db, api_client, monkeypatch
+def test_title_edit_cannot_revive_a_previous_completion_outcome(
+    retention_db, initialized_db, api_client, monkeypatch, action
 ):
     conn, complete = retention_db
     completed_at = 1_700_000_000
     rolled_back_at = completed_at - 86400
-    complete("completed_no_diff", completed_at)
-    assert _completion_status(conn, initialized_db) == (
-        "no_changes",
-        "Completed without changes",
+    complete(action, completed_at)
+    original = conn.execute(
+        "SELECT status, assignee, pr_url FROM tasks WHERE id = 'task'"
+    ).fetchone()
+    assert original["status"] == "done"
+
+    audit_sql = (
+        "SELECT id, action, created_at FROM task_activity "
+        "WHERE task_id = 'task' ORDER BY id"
     )
+    original_audits = [tuple(row) for row in conn.execute(audit_sql)]
+    assert any(a == action and at == completed_at for _, a, at in original_audits)
 
     endpoint = "/api/plugins/zerofactory/tasks/task"
     with monkeypatch.context() as rollback:
         rollback.setattr("dashboard.routes.tasks.time.time", lambda: rolled_back_at)
+        if original["pr_url"]:
+            rollback.setattr(
+                scheduler,
+                "_read_pr_for_branch_cleanup",
+                lambda url, _: {
+                    "url": url,
+                    "id": "PR_node",
+                    "state": "CLOSED" if action == "closed" else "MERGED",
+                },
+            )
         triaged = api_client.post(f"{endpoint}/triage")
         assert triaged.status_code == 200, triaged.text
-        moved = api_client.post(f"{endpoint}/move", json={"status": "done"})
+        moved = api_client.post(
+            f"{endpoint}/move",
+            json={"status": "done", "assignee": original["assignee"]},
+        )
         assert moved.status_code == 200, moved.text
     assert (moved.json()["prev_status"], moved.json()["status"]) == ("triage", "done")
     assert _completion_status(conn, initialized_db) == ("done", "Done")
 
-    audit_sql = "SELECT id, action, created_at FROM task_activity WHERE task_id = 'task' ORDER BY id"
-    outcome, *newer = [tuple(row) for row in conn.execute(audit_sql)]
-    assert outcome[1:] == ("completed_no_diff", completed_at)
-    assert {"triage_dispatched", "move"} <= {action for _, action, _ in newer}
+    newer = [tuple(row) for row in conn.execute(audit_sql)][len(original_audits) :]
+    assert {"triage_dispatched", "move"} <= {a for _, a, _ in newer}
     assert all(at == rolled_back_at for _, _, at in newer)
+    with monkeypatch.context() as retention:
+        retention.setattr(
+            "dashboard.db.time", SimpleNamespace(time=lambda: completed_at + 7 * 86400)
+        )
+        assert prune_old_activity(conn, retention_days=7, vacuum=False) == len(newer)
+    conn.commit()
+    assert [tuple(row) for row in conn.execute(audit_sql)] == original_audits
+    assert _completion_status(conn, initialized_db) == ("done", "Done")
 
-    monkeypatch.setattr(
-        "dashboard.db.time", SimpleNamespace(time=lambda: completed_at + 7 * 86400)
+    edited_at = completed_at + 7 * 86400 + 1
+    with monkeypatch.context() as caught_up:
+        caught_up.setattr("dashboard.routes.tasks.time.time", lambda: edited_at)
+        edited = api_client.patch(endpoint, json={"title": "Edited after manual Done"})
+    assert edited.status_code == 200, edited.text
+    row = conn.execute(
+        "SELECT title, updated_at, assignee, pr_url, metadata FROM tasks WHERE id = 'task'"
+    ).fetchone()
+    assert (row["title"], row["updated_at"]) == ("Edited after manual Done", edited_at)
+    assert (row["assignee"], row["pr_url"]) == (
+        original["assignee"],
+        original["pr_url"],
     )
-    assert prune_old_activity(conn, retention_days=7, vacuum=False) == len(newer)
-    assert [tuple(row) for row in conn.execute(audit_sql)] == [outcome]
+    if action == "completed_no_diff":
+        assert json.loads(row["metadata"])["no_commit_retries"] == 1
     assert _completion_status(conn, initialized_db) == ("done", "Done")
