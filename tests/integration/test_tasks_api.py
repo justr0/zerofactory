@@ -2,7 +2,6 @@
 
 import json
 import subprocess
-import time
 from collections.abc import Mapping
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -76,9 +75,9 @@ def test_pipeline_status_prefers_current_pr_observation(
     api_client, create_task, initialized_db, monkeypatch
 ):
     from dashboard import pipeline_status
-    from dispatcher import pipeline_observation
+    from dispatcher import pipeline_observation as observation
 
-    observed = now = int(time.time())
+    observed = now = 1_800_000_000
     monkeypatch.setattr(pipeline_status, "time", lambda: now)
     pr = "https://github.com/example/repo/pull/1"
     task_id, url = create_task("Approved pull request", status="blocked", pr_url=pr)
@@ -99,12 +98,10 @@ def test_pipeline_status_prefers_current_pr_observation(
         return status
 
     unchecked = statuses()
-    assert unchecked["key"] == "check_pr"
-    assert "observed_at" not in unchecked
-    task = _persisted_task(task_id)
-    fence = pipeline_observation.begin_pr_observation(task, initialized_db)
+    assert unchecked["key"] == "check_pr" and "observed_at" not in unchecked
+    fence = observation.begin_pr_observation(_persisted_task(task_id), initialized_db)
     assert fence is not None
-    pipeline_observation.publish_pr_observation(
+    observation.publish_pr_observation(
         task_id,
         initialized_db,
         fence,
@@ -150,10 +147,8 @@ def test_pipeline_status_reads_dependencies_in_task_snapshot(
         batches.append({row["id"] for row in rows})
         with get_db_conn() as writer, writer:
             writer.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
-            writer.execute(
-                "DELETE FROM task_links WHERE parent_id=? AND child_id=?",
-                (child, downstream),
-            )
+            delete_link = "DELETE FROM task_links WHERE parent_id=? AND child_id=?"
+            writer.execute(delete_link, (child, downstream))
         return read_facts(cursor, rows, db_path)
 
     monkeypatch.setattr(tasks, "read_facts", change_links_after_task_read)
@@ -1666,9 +1661,6 @@ def test_interview_reply_requires_current_question_when_bound(
     task_id, url = create_task("Pending interview", status="triage", assignee="human")
     reply_url = f"{url}/interview-reply"
 
-    def set_metadata(**metadata):
-        _set_human_gate(task_id, "Pending", awaiting_interview=True, **metadata)
-
     monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
     monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
     dispatch = Mock()
@@ -1683,12 +1675,15 @@ def test_interview_reply_requires_current_question_when_bound(
             assert task["interview_question_id"] == pair["question_id"]
         return pair
 
+    def reopen(**metadata):
+        _set_human_gate(task_id, "Pending", awaiting_interview=True, **metadata)
+        return interview()
+
     def reject_stale(question_id):
         before = _task_snapshot(api_client, task_id, url)
         payload = {"selection": "Option A", "question_id": question_id}
-        response = api_client.post(reply_url, json=payload)
-        assert response.status_code == 409
-        assert "Refresh the task" in response.json()["detail"]
+        res = api_client.post(reply_url, json=payload)
+        assert res.status_code == 409 and "Refresh the task" in res.json()["detail"]
         assert _task_snapshot(api_client, task_id, url) == before
         dispatch.assert_not_called()
 
@@ -1702,20 +1697,17 @@ def test_interview_reply_requires_current_question_when_bound(
             ).lastrowid
 
     def fallback(spec):
-        set_metadata(active_interview=spec)
-        pair = interview()
+        pair = reopen(active_interview=spec)
         assert pair["question"] is pair["reply"] is None
         assert pair["active_interview"] == spec
         token = pair["question_id"]
         assert token.startswith("metadata:")
         return token
 
-    set_metadata()
-    assert interview()["question_id"] is None
+    assert reopen()["question_id"] is None
     reject_stale(1)
     spec = {"question": "Stable keys?", "options": [{"id": "A", "title": "Stable"}]}
-    set_metadata(active_interview=spec, last_interview_reply={"selection": "Earlier"})
-    pair = interview()
+    pair = reopen(active_interview=spec, last_interview_reply={"selection": "Earlier"})
     assert pair["active_interview"] is pair["question_id"] is None
     observed = fallback(spec)
     spec = {"options": [{"title": "Stable", "id": "A"}], "question": "Stable keys?"}
@@ -1799,8 +1791,7 @@ def test_stop_requires_current_confirmed_execution(
     monkeypatch.setattr(pm, "IS_WINDOWS", True)
     monkeypatch.setattr(pm, "_win_pid_alive", lambda pid: pid == 4242)
     monkeypatch.setitem(pm._active_workers, task_id, proc)
-    live = Mock(return_value=True)
-    monkeypatch.setattr(pm, "observe_windows_worker", live)
+    monkeypatch.setattr(pm, "observe_windows_worker", Mock(return_value=True))
     terminate = attach_builder_execution(
         task_id, "observed", worker_process_identity=identity, started_at=1_800_000_000
     )
@@ -1808,7 +1799,7 @@ def test_stop_requires_current_confirmed_execution(
         _ensure_superseded_worker_stop_table(conn.cursor())
     status = api_client.get(url).raise_for_status().json()["task"]["pipeline_status"]
     expected = status["worker_execution_id"]
-    live.return_value = change != "unconfirmed"
+    pm.observe_windows_worker.return_value = change != "unconfirmed"
     row = _persisted_task(task_id)
     metadata = json.loads(row["metadata"])
     if change == "packaging":
@@ -1827,16 +1818,15 @@ def test_stop_requires_current_confirmed_execution(
                 (task_id, json.dumps({**identity, "pid": 4243})),
             )
     before = _task_snapshot(api_client, task_id, url)
-    response = api_client.post(f"{url}/stop", params={"expected_execution_id": expected})
+    res = api_client.post(f"{url}/stop", params={"expected_execution_id": expected})
     if change == "current":
-        assert response.raise_for_status().json()["stopped"] is True
+        assert res.raise_for_status().json()["stopped"] is True
         saved = _persisted_task(task_id)
         assert (saved["status"], saved["worker_pid"]) == ("blocked", None)
         terminate.assert_called_once()
         assert terminate.call_args.kwargs["execution_id"] == expected
     else:
-        assert response.status_code == 409
-        assert "Refresh the task" in response.json()["detail"]
+        assert res.status_code == 409 and "Refresh the task" in res.json()["detail"]
         terminate.assert_not_called()
         assert _task_snapshot(api_client, task_id, url) == before
         if change == "quarantine":

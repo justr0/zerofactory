@@ -470,12 +470,19 @@ def _expect_response(page, path, method="GET"):
     )
 
 
+def _open_paused_dashboard(page, url, at=None):
+    at = at or datetime.now(timezone.utc) + timedelta(seconds=1)
+    page.clock.install(time=at - timedelta(seconds=1))
+    page.clock.pause_at(at)
+    page.goto(url)
+    return page.get_by_role("dialog")
+
+
 def test_task_pr_url_poll_preserves_draft_playwright(
     api_client, make_dashboard_task, playwright_dashboard
 ):
     page, expect, url = playwright_dashboard
 
-    base = "/api/plugins/zerofactory/tasks"
     pr_base = "https://github.com/example/repo/pull/"
     initial, unedited, concurrent, draft, other = (
         pr_base + str(number) for number in range(1, 6)
@@ -483,8 +490,8 @@ def test_task_pr_url_poll_preserves_draft_playwright(
     title, other_title = "Task with editable PR", "Task with a different PR"
 
     task_id = make_dashboard_task(title, pr_url=initial)
-    make_dashboard_task(other_title, pr_url=other)
-    task_path = f"{base}/{task_id}"
+    other_id = make_dashboard_task(other_title, pr_url=other)
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
 
     page.clock.install()
     page.goto(url)
@@ -492,15 +499,12 @@ def test_task_pr_url_poll_preserves_draft_playwright(
     field = dialog.get_by_placeholder("e.g. https://github.com/owner/repo/pull/123")
     server_link = dialog.get_by_role("link", name="Open Link")
 
-    def open_task(name):
-        page.locator(f'[role="button"][aria-label$="{name}"]').click()
-
     def update_server_url(pr_url):
         api_client.patch(task_path, json={"pr_url": pr_url}).raise_for_status()
         page.clock.fast_forward(8_000)
         expect(server_link).to_have_attribute("href", pr_url)
 
-    open_task(title)
+    page.get_by_role("button", name=f"Open task {task_id}:").click()
     expect(field).to_have_value(initial)
     update_server_url(unedited)
     expect(field).to_have_value(unedited)
@@ -517,7 +521,7 @@ def test_task_pr_url_poll_preserves_draft_playwright(
     field.fill(initial)
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
-    open_task(other_title)
+    page.get_by_role("button", name=f"Open task {other_id}:").click()
     expect(field).to_have_value(other)
 
 
@@ -541,13 +545,9 @@ def test_open_task_polls_linked_blockers_playwright(
             [(child_id, "human", f"Discussion note {i}", i) for i in range(100)],
         )
 
-    browser_now = datetime.now(timezone.utc)
-    page.clock.install(time=browser_now - timedelta(seconds=1))
-    page.clock.pause_at(browser_now)
-    page.goto(url)
+    dialog = _open_paused_dashboard(page, url)
     page.get_by_role("button", name=f"Open task {child_id}:").click()
 
-    dialog = page.get_by_role("dialog")
     status = dialog.locator("[data-pipeline-status]")
     upstream_heading = dialog.get_by_text("Upstream Dependencies:", exact=True)
     upstream = upstream_heading.locator("..")
@@ -693,11 +693,8 @@ def test_pipeline_status_on_cards_and_details(
     )
 
     browser_now = datetime.fromtimestamp(now - 300, timezone.utc)
-    page.clock.install(time=browser_now - timedelta(seconds=1))
-    page.clock.pause_at(browser_now)
-    page.goto(url)
+    dialog = _open_paused_dashboard(page, url, at=browser_now)
     assert page.evaluate("Date.now()") == (now - 300) * 1000
-    dialog = page.get_by_role("dialog")
 
     def card(task):
         return page.get_by_role("button", name=f"Open task {task}:")
@@ -958,12 +955,8 @@ def test_open_task_refreshes_interview_playwright(
     def read_task():
         return api_client.get(task_path).raise_for_status().json()["task"]
 
-    now = datetime.now(timezone.utc)
-    page.clock.install(time=now)
-    page.clock.pause_at(now + timedelta(seconds=1))
-    page.goto(url)
+    dialog = _open_paused_dashboard(page, url)
     page.locator(f'[role="button"][aria-label$="{title}"]').click()
-    dialog = page.get_by_role("dialog")
     choose_a = dialog.get_by_role("button", name="Choose Option A")
     expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
     expect(choose_a).to_have_count(0)
@@ -1023,9 +1016,8 @@ def test_open_task_refreshes_interview_playwright(
     before_click = read_task()
     with _expect_response(page, reply_path, "POST") as rejected:
         choose_a.click()
-    conflict = rejected.value
-    assert conflict.status == 409
-    data = conflict.request.post_data_json
+    assert rejected.value.status == 409
+    data = rejected.value.request.post_data_json
     assert data["question_id"] == replacement_id
     assert data["selection"] == "Option A: Active keys first"
     expect(dialog.get_by_text(latest_question, exact=True)).to_be_visible()
@@ -1039,15 +1031,15 @@ def test_open_task_refreshes_interview_playwright(
     expect(draft).to_have_value(draft_text)
 
 
+@pytest.mark.parametrize("poll_sees_b", [False, True], ids=["skipped-B", "saw-B"])
 def test_metadata_only_interview_accepts_custom_answer_playwright(
-    api_client, make_dashboard_task, playwright_dashboard
+    api_client, make_dashboard_task, playwright_dashboard, poll_sees_b
 ):
     page, expect, url = playwright_dashboard
-    title = "Metadata-only pending interview"
-    question = "Choose a migration date"
+    question, replacement = "Choose a migration date", "Choose a rollback date"
     active_interview = {"question": question, "options": []}
     task_id = make_dashboard_task(
-        title,
+        "Metadata-only pending interview",
         status="triage",
         assignee="human",
         metadata={"awaiting_interview": True, "active_interview": active_interview},
@@ -1055,27 +1047,60 @@ def test_metadata_only_interview_accepts_custom_answer_playwright(
     task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
     task = api_client.get(task_path).raise_for_status().json()["task"]
     assert task["stage"] == "interview"
-    page.goto(url)
+    reply_path = f"{task_path}/interview-reply"
+    posts = []
+
+    def record_reply(request):
+        if request.method == "POST" and urlparse(request.url).path == reply_path:
+            posts.append(request.post_data_json.get("question_id"))
+
+    page.on("request", record_reply)
+    dialog = _open_paused_dashboard(page, url)
     with _expect_response(page, f"{task_path}/interview") as loaded:
         page.get_by_role("button", name=f"Open task {task_id}:").click()
     pair = loaded.value.json()
-    assert pair["question"] is None
-    assert pair["active_interview"] == active_interview
-    dialog = page.get_by_role("dialog")
-    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
-    answer = "After the release"
-    dialog.get_by_placeholder("Type your custom decision").fill(answer)
-    with _expect_response(page, f"{task_path}/interview-reply", "POST") as submitted:
-        dialog.get_by_role("button", name="Submit Custom Answer").click()
-    reply = submitted.value
-    assert reply.status == 200
-    question_id = reply.request.post_data_json["question_id"]
-    assert question_id == pair["question_id"]
+    assert (pair["question"], pair["active_interview"]) == (None, active_interview)
+    question_id = pair["question_id"]
     assert isinstance(question_id, str) and question_id.startswith("metadata:")
-    recorded = api_client.get(task_path).raise_for_status().json()["task"]
-    assert recorded["metadata"]["last_interview_reply"]["selection"] == (
-        f"Custom / Other: {answer}"
-    )
+    draft = dialog.get_by_placeholder("Type your custom decision")
+    submit = dialog.get_by_role("button", name="Submit Custom Answer")
+    link = dialog.get_by_role("link", name="Open Link")
+    answer = "After the release"
+
+    def replace_question(text, **fields):
+        metadata = {"active_interview": {**active_interview, "question": text}}
+        api_client.patch(
+            task_path, json={"metadata": metadata, **fields}
+        ).raise_for_status()
+
+    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+    draft.fill(answer)
+    pr_url = "https://github.com/example/repo/pull/1"
+    replace_question(replacement, pr_url=pr_url)
+    with _expect_response(page, reply_path, "POST") as rejected:
+        submit.click()
+    assert rejected.value.status == 409
+    replacement_text = dialog.get_by_text(replacement, exact=True)
+    expect(replacement_text).to_be_visible()
+    expect(link).to_have_count(0)
+    expect(draft).to_have_value(answer)
+    if poll_sees_b:
+        page.clock.fast_forward(9_000)
+        # Wait for the dialog to apply the poll, even if B is already visible.
+        expect(link).to_have_attribute("href", pr_url)
+        expect(replacement_text).to_be_visible()
+
+    replace_question(question)
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+    expect(draft).to_have_value(answer)
+    assert posts == [question_id]
+    with _expect_response(page, reply_path, "POST") as submitted:
+        submit.click()
+    assert submitted.value.status == 200
+    assert posts == [question_id, question_id]
+    recorded = api_client.get(task_path).raise_for_status().json()["task"]["metadata"]
+    assert recorded["last_interview_reply"]["selection"] == f"Custom / Other: {answer}"
 
 
 def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeypatch):

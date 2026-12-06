@@ -2856,17 +2856,15 @@ var ZeroFactoryDashboard = (function(exports) {
 	//#region dashboard/src/components/GrillInterviewPanel.jsx
 	var STALE_QUESTION_MESSAGE = "The interview question changed. Refresh the task and review the current question before answering.";
 	function GrillInterviewPanel({ task, detailVersion, lastInterviewReply, canStartTriage, loadTaskDetails, loadTasksAndStats, showToast = () => {} }) {
-		const { id: taskId, stage, interview_question_id: projectedQuestionId } = task;
+		const { id: taskId, stage, interview_question_id: projectedQuestionId = null, sessionVersion } = task;
 		const isInterview = stage === "interview";
 		const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
 		const [read, setRead] = useState(null);
-		const [attempt, setAttempt] = useState(0);
-		const [rejectedQuestionId, setRejectedQuestionId] = useState(null);
 		const [customNotes, setCustomNotes] = useState("");
 		const [submittingKey, setSubmittingKey] = useState(null);
 		const [isSubmitting, setIsSubmitting] = useState(false);
 		const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
-		const request = useMemo(() => ({
+		const detail = useMemo(() => ({
 			taskId,
 			isInterview,
 			projectedQuestionId,
@@ -2874,7 +2872,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			selection,
 			notes,
 			detailVersion,
-			attempt
+			sessionVersion
 		}), [
 			taskId,
 			isInterview,
@@ -2883,8 +2881,23 @@ var ZeroFactoryDashboard = (function(exports) {
 			selection,
 			notes,
 			detailVersion,
-			attempt
+			sessionVersion
 		]);
+		const [{ seen, request }, setLookup] = useState(() => ({
+			seen: detail,
+			request: detail
+		}));
+		if (seen !== detail) {
+			const questionId = read?.request === request && read.pair ? read.pair.question_id : request.projectedQuestionId;
+			setLookup({
+				seen: detail,
+				request: detail.projectedQuestionId !== questionId || detail.taskId !== seen.taskId || detail.isInterview !== seen.isInterview || detail.repliedAt !== seen.repliedAt || detail.selection !== seen.selection || detail.notes !== seen.notes || detail.detailVersion !== seen.detailVersion ? detail : request
+			});
+		}
+		const refresh = () => setLookup((current) => ({
+			seen: current.seen,
+			request: { ...current.seen }
+		}));
 		useEffect(() => {
 			let active = true;
 			fetchJSON(`${API_BASE}/tasks/${request.taskId}/interview`).then((pair) => {
@@ -2909,15 +2922,14 @@ var ZeroFactoryDashboard = (function(exports) {
 		}, "Could not load the interview.", " ", /* @__PURE__ */ React.createElement("button", {
 			type: "button",
 			className: "font-semibold underline",
-			onClick: () => setAttempt((current) => current + 1)
+			onClick: refresh
 		}, "Retry"));
 		const { question, reply, question_id: questionId, active_interview: activeInterview } = read.pair;
 		const interview = parseActiveGrillQuestion(question, reply, activeInterview);
-		const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
+		const canAnswer = isInterview && questionId != null;
 		const handleReplyError = (err, action) => {
 			if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
-				setRejectedQuestionId(questionId);
-				setAttempt((current) => current + 1);
+				refresh();
 				showToast(STALE_QUESTION_MESSAGE, "warning");
 				return;
 			}
@@ -6067,7 +6079,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						children,
 						interview_question_id,
 						pipeline_status,
-						pipelineStatusRequestedAt
+						pipelineStatusRequestedAt,
+						sessionVersion: (prev.sessionVersion ?? 0) + 1
 					} : {},
 					session_progress: session_progress || prev.session_progress
 				} : prev);

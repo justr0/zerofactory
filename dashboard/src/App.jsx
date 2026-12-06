@@ -1463,7 +1463,11 @@ export function ZeroFactoryKanbanApp() {
         const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, session_progress } = task;
         setSelectedTask(prev => prev?.id === taskId ? {
           ...prev,
-          ...(stage ? { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, pipelineStatusRequestedAt } : {}),
+          ...(stage ? {
+            status, stage, ui_column, pr_url, metadata, assignee, parents, children,
+            interview_question_id, pipeline_status, pipelineStatusRequestedAt,
+            sessionVersion: (prev.sessionVersion ?? 0) + 1
+          } : {}),
           session_progress: session_progress || prev.session_progress,
         } : prev);
         return Boolean(session_progress);

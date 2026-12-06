@@ -16,23 +16,32 @@ export function GrillInterviewPanel({
   loadTasksAndStats,
   showToast = () => {}
 }) {
-  const { id: taskId, stage, interview_question_id: projectedQuestionId } = task;
+  const { id: taskId, stage, interview_question_id: projectedQuestionId = null, sessionVersion } = task;
   const isInterview = stage === "interview";
   const { replied_at: repliedAt, selection, notes } = lastInterviewReply ?? {};
   const [read, setRead] = useState(null);
-  const [attempt, setAttempt] = useState(0);
-  const [rejectedQuestionId, setRejectedQuestionId] = useState(null);
   const [customNotes, setCustomNotes] = useState("");
   const [submittingKey, setSubmittingKey] = useState(null); // which option key is currently submitting
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDispatchingTriage, setIsDispatchingTriage] = useState(false);
 
-  // Check the question identity as well as stage and reply: a replacement
-  // question can arrive without either the stage or the last reply changing.
-  const request = useMemo(
-    () => ({ taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, attempt }),
-    [taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, attempt]
+  const detail = useMemo(
+    () => ({ taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, sessionVersion }),
+    [taskId, isInterview, projectedQuestionId, repliedAt, selection, notes, detailVersion, sessionVersion]
   );
+  const [{ seen, request }, setLookup] = useState(() => ({ seen: detail, request: detail }));
+  if (seen !== detail) {
+    // Compare each new receipt against the displayed read, not the last poll:
+    // a conflict refresh may have already shown a different question.
+    const questionId = read?.request === request && read.pair
+      ? read.pair.question_id : request.projectedQuestionId;
+    const changed = detail.projectedQuestionId !== questionId || detail.taskId !== seen.taskId
+      || detail.isInterview !== seen.isInterview || detail.repliedAt !== seen.repliedAt
+      || detail.selection !== seen.selection || detail.notes !== seen.notes
+      || detail.detailVersion !== seen.detailVersion;
+    setLookup({ seen: detail, request: changed ? detail : request });
+  }
+  const refresh = () => setLookup(current => ({ seen: current.seen, request: { ...current.seen } }));
   useEffect(() => {
     let active = true;
     fetchJSON(`${API_BASE}/tasks/${request.taskId}/interview`)
@@ -49,7 +58,7 @@ export function GrillInterviewPanel({
         <button
           type="button"
           className="font-semibold underline"
-          onClick={() => setAttempt(current => current + 1)}
+          onClick={refresh}
         >
           Retry
         </button>
@@ -58,14 +67,13 @@ export function GrillInterviewPanel({
   }
   const { question, reply, question_id: questionId, active_interview: activeInterview } = read.pair;
   const interview = parseActiveGrillQuestion(question, reply, activeInterview);
-  const canAnswer = isInterview && questionId != null && questionId !== rejectedQuestionId;
+  const canAnswer = isInterview && questionId != null;
 
   const handleReplyError = (err, action) => {
     // Preserve other conflicts' details (e.g. checkout provisioning), but
     // handle a status-only response when no detail is available.
     if (err.message.includes(STALE_QUESTION_MESSAGE) || err.message === "HTTP 409") {
-      setRejectedQuestionId(questionId);
-      setAttempt(current => current + 1);
+      refresh();
       showToast(STALE_QUESTION_MESSAGE, "warning");
       return;
     }
