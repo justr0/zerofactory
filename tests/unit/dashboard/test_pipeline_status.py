@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from multiprocessing import get_context
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +22,22 @@ def _packaging_child(rows, db, channel):
         for finish in finishes:
             if finish is not None:
                 finish()
+
+
+def _packaging_pre_replace_child(row, db, channel):
+    from unittest.mock import patch
+
+    def exit_before_replace(temp, pointer):
+        assert pointer == temp.with_name("current")
+        channel.send(temp.name)
+        channel.recv()
+        os._exit(17)
+
+    with (
+        closing(sqlite3.connect(db)) as conn,
+        patch.object(Path, "replace", exit_before_replace),
+    ):
+        observation.begin_packaging(row, db, conn)
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
@@ -95,6 +112,147 @@ def test_packaging_attempt_across_processes(initialized_db, crash, attempt_count
             process.terminate()
             process.join(10)
         parent.close()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize("with_replacement", [False, True])
+def test_idle_dispatch_reaps_packaging_crash_before_replace(
+    initialized_db, with_replacement
+):
+    from dispatcher.scheduler import run_dispatch_cycle
+
+    row = dict(id="test-unpublished-packaging", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    pointer = folder / "current"
+    context = get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(
+        target=_packaging_pre_replace_child, args=(row, initialized_db, child)
+    )
+    process.start()
+    child.close()
+    replacement_finish = None
+    try:
+        assert parent.poll(10)
+        temp = folder / parent.recv()
+        leaf = temp.with_suffix("")
+        assert temp.is_file()
+        assert leaf.is_file()
+        assert not pointer.exists()
+
+        result = run_dispatch_cycle(initialized_db)
+        assert result["ok"] and result["dispatched"] == 0, result
+        assert temp.is_file()
+        assert leaf.is_file()
+        assert not pointer.exists()
+
+        parent.send(None)
+        process.join(10)
+        assert process.exitcode == 17
+        assert temp.is_file()
+        assert leaf.is_file()
+        assert not pointer.exists()
+
+        if with_replacement:
+            with closing(sqlite3.connect(initialized_db)) as conn:
+                replacement_finish = observation.begin_packaging(
+                    row, initialized_db, conn
+                )
+            assert replacement_finish is not None
+            replacement = pointer.read_bytes()
+
+        for _ in range(3):
+            result = run_dispatch_cycle(initialized_db)
+            assert result["ok"] and result["dispatched"] == 0, result
+        assert not temp.exists()
+        assert not leaf.exists()
+        if with_replacement:
+            assert pointer.read_bytes() == replacement
+            assert observation.packaging_active(row, initialized_db, [], None)
+        else:
+            assert not folder.exists()
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(10)
+        parent.close()
+        if replacement_finish is not None:
+            replacement_finish()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_sweep_resumes_large_folder_without_blocking_later_folder(
+    initialized_db,
+):
+    root = observation._attempt_dir("first", initialized_db).parent
+    root.mkdir(mode=0o700, parents=True)
+    for task in ("first", "second"):
+        observation._attempt_dir(task, initialized_db).mkdir(mode=0o700)
+    with observation._try_packaging_store_lock(root):
+        large, later = (path for path in root.iterdir() if path.is_dir())
+    for folder, count in ((large, observation._PACKAGING_SWEEP_BATCH * 2), (later, 1)):
+        for i in range(count):
+            nonce = f"{i:032x}"
+            (folder / nonce).touch()
+            (folder / f"{nonce}.tmp").touch()
+
+    observation.sweep_retired_packaging_pointers()
+    assert not later.exists()
+    assert any(large.iterdir())
+
+    for _ in range(5):
+        observation.sweep_retired_packaging_pointers()
+    assert not large.exists()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_packaging_sweep_requires_unpublished_attempt_leaf_to_be_unlocked(
+    initialized_db,
+):
+    folder = observation._attempt_dir("locked-unpublished", initialized_db)
+    folder.parent.mkdir(mode=0o700, parents=True)
+    folder.mkdir(mode=0o700)
+    leaf = folder / ("1" * 32)
+    temp = leaf.with_suffix(".tmp")
+    release = observation._open_leaf(leaf, publish=True)
+    try:
+        # Leave the store lock available to exercise the leaf probe itself.
+        temp.touch()
+        observation.sweep_retired_packaging_pointers()
+        assert leaf.is_file()
+        assert temp.is_file()
+    finally:
+        release()
+
+    observation.sweep_retired_packaging_pointers()
+    assert not folder.exists()
+
+
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+@pytest.mark.parametrize("with_pointer", [False, True])
+def test_packaging_sweep_reaps_artifacts_without_attempt_leaf(
+    initialized_db, with_pointer
+):
+    row = dict(id="missing-packaging-leaf", status="running")
+    folder = observation._attempt_dir(row["id"], initialized_db)
+    folder.parent.mkdir(mode=0o700, parents=True)
+    folder.mkdir(mode=0o700)
+    nonce = "1" * 32
+    payload = json.dumps(
+        dict(
+            version=1,
+            nonce=nonce,
+            fingerprint=observation.digest(row),
+            audit_watermark=0,
+        )
+    )
+    (folder / f"{nonce}.tmp").write_text(payload, encoding="utf-8")
+    if with_pointer:
+        (folder / "current").write_text(payload, encoding="utf-8")
+
+    observation.sweep_retired_packaging_pointers()
+
+    assert not folder.exists()
 
 
 @pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")

@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import stat
 import time
+from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, suppress
 from errno import EEXIST, ENOTEMPTY
@@ -397,50 +398,107 @@ def _remove_packaging_pointer(folder: Path, payload_hash: str) -> None:
 
 
 _PACKAGING_SWEEP_BATCH = 16
-_packaging_scan: tuple[Path, Generator[os.DirEntry[str], None, None]] | None = None
+_packaging_scan: tuple[Path, Generator[None, None, None]] | None = None
 
 
-def _packaging_entries(root: Path) -> Generator[os.DirEntry[str], None, None]:
+def _scan_packaging_attempts(root: Path) -> Generator[None, None, None]:
+    # These are traversal cursors, not retirement tickets. Rotate through a
+    # bounded set of folders so a large one cannot monopolize a cycle.
+    folders: deque[Generator[None, None, None]] = deque()
     with os.scandir(root) as entries:
-        yield from entries
+        root_exhausted = False
+        try:
+            while not root_exhausted or folders:
+                for _ in range(
+                    0 if root_exhausted else _PACKAGING_SWEEP_BATCH - len(folders)
+                ):
+                    entry = next(entries, None)
+                    if entry is None:
+                        root_exhausted = True
+                        break
+                    if re.fullmatch(r"[0-9a-f]{64}", entry.name):
+                        folder = Path(entry.path)
+                        with suppress(OSError, ValueError, KeyError, TypeError):
+                            _reap_packaging_attempt(folder)
+                        folders.append(_scan_packaging_folder(folder))
+
+                for _ in range(_PACKAGING_SWEEP_BATCH):
+                    if not folders:
+                        break
+                    scan = folders.popleft()
+                    with suppress(StopIteration):
+                        next(scan)
+                        folders.append(scan)
+                if not root_exhausted or folders:
+                    yield
+        finally:
+            for scan in folders:
+                scan.close()
+
+
+def _scan_packaging_folder(folder: Path) -> Generator[None, None, None]:
+    with suppress(OSError):
+        if not _private_dir(folder):
+            return
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"([0-9a-f]{32})(?:\.tmp)?", entry.name)
+                if match or entry.name == "current":
+                    with suppress(OSError, ValueError, KeyError, TypeError):
+                        _reap_packaging_attempt(folder, match[1] if match else None)
+                yield
+    with suppress(OSError):
+        if _private_dir(folder):
+            folder.rmdir()
 
 
 def _reap_abandoned_packaging_attempts(root: Path) -> None:
-    # Resume across cycles so live attempts cannot starve later entries.
     global _packaging_scan
     if _packaging_scan is None or _packaging_scan[0] != root:
         if _packaging_scan is not None:
             _packaging_scan[1].close()
-        _packaging_scan = root, _packaging_entries(root)
-    _, entries = _packaging_scan
-    for _ in range(_PACKAGING_SWEEP_BATCH):
-        entry = next(entries, None)
-        if entry is None:
-            _packaging_scan = None
-            break
-        if re.fullmatch(r"[0-9a-f]{64}", entry.name):
-            with suppress(OSError, ValueError, KeyError, TypeError):
-                _reap_abandoned_packaging_attempt(Path(entry.path))
+        _packaging_scan = root, _scan_packaging_attempts(root)
+    if next(_packaging_scan[1], False) is False:
+        _packaging_scan = None
 
 
-def _reap_abandoned_packaging_attempt(folder: Path) -> None:
+def _reap_packaging_attempt(folder: Path, nonce: str | None = None) -> None:
     if not _private_dir(folder):
         return
-    raw, data = _read_packaging_attempt(folder / "current")
-    if not re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]):
-        return
-    leaf = folder / _nonce(data)
-    # Publication holds the exclusive leaf handle before installing current.
-    # Under the store lock, a missing leaf or successful probe proves this
-    # attempt cannot be live. Contention and all other errors leave it alone.
+    payload_hash = None
     try:
-        if not _regular_leaf(leaf):
+        raw, data = _read_packaging_attempt(folder / "current")
+    except FileNotFoundError:
+        if nonce is None:
             return
-        _open_leaf(leaf, publish=False)()
-        leaf.unlink(missing_ok=True)
+    else:
+        current = _nonce(data)
+        if nonce is None or nonce == current:
+            if not re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]):
+                return
+            nonce = current
+            payload_hash = hashlib.sha256(raw).hexdigest()
+
+    # With publication excluded by the store lock, a missing leaf proves the
+    # attempt is inactive. An existing leaf must be regular and unlocked.
+    leaf = folder / nonce
+    try:
+        regular = _regular_leaf(leaf)
     except FileNotFoundError:
         pass
-    _remove_packaging_pointer(folder, hashlib.sha256(raw).hexdigest())
+    else:
+        if not regular:
+            return
+        # Teardown can still remove the leaf after releasing its handle.
+        with suppress(FileNotFoundError):
+            _open_leaf(leaf, publish=False)()
+            leaf.unlink(missing_ok=True)
+    temp = folder / f"{nonce}.tmp"
+    with suppress(FileNotFoundError):
+        if _regular_leaf(temp):
+            temp.unlink(missing_ok=True)
+    if payload_hash is not None:
+        _remove_packaging_pointer(folder, payload_hash)
 
 
 def _reap_retired_packaging_pointers(root: Path) -> None:
@@ -459,7 +517,7 @@ def _reap_retired_packaging_pointers(root: Path) -> None:
 
 
 def sweep_retired_packaging_pointers() -> None:
-    """Reap retired and abandoned pointers without waiting on a publisher."""
+    """Reap retired pointers and abandoned attempts without waiting on a publisher."""
     with suppress(OSError, ValueError, RuntimeError, ImportError, AttributeError):
         root = _packaging_root()
         if _private_dir(root):
