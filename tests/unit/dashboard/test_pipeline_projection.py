@@ -331,3 +331,96 @@ def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
             "VALUES ('park', 'user', 'comment', 100);"
         )
         assert at(189) == "approved"
+
+
+def _completion_status(conn, db_path):
+    task = row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = 'task'").fetchone())
+    tasks = [task]
+    facts = pipeline_status.read_facts(conn.cursor(), tasks)
+    pipeline_status.apply_status(tasks, facts, db_path)
+    status = task["pipeline_status"]
+    return status["key"], status["label"]
+
+
+@pytest.mark.parametrize(
+    "action,expected",
+    [
+        ("merged", ("merged", "Merged")),
+        ("automerged", ("merged", "Merged")),
+        ("closed", ("pr_closed", "PR closed")),
+        ("completed_no_diff", ("no_changes", "Completed without changes")),
+    ],
+)
+def test_completion_survives_activity_tail_cutoff(initialized_db, action, expected):
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, created_at, updated_at)
+            VALUES ('task', 'Completed', 'done', 100, 100),
+                   ('other', 'Unrelated', 'todo', 100, 100);
+        """)
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('task', 'dispatcher', ?, 100)",
+            (action,),
+        )
+        other_comment = (
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('other', 'user', 'comment', 101)"
+        )
+        conn.executemany(other_comment, [()] * 511)
+        assert _completion_status(conn, initialized_db) == expected
+        conn.execute(other_comment)
+        assert _completion_status(conn, initialized_db) == expected
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, created_at) "
+            "VALUES ('task', 'user', 'comment', 101)"
+        )
+        assert _completion_status(conn, initialized_db) == expected
+
+
+@pytest.mark.parametrize(
+    "transition_events",
+    [
+        (
+            ("status_change", "done -> triage"),
+            ("status_change", "triage -> done"),
+        ),
+        (
+            ("move", "Moved from done to triage"),
+            ("move", "Moved from triage to done"),
+        ),
+        (
+            (
+                "triage_dispatched",
+                "Dispatched task to zf-orchestrator for Grill-with-Docs triage",
+            ),
+            ("triage_split", "Separated into 2 Todo tasks: child-1, child-2"),
+        ),
+    ],
+)
+def test_completion_does_not_reuse_previous_lifecycle_outcome(
+    initialized_db, transition_events
+):
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            INSERT INTO tasks (id, title, status, created_at, updated_at)
+            VALUES ('task', 'Completed', 'done', 100, 100);
+            INSERT INTO task_activity (task_id, actor, action, created_at)
+            VALUES ('task', 'dispatcher', 'merged', 100);
+        """)
+        assert _completion_status(conn, initialized_db) == ("merged", "Merged")
+
+        # Reopen and complete within the same timestamp: audit IDs, not the
+        # row's update time, distinguish these transitions from the old merge.
+        for status, (action, details) in zip(
+            ("triage", "done"), transition_events, strict=True
+        ):
+            conn.execute("UPDATE tasks SET status = ? WHERE id = 'task'", (status,))
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES ('task', 'user', ?, ?, 100)",
+                (action, details),
+            )
+        assert _completion_status(conn, initialized_db) == ("done", "Done")

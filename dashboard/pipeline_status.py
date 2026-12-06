@@ -27,6 +27,12 @@ STOP_FLAGS = (
     "worker_teardown_unconfirmed",
 )
 INSPECT = "Inspect the task activity."
+TERMINAL_OUTCOMES = {
+    "merged": ("merged", "Merged"),
+    "automerged": ("merged", "Merged"),
+    "closed": ("pr_closed", "PR closed"),
+    "completed_no_diff": ("no_changes", "Completed without changes"),
+}
 
 
 def execution_id(task: dict) -> str | None:
@@ -72,12 +78,7 @@ def project(
         )
 
     if stage == "done":
-        key, label = {
-            "merged": ("merged", "Merged"),
-            "automerged": ("merged", "Merged"),
-            "closed": ("pr_closed", "PR closed"),
-            "completed_no_diff": ("no_changes", "Completed without changes"),
-        }.get(action, ("done", "Done"))
+        key, label = TERMINAL_OUTCOMES.get(action, ("done", "Done"))
         return result(key, label)
     if stage in ("blocked", "awaiting_merge"):
         kind = meta.get("blocked_reason_type")
@@ -423,8 +424,32 @@ def read_facts(
         "SELECT id, task_id, actor, action, substr(details, 1, 1024) AS details FROM task_activity ORDER BY id DESC LIMIT 512"
     ).fetchall()
     for row in tail:
-        if row["task_id"] in ids:
+        task = ids.get(row["task_id"])
+        if task is not None and task["stage"] != "done":
             events.setdefault(row["task_id"], []).append(dict(row))
+    done_ids = tuple(
+        task_id for task_id, task in ids.items() if task["stage"] == "done"
+    )
+    if done_ids:
+        done_placeholders = ",".join("?" for _ in done_ids)
+        outcomes = ",".join("?" for _ in TERMINAL_OUTCOMES)
+        # Dispatcher outcomes are emitted after the status write. A later move
+        # or other lifecycle transition wins over an outcome from a previous run.
+        for row in cursor.execute(
+            f"""
+            SELECT a.id, a.task_id, a.actor, a.action
+            FROM tasks t JOIN task_activity a ON a.id = (
+                SELECT MAX(id) FROM task_activity WHERE task_id = t.id AND (
+                    (actor = 'dispatcher' AND action IN ({outcomes}))
+                    OR action IN ('status_change', 'move', 'manual_done', 'recover_task',
+                                  'triage_dispatched', 'triage_split', 'approve_spec', 'reject_spec')
+                )
+            )
+            WHERE t.id IN ({done_placeholders})
+            """,
+            (*TERMINAL_OUTCOMES, *done_ids),
+        ):
+            events[row["task_id"]] = [dict(row)]
     try:
         stopped = {
             (r[0], r[1])
