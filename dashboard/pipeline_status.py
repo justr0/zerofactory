@@ -49,10 +49,6 @@ def project(
     meta = task.get("metadata")
     meta = meta if isinstance(meta, dict) else {}
     parents = task.get("blocking_parent_count", 0)
-    precommit, package_error = (
-        isinstance(meta.get(key), str) and bool(meta[key].strip())
-        for key in ("last_precommit_error", "last_packaging_error")
-    )
     held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
 
     def result(
@@ -154,13 +150,6 @@ def project(
             )
         return result("blocked", "Blocked", next_action=INSPECT)
     if stage == "packaging" and status == "running":
-        reason = (
-            "Precommit checks failed."
-            if precommit
-            else "A packaging attempt failed."
-            if package_error
-            else None
-        )
         if held:
             return result(
                 "awaiting_packaging",
@@ -177,15 +166,10 @@ def project(
         if packaging:
             return result(
                 "packaging_active",
-                "Retrying packaging" if reason else "Packaging in progress",
-                reason,
+                "Packaging in progress",
                 activity="dispatcher",
                 expires=int(now) + RUNTIME_TTL,
             )
-        # An old retry audit can match a reused row after ownership audits
-        # expire. The saved error alone does not establish that a retry is queued.
-        if reason:
-            return result("packaging_failed", "Packaging failed", reason, INSPECT)
         return result("awaiting_packaging", "Awaiting packaging")
     if stage in AGENT_STAGES:
         queued, active = AGENT_STAGES[stage]

@@ -1,6 +1,7 @@
 """Pipeline display is a projection, not a second task-state machine."""
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -149,28 +150,18 @@ from dispatcher.worktree import _handle_local_merge_conflict, _handle_precommit_
             {"last_precommit_error": "raw failure"},
             False,
             False,
-            "packaging_failed",
-            "Packaging failed",
+            "awaiting_packaging",
+            "Awaiting packaging",
             None,
         ),
         (
             "packaging",
             "running",
-            {"last_packaging_error": "raw failure", "packaging_retries": 1},
-            False,
-            False,
-            "packaging_failed",
-            "Packaging failed",
-            None,
-        ),
-        (
-            "packaging",
-            "running",
-            {"last_packaging_error": "raw failure"},
+            {"last_precommit_error": "raw failure"},
             False,
             True,
             "packaging_active",
-            "Retrying packaging",
+            "Packaging in progress",
             "dispatcher",
         ),
         ("review", "todo", {}, False, False, "review_queued", "Review queued", None),
@@ -250,6 +241,8 @@ def test_status_matrix(
     )
     assert result["active_session_id"] is None
     assert result["valid_until"] == (115 if activity else None)
+    if stage == "packaging":
+        assert result["reason"] is None
     assert "raw failure" not in str(result)
 
 
@@ -271,19 +264,17 @@ def test_fixed_blocker_reason_and_dependency_precedence():
     assert project(task, 100)["key"] == "dependencies"
 
 
-def test_packaging_handoff_takes_precedence_over_saved_error():
+def test_packaging_handoff_takes_precedence_over_live_attempt():
     task = dict(
         stage="packaging",
         status="running",
         workspace_path="/checkout",
         pr_url="https://github.com/org/repo/pull/2",
         metadata={
-            "last_packaging_error": "raw failure",
-            "packaging_retries": 1,
             "reviewer_handoff_pending": True,
         },
     )
-    assert project(task, 100)["label"] == "Reviewer handoff pending"
+    assert project(task, 100, packaging=True)["label"] == "Reviewer handoff pending"
 
 
 def test_pr_projection_expires_and_fences_audit(initialized_db, monkeypatch):
@@ -331,11 +322,6 @@ def _read_task_pipeline_status(conn, db_path):
     return task["pipeline_status"]
 
 
-def _task_pipeline_status(conn, db_path):
-    status = _read_task_pipeline_status(conn, db_path)
-    return status["key"], status["label"]
-
-
 def test_precommit_failure_does_not_identify_queued_or_active_builder(
     initialized_db, monkeypatch
 ):
@@ -376,7 +362,8 @@ def test_precommit_failure_does_not_identify_queued_or_active_builder(
         )
 
 
-def test_packaging_retry_audit_does_not_reappear_after_pr_reuse(
+@pytest.mark.skipif(os.name not in ("posix", "nt"), reason="requires platform locks")
+def test_recoverable_packaging_failure_stays_neutral_after_pr_relink(
     initialized_db, api_client, monkeypatch
 ):
     retry_at = 1_700_000_000
@@ -384,7 +371,16 @@ def test_packaging_retry_audit_does_not_reappear_after_pr_reuse(
     original_pr = "https://github.com/org/repo/pull/1"
     replacement_pr = "https://github.com/org/repo/pull/2"
     endpoint = "/api/plugins/zerofactory/tasks/task"
-    expected = ("packaging_failed", "Packaging failed")
+    monkeypatch.setattr(pipeline_status, "time", lambda: retry_at)
+    expected = {
+        "key": "awaiting_packaging",
+        "label": "Awaiting packaging",
+        "reason": None,
+        "next_action": None,
+        "activity": None,
+        "active_session_id": None,
+        "valid_until": None,
+    }
     with closing(sqlite3.connect(initialized_db)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -406,6 +402,8 @@ def test_packaging_retry_audit_does_not_reappear_after_pr_reuse(
         )
         conn.commit()
         retry_row = row_to_dict(conn.execute(task_sql).fetchone())
+        assert retry_row["metadata"]["last_packaging_error"] == "git push failed"
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
         audit_sql = (
             "SELECT actor, action, details, created_at FROM task_activity "
             "WHERE task_id = 'task' ORDER BY id"
@@ -433,7 +431,7 @@ def test_packaging_retry_audit_does_not_reappear_after_pr_reuse(
             for pr_url in (replacement_pr, original_pr):
                 response = api_client.patch(endpoint, json={"pr_url": pr_url})
                 assert response.status_code == 200, response.text
-                assert _task_pipeline_status(conn, initialized_db) == expected
+                assert _read_task_pipeline_status(conn, initialized_db) == expected
 
         replayed_row = row_to_dict(conn.execute(task_sql).fetchone())
         assert observation.digest(replayed_row) == observation.digest(retry_row)
@@ -458,7 +456,22 @@ def test_packaging_retry_audit_does_not_reappear_after_pr_reuse(
             assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
         conn.commit()
         assert [tuple(row) for row in conn.execute(audit_sql)] == retry_audit
-        assert _task_pipeline_status(conn, initialized_db) == expected
+        assert replayed_row["metadata"]["last_packaging_error"] == "git push failed"
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
+
+        finish = observation.begin_packaging(replayed_row, initialized_db, conn)
+        assert finish is not None
+        try:
+            assert _read_task_pipeline_status(conn, initialized_db) == {
+                **expected,
+                "key": "packaging_active",
+                "label": "Packaging in progress",
+                "activity": "dispatcher",
+                "valid_until": retry_at + pipeline_status.RUNTIME_TTL,
+            }
+        finally:
+            finish()
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
 
 
 @pytest.mark.parametrize(
