@@ -577,12 +577,16 @@ def read_facts(
         task_id for task_id, task in ids.items() if task["stage"] == "done"
     )
     if done_ids:
+        # Terminal writers stamp the row and outcome together. Later edits can
+        # advance updated_at, but an outcome newer than the row is not proof
+        # of this completion: a clock rollback can leave it after newer audit
+        # IDs were pruned. Apply the check after selecting the last audit by ID.
         done_placeholders = ",".join("?" for _ in done_ids)
         for row in cursor.execute(
             f"""
             SELECT a.id, a.task_id, a.actor, a.action
             FROM tasks t JOIN task_activity a ON a.id = ({TERMINAL_ACTIVITY_ID_SQL})
-            WHERE t.id IN ({done_placeholders})
+            WHERE t.id IN ({done_placeholders}) AND a.created_at <= t.updated_at
             """,
             done_ids,
         ):
