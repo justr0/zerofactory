@@ -3007,6 +3007,7 @@ var ZeroFactoryDashboard = (function(exports) {
 		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopTaskSession, stoppingSessionId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
 		const pipeline = usePipelineStatus(selectedTask);
 		const liveSessionId = pipeline.activity === "worker" ? pipeline.active_session_id : null;
+		const [prUrlEdit, setPrUrlEdit] = React.useState(null);
 		const [depTaskId, setDepTaskId] = React.useState("");
 		const [depLinkType, setDepLinkType] = React.useState("blocks");
 		const [depSearchQuery, setDepSearchQuery] = React.useState("");
@@ -3059,6 +3060,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				return {};
 			}
 		})() : selectedTask.metadata || {};
+		const prUrl = selectedTask.pr_url || "";
 		return React.createElement(Modal, {
 			isOpen: Boolean(selectedTask),
 			onClose: closeTaskDetails,
@@ -3246,19 +3248,31 @@ var ZeroFactoryDashboard = (function(exports) {
 			rel: "noopener noreferrer",
 			className: "inline-flex items-center gap-1 text-[11px] text-purple-400 hover:text-purple-300 font-medium transition-colors"
 		}, renderPrIcon("w-2.5 h-2.5 shrink-0"), "Open Link ↗")), React.createElement("div", { className: "flex items-center gap-2" }, React.createElement("input", {
-			key: selectedTask.id + (selectedTask.pr_url || ""),
-			defaultValue: selectedTask.pr_url || "",
+			value: prUrlEdit?.value ?? prUrl,
+			onChange: (e) => {
+				const value = e.target.value;
+				setPrUrlEdit((edit) => ({
+					base: edit?.base ?? prUrl,
+					value
+				}));
+			},
 			placeholder: "e.g. https://github.com/owner/repo/pull/123",
 			className: "flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors font-mono",
-			onBlur: async (e) => {
-				const newPr = e.target.value.trim();
-				if (newPr !== (selectedTask.pr_url || "")) try {
+			onBlur: async () => {
+				if (!prUrlEdit) return;
+				const newPr = prUrlEdit.value.trim();
+				if (newPr === prUrlEdit.base || newPr === prUrl) {
+					setPrUrlEdit(null);
+					return;
+				}
+				try {
 					await fetchJSON(API_BASE + "/tasks/" + selectedTask.id, {
 						method: "PATCH",
 						headers: { "Content-Type": "application/json" },
 						body: JSON.stringify({ pr_url: newPr || null })
 					});
-					loadTaskDetails(selectedTask.id);
+					await loadTaskDetails(selectedTask.id);
+					setPrUrlEdit((edit) => edit === prUrlEdit ? null : edit);
 					loadTasksAndStats();
 					showToast("Updated Pull Request URL", "success");
 				} catch (err) {
@@ -5994,7 +6008,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
 				}
 				if (!task || detailRequestRef.current !== request) return false;
-				const { status, stage, ui_column, pr_url, pipeline_status, session_progress } = task;
+				const { status, stage, ui_column, pr_url, metadata, assignee, pipeline_status, session_progress } = task;
 				setSelectedTask((prev) => prev?.id === taskId ? {
 					...prev,
 					...stage ? {
@@ -6002,6 +6016,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						stage,
 						ui_column,
 						pr_url,
+						metadata,
+						assignee,
 						pipeline_status
 					} : {},
 					session_progress: session_progress || prev.session_progress
@@ -6570,6 +6586,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			handleAdvanceTask,
 			handleTriageTask
 		})), React.createElement(TaskDetailModal, {
+			key: selectedTask?.id,
 			selectedTask,
 			closeTaskDetails,
 			detailVersion,

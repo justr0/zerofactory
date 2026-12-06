@@ -372,10 +372,29 @@ def test_task_discussion_pages_playwright(api_client, default_board, bundle):
             assert_ids(list(range(1, 221)))
             expect(older).to_have_count(0)
             expect(text("Discussion & Activity (222)")).to_be_visible()
-            with page.expect_response(
-                lambda res: res.url.endswith(f"/tasks/{task_id}/session")
-            ):
-                pass  # Background polling must leave the fully loaded discussion intact.
+            # The same poll must expose new lifecycle controls without reloading discussion.
+            approve = dialog.get_by_role("button", name="Approve Spec")
+            expect(approve).to_have_count(0)
+            spec = "Retain stable keys across imports."
+            with get_db_conn() as conn, conn:
+                conn.execute(
+                    "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?",
+                    (
+                        json.dumps(
+                            {
+                                "triage_phase": "human_approval",
+                                "awaiting_approval": True,
+                                "specification": spec,
+                            }
+                        ),
+                        task_id,
+                    ),
+                )
+            expect(approve).to_be_visible()
+            expect(dialog.get_by_role("button", name="Request Revision")).to_be_visible()
+            expect(text(spec, exact=True)).to_be_visible()
+            expect(text("Discussion & Activity (222)")).to_be_visible()
+            expect(older).to_have_count(0)
             assert_ids(list(range(1, 221)))
 
             dialog.get_by_role("button", name="Close dialog").click()
@@ -434,6 +453,87 @@ def test_task_discussion_pages_playwright(api_client, default_board, bundle):
             ):
                 held[1].continue_()
             assert_ids([*range(125, 222), 223, 224])
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("bundle", ["embedded", "standalone"])
+def test_task_pr_url_poll_preserves_draft_playwright(api_client, default_board, bundle):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if bundle == "embedded" and not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+        pytest.skip("React UMD assets not found in node_modules")
+    if bundle == "standalone":
+        from dashboard.standalone import app
+    else:
+        app = _build_test_app()
+
+    base = "/api/plugins/zerofactory/tasks"
+    pr_base = "https://github.com/example/repo/pull/"
+    initial, unedited, concurrent, draft, other = (
+        pr_base + str(number) for number in range(1, 6)
+    )
+    title, other_title = "Task with editable PR", "Task with a different PR"
+
+    def create_task(name, pr_url):
+        return (
+            api_client.post(
+                base,
+                json={"title": name, "board_slug": default_board, "pr_url": pr_url},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+
+    task_id = create_task(title, initial)
+    create_task(other_title, other)
+    task_path = f"{base}/{task_id}"
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=_find_chromium_executable())
+            page = browser.new_page()
+            page.clock.install()
+            page.goto(f"http://127.0.0.1:{port}/")
+            dialog = page.get_by_role("dialog")
+            field = dialog.get_by_placeholder(
+                "e.g. https://github.com/owner/repo/pull/123"
+            )
+            server_link = dialog.get_by_role("link", name="Open Link")
+
+            def open_task(name):
+                page.locator(f'[role="button"][aria-label$="{name}"]').click()
+
+            def update_server_url(pr_url):
+                api_client.patch(task_path, json={"pr_url": pr_url}).raise_for_status()
+                page.clock.fast_forward(8_000)
+                expect(server_link).to_have_attribute("href", pr_url)
+
+            open_task(title)
+            expect(field).to_have_value(initial)
+            update_server_url(unedited)
+            expect(field).to_have_value(unedited)
+
+            field.fill(draft)
+            update_server_url(concurrent)
+            expect(field).to_be_focused()
+            expect(field).to_have_value(draft)
+            with page.expect_response(
+                lambda res: res.url.endswith(task_path) and res.request.method == "PATCH"
+            ) as saved:
+                field.press("Enter")
+            assert saved.value.ok
+            expect(server_link).to_have_attribute("href", draft)
+
+            field.fill(initial)
+            page.keyboard.press("Escape")
+            expect(dialog).to_have_count(0)
+            open_task(other_title)
+            expect(field).to_have_value(other)
             browser.close()
     finally:
         httpd.shutdown()

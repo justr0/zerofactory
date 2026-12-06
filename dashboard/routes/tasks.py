@@ -260,7 +260,6 @@ def _session_counter(value: Any) -> int:
     except ValueError:
         return 0
 
-
 def _task_metadata_worker_pid(metadata: dict[str, Any]) -> int | None:
     """Return a usable PID recorded in task metadata, if present."""
     value = metadata.get("worker_pid")
@@ -272,7 +271,6 @@ def _task_metadata_worker_pid(metadata: dict[str, Any]) -> int | None:
         except ValueError:
             pass
     return None
-
 
 def _worker_cleanup_confirms_execution(
     cleanup_targets: list[tuple[Any, Any, Any]], execution_id: Any
@@ -293,6 +291,7 @@ def _worker_cleanup_confirms_execution(
         ):
             return True
     return False
+
 
 
 def _task_quarantined_worker_execution_ids(cursor: Any, task_id: str) -> list[Any]:
@@ -390,11 +389,9 @@ def _require_matching_quarantine_for_current_worker(
     route: str,
 ) -> None:
     current_pid, current_identity, current_execution_id = current_worker_stop
-    for (
-        quarantine_pid,
-        quarantine_identity,
-        quarantine_execution_id,
-    ) in resolved_quarantines:
+    for quarantine_pid, quarantine_identity, quarantine_execution_id in (
+        resolved_quarantines
+    ):
         if quarantine_execution_id != current_execution_id:
             continue
         if (
@@ -406,7 +403,6 @@ def _require_matching_quarantine_for_current_worker(
                 f"Cannot safely {route} task: current worker identity conflicts "
                 "with quarantined worker identity"
             )
-
 
 def _pending_stop_matches_quarantine(
     pending_stop: Any,
@@ -437,6 +433,13 @@ def _pending_stop_matches_quarantine(
             resolved_quarantines
         )
     )
+
+
+
+
+
+
+
 
 
 def _validate_linked_repo_aliases(
@@ -1012,7 +1015,15 @@ def _get_task_sessions(task_id: str):
         "ok": True,
         **{
             key: task[key]
-            for key in ("status", "stage", "ui_column", "pr_url", "pipeline_status")
+            for key in (
+                "status",
+                "stage",
+                "ui_column",
+                "pr_url",
+                "pipeline_status",
+                "metadata",
+                "assignee",
+            )
         },
         "session_progress": prog,
         "sessions": prog.get("sessions", []),
@@ -1094,9 +1105,7 @@ def _finalize_stopped_execution_session(
                 seen.add(path)
                 conn = stack.enter_context(
                     closing(
-                        sqlite3.connect(
-                            path.as_uri() + "?mode=rw", uri=True, timeout=2.0
-                        )
+                        sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2.0)
                     )
                 )
                 # Keep the scan and write stable across the searched databases.
@@ -1308,12 +1317,16 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             type(worker_identity_pid) is int
             and worker_identity_pid > 1
             and (
-                current_worker_pid is None or current_worker_pid == worker_identity_pid
+                current_worker_pid is None
+                or current_worker_pid == worker_identity_pid
             )
         )
-        has_exact_pending_quarantine_target = isinstance(
-            pending_execution_id, str
-        ) and any(target[2] == pending_execution_id for target in resolved_quarantines)
+        has_exact_pending_quarantine_target = (
+            isinstance(pending_execution_id, str)
+            and any(
+                target[2] == pending_execution_id for target in resolved_quarantines
+            )
+        )
         if (
             unconfirmed_worker_occupancy
             and not has_exact_current_stop_target
@@ -1347,18 +1360,15 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             pid, identity, execution_id = quarantine_target
             if execution_id in stopped_execution_ids:
                 continue
-            if (
-                stop_task_worker(
-                    task_id,
-                    cursor=cursor,
-                    pid=pid,
-                    identity=identity,
-                    execution_id=execution_id,
-                    worker_teardown_snapshot=worker_teardown_snapshot,
-                    defer_cleanup=True,
-                )
-                is False
-            ):
+            if stop_task_worker(
+                task_id,
+                cursor=cursor,
+                pid=pid,
+                identity=identity,
+                execution_id=execution_id,
+                worker_teardown_snapshot=worker_teardown_snapshot,
+                defer_cleanup=True,
+            ) is False:
                 raise RuntimeError(
                     "Cannot complete task stop while the quarantined worker PID is alive"
                 )
@@ -1373,18 +1383,15 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             isinstance(current_worker_execution_id, str)
             and current_worker_execution_id in stopped_execution_ids
         ):
-            if (
-                stop_task_worker(
-                    task_id,
-                    cursor=cursor,
-                    pid=current_worker_pid,
-                    identity=current_worker_identity,
-                    execution_id=current_worker_execution_id,
-                    worker_teardown_snapshot=worker_teardown_snapshot,
-                    defer_cleanup=True,
-                )
-                is False
-            ):
+            if stop_task_worker(
+                task_id,
+                cursor=cursor,
+                pid=current_worker_pid,
+                identity=current_worker_identity,
+                execution_id=current_worker_execution_id,
+                worker_teardown_snapshot=worker_teardown_snapshot,
+                defer_cleanup=True,
+            ) is False:
                 raise RuntimeError(
                     "Cannot complete task stop while the current worker PID is alive"
                 )
@@ -1402,6 +1409,7 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
             else None
         )
         if not conn.in_transaction:
+
             conn.execute("BEGIN IMMEDIATE")
         if stop_cleanup_targets:
             meta.pop("reviewer_handoff_worker_stop_unconfirmed", None)
@@ -1437,7 +1445,9 @@ def stop_task_session(task_id: str, to_status: str | None = "blocked"):
         if stop_cleanup_targets or resolved_quarantine:
             transition_metadata_patch = dict(meta)
         if stop_cleanup_targets:
-            transition_metadata_patch["reviewer_handoff_worker_stop_unconfirmed"] = None
+            transition_metadata_patch[
+                "reviewer_handoff_worker_stop_unconfirmed"
+            ] = None
             transition_metadata_patch["worker_teardown_unconfirmed"] = None
         if resolved_quarantine:
             meta.pop("superseded_worker_stop_pending", None)
@@ -1775,9 +1785,10 @@ def update_task(task_id: str, req: TaskUpdate):
             _require_checkout_provisioned(existing_meta, "changing task ownership")
 
         meta_changes = False
-        was_review_cap = existing_meta.get(
-            "blocked_reason_type"
-        ) != "approved" and bool(existing_meta.get("review_cap_reached"))
+        was_review_cap = (
+            existing_meta.get("blocked_reason_type") != "approved"
+            and bool(existing_meta.get("review_cap_reached"))
+        )
         if assignee_changed:
             _clear_spawn_failure_state(existing_meta)
             meta_changes = True
@@ -1819,9 +1830,7 @@ def update_task(task_id: str, req: TaskUpdate):
         if checkout_owner_changed:
             changes.append("checkout ownership changed")
             meta_changes |= _take_legacy_review_cap_checkout(existing_meta, now=now)
-        elif changes and all(
-            change in ("title updated", "description updated") for change in changes
-        ):
+        elif changes and all(change in ("title updated", "description updated") for change in changes):
             # A legacy title audit could also include an unlogged workspace
             # change. Record that this edit preserved the checkout owner.
             changes.append("checkout ownership unchanged")
@@ -1874,8 +1883,9 @@ def update_task(task_id: str, req: TaskUpdate):
             if "manual_close_renewal_pr" in existing_meta:
                 del existing_meta["manual_close_renewal_pr"]
                 meta_changes = True
-        if checkout_owner_changed or (
-            was_review_cap and not existing_meta.get("review_cap_reached")
+        if (
+            checkout_owner_changed
+            or (was_review_cap and not existing_meta.get("review_cap_reached"))
         ):
             meta_changes = (
                 retire_review_park(
@@ -1885,8 +1895,7 @@ def update_task(task_id: str, req: TaskUpdate):
                     actor="user",
                     now=now,
                     hold_pr=m_row["status"] == "blocked"
-                    and (asgn if req.assignee is not None else m_row["assignee"])
-                    == "human",
+                    and (asgn if req.assignee is not None else m_row["assignee"]) == "human",
                 )
                 or meta_changes
             )
@@ -1920,9 +1929,7 @@ def update_task(task_id: str, req: TaskUpdate):
     return {"ok": True, "id": task_id}
 
 
-def _legacy_manual_close_renewal_event(
-    cursor: sqlite3.Cursor, task_id: str
-) -> int | None:
+def _legacy_manual_close_renewal_event(cursor: sqlite3.Cursor, task_id: str) -> int | None:
     """Recover pre-marker evidence only if no intervening move or edit can have rebound it."""
     latest = cursor.execute(
         "SELECT id, action, actor FROM task_activity WHERE task_id = ? "
@@ -1932,20 +1939,14 @@ def _legacy_manual_close_renewal_event(
         "ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
-    if (
-        latest is not None
-        and latest[1] == "manual_close_unverified"
-        and latest[2] == "dispatcher"
-    ):
+    if latest is not None and latest[1] == "manual_close_unverified" and latest[2] == "dispatcher":
         return latest[0]
     return None
 
 
 @router.post("/tasks/{task_id}/move")
 def move_task(
-    task_id: str,
-    req: TaskMove,
-    http_response: Response = None,  # type: ignore[assignment]
+    task_id: str, req: TaskMove, http_response: Response = None  # type: ignore[assignment]
 ):
     """Move a task to another status / column (e.g. via Drag and Drop)."""
     init_db()
@@ -1994,9 +1995,7 @@ def move_task(
             move_query = "SELECT * FROM tasks WHERE id = ?"
             done_snapshot = cursor.execute(move_query, (task_id,)).fetchone()
             if done_snapshot is None:
-                raise HTTPException(
-                    status_code=404, detail=f"Task '{task_id}' not found"
-                )
+                raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
             try:
                 done_meta = json.loads(done_snapshot["metadata"] or "{}")
             except (TypeError, ValueError):
@@ -2009,40 +2008,24 @@ def move_task(
                 close_request = done_meta.get("close_pr")
                 pending = done_meta.get("terminal_pr_cleanup")
                 authorization = (
-                    pending
-                    if isinstance(pending, dict) and pending.get("manual") is True
+                    pending if isinstance(pending, dict) and pending.get("manual") is True
                     else close_request
                 )
-                pin = (
-                    authorization.get("manual_pr_id")
-                    if isinstance(authorization, dict)
-                    else None
-                )
-                renew_close = bool(close_request) and not (
-                    isinstance(pin, str) and pin.strip()
-                )
+                pin = authorization.get("manual_pr_id") if isinstance(authorization, dict) else None
+                renew_close = bool(close_request) and not (isinstance(pin, str) and pin.strip())
                 if not close_request and pending is False:
                     if "manual_close_renewal_pr" in done_meta:
-                        renew_close = (
-                            done_meta["manual_close_renewal_pr"]
-                            == done_snapshot["pr_url"]
-                        )
+                        renew_close = done_meta["manual_close_renewal_pr"] == done_snapshot["pr_url"]
                     else:
-                        legacy_renewal_event = _legacy_manual_close_renewal_event(
-                            cursor, task_id
-                        )
+                        legacy_renewal_event = _legacy_manual_close_renewal_event(cursor, task_id)
                         renew_close = legacy_renewal_event is not None
-            if done_snapshot["pr_url"] and (
-                done_snapshot["status"] != "done" or renew_close
-            ):
+            if done_snapshot["pr_url"] and (done_snapshot["status"] != "done" or renew_close):
                 try:
                     from ...dispatcher.scheduler import _authorize_manual_pr_close
                 except (ImportError, ValueError):
                     from dispatcher.scheduler import _authorize_manual_pr_close
 
-                close_authorization = _authorize_manual_pr_close(
-                    task_id, done_snapshot["pr_url"]
-                )
+                close_authorization = _authorize_manual_pr_close(task_id, done_snapshot["pr_url"])
                 if close_authorization is None:
                     raise HTTPException(
                         status_code=409,
@@ -2058,8 +2041,7 @@ def move_task(
             or tuple(curr) != tuple(done_snapshot)
             or (
                 legacy_renewal_event is not None
-                and _legacy_manual_close_renewal_event(cursor, task_id)
-                != legacy_renewal_event
+                and _legacy_manual_close_renewal_event(cursor, task_id) != legacy_renewal_event
             )
         ):
             raise HTTPException(
@@ -2086,11 +2068,7 @@ def move_task(
 
         previous_reason_type = meta.get("blocked_reason_type")
         original_terminal_metadata = (
-            {
-                key: meta[key]
-                for key in ("close_pr", "terminal_pr_cleanup")
-                if key in meta
-            }
+            {key: meta[key] for key in ("close_pr", "terminal_pr_cleanup") if key in meta}
             if prev_status == "done" and transition_task is None
             else None
         )
@@ -2161,6 +2139,7 @@ def move_task(
                 )
         except Exception:
             resolved_worker_execution_id = None
+
 
         meta_updated = False
         if req.status == "human":
@@ -2244,7 +2223,9 @@ def move_task(
             and prev_status == "running"
             and (curr["assignee"] or "") == (req.actor or "")
         )
-        orchestrator_triage_request = is_orchestrator_actor and req.status == "triage"
+        orchestrator_triage_request = (
+            is_orchestrator_actor and req.status == "triage"
+        )
         if orchestrator_triage_request and (
             prev_status != "running"
             or (curr["assignee"] or "") != "zf-orchestrator"
@@ -2578,7 +2559,8 @@ def move_task(
             type(worker_identity_pid) is int
             and worker_identity_pid > 1
             and (
-                current_worker_pid is None or current_worker_pid == worker_identity_pid
+                current_worker_pid is None
+                or current_worker_pid == worker_identity_pid
             )
         )
 
@@ -2827,8 +2809,7 @@ def move_task(
             if transition_task and prev_status != new_status:
                 if close_authorization is not None:
                     transition_metadata_patch = {
-                        **transition_metadata_patch,
-                        "manual_close_renewal_pr": None,
+                        **transition_metadata_patch, "manual_close_renewal_pr": None,
                     }
                 if clear_failure_summary:
                     transition_metadata_patch = {
@@ -2894,20 +2875,17 @@ def move_task(
                         meta,
                         actor=req.actor or "user",
                         now=now,
-                        hold_pr=new_status == "blocked"
-                        and resolved_assignee == "human",
+                        hold_pr=new_status == "blocked" and resolved_assignee == "human",
                     )
                 legacy_checkout_retired = (
-                    operator_move
-                    and prev_status != new_status
+                    operator_move and prev_status != new_status
                     and (prev_status == "done" or new_status == "todo")
                     and _take_legacy_review_cap_checkout(meta, now=now)
                 )
                 if prev_status == "done" and new_status != "done":
                     meta.pop("manual_close_renewal_pr", None)
                     legacy_checkout_retired |= take_terminal_checkout_cleanup(
-                        meta,
-                        previous_metadata=original_terminal_metadata,
+                        meta, previous_metadata=original_terminal_metadata,
                     )
                 if legacy_checkout_retired:
                     record_terminal_checkout_cleanup_retirement(
@@ -2937,7 +2915,8 @@ def move_task(
                     params.append(worker_teardown_snapshot["started_at"])
                 worker_clear = (
                     ", worker_pid = NULL, started_at = NULL"
-                    if worker_teardown_done and "worker_pid" in worker_teardown_snapshot
+                    if worker_teardown_done
+                    and "worker_pid" in worker_teardown_snapshot
                     else ""
                 )
                 cursor.execute(
@@ -2992,10 +2971,7 @@ def move_task(
                 )
             elif close_authorization is not None:
                 log_activity(
-                    conn,
-                    task_id,
-                    req.actor or "user",
-                    "move",
+                    conn, task_id, req.actor or "user", "move",
                     "Renewed Done authorization for the verified linked GitHub PR",
                 )
         else:
@@ -3058,11 +3034,7 @@ def move_task(
                 current_worker_execution_id, stopped_profile, now
             )
         if worker_teardown_done:
-            for (
-                cleanup_pid,
-                cleanup_identity,
-                cleanup_execution_id,
-            ) in worker_cleanup_targets:
+            for cleanup_pid, cleanup_identity, cleanup_execution_id in worker_cleanup_targets:
                 try:
                     cleanup_stopped_task_worker(
                         task_id,
@@ -3099,9 +3071,9 @@ def move_task(
         "status": actual_status,
         "prev_status": prev_status,
         "reason": req.reason,
-        "outcome": "pending"
-        if pending_transition
-        else ("blocked" if actual_status == "blocked" else "moved"),
+        "outcome": "pending" if pending_transition else (
+            "blocked" if actual_status == "blocked" else "moved"
+        ),
     }
     if pending_transition:
         response["pending_transition"] = True
@@ -3177,9 +3149,7 @@ _INTERVIEW_MARKED_REPLY_SQL = f"interview_has_selection({_INTERVIEW_REPLY_PAYLOA
 _INTERVIEW_QUESTION_START_SQL = "ltrim(body, ' #*🎯')"
 # Skip Unicode whitespace except for str.splitlines() boundaries. A selection
 # needs non-whitespace on the first logical line, without splitting the notes.
-_INTERVIEW_FIRST_LINE_SELECTION = re.compile(
-    r"[^\S\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\S"
-)
+_INTERVIEW_FIRST_LINE_SELECTION = re.compile(r"[^\S\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\S")
 
 
 def _interview_has_selection(payload: str) -> bool:
@@ -3449,9 +3419,7 @@ def split_task(task_id: str, req: TaskSplitRequest | None = None):
         return _split_task(conn, task_id, req or TaskSplitRequest(), int(time.time()))
 
 
-def _split_task(
-    conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, now: int
-):
+def _split_task(conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, now: int):
     with conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
@@ -3779,21 +3747,16 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             )
 
         execution_id = meta.get("worker_execution_id")
-        if (
-            isinstance(execution_id, str)
-            and execution_id
-            and (
-                any(
-                    isinstance(outcome, dict)
-                    and outcome.get("worker_execution_id") == execution_id
-                    for outcome in (
-                        meta.get("pending_worker_transition"),
-                        meta.get("pending_worker_timeout"),
-                    )
+        if isinstance(execution_id, str) and execution_id and (
+            any(
+                isinstance(outcome, dict)
+                and outcome.get("worker_execution_id") == execution_id
+                for outcome in (
+                    meta.get("pending_worker_transition"),
+                    meta.get("pending_worker_timeout"),
                 )
-                or execution_id
-                in _task_quarantined_worker_execution_ids(cursor, task_id)
             )
+            or execution_id in _task_quarantined_worker_execution_ids(cursor, task_id)
         ):
             raise HTTPException(
                 status_code=409,
@@ -3860,23 +3823,16 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta.pop("manual_close_renewal_pr", None)
         if "pending_review_builder_route" in meta:
             pending_route = meta.pop("pending_review_builder_route")
-            verdict = (
-                pending_route.get("verdict")
-                if isinstance(pending_route, dict)
-                else None
-            )
-            verdict_pr_url = (
-                verdict.get("pr_url") if isinstance(verdict, dict) else None
-            )
+            verdict = pending_route.get("verdict") if isinstance(pending_route, dict) else None
+            verdict_pr_url = verdict.get("pr_url") if isinstance(verdict, dict) else None
             try:
                 from ...dispatcher.scheduler import _github_pr_identity
             except (ImportError, ValueError):
                 from dispatcher.scheduler import _github_pr_identity
 
             verdict_pr_identity = _github_pr_identity(verdict_pr_url)
-            if (
-                verdict_pr_identity is not None
-                and verdict_pr_identity == _github_pr_identity(task.get("pr_url"))
+            if verdict_pr_identity is not None and verdict_pr_identity == _github_pr_identity(
+                task.get("pr_url")
             ):
                 # Supersede checkout authority without reviving the standing approval.
                 block_floor = cursor.execute(
@@ -3885,8 +3841,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                     (task_id,),
                 ).fetchone()[0]
                 meta["review_approval_requires_head"] = {
-                    "pr_url": verdict_pr_url,
-                    "block_id": block_floor,
+                    "pr_url": verdict_pr_url, "block_id": block_floor,
                 }
             meta["terminal_pr_cleanup"] = False
             log_activity(
@@ -3907,8 +3862,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta["terminal_pr_cleanup"] = False
             retire_terminal_checkout = True
         if (
-            not is_agent
-            and actor not in ("system", "dispatcher")
+            not is_agent and actor not in ("system", "dispatcher")
             and _take_legacy_review_cap_checkout(meta, now=now)
         ):
             retire_terminal_checkout = True
@@ -3920,9 +3874,10 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
         # Supersede a reaper-proven detachment in this same locked requeue.
-        if _has_detached_legacy_handoff(
-            task, meta
-        ) and not _task_quarantined_worker_execution_ids(cursor, task_id):
+        if (
+            _has_detached_legacy_handoff(task, meta)
+            and not _task_quarantined_worker_execution_ids(cursor, task_id)
+        ):
             for key in _DETACHED_LEGACY_HANDOFF_KEYS:
                 meta.pop(key, None)
         meta.pop("awaiting_pr", None)
@@ -4261,10 +4216,7 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
                 f"{(req.body or 'No additional description provided.').strip()}\n\n"
                 f"*(GitHub issue creation skipped: optional auto-create disabled)*"
             )
-            activity = (
-                "zf_bug_recorded",
-                f"Internal bug recorded locally: {raw_title}",
-            )
+            activity = ("zf_bug_recorded", f"Internal bug recorded locally: {raw_title}")
 
     # Recheck the task context and lifecycle intent under the writer lock,
     # while preserving unrelated metadata edits made during the GitHub calls.
@@ -4339,7 +4291,9 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
                 record_terminal_checkout_cleanup_retirement(
                     cursor, task_id, actor=actor, now=now
                 )
-        retire_review_park(cursor, task_id, meta, actor=actor, now=now, hold_pr=True)
+        retire_review_park(
+            cursor, task_id, meta, actor=actor, now=now, hold_pr=True
+        )
         meta["orchestrator_recovery_count"] = recovery_count
         meta["zf_bug_report"] = {**report, "reported_at": now}
         tracked_url = issue_url or existing_url

@@ -36,6 +36,7 @@ export function TaskDetailModal(props) {
 
   const pipeline = usePipelineStatus(selectedTask);
   const liveSessionId = pipeline.activity === "worker" ? pipeline.active_session_id : null;
+  const [prUrlEdit, setPrUrlEdit] = React.useState(null);
   const [depTaskId, setDepTaskId] = React.useState("");
   const [depLinkType, setDepLinkType] = React.useState("blocks");
   const [depSearchQuery, setDepSearchQuery] = React.useState("");
@@ -88,6 +89,7 @@ export function TaskDetailModal(props) {
   if (!selectedTask) return null;
 
   const taskMeta = typeof selectedTask.metadata === "string" ? (() => { try { return JSON.parse(selectedTask.metadata); } catch(e) { return {}; } })() : (selectedTask.metadata || {});
+  const prUrl = selectedTask.pr_url || "";
 
   return React.createElement(
     Modal,
@@ -464,25 +466,32 @@ export function TaskDetailModal(props) {
                     "div",
                     { className: "flex items-center gap-2" },
                     React.createElement("input", {
-                      key: selectedTask.id + (selectedTask.pr_url || ""),
-                      defaultValue: selectedTask.pr_url || "",
+                      value: prUrlEdit?.value ?? prUrl,
+                      onChange: (e) => {
+                        const value = e.target.value;
+                        setPrUrlEdit(edit => ({ base: edit?.base ?? prUrl, value }));
+                      },
                       placeholder: "e.g. https://github.com/owner/repo/pull/123",
                       className: "flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors font-mono",
-                      onBlur: async (e) => {
-                        const newPr = e.target.value.trim();
-                        if (newPr !== (selectedTask.pr_url || "")) {
-                          try {
-                            await fetchJSON(API_BASE + "/tasks/" + selectedTask.id, {
-                              method: "PATCH",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ pr_url: newPr || null })
-                            });
-                            loadTaskDetails(selectedTask.id);
-                            loadTasksAndStats();
-                            showToast("Updated Pull Request URL", "success");
-                          } catch (err) {
-                            showToast("Failed to update PR URL: " + err.message, "error");
-                          }
+                      onBlur: async () => {
+                        if (!prUrlEdit) return;
+                        const newPr = prUrlEdit.value.trim();
+                        if (newPr === prUrlEdit.base || newPr === prUrl) {
+                          setPrUrlEdit(null);
+                          return;
+                        }
+                        try {
+                          await fetchJSON(API_BASE + "/tasks/" + selectedTask.id, {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ pr_url: newPr || null })
+                          });
+                          await loadTaskDetails(selectedTask.id);
+                          setPrUrlEdit(edit => edit === prUrlEdit ? null : edit);
+                          loadTasksAndStats();
+                          showToast("Updated Pull Request URL", "success");
+                        } catch (err) {
+                          showToast("Failed to update PR URL: " + err.message, "error");
                         }
                       },
                       onKeyDown: (e) => {
