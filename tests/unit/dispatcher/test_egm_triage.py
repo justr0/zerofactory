@@ -527,7 +527,10 @@ def exercise_revision_interview(task, meta, prior_draft, feedback_id):
     reply_interview(
         task.id,
         InterviewReply(
-            selection="Option A: Stable keys", question_id=question_id, advance=False
+            selection="Option A: Stable keys",
+            notes="Detailed rationale. " * 220 + "Persist keys across restarts.",
+            question_id=question_id,
+            advance=False,
         ),
     )
 
@@ -612,16 +615,23 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
         assert f"Prior draft to revise:\n{draft}" in prompt
         assert_revision_feedback(prompt, body)
         if round_no == 3:
-            assert get_interview(task.id)["reply"]["body"] in prompt
+            interview = get_interview(task.id)
+            for _ in range(51):
+                task.insert_comment("user", "Note", at=interview["reply"]["created_at"])
 
         # An identical draft still needs a fresh audit and approval gate.
         draft = f"Draft {round_no}" if round_no < 4 else draft
         task.save_draft(meta["worker_execution_id"], draft)
         task.reap()
-        prompt = task.prompt(GOLDFISH, task.assert_state("todo", GOLDFISH))
-        assert f"Revision Round {round_no}" in prompt
-        assert f"```markdown\n{draft}\n```" in prompt
-        assert_revision_feedback(prompt, body)
+        audit_prompt = task.prompt(GOLDFISH, task.assert_state("todo", GOLDFISH))
+        assert f"Revision Round {round_no}" in audit_prompt
+        assert f"```markdown\n{draft}\n```" in audit_prompt
+        assert_revision_feedback(audit_prompt, body)
+        if round_no == 3:
+            for text in (interview["question"]["body"], interview["reply"]["body"]):
+                for rendered in (prompt, audit_prompt):
+                    assert text in rendered
+                    assert rendered.count(text.split("\n", 1)[0]) == 1
         execution_id = task.start(GOLDFISH, pid=8001)["worker_execution_id"]
         task.audit(
             execution_id,

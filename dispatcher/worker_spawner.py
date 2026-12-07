@@ -75,10 +75,9 @@ def _task_comments_context(
     db_path: str | Path | None = None,
     *,
     bounded: bool,
-    revision_comment_id: int | None = None,
-    interview_reply: dict | None = None,
+    task_meta: dict,
 ) -> str:
-    """Format full triage history or an EGM-specific, bounded excerpt."""
+    """Format full triage history or a bounded EGM excerpt with exact context."""
     try:
         db_path = Path(db_path or get_db_path())
         if not db_path.exists():
@@ -98,26 +97,42 @@ def _task_comments_context(
                 if not comment_blocks:
                     return ""
                 return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
-
             conn.execute("BEGIN")
-            accepted = None
-            if revision_comment_id is not None:
-                accepted = conn.execute(
-                    "SELECT author, body FROM task_comments WHERE id = ? AND task_id = ?",
-                    (revision_comment_id, task_id),
-                ).fetchone()
+            revision_id = task_meta.get("spec_revision_comment_id")
+            match task_meta.get("egm_interview_reply"):
+                case [int(q), int(r)] if (
+                    q == task_meta.get("egm_interview_question_id") and q != r
+                ):
+                    question_id, reply_id = q, r
+                case _:
+                    question_id = reply_id = None
+            exact = {}
+            if revision_id is not None or question_id is not None:
+                exact = {
+                    row["id"]: row
+                    for row in conn.execute(
+                        "SELECT id, author, body FROM task_comments "
+                        "WHERE task_id = ? AND id IN (?, ?, ?)",
+                        (task_id, revision_id, question_id, reply_id),
+                    )
+                }
+            if question_id not in exact or reply_id not in exact:
+                question_id = reply_id = None
 
             # The task/created_at index (with implicit id) supports a reverse
             # index walk. Bound individual projections as well as the row count.
             rows = conn.execute(
                 "SELECT substr(author, 1, ?) AS author, substr(body, 1, ?) AS body "
-                "FROM task_comments WHERE task_id = ? AND id IS NOT ? "
+                "FROM task_comments WHERE task_id = ? "
+                "AND id IS NOT ? AND id IS NOT ? AND id IS NOT ? "
                 "ORDER BY created_at DESC, id DESC LIMIT ?",
                 (
                     _TRIAGE_AUTHOR_MAX_CHARS + 1,
                     _TRIAGE_COMMENT_MAX_CHARS + 1,
                     task_id,
-                    revision_comment_id,
+                    revision_id,
+                    question_id,
+                    reply_id,
                     _TRIAGE_DISCUSSION_MAX_COMMENTS + 1,
                 ),
             )
@@ -141,10 +156,16 @@ def _task_comments_context(
                 recent.append((author, body))
 
         comment_blocks = []
-        if accepted is not None:
+        for comment_id in dict.fromkeys((revision_id, question_id, reply_id)):
+            if (row := exact.get(comment_id)) is None:
+                continue
+            label = (
+                " — Latest accepted human revision feedback"
+                if comment_id == revision_id
+                else ""
+            )
             comment_blocks.append(
-                f"### Comment #1 (by @{accepted['author']}) — Latest accepted human revision feedback:\n"
-                f"{accepted['body']}"
+                f"### Comment #{len(comment_blocks) + 1} (by @{row['author']}){label}:\n{row['body']}"
             )
         comment_blocks.extend(
             f"### Comment #{idx} (by @{author}):\n{body}"
@@ -154,9 +175,9 @@ def _task_comments_context(
         )
         if incomplete:
             comment_blocks.append("[Some discussion was omitted or truncated.]")
-            # EGM drafting can resume after a Grill interview. Preserve its
-            # latest recorded decision if the reply fell out of the excerpt.
-            if isinstance(interview_reply, dict):
+            # Preserve decisions recorded before EGM question bindings existed.
+            interview_reply = task_meta.get("last_interview_reply")
+            if question_id is None and isinstance(interview_reply, dict):
                 selection = interview_reply.get("selection")
                 notes = interview_reply.get("notes")
                 if isinstance(selection, str) and selection:
@@ -617,8 +638,7 @@ def spawn_agent_worker(
             "### 💬 Previous Discussion & Human Responses:",
             db_path=effective_db_path,
             bounded=is_egm_drafting,
-            revision_comment_id=task_meta.get("spec_revision_comment_id"),
-            interview_reply=task_meta.get("last_interview_reply"),
+            task_meta=task_meta,
         )
 
         if is_recovery:
@@ -763,8 +783,7 @@ def spawn_agent_worker(
             "### 💬 Previous Discussion & Revision History:",
             db_path=effective_db_path,
             bounded=True,
-            revision_comment_id=task_meta.get("spec_revision_comment_id"),
-            interview_reply=task_meta.get("last_interview_reply"),
+            task_meta=task_meta,
         )
 
         goal_instructions = (
