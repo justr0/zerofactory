@@ -365,10 +365,7 @@ def test_blank_context_settings_preserve_legacy_test_mapping(
     repo = _init_repo(
         tmp_path,
         test_source=(
-            "class TestGroup:\n"
-            "    def test_case(value=0):\n"
-            "\n"
-            "        result = value\n"
+            "class TestGroup:\n    def test_case(value=0):\n\n        result = value\n"
         ),
     )
     subprocess.run(
@@ -1363,7 +1360,8 @@ def test_rewritten_class_declaration_pairs_with_unchanged_test_body(tmp_path: Pa
     repo = _init_repo(tmp_path, test_source=base)
     (repo / "tests" / "test_app.py").write_text(
         base.replace("OldBase", "NewBase").replace(
-            "def test_case(self):", "def test_case(self, mode=1):\n        prepare(mode)"
+            "def test_case(self):",
+            "def test_case(self, mode=1):\n        prepare(mode)",
         )
     )
     assert _findings_both_modes(repo) == [[], []]
@@ -1380,7 +1378,9 @@ def test_new_test_file_cannot_borrow_cross_file_exemption(tmp_path: Path, copy: 
     if not copy:
         old_path.rename(new_path)
     new_path.write_text(
-        base.replace("test_connection():\n    run()", "test_connection(t=1):\n    run(t)")
+        base.replace(
+            "test_connection():\n    run()", "test_connection(t=1):\n    run(t)"
+        )
     )
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     expected = [("tests/test_tools.py", 21)]

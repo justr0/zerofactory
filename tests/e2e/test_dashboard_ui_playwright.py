@@ -361,9 +361,7 @@ def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashbo
         "awaiting_approval": True,
         "specification": "Retain stable keys across imports.",
     }
-    triage_update = (
-        "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?"
-    )
+    triage_update = "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?"
     with get_db_conn() as conn, conn:
         conn.execute(triage_update, (json.dumps(metadata), task_id))
     page.clock.fast_forward(8000)
@@ -455,9 +453,11 @@ def make_dashboard_task(api_client, default_board):
 
 def _expect_response(page, path, method="GET", *, status=None):
     return page.expect_response(
-        lambda response: response.request.method == method
-        and urlparse(response.url).path == path
-        and (status is None or response.status == status)
+        lambda response: (
+            response.request.method == method
+            and urlparse(response.url).path == path
+            and (status is None or response.status == status)
+        )
     )
 
 
@@ -722,7 +722,10 @@ def test_pipeline_status_on_cards_and_details(
                     json.dumps({"sessions": [session], "worker_execution_id": token}),
                     task_id,
                 )
-                for task_id, token in ((worker, execution), (stale, "unconfirmed-execution"))
+                for task_id, token in (
+                    (worker, execution),
+                    (stale, "unconfirmed-execution"),
+                )
             ],
         )
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
@@ -739,7 +742,9 @@ def test_pipeline_status_on_cards_and_details(
             task_row = conn.execute(
                 "SELECT * FROM tasks WHERE id=?", (task_id,)
             ).fetchone()
-            finish = pipeline_observation.begin_packaging(task_row, initialized_db, conn)
+            finish = pipeline_observation.begin_packaging(
+                task_row, initialized_db, conn
+            )
         assert finish is not None
         request.addfinalizer(finish)
 
@@ -765,7 +770,9 @@ def test_pipeline_status_on_cards_and_details(
         lambda task, db: task["id"] == worker and task["worker_pid"] == session["pid"],
     )
     progress = {"has_session": True, "is_alive": True, "sessions": [session]}
-    monkeypatch.setattr(tasks, "resolve_task_session_progress", lambda *a, **kw: progress)
+    monkeypatch.setattr(
+        tasks, "resolve_task_session_progress", lambda *a, **kw: progress
+    )
 
     browser_now = datetime.fromtimestamp(now - 300, timezone.utc)
     dialog = _open_paused_dashboard(page, url, at=browser_now)
@@ -850,9 +857,9 @@ def test_pipeline_status_on_cards_and_details(
         return _hold_response(page, f"**{base}", lambda: page.clock.fast_forward(8000))
 
     def expect_pr(number, pr_url):
-        expect(card(parked).get_by_role("link", name=f"PR #{number}")).to_have_attribute(
-            "href", pr_url
-        )
+        expect(
+            card(parked).get_by_role("link", name=f"PR #{number}")
+        ).to_have_attribute("href", pr_url)
         expect(parked_status).to_contain_text("Check PR")
 
     # Hold the real PR #1 payload until after the next poll renders PR #2.
@@ -1023,7 +1030,9 @@ def test_open_task_refreshes_interview_playwright(
             f"- **Option A:** {option_a}\n"
             f"- **Option B:** {option_b}"
         )
-        return _post_comment(api_client, task_path, body, "zf-orchestrator").json()["id"]
+        return _post_comment(api_client, task_path, body, "zf-orchestrator").json()[
+            "id"
+        ]
 
     def mark_interview_pending():
         api_client.patch(
