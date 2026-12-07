@@ -396,7 +396,8 @@ class InterviewReply(BaseModel):
         default=True, description="Whether to immediately resume triage dispatch"
     )
     question_id: StrictInt | StrictStr | None = Field(
-        default=None, description="ID of the comment or metadata question being answered"
+        default=None,
+        description="ID of the comment or metadata question being answered",
     )
 
 

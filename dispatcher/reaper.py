@@ -86,6 +86,7 @@ def _valid_worker_identity(
         return None
     return dict(identity)
 
+
 def _pending_worker_outcomes(meta: dict[str, Any]) -> Iterator[tuple[str, Any]]:
     for key in ("pending_worker_transition", "pending_worker_timeout"):
         outcome = meta.get(key)
@@ -111,11 +112,10 @@ def _pending_outcome_matches_target(
 def _registry_handle_matches_pending_outcomes(meta: dict[str, Any], proc: Any) -> bool:
     execution_id = _worker_execution_id(meta)
     for key, outcome in _pending_worker_outcomes(meta):
-        if (
-            getattr(proc, "_zerofactory_worker_execution_id", None) != execution_id
-            or not _pending_outcome_matches_target(
-                key, outcome, getattr(proc, "pid", None), execution_id
-            )
+        if getattr(
+            proc, "_zerofactory_worker_execution_id", None
+        ) != execution_id or not _pending_outcome_matches_target(
+            key, outcome, getattr(proc, "pid", None), execution_id
         ):
             return False
     return True
@@ -129,10 +129,10 @@ def _worker_process_identity(
 ) -> dict[str, Any] | None:
     """Prefer task metadata as authoritative; otherwise use its DB-owned handle."""
     if "worker_process_identity" in meta:
-        return _valid_worker_identity(
-            meta.get("worker_process_identity"), pid, db_path
-        )
-    if not _registry_handle_matches_pending_outcomes(meta, _active_workers.get(task_id)):
+        return _valid_worker_identity(meta.get("worker_process_identity"), pid, db_path)
+    if not _registry_handle_matches_pending_outcomes(
+        meta, _active_workers.get(task_id)
+    ):
         return None
     try:
         registered = get_worker_process_identity(task_id, db_path=db_path)
@@ -141,15 +141,9 @@ def _worker_process_identity(
     return _valid_worker_identity(registered, pid, db_path)
 
 
-
-
 def _worker_execution_id(meta: dict[str, Any]) -> str | None:
     execution_id = meta.get("worker_execution_id")
-    return (
-        execution_id
-        if isinstance(execution_id, str) and execution_id
-        else None
-    )
+    return execution_id if isinstance(execution_id, str) and execution_id else None
 
 
 def _worker_teardown_snapshot(row: sqlite3.Row) -> dict[str, Any]:
@@ -161,6 +155,8 @@ def _worker_teardown_snapshot(row: sqlite3.Row) -> dict[str, Any]:
         "worker_pid": row["worker_pid"],
         "started_at": row["started_at"],
     }
+
+
 def _probe_worker(
     task_id: str,
     proc: Any,
@@ -226,7 +222,8 @@ def _defer_reaped_worker_cleanup(
             return
         try:
             row = conn.execute(
-                "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?", (task_id,)
+                "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?",
+                (task_id,),
             ).fetchone()
         except sqlite3.OperationalError:
             try:
@@ -256,13 +253,9 @@ def _defer_reaped_worker_cleanup(
         if still_running and (
             (execution_id and meta.get("worker_execution_id") == execution_id)
             or (
-                identity is not None
-                and meta.get("worker_process_identity") == identity
+                identity is not None and meta.get("worker_process_identity") == identity
             )
-            or (
-                pid is not None
-                and (row_pid == pid or meta.get("worker_pid") == pid)
-            )
+            or (pid is not None and (row_pid == pid or meta.get("worker_pid") == pid))
         ):
             return
         if isinstance(execution_id, str) and execution_id and pid is not None:
@@ -286,8 +279,7 @@ def _defer_reaped_worker_cleanup(
                 consume_residual_group_cleanup(task_id, pid, db_path=db_path)
             except Exception as exc:
                 if not (
-                    _is_stop_marker_error(exc)
-                    or isinstance(exc, (OSError, ValueError))
+                    _is_stop_marker_error(exc) or isinstance(exc, (OSError, ValueError))
                 ):
                     raise
                 _log.warning(
@@ -303,7 +295,6 @@ def _defer_reaped_worker_cleanup(
         cleanup_after_commit()
     else:
         post_commit_callbacks.append(cleanup_after_commit)
-
 
 
 def _record_deliberate_stop(
@@ -402,14 +393,11 @@ def _has_deliberate_stop(
 
     task_hash = _task_marker_hash(task_id)
     with _locked_stop_marker_dir(db_path) as directory:
-        attempts = _read_marker_record(
-            directory / f"task-{task_hash}.stop", task_hash
-        )
+        attempts = _read_marker_record(directory / f"task-{task_hash}.stop", task_hash)
     return bool(
         attempts
         and any(
-            attempt["pid"] == reaped_pid
-            and attempt.get("execution_id") == execution_id
+            attempt["pid"] == reaped_pid and attempt.get("execution_id") == execution_id
             for attempt in attempts
         )
     )
@@ -464,8 +452,7 @@ def _consume_recorded_deliberate_stop(
             )
         except Exception as exc:
             if not (
-                _is_stop_marker_error(exc)
-                or isinstance(exc, (OSError, ValueError))
+                _is_stop_marker_error(exc) or isinstance(exc, (OSError, ValueError))
             ):
                 raise
             _log.warning(
@@ -610,10 +597,13 @@ def _write_reaped_task(
         params += (next_reason,)
     if has_worker_pid_column:
         updates += ", worker_pid = NULL"
-    if cursor.execute(
-        "UPDATE tasks SET " + updates + " WHERE " + where,
-        (*params, *values),
-    ).rowcount != 1:
+    if (
+        cursor.execute(
+            "UPDATE tasks SET " + updates + " WHERE " + where,
+            (*params, *values),
+        ).rowcount
+        != 1
+    ):
         return False
     if block:
         record_block_reason_change(
@@ -631,7 +621,11 @@ def _write_reaped_task(
 
 
 def _record_reaper_activity(
-    db: sqlite3.Connection | sqlite3.Cursor, task_id: str, action: str, details: str, now: int
+    db: sqlite3.Connection | sqlite3.Cursor,
+    task_id: str,
+    action: str,
+    details: str,
+    now: int,
 ) -> None:
     db.execute(
         "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
@@ -669,7 +663,9 @@ def _apply_timeout_failure(
         conn = cursor.connection
         caller_transaction = conn.in_transaction
         # Leave a successful replay for the caller to commit.
-        conn.execute("SAVEPOINT reaper_timeout_block" if caller_transaction else "BEGIN")
+        conn.execute(
+            "SAVEPOINT reaper_timeout_block" if caller_transaction else "BEGIN"
+        )
         try:
             updated = _write_reaped_task(
                 cursor,
@@ -786,7 +782,8 @@ def _transition_after_worker_loss(
                 conn.execute("ROLLBACK TO reaper_worker_outcome")
                 conn.execute("RELEASE reaper_worker_outcome")
         if not isinstance(exc, Exception) or not (
-            _is_worker_teardown_unconfirmed(exc) or isinstance(exc, (OSError, ValueError))
+            _is_worker_teardown_unconfirmed(exc)
+            or isinstance(exc, (OSError, ValueError))
         ):
             raise
         _log.warning(
@@ -846,9 +843,8 @@ def _terminate_exited_worker_group(
         return False
     return True
 
-def _clear_superseded_pending_verdict(
-    conn: sqlite3.Connection, task_id: str
-) -> bool:
+
+def _clear_superseded_pending_verdict(conn: sqlite3.Connection, task_id: str) -> bool:
     """Discard a pending verdict only when persisted metadata proves it stale."""
     row = conn.execute(
         "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
@@ -910,7 +906,6 @@ def _clear_superseded_pending_verdict(
     return cursor.rowcount == 1
 
 
-
 def _apply_pending_worker_transition(
     conn: sqlite3.Connection,
     task_id: str,
@@ -947,11 +942,7 @@ def _apply_pending_worker_transition(
     status = pending.get("status")
     patch = pending.get("metadata_patch")
     actor = pending.get("actor")
-    if (
-        isinstance(actor, str)
-        and actor.startswith("zf-")
-        and row["assignee"] != actor
-    ):
+    if isinstance(actor, str) and actor.startswith("zf-") and row["assignee"] != actor:
         _clear_superseded_pending_verdict(conn, task_id)
         _log.warning(
             "Reaper: discarding task %s worker verdict because its assignee changed",
@@ -1030,7 +1021,6 @@ def _apply_pending_worker_transition(
         )
         return False
     return True
-
 
 
 def _worker_log_path(task_id: str) -> Path:
@@ -1163,9 +1153,7 @@ def _mark_task_session_ended(
     return meta
 
 
-def _current_worker_handle(
-    task_id: str, meta: dict[str, Any], db_path: str | Path
-):
+def _current_worker_handle(task_id: str, meta: dict[str, Any], db_path: str | Path):
     """Return a registry handle only when its full identity matches the task."""
     proc = _active_workers.get(task_id)
     raw_pid = meta.get("worker_pid")
@@ -1236,11 +1224,14 @@ def reap_active_workers(
     post_commit_callbacks: list[Callable[[], None]] | None = None,
 ) -> int:
     """Check running tasks and reap finished, crashed, or stuck worker processes."""
-    marker_db_path = database_path_for_connection(
-        cursor.connection, fallback=db_path
-    )
+    marker_db_path = database_path_for_connection(cursor.connection, fallback=db_path)
     timeout_snapshot_columns = (
-        "status", "assignee", "metadata", "updated_at", "worker_pid", "started_at"
+        "status",
+        "assignee",
+        "metadata",
+        "updated_at",
+        "worker_pid",
+        "started_at",
     )
     try:
         cursor.execute(
@@ -1255,7 +1246,7 @@ def reap_active_workers(
                 "SELECT id, title, status, assignee, metadata, updated_at, "
                 "created_at, worker_pid, NULL AS started_at FROM tasks WHERE "
                 "status = 'running' OR (status = 'triage' AND metadata LIKE "
-                "'%\"status\": \"ongoing\"%')"
+                '\'%"status": "ongoing"%\')'
             )
         except sqlite3.OperationalError:
             timeout_snapshot_columns = timeout_snapshot_columns[:-1]
@@ -1263,7 +1254,7 @@ def reap_active_workers(
                 "SELECT id, title, status, assignee, metadata, updated_at, "
                 "created_at, NULL AS worker_pid, NULL AS started_at FROM tasks "
                 "WHERE status = 'running' OR (status = 'triage' AND metadata LIKE "
-                "'%\"status\": \"ongoing\"%')"
+                '\'%"status": "ongoing"%\')'
             )
     running_rows = cursor.fetchall()
     timeout_snapshot_where = "id IS ? AND " + " AND ".join(
@@ -1337,9 +1328,7 @@ def reap_active_workers(
             isinstance(session, dict) and session.get("status") == "ongoing"
             for session in sessions
         )
-        worker_identity = _worker_process_identity(
-            task_id, meta, pid, marker_db_path
-        )
+        worker_identity = _worker_process_identity(task_id, meta, pid, marker_db_path)
         if worker_identity is None and any(_pending_worker_outcomes(meta)):
             _log.warning(
                 "Reaper: deferring task %s because its pending worker outcome "
@@ -1351,7 +1340,8 @@ def reap_active_workers(
         batch_timeout_cas = None
         if pending_timeout is not None:
             timeout_snapshot_values = (
-                task_id, *(row[column] for column in timeout_snapshot_columns)
+                task_id,
+                *(row[column] for column in timeout_snapshot_columns),
             )
             try:
                 committed = _committed_timeout_snapshot_matches(
@@ -1392,8 +1382,7 @@ def reap_active_workers(
             )
         except Exception as exc:
             if not (
-                _is_stop_marker_error(exc)
-                or isinstance(exc, (OSError, ValueError))
+                _is_stop_marker_error(exc) or isinstance(exc, (OSError, ValueError))
             ):
                 raise
             _log.warning(
@@ -1413,16 +1402,12 @@ def reap_active_workers(
                 continue
 
             try:
-                deliberate_stop = (
-                    pending_timeout is None
-                    and _has_deliberate_stop(
-                        task_id, pid, worker_execution_id, marker_db_path
-                    )
+                deliberate_stop = pending_timeout is None and _has_deliberate_stop(
+                    task_id, pid, worker_execution_id, marker_db_path
                 )
             except Exception as exc:
                 if not (
-                    _is_stop_marker_error(exc)
-                    or isinstance(exc, (OSError, ValueError))
+                    _is_stop_marker_error(exc) or isinstance(exc, (OSError, ValueError))
                 ):
                     raise
                 _log.warning(
@@ -1438,8 +1423,13 @@ def reap_active_workers(
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
-                    conn, post_commit_callbacks, task_id, pid, worker_identity,
-                    marker_db_path, execution_id=worker_execution_id
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
                 )
                 reaped += 1
                 continue
@@ -1458,8 +1448,13 @@ def reap_active_workers(
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
-                    conn, post_commit_callbacks, task_id, pid, worker_identity,
-                    marker_db_path, execution_id=worker_execution_id
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
                 )
                 reaped += 1
                 continue
@@ -1616,8 +1611,13 @@ def reap_active_workers(
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
-                    conn, post_commit_callbacks, task_id, pid, worker_identity,
-                    marker_db_path, execution_id=worker_execution_id
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
                 )
                 _log.info(
                     "Worker for task %s finished successfully (exit 0); moved to %s (%s)",
@@ -1637,8 +1637,13 @@ def reap_active_workers(
                     # Its row now owns the metadata and execution token; never
                     # finalize it from the stale running snapshot captured above.
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     _log.info(
                         "Worker for task %s exited with code %d but task is already in %s; keeping %s",
@@ -1673,8 +1678,13 @@ def reap_active_workers(
                     ):
                         continue
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     cursor.execute(
                         "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_approval_blocked', ?, ?)",
@@ -1732,8 +1742,13 @@ def reap_active_workers(
                         ):
                             continue
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     cursor.execute(
                         "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed_permanently', ?, ?)",
@@ -1775,8 +1790,13 @@ def reap_active_workers(
                     ):
                         continue
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     cursor.execute(
                         "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed', ?, ?)",
@@ -1800,11 +1820,8 @@ def reap_active_workers(
                 ):
                     continue
                 try:
-                    deliberate_stop = (
-                        pending_timeout is None
-                        and _has_deliberate_stop(
-                            task_id, pid, worker_execution_id, marker_db_path
-                        )
+                    deliberate_stop = pending_timeout is None and _has_deliberate_stop(
+                        task_id, pid, worker_execution_id, marker_db_path
                     )
                 except Exception as exc:
                     if not (
@@ -1825,8 +1842,13 @@ def reap_active_workers(
                     ):
                         continue
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     reaped += 1
                     continue
@@ -1855,8 +1877,13 @@ def reap_active_workers(
                     if not timeout_applied:
                         continue
                     _defer_reaped_worker_cleanup(
-                        conn, post_commit_callbacks, task_id, pid, worker_identity,
-                        marker_db_path, execution_id=worker_execution_id
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
                     )
                     reaped += 1
                     continue
@@ -1979,8 +2006,13 @@ def reap_active_workers(
                         ),
                     )
                 _defer_reaped_worker_cleanup(
-                    conn, post_commit_callbacks, task_id, pid, worker_identity,
-                    marker_db_path, execution_id=worker_execution_id
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
                 )
                 _log.warning(
                     "Worker PID %d for task %s not found; retry/block policy applied "
@@ -2034,10 +2066,16 @@ def reap_active_workers(
                 # Compare the exact scan row under the writer fence before
                 # transition_task can reread and act on a different owner.
                 # Raw metadata binds the no-journal/session/PID checks above.
-                if cursor.execute(
-                    f"SELECT 1 FROM tasks WHERE {timeout_snapshot_where}",
-                    (task_id, *(row[column] for column in timeout_snapshot_columns)),
-                ).fetchone() is None:
+                if (
+                    cursor.execute(
+                        f"SELECT 1 FROM tasks WHERE {timeout_snapshot_where}",
+                        (
+                            task_id,
+                            *(row[column] for column in timeout_snapshot_columns),
+                        ),
+                    ).fetchone()
+                    is None
+                ):
                     continue
                 transition_task(
                     conn,
@@ -2124,7 +2162,10 @@ def reap_active_workers(
                         conn,
                         raw_metadata,
                         timeout_snapshot_where,
-                        (task_id, *(row[column] for column in timeout_snapshot_columns)),
+                        (
+                            task_id,
+                            *(row[column] for column in timeout_snapshot_columns),
+                        ),
                     )
                 except sqlite3.Error as exc:
                     _log.warning(
@@ -2174,8 +2215,13 @@ def reap_active_workers(
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
-                    conn, post_commit_callbacks, task_id, pid, worker_identity,
-                    marker_db_path, execution_id=worker_execution_id
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
                 )
                 reaped += 1
                 continue
@@ -2193,8 +2239,13 @@ def reap_active_workers(
             ):
                 continue
             _defer_reaped_worker_cleanup(
-                conn, post_commit_callbacks, task_id, pid, worker_identity,
-                marker_db_path, execution_id=worker_execution_id
+                conn,
+                post_commit_callbacks,
+                task_id,
+                pid,
+                worker_identity,
+                marker_db_path,
+                execution_id=worker_execution_id,
             )
             reaped += 1
 
@@ -2220,9 +2271,7 @@ def check_stuck_tasks(
         cursor = conn.cursor()
         close_conn = True
 
-    marker_db_path = database_path_for_connection(
-        cursor.connection, fallback=db_path
-    )
+    marker_db_path = database_path_for_connection(cursor.connection, fallback=db_path)
     now = int(time.time())
     task_timeout = _d().get_task_timeout_seconds(cursor)
     inactivity_timeout = _d().get_inactivity_timeout_seconds(cursor)
@@ -2261,9 +2310,7 @@ def check_stuck_tasks(
                 **meta,
                 "worker_pid": meta.get("worker_pid") or column_pid,
             }
-            proc, pid = _current_worker_handle(
-                task_id, probe_meta, marker_db_path
-            )
+            proc, pid = _current_worker_handle(task_id, probe_meta, marker_db_path)
             worker_identity = _worker_process_identity(
                 task_id, probe_meta, pid, marker_db_path
             )
@@ -2335,9 +2382,7 @@ def check_stuck_tasks(
                     if "board_slug" in row.keys()
                     else None,
                     "worker_pid": (
-                        column_pid
-                        if has_worker_pid_column
-                        else meta.get("worker_pid")
+                        column_pid if has_worker_pid_column else meta.get("worker_pid")
                     ),
                     "worker_process_identity": worker_identity,
                     "worker_execution_id": _worker_execution_id(meta),
@@ -2460,9 +2505,7 @@ def reap_stuck_tasks(
             try:
                 with closing(_open_reaper_conn(db)) as conn, conn:
                     conn.row_factory = sqlite3.Row
-                    marker_db_path = database_path_for_connection(
-                        conn, fallback=db
-                    )
+                    marker_db_path = database_path_for_connection(conn, fallback=db)
                     cursor = conn.cursor()
 
                     stuck_list = _d().check_stuck_tasks(
@@ -2502,9 +2545,7 @@ def reap_stuck_tasks(
                             retained_identity = retained_meta.get(
                                 "worker_process_identity"
                             )
-                            retained_execution_id = _worker_execution_id(
-                                retained_meta
-                            )
+                            retained_execution_id = _worker_execution_id(retained_meta)
                             retained_quarantine_table = cursor.execute(
                                 "SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                 "AND name = 'superseded_worker_stops'"
@@ -2560,14 +2601,10 @@ def reap_stuck_tasks(
                     has_worker_pid_column = "worker_pid" in task_columns
                     has_started_at_column = "started_at" in task_columns
                     worker_pid_select = (
-                        "worker_pid"
-                        if has_worker_pid_column
-                        else "NULL AS worker_pid"
+                        "worker_pid" if has_worker_pid_column else "NULL AS worker_pid"
                     )
                     started_at_select = (
-                        "started_at"
-                        if has_started_at_column
-                        else "NULL AS started_at"
+                        "started_at" if has_started_at_column else "NULL AS started_at"
                     )
                     cas_columns = ["metadata", "status", "assignee"]
                     if has_worker_pid_column:
@@ -2583,11 +2620,11 @@ def reap_stuck_tasks(
                             continue
                         if task_id or item["is_stuck"]:
                             _row = cursor.execute(
-                                    "SELECT status, assignee, metadata, "
-                                    f"{worker_pid_select}, {started_at_select} "
-                                    "FROM tasks WHERE id = ?",
-                                    (t_id,),
-                                ).fetchone()
+                                "SELECT status, assignee, metadata, "
+                                f"{worker_pid_select}, {started_at_select} "
+                                "FROM tasks WHERE id = ?",
+                                (t_id,),
+                            ).fetchone()
                             if _row is None:
                                 deferred_tasks.append(
                                     {"id": t_id, "reason": "Task no longer exists"}
@@ -2653,14 +2690,10 @@ def reap_stuck_tasks(
                                 ):
                                     raise ValueError("conflicting worker PID evidence")
                             except (TypeError, ValueError, OverflowError) as exc:
-                                deferred_tasks.append(
-                                    {"id": t_id, "reason": str(exc)}
-                                )
+                                deferred_tasks.append({"id": t_id, "reason": str(exc)})
                                 continue
                             recorded_pid = (
-                                metadata_pid
-                                if metadata_pid is not None
-                                else column_pid
+                                metadata_pid if metadata_pid is not None else column_pid
                             )
                             current_meta = {
                                 **_meta,
@@ -2705,14 +2738,10 @@ def reap_stuck_tasks(
                                         "worker process identity changed since stuck probe"
                                     )
                             except (TypeError, ValueError) as exc:
-                                deferred_tasks.append(
-                                    {"id": t_id, "reason": str(exc)}
-                                )
+                                deferred_tasks.append({"id": t_id, "reason": str(exc)})
                                 continue
 
-                            pending_stop = _meta.get(
-                                "superseded_worker_stop_pending"
-                            )
+                            pending_stop = _meta.get("superseded_worker_stop_pending")
                             pending_execution_id = None
                             pending_pid = None
                             pending_identity = None
@@ -2762,7 +2791,6 @@ def reap_stuck_tasks(
                                     )
                                     continue
 
-
                             quarantine_targets = []
                             quarantine_identity_records = {}
                             quarantine_execution_ids = []
@@ -2783,9 +2811,7 @@ def reap_stuck_tasks(
                             )
                             quarantine_resolution_error = None
                             for ledger_row in ledger_rows:
-                                ledger_execution_id = ledger_row[
-                                    "worker_execution_id"
-                                ]
+                                ledger_execution_id = ledger_row["worker_execution_id"]
                                 if (
                                     not isinstance(ledger_execution_id, str)
                                     or not ledger_execution_id
@@ -2794,17 +2820,12 @@ def reap_stuck_tasks(
                                         "Quarantined worker execution is missing"
                                     )
                                     break
-                                quarantine_execution_ids.append(
-                                    ledger_execution_id
-                                )
+                                quarantine_execution_ids.append(ledger_execution_id)
                             if (
                                 pending_execution_id is not None
-                                and pending_execution_id
-                                not in quarantine_execution_ids
+                                and pending_execution_id not in quarantine_execution_ids
                             ):
-                                quarantine_execution_ids.append(
-                                    pending_execution_id
-                                )
+                                quarantine_execution_ids.append(pending_execution_id)
 
                             if quarantine_resolution_error is None:
                                 for quarantine_execution_id in quarantine_execution_ids:
@@ -2881,8 +2902,7 @@ def reap_stuck_tasks(
                                 or "worker_process_identity" in _meta
                             )
                             current_tracked = (
-                                current_worker_evidence
-                                or row_execution_id is not None
+                                current_worker_evidence or row_execution_id is not None
                             )
                             current_is_distinct = current_tracked
                             quarantine_conflict = False
@@ -2907,8 +2927,7 @@ def reap_stuck_tasks(
                                 if (
                                     not current_pid_matches
                                     or current_identity is None
-                                    or _identity_pid(current_identity)
-                                    != quarantine_pid
+                                    or _identity_pid(current_identity) != quarantine_pid
                                     or _identity_pid(quarantine_identity)
                                     != quarantine_pid
                                     or current_identity != quarantine_identity
@@ -2967,7 +2986,8 @@ def reap_stuck_tasks(
                                 )
                                 continue
                             cas_values = (
-                                t_id, *(_row[column] for column in cas_columns)
+                                t_id,
+                                *(_row[column] for column in cas_columns),
                             )
                             if row_status == "running":
                                 reason = (
@@ -2995,7 +3015,12 @@ def reap_stuck_tasks(
 
                             stop_failed = False
                             batch_timeout = False
-                            for proc, stop_pid, stop_identity, stop_execution_id in stop_targets:
+                            for (
+                                proc,
+                                stop_pid,
+                                stop_identity,
+                                stop_execution_id,
+                            ) in stop_targets:
                                 # Only the task's current execution can acquire a
                                 # batch timeout; superseded workers have their ledger.
                                 if (
@@ -3008,9 +3033,11 @@ def reap_stuck_tasks(
                                     pending_timeout = _pending_timeout_for_pid(
                                         _meta, stop_pid, stop_execution_id
                                     )
-                                    if pending_timeout is None and _meta.get(
-                                        "pending_worker_timeout"
-                                    ) is not None:
+                                    if (
+                                        pending_timeout is None
+                                        and _meta.get("pending_worker_timeout")
+                                        is not None
+                                    ):
                                         deferred_tasks.append(
                                             {
                                                 "id": t_id,
@@ -3020,10 +3047,13 @@ def reap_stuck_tasks(
                                         stop_failed = True
                                         break
                                     if pending_timeout is not None:
-                                        reason = str(pending_timeout.get("reason") or reason)
-                                    if pending_timeout is None or pending_timeout.get(
-                                        "policy"
-                                    ) != "block":
+                                        reason = str(
+                                            pending_timeout.get("reason") or reason
+                                        )
+                                    if (
+                                        pending_timeout is None
+                                        or pending_timeout.get("policy") != "block"
+                                    ):
                                         intent_meta = _timeout_intent_metadata(
                                             _meta,
                                             stop_pid,
@@ -3045,7 +3075,11 @@ def reap_stuck_tasks(
                                             stop_failed = True
                                             break
                                         _meta = intent_meta
-                                        cas_values = (t_id, raw_metadata, *cas_values[2:])
+                                        cas_values = (
+                                            t_id,
+                                            raw_metadata,
+                                            *cas_values[2:],
+                                        )
                                     batch_timeout = True
                                 try:
                                     stopped = _d().terminate_worker_process(
@@ -3081,9 +3115,7 @@ def reap_stuck_tasks(
                                     stop_failed = True
                                     break
                                 if stopped is not True:
-                                    reason = (
-                                        "Worker termination could not be confirmed"
-                                    )
+                                    reason = "Worker termination could not be confirmed"
                                     _log.warning(
                                         "reap_stuck_tasks: deferring timed-out task %s "
                                         "because worker termination could not be confirmed",
