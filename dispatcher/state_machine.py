@@ -224,9 +224,7 @@ def transition_task(
     }
     evidence_replaced_or_removed = any(
         key in current_meta
-        and (
-            key not in proposed_meta or current_meta[key] != proposed_meta[key]
-        )
+        and (key not in proposed_meta or current_meta[key] != proposed_meta[key])
         for key in evidence_keys
     )
     worker_evidence_present = current_worker_pid is not None or any(
@@ -234,9 +232,7 @@ def transition_task(
     )
     worker_metadata_replaced_or_removed = any(
         key in current_meta
-        and (
-            key not in proposed_meta or current_meta[key] != proposed_meta[key]
-        )
+        and (key not in proposed_meta or current_meta[key] != proposed_meta[key])
         for key in worker_evidence_keys
     )
     worker_pid_replaced_or_removed = current_worker_pid is not None and (
@@ -260,10 +256,7 @@ def transition_task(
         and not defers_worker_transition
         and (
             target_status != "running"
-            or (
-                target_assignee is not None
-                and target_assignee != current_assignee
-            )
+            or (target_assignee is not None and target_assignee != current_assignee)
             or (worker_pid is not None and worker_pid != current_worker_pid)
         )
     )
@@ -272,14 +265,11 @@ def transition_task(
         isinstance(internal_execution_id, str)
         and bool(internal_execution_id)
         and (
-            worker_execution_id is None
-            or worker_execution_id == internal_execution_id
+            worker_execution_id is None or worker_execution_id == internal_execution_id
         )
     )
     internally_confirmed_teardown = (
-        internal_worker_teardown
-        and internal_execution_matches
-        and not pending_outcome
+        internal_worker_teardown and internal_execution_matches and not pending_outcome
     )
     externally_confirmed_teardown = False
     if (
@@ -326,23 +316,15 @@ def transition_task(
             )
         )
         externally_confirmed_teardown = (
-            worker_teardown_done
-            and snapshot_is_full
-            and exact_execution_matches
+            worker_teardown_done and snapshot_is_full and exact_execution_matches
         )
         if (
             (pending_outcome and evidence_replaced_or_removed)
-            and not (
-                externally_confirmed_teardown
-                and pending_matches_execution
-            )
+            and not (externally_confirmed_teardown and pending_matches_execution)
         ) or (
             worker_evidence_present
             and worker_evidence_replaced_or_removed
-            and not (
-                externally_confirmed_teardown
-                or internally_confirmed_teardown
-            )
+            and not (externally_confirmed_teardown or internally_confirmed_teardown)
         ):
             raise WorkerTeardownUnconfirmed(
                 f"Worker outcome for task {task_id} requires confirmed teardown "
@@ -389,12 +371,13 @@ def transition_task(
             is_operator
             and target_status != "running"
             and pending_outcome
-            and (
-                current_status == "running"
-                or operator_supersedes_blocked_pending
-            )
+            and (current_status == "running" or operator_supersedes_blocked_pending)
         )
-        if worker_execution_id is None and pending_outcome and not operator_supersedes_pending:
+        if (
+            worker_execution_id is None
+            and pending_outcome
+            and not operator_supersedes_pending
+        ):
             raise WorkerTeardownUnconfirmed(
                 f"Worker outcome for task {task_id} lacks its execution identity",
                 task_id=task_id,
@@ -408,10 +391,7 @@ def transition_task(
                 or (
                     current_status != "running"
                     and not operator_supersedes_pending
-                    and not (
-                        externally_confirmed_teardown
-                        and not pending_outcome
-                    )
+                    and not (externally_confirmed_teardown and not pending_outcome)
                 )
                 or current_meta.get("worker_execution_id") != worker_execution_id
                 or (
@@ -482,7 +462,9 @@ def transition_task(
     deferred_worker_identity: Mapping[str, Any] | None = None
     deferred_artifact_cleanup = False
     deferred_artifact_identity: Mapping[str, Any] | None = None
-    if (is_exiting_running or is_switching_worker_in_running) and not worker_teardown_done:
+    if (
+        is_exiting_running or is_switching_worker_in_running
+    ) and not worker_teardown_done:
         try:
             teardown_meta = (
                 json.loads(raw_meta or "{}")
@@ -539,7 +521,9 @@ def transition_task(
             )
             pending_transition = {
                 "status": target_status,
-                "blocked_reason": blocked_reason if target_status == "blocked" else None,
+                "blocked_reason": blocked_reason
+                if target_status == "blocked"
+                else None,
                 "target_assignee": target_assignee,
                 "metadata_patch": pending_metadata_patch,
                 "actor": actor,
@@ -667,13 +651,16 @@ def transition_task(
 
     now = int(time.time())
     retired_terminal_cleanup = (
-        is_operator and current_status != target_status
+        is_operator
+        and current_status != target_status
         and (current_status == "done" or target_status == "todo")
         and _take_legacy_review_cap_checkout(meta, now=now)
     )
     if current_status == "done" and target_status != "done":
         meta.pop("manual_close_renewal_pr", None)
-        retired_terminal_cleanup |= take_terminal_checkout_cleanup(meta, previous_metadata=current_meta)
+        retired_terminal_cleanup |= take_terminal_checkout_cleanup(
+            meta, previous_metadata=current_meta
+        )
 
     if target_status == "todo":
         meta.pop("awaiting_pr", None)
@@ -809,7 +796,10 @@ def transition_task(
         meta.pop("reviewer_orphan_recovered", None)
     if new_assignee == "zf-reviewer" and (
         target_status == "running"
-        or (target_status == "todo" and (is_operator or current_assignee != "zf-reviewer"))
+        or (
+            target_status == "todo"
+            and (is_operator or current_assignee != "zf-reviewer")
+        )
     ):
         # A new review supersedes a queued handoff to the builder, not the
         # record of comments already accepted.
@@ -915,7 +905,9 @@ def transition_task(
         meta, now=now, hold_pr=target_status == "blocked" and new_assignee == "human"
     )
     final_guard = execution_guard
-    guarded_cleanup = park_cleanup_changed or retired_terminal_cleanup or retired_park_fix
+    guarded_cleanup = (
+        park_cleanup_changed or retired_terminal_cleanup or retired_park_fix
+    )
     if final_guard is None and (expected_assignee is not None or guarded_cleanup):
         final_guard = (
             current_status,
@@ -957,9 +949,7 @@ def transition_task(
         ):
             where += " AND assignee IS ?"
             where_params.append(
-                expected_assignee
-                if expected_assignee is not None
-                else guarded_assignee
+                expected_assignee if expected_assignee is not None else guarded_assignee
             )
     if final_guard is not None and not has_worker_pid_column:
         cursor.execute(
@@ -995,7 +985,9 @@ def transition_task(
     if retired_park_cleanup:
         record_review_park_cleanup_retirement(cursor, task_id, actor=actor, now=now)
     if retired_terminal_cleanup:
-        record_terminal_checkout_cleanup_retirement(cursor, task_id, actor=actor, now=now)
+        record_terminal_checkout_cleanup_retirement(
+            cursor, task_id, actor=actor, now=now
+        )
     if retired_park_fix:
         record_pending_review_park_fix_retirement(cursor, task_id, actor=actor, now=now)
 

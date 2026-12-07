@@ -59,9 +59,7 @@ def _stop_owned_spawned_process(
     proc: subprocess.Popen, token: str, db_path: str | Path
 ) -> bool:
     """Stop and confirm absence of the just-spawned owned process tree."""
-    return terminate_unidentified_spawned_process(
-        proc, token=token, db_path=db_path
-    )
+    return terminate_unidentified_spawned_process(proc, token=token, db_path=db_path)
 
 
 def _task_comments_context(
@@ -162,7 +160,9 @@ def _write_prompt_file(prompt_path: Path, payload: bytes) -> None:
         raise OSError(errno.EIO, str(exc)) from exc
 
 
-def _spawn_size_metrics(argv: list[str], env: dict[str, str]) -> tuple[int, int, int, int, int, int]:
+def _spawn_size_metrics(
+    argv: list[str], env: dict[str, str]
+) -> tuple[int, int, int, int, int, int]:
     """Return size-only exec diagnostics without exposing arguments or env values."""
     argv_sizes = [len(os.fsencode(arg)) for arg in argv]
     env_sizes = [len(os.fsencode(f"{key}={value}")) for key, value in env.items()]
@@ -299,6 +299,7 @@ def is_unattended_approvals_enabled(
     except Exception:
         pass
     return False
+
 
 def spawn_agent_worker(
     task_id: str,
@@ -1061,7 +1062,9 @@ def spawn_agent_worker(
             if identity is None:
                 # Reap a possible zombie before the guarded group census.
                 proc.poll()
-                if not _stop_owned_spawned_process(proc, group_token, effective_db_path):
+                if not _stop_owned_spawned_process(
+                    proc, group_token, effective_db_path
+                ):
                     raise WorkerTeardownUnconfirmed(
                         f"Could not confirm teardown of identity-unknown worker for task {task_id}",
                         task_id=task_id,
@@ -1134,8 +1137,7 @@ def spawn_agent_worker(
                     state_db_uri = resolved_state.as_uri() + "?mode=ro"
         except Exception as discovery_error:
             _log.warning(
-                "Could not discover profile session for spawned worker %s "
-                "(PID %s): %s",
+                "Could not discover profile session for spawned worker %s (PID %s): %s",
                 task_id,
                 proc.pid,
                 discovery_error,
