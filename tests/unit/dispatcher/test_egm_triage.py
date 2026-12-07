@@ -13,7 +13,9 @@ import dispatcher
 from dashboard.db import init_db
 from dashboard.models import (
     CommentCreate,
+    InterviewReply,
     TaskApproveRequest,
+    TaskMove,
     TaskRecoverRequest,
     TaskRejectRequest,
     TaskTriageRequest,
@@ -22,8 +24,11 @@ from dashboard.models import (
 from dashboard.routes.tasks import (
     add_comment,
     approve_task,
+    get_interview,
+    move_task,
     recover_task,
     reject_task,
+    reply_interview,
     triage_task,
     update_task,
 )
@@ -190,43 +195,6 @@ def test_reaper_elephant_exit_transitions_to_goldfish(test_db: Path):
         assert row["assignee"] == "zf-goldfish"
         meta = json.loads(row["metadata"])
         assert meta["triage_phase"] == "goldfish_auditing"
-
-
-def test_grill_interview_prevents_goldfish_advance(test_db: Path):
-    """If orchestrator posted a Grill-with-Docs question, task remains parked in triage for human."""
-    now = int(time.time())
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at)
-            VALUES ('task-grill-1', 'Grill Active', 'running', 'human', 'P1', ?, ?, ?)
-            """,
-            (
-                json.dumps(
-                    {
-                        "triage_phase": "elephant_drafting",
-                        "egm": True,
-                        "awaiting_interview": True,
-                        "worker_pid": 7777,
-                        "sessions": [{"status": "ongoing", "started_at": now}],
-                    }
-                ),
-                now,
-                now,
-            ),
-        )
-        conn.commit()
-
-    reap_mock_worker(test_db, "task-grill-1", now)
-
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM tasks WHERE id = 'task-grill-1'").fetchone()
-        assert row["status"] == "triage"
-        assert row["assignee"] == "human"
-        meta = json.loads(row["metadata"])
-        assert meta.get("awaiting_interview") is True
-        assert meta.get("triage_phase") != "goldfish_auditing"
 
 
 def test_claim_goldfish_auditing(test_db: Path):
@@ -506,6 +474,17 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
         )
         conn.commit()
 
+        def start_worker(assignee: str, pid: int) -> dict:
+            with patch.object(
+                dispatcher, "spawn_agent_worker", return_value=(pid, assignee)
+            ):
+                assert run_dispatch_cycle(db_path=test_db)["ok"]
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (row["status"], row["assignee"]) == ("running", assignee)
+            return json.loads(row["metadata"])
+
         gate = None
         accepted = []
         for round_no in range(1, 5):
@@ -532,6 +511,45 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
             )
             conn.commit()
 
+            meta = start_worker("zf-orchestrator", 8000)
+            execution_id = meta["worker_execution_id"]
+            if round_no == 3:
+                question_id = add_comment(
+                    task_id,
+                    CommentCreate(
+                        author="zf-orchestrator",
+                        body="### 🎯 Grill-with-Docs: Decision Required\n"
+                        "**Question:** Which keys should the draft use?\n"
+                        "- [ ] **Option A:** Stable keys\n"
+                        "- [ ] **Option B:** Generated keys",
+                    ),
+                )["id"]
+                move = move_task(
+                    task_id,
+                    TaskMove(
+                        status="triage",
+                        actor="zf-orchestrator",
+                        assignee="human",
+                        worker_execution_id=execution_id,
+                    ),
+                )
+                assert move["status"] == "running" and move["pending_transition"]
+                reap_mock_worker(test_db, task_id, now)
+                interview = get_interview(task_id)
+                assert interview["question_id"] == question_id
+                assert interview["reply"] is None
+                reply_interview(
+                    task_id,
+                    InterviewReply(
+                        selection="Option A: Stable keys",
+                        question_id=question_id,
+                        advance=False,
+                    ),
+                )
+                meta = start_worker("zf-orchestrator", 8002)
+                assert meta["worker_execution_id"] != execution_id
+                execution_id = meta["worker_execution_id"]
+
             with mock_native_worker(test_db, pid=7000) as popen:
                 spawn_agent_worker(
                     task_id,
@@ -551,16 +569,10 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                     "Latest accepted human revision feedback:\n" + comment["body"]
                     in prompt
                 )
+                if round_no == 3:
+                    assert get_interview(task_id)["reply"]["body"] in prompt
 
-            with patch.object(
-                dispatcher, "spawn_agent_worker", return_value=(8000, "elephant")
-            ):
-                assert run_dispatch_cycle(db_path=test_db)["ok"]
             draft = "Draft 3" if round_no == 4 else f"Draft {round_no}"
-            execution_id = conn.execute(
-                "SELECT json_extract(metadata, '$.worker_execution_id') FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()[0]
             update_task(
                 task_id,
                 TaskUpdate(specification=draft, worker_execution_id=execution_id),
@@ -590,14 +602,7 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                     "Latest accepted human revision feedback:\n" + comment["body"]
                     in prompt
                 )
-            with patch.object(
-                dispatcher, "spawn_agent_worker", return_value=(8001, "goldfish")
-            ):
-                assert run_dispatch_cycle(db_path=test_db)["ok"]
-            execution_id = conn.execute(
-                "SELECT json_extract(metadata, '$.worker_execution_id') FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()[0]
+            execution_id = start_worker("zf-goldfish", 8001)["worker_execution_id"]
             add_comment(
                 task_id,
                 CommentCreate(

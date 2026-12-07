@@ -183,13 +183,7 @@ def _seed_running_worker_task(
 
     from dashboard.db import get_db_conn
 
-    metadata = json.dumps(
-        {
-            "worker_pid": 4242,
-            "worker_execution_id": worker_execution_id,
-            **extra_metadata,
-        }
-    )
+    metadata = {"worker_pid": 4242, "worker_execution_id": worker_execution_id}
     with get_db_conn() as conn:
         conn.execute(
             """
@@ -198,7 +192,7 @@ def _seed_running_worker_task(
                 created_at, updated_at
             ) VALUES (?, ?, 'Worker report', 'running', ?, ?, 1, 1)
             """,
-            (task_id, board_slug, assignee, metadata),
+            (task_id, board_slug, assignee, json.dumps(metadata | extra_metadata)),
         )
         conn.commit()
 
@@ -964,7 +958,6 @@ def test_orchestrator_triage_route_persists_execution_bound_pending_transition(
         execution_id,
         assignee="zf-orchestrator",
         triage_phase="elephant_drafting",
-        awaiting_interview=True,
     )
     monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
@@ -1004,7 +997,7 @@ def test_orchestrator_triage_route_persists_execution_bound_pending_transition(
     assert metadata["worker_pid"] == 4242
     assert metadata["worker_execution_id"] == execution_id
     assert metadata["triage_phase"] == "elephant_drafting"
-    assert metadata["awaiting_interview"] is True
+    assert "awaiting_interview" not in metadata
     assert metadata["pending_worker_transition"] == {
         "status": "triage",
         "blocked_reason": None,

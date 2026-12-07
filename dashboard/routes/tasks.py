@@ -314,28 +314,6 @@ def _clear_spec_gate(meta: dict) -> None:
         meta.pop("triage_phase")
 
 
-def _guard_pending_spec_move(
-    task: sqlite3.Row,
-    status: str,
-    assignee: str,
-    *,
-    human_lane_move: bool,
-    interview_handoff: bool,
-) -> None:
-    same_assignment = (status, assignee) == (task["status"], task["assignee"])
-    if assignee == "human":
-        if status == "blocked" and (same_assignment or not human_lane_move):
-            return
-        if status == "triage" and (same_assignment or interview_handoff):
-            return
-    if status == "running" and same_assignment:
-        return
-    raise HTTPException(
-        409,
-        "Use Stop to block this EGM task, Recover to resume it, or approve the audited spec.",
-    )
-
-
 def _clear_spawn_failure_state(meta: dict) -> None:
     for key in ("spawn_failure_retries", "last_spawn_failure", "spawn_failure_origin"):
         meta.pop(key, None)
@@ -2759,20 +2737,24 @@ def move_task(
             cancel_spec = new_status == "done" and not _automation_actor(
                 _spec_actor(req.actor)
             )
+            same_assignment = (new_status, resolved_assignee) == (
+                prev_status,
+                curr["assignee"],
+            )
+            to_human = resolved_assignee == "human"
+            allowed = same_assignment and new_status == "running"
+            if to_human and new_status == "blocked":
+                allowed = same_assignment or not human_lane_move
+            elif to_human and new_status == "triage":
+                allowed = same_assignment or orchestrator_triage_request
             if cancel_spec:
                 should_stop_worker = True
-            else:
-                _guard_pending_spec_move(
-                    curr,
-                    new_status,
-                    resolved_assignee,
-                    human_lane_move=human_lane_move,
-                    interview_handoff=orchestrator_triage_request,
+            elif not allowed:
+                raise HTTPException(
+                    409,
+                    "Use Stop to block this EGM task, Recover to resume it, or approve the audited spec.",
                 )
-            if cancel_spec or (
-                resolved_assignee == "human"
-                and (new_status, resolved_assignee) != (prev_status, curr["assignee"])
-            ):
+            if cancel_spec or (to_human and not same_assignment):
                 clear_phase = meta.get("triage_phase") == "human_approval"
                 _clear_spec_gate(meta)
                 meta.update(awaiting_approval=None, spec_approval_gate_id=None)

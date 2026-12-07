@@ -990,6 +990,8 @@ def _apply_pending_worker_transition(
             last_reviewer_handoff_error=None,
             reviewer_handoff_worker_stop_unconfirmed=None,
         )
+    elif _paths.is_egm_spec(meta) and not meta.get("approved_at"):
+        verdict_patch = {"awaiting_interview": True}
     else:
         verdict_patch = patch
     try:

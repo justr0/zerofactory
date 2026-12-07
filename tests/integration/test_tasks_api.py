@@ -373,18 +373,11 @@ def test_goldfish_audit_binds_one_explicit_report_to_the_claimed_execution(
 def test_stop_cannot_release_or_revive_pending_spec(api_client, spec_gate, running):
     task_id, url = spec_gate
     if running:
+        metadata = {"triage_phase": "elephant_drafting", "worker_failure_retries": 1}
         with get_db_conn() as conn, conn:
             conn.execute(
                 "UPDATE tasks SET status = 'running', assignee = 'zf-orchestrator', metadata = ? WHERE id = ?",
-                (
-                    json.dumps(
-                        {
-                            "triage_phase": "elephant_drafting",
-                            "worker_failure_retries": 1,
-                        }
-                    ),
-                    task_id,
-                ),
+                (json.dumps(metadata), task_id),
             )
     response = api_client.post(f"{url}/stop", params={"to_status": "todo"})
     assert response.status_code == 200, response.text
