@@ -6473,6 +6473,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			setIsDispatching(true);
 			try {
 				const res = await fetchJSON(API_BASE + "/dispatch/run", { method: "POST" });
+				if (!res.ok) throw new Error(res.error || res.message);
 				if (res.skipped) {
 					showToast(dispatchSkipMessage(res.reason));
 					return;

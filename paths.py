@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # --- Canonical repository metadata (source of truth) -----------------------
 ZEROFACTORY_REPO = "hotcode-dev/zerofactory"
@@ -320,13 +322,118 @@ def _configured_hermes_home() -> Path:
         from hermes_constants import get_hermes_home as configured_home
     except ImportError:
         return (
-            _context_hermes_home() or _environment_hermes_home() or Path.home() / ".hermes"
+            _context_hermes_home()
+            or _environment_hermes_home()
+            or Path.home() / ".hermes"
         )
     return configured_home()
 
 
+def _profile_name(home: Path) -> str | None:
+    return home.name if home.parent.name == "profiles" else None
+
+
+def _profile_selection() -> Path | str | None:
+    return (
+        _context_hermes_home()
+        or (os.environ.get("HERMES_PROFILE") or "").strip()
+        or _environment_hermes_home()
+    )
+
+
+def _home_layout(
+    configured: Path, *, pin_profiles: bool = False
+) -> tuple[Path, Path, Path, Path, str | None]:
+    pinned_profiles = None
+    if profile := _profile_name(configured):
+        # Keep the lexical profile's shared base, even when its leaf is relocated.
+        shared = configured.parent.parent.resolve()
+        profiles = shared / "profiles"
+        if pin_profiles:
+            pinned_profiles = profiles.resolve()
+        home = ((pinned_profiles or profiles) / profile).resolve()
+    else:
+        home = configured.resolve()
+        profile = _profile_name(home)
+        shared = home.parent.parent if profile else home
+    if is_zerofactory_profile(profile):
+        board = shared
+    elif is_zerofactory_profile(_profile_name(home)):
+        board = home.parent.parent
+    else:
+        board = home
+    profiles = board / "profiles"
+    if pin_profiles:
+        profiles = (pinned_profiles if board == shared else None) or profiles.resolve()
+    return home, shared, board, profiles, profile
+
+
+class _DispatchPaths(NamedTuple):
+    """Frozen filesystem anchors; Hermes keeps its own lexical profile context."""
+
+    configured: Path
+    home: Path
+    profiles_root: Path
+    marker_root: Path
+    shared_db: Path
+    database: Path
+    lock: Path
+    profile: str | None
+
+    def anchor(self, path: Path) -> Path:
+        return _anchor_home(path, self.configured, self.home)
+
+
+_dispatch_paths: ContextVar[_DispatchPaths | None] = ContextVar(
+    "zerofactory_dispatch_paths", default=None
+)
+
+
+def _anchor_home(path: Path, configured: Path, home: Path) -> Path:
+    absolute = path.expanduser().absolute()
+    if absolute.is_relative_to(configured):
+        return home / absolute.relative_to(configured)
+    return absolute
+
+
+def _snapshot_dispatch_paths() -> _DispatchPaths:
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot
+    configured = _configured_hermes_home().absolute()
+    home, shared, board, profiles, profile = _home_layout(configured, pin_profiles=True)
+    selection = _profile_selection()
+    profile = profile if isinstance(selection, Path) else selection
+    shared_db = board / "zerofactory.db"
+    database = os.environ.get("ZEROFACTORY_DB")
+    lock = home / "zerofactory_dispatcher.lock"
+    if lock_override := os.environ.get("ZEROFACTORY_LOCK_PATH"):
+        requested_lock = _anchor_home(Path(lock_override), configured, home)
+        lock = requested_lock.parent.resolve() / requested_lock.name
+    return _DispatchPaths(
+        configured,
+        home,
+        profiles,
+        shared / "zerofactory-stop-markers",
+        shared_db,
+        _anchor_home(Path(database), configured, home) if database else shared_db,
+        lock,
+        profile,
+    )
+
+
+@contextmanager
+def _use_dispatch_paths(snapshot: _DispatchPaths):
+    token = _dispatch_paths.set(snapshot)
+    try:
+        yield
+    finally:
+        _dispatch_paths.reset(token)
+
+
 def get_hermes_home() -> Path:
     """Return the resolved home: Hermes context, ``HERMES_HOME``, then ``~/.hermes``."""
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot.home
     return _configured_hermes_home().resolve()
 
 
@@ -337,27 +444,18 @@ def get_zerofactory_stop_marker_root() -> Path:
     This directory is reserved for Zero Factory metadata; SQLite databases
     must not be placed inside it.
     """
-    hermes_home = _configured_hermes_home().absolute()
-
-    # Inspect the configured path before resolving it: a profile directory may
-    # itself be relocated by symlink, and its canonical shared home is still
-    # the profile's original <base> directory.
-    if hermes_home.parent.name == "profiles":
-        shared_home = hermes_home.parent.parent.resolve()
-    else:
-        resolved_home = hermes_home.resolve()
-        # HERMES_HOME may be an alias pointing at any canonical profile path.
-        if resolved_home.parent.name == "profiles":
-            shared_home = resolved_home.parent.parent
-        else:
-            shared_home = resolved_home
-    return shared_home / "zerofactory-stop-markers"
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot.marker_root
+    return _home_layout(_configured_hermes_home())[1] / "zerofactory-stop-markers"
 
 
-def validate_zerofactory_db_path(db_path: str | Path) -> None:
+def validate_zerofactory_db_path(
+    db_path: str | Path, *, resolved_db: Path | None = None
+) -> None:
     """Reject DB paths that alias into Zero Factory's reserved marker store."""
     requested = Path(db_path).expanduser()
-    resolved_db = requested.resolve()
+    if resolved_db is None:
+        resolved_db = requested.resolve()
     marker_root = get_zerofactory_stop_marker_root()
     for candidate in (requested.absolute(), resolved_db):
         for reserved_root in (marker_root.absolute(), marker_root.resolve()):
@@ -380,6 +478,8 @@ def get_zerofactory_db_path() -> Path:
        ``<base>/zerofactory.db`` so specialists share the dispatcher's board.
     3. Otherwise use ``zerofactory.db`` inside the active home.
     """
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot.database
     override = os.environ.get("ZEROFACTORY_DB")
     if override:
         return Path(override).expanduser()
@@ -393,18 +493,12 @@ def get_active_profile() -> str | None:
     another profile. Without one, prefer ``HERMES_PROFILE`` and infer the name
     from ``HERMES_HOME`` when the sandboxed terminal omits that variable.
     """
-    home = _context_hermes_home()
-    if home is None:
-        profile = (os.environ.get("HERMES_PROFILE") or "").strip()
-        if profile:
-            return profile
-        home = _environment_hermes_home()
-    if home is None:
-        return None
-    # A relocated profile keeps its configured name; resolve only to find aliases.
-    if home.parent.name != "profiles":
-        home = home.resolve()
-    return home.name if home.parent.name == "profiles" else None
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot.profile
+    selection = _profile_selection()
+    if isinstance(selection, Path):
+        return _profile_name(selection) or _profile_name(selection.resolve())
+    return selection
 
 
 def is_zerofactory_profile(profile: str | None) -> bool:
@@ -418,18 +512,12 @@ def get_hermes_profiles_root(hermes_home: Path | None = None) -> Path:
     Use the configured specialist profile's base even if the profile or its
     containing directory is a symlink. Otherwise resolve aliases as usual.
     """
-    if hermes_home is None:
-        home = _configured_hermes_home()
-        if home.parent.name == "profiles" and is_zerofactory_profile(home.name):
-            # Keep the profiles entry under the shared base, not the target
-            # of a symlinked profiles directory.
-            return home.parent.parent.resolve() / "profiles"
-        hermes_home = home.resolve()
-    if hermes_home.parent.name == "profiles" and is_zerofactory_profile(
-        hermes_home.name
+    if (snapshot := _dispatch_paths.get()) is not None and hermes_home in (
+        None,
+        snapshot.home,
     ):
-        return hermes_home.parent
-    return hermes_home / "profiles"
+        return snapshot.profiles_root
+    return _home_layout(hermes_home or _configured_hermes_home())[3]
 
 
 def _plugin_profiles_root() -> Path | None:

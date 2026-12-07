@@ -320,15 +320,19 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
 
 @pytest.mark.parametrize("scenario", ["facade", "evict", "repoint"])
 def test_qualified_dispatch_lifecycle(
-    tmp_path: Path, git_repo: Path, dir_link, monkeypatch: pytest.MonkeyPatch, scenario: str
+    tmp_path: Path,
+    git_repo: Path,
+    dir_link,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
 ):
     bound, alternate = tmp_path / "bound", tmp_path / "alternate"
     bound.mkdir()
     alternate.mkdir()
     db_path, alternate_db = bound / "zerofactory.db", alternate / "zerofactory.db"
     _init_test_db(alternate_db)
+    _init_test_db(db_path)
     if scenario == "facade":
-        _init_test_db(db_path)
         for database, branch in ((db_path, "release"), (alternate_db, "other")):
             with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute(
@@ -337,12 +341,16 @@ def test_qualified_dispatch_lifecycle(
                     "('b1', 'release-repo', 'release-repo', ?)",
                     (branch,),
                 )
+    if scenario != "evict":
         _insert_task(
-            db_path, id="review", title="Orphaned review", status="running",
-            assignee="zf-reviewer", updated_at=1, created_at=1,
+            db_path if scenario == "facade" else alternate_db,
+            id="review",
+            title="Orphaned review",
+            status="running",
+            assignee="zf-reviewer",
+            updated_at=1,
+            created_at=1,
         )
-
-    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
     launch = bound
     if scenario == "repoint":
         launch = tmp_path / "profiles" / "ops"
@@ -350,8 +358,8 @@ def test_qualified_dispatch_lifecycle(
         dir_link(bound, launch)
         dir_link(alternate, launch.with_name("next"))
         alternate_before = alternate_db.read_bytes()
-        monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
     for key in (
+        "ZEROFACTORY_DB",
         "ZEROFACTORY_LOCK_PATH",
         "ZEROFACTORY_SKIP_GIT",
         "ZEROFACTORY_SKIP_DISPATCHER",
@@ -386,6 +394,9 @@ def test_qualified_dispatch_lifecycle(
                 from types import ModuleType, SimpleNamespace
                 from unittest.mock import patch
 
+                from fastapi import FastAPI
+                from fastapi.testclient import TestClient
+
                 root, bound, launch, repo = map(Path, sys.argv[1:5])
                 scenario = sys.argv[5]
                 prefix = "installed_zerofactory"
@@ -400,9 +411,9 @@ def test_qualified_dispatch_lifecycle(
                 sys.modules[constants.__name__] = constants
 
                 def mount():
-                    trigger = run_path(str(root / "dashboard/plugin_api.py"))["trigger_dispatch"]
-                    package = trigger.__module__.split(".", 1)[0]
-                    return trigger, import_module(f"{package}.dashboard.pipeline_status").pm
+                    api = run_path(str(root / "dashboard/plugin_api.py"))
+                    package = api["trigger_dispatch"].__module__.split(".", 1)[0]
+                    return api["router"], import_module(f"{package}.dashboard.pipeline_status").pm
 
                 def evict_cli():
                     for name in tuple(sys.modules):
@@ -423,13 +434,12 @@ def test_qualified_dispatch_lifecycle(
 
                     ambient_db = str(Path(os.environ["HERMES_HOME"]) / db.name)
                     with (
-                        patch.dict(os.environ, ZEROFACTORY_DB=ambient_db),
+                        patch.dict(os.environ, ZEROFACTORY_DB=ambient_db, ZEROFACTORY_SKIP_WORKER_SPAWN=""),
                         patch.object(dispatcher, "digest_reviewer_git_context",
                                      side_effect=SystemExit) as digest,
                         patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")),
                         suppress(SystemExit),
                     ):
-                        del os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"]
                         dispatcher.spawn_agent_worker(
                             "review", "Orphaned review", "", "P0", "zf-reviewer",
                             None, None, board_slug="b1", repo_alias="release-repo", db_path=db,
@@ -459,9 +469,10 @@ def test_qualified_dispatch_lifecycle(
                         generations.append(sys.modules[cycle.__module__])
 
                         def tick():
-                            cycle()
+                            result = cycle()
                             tick_finished.set()
                             assert release.wait(5)
+                            return result
 
                         return tick
 
@@ -497,26 +508,41 @@ def test_qualified_dispatch_lifecycle(
                             (thread,) = scheduler.live_dispatcher_threads()
                             mount()
                             worker = import_module(f"{generations[0].__package__}.process_manager")
+                            assert scheduler.dispatcher_owned_elsewhere()
+                            generation = generations[0]
+                            def repoint(*args, matches=generation._runtime_home_matches):
+                                assert matches(*args)
+                                launch.rename(launch.with_name("previous"))
+                                launch.with_name("next").rename(launch)
+                                return True
+
+                            (bound / "zerofactory_dispatcher.lock").unlink()
+                            with patch.object(generation, "_runtime_home_matches", repoint):
+                                assert generation.run_dispatch_cycle()["ok"]
+                            assert polls.get_nowait() == (True, str(launch), repo)
+                            assert constants.hermes_home_key() == os.path.normcase(str(bound.resolve()))
                             proc = SimpleNamespace(pid=12345)
                             assert worker._register_active_worker("review", proc, db)
-                            assert scheduler.dispatcher_owned_elsewhere()
-                            launch.rename(launch.with_name("previous"))
-                            launch.with_name("next").rename(launch)
-                            assert constants.hermes_home_key() == os.path.normcase(str(bound.resolve()))
                             release.set()
                             thread.join(5)
                             assert not thread.is_alive(), "loop survived the profile move"
-                            trigger, mounted_pm = mount()
+                            router, mounted_pm = mount()
                             evict_cli()
                             assert not load_scheduler().start_background_dispatcher()
                             assert not import_module(f"{mounted_pm.__package__}.scheduler").start_background_dispatcher()
-                            rejected = trigger()
-                            assert not rejected["ok"] and "restart the process" in rejected["message"]
+                            with TestClient(FastAPI(routes=router.routes)) as client:
+                                for path in ("/dispatch/start", "/cron/zero-factory-task-queue-check/run", "/dispatch/run"):
+                                    response = client.post(path)
+                                    assert response.status_code == 409
+                                    assert response.json() == {
+                                        "detail": "Hermes home changed; restart the process before dispatching."
+                                    }
                             assert mounted_pm._runtime_state is worker._runtime_state
                             assert mounted_pm._active_workers.get("review") is proc
                             home.set(str(bound))
                             assert not scheduler.dispatcher_owned_elsewhere()
                             home.set(None)  # Control: the ambient profile has a different lexical key.
+                            os.environ["ZEROFACTORY_DB"] = str(db)  # Don't initialize the alternate DB in this control.
                             assert mount()[1]._active_workers.get("review") is None
                         else:
                             evict_cli()
@@ -526,8 +552,7 @@ def test_qualified_dispatch_lifecycle(
                             polls = Queue()
                             # Restart must poll with new code, not the retired generation.
                             generations[0].run_dispatch_cycle = lambda: polls.put("stale cycle")
-                            replacement = load_scheduler()
-                            assert replacement.start_background_dispatcher()
+                            assert load_scheduler().start_background_dispatcher()
                             assert polls.get(timeout=5) == (True, str(launch), repo)
                     finally:
                         release.set()
@@ -547,10 +572,12 @@ def test_qualified_dispatch_lifecycle(
     if scenario == "facade":
         review = _read_task(db_path, "review")
         assert (review["status"], review["assignee"], review["worker_pid"]) == (
-            "todo", "zf-reviewer", None,
+            "todo",
+            "zf-reviewer",
+            None,
         )
     elif scenario == "repoint":
-        assert not any(alternate.glob("zerofactory_dispatcher.lock*"))
+        assert set(alternate.glob("zerofactory*")) == {alternate_db}
         assert alternate_db.read_bytes() == alternate_before
 
 

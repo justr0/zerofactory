@@ -253,7 +253,6 @@ def ensure_builtin_cron_jobs(
 
 def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
     """Trigger an immediate run of a periodic automation job."""
-    init_db()
     if job_id == "zero-factory-task-queue-check":
         try:
             if _FLAT_IMPORTS:
@@ -262,6 +261,8 @@ def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
                 from ...dispatcher.scheduler import run_dispatch_cycle
 
             res = run_dispatch_cycle()
+            if not res["ok"]:
+                return res
             if res.get("skipped"):
                 reason = res["reason"]
                 return {
@@ -277,6 +278,7 @@ def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
         except Exception as e:
             return {"ok": False, "error": f"Dispatch cycle error: {e}"}
 
+    init_db()
     if job_id.startswith("zero-factory-improvement-scanner-"):
         slug = job_id[len("zero-factory-improvement-scanner-") :]
         if spawn_board_scanner:
@@ -486,9 +488,9 @@ def run_builtin_cron_job(job_id: str):
     """Trigger an immediate run of a built-in Zero Factory cron job."""
     res = trigger_builtin_job(job_id)
     if not res.get("ok"):
-        raise HTTPException(
-            status_code=400, detail=res.get("error", "Failed to run job")
-        )
+        if message := res.get("message"):
+            raise HTTPException(409, detail=message)
+        raise HTTPException(400, detail=res.get("error", "Failed to run job"))
     return res
 
 

@@ -248,7 +248,7 @@ def _trigger_async_dispatch(log_context: str) -> None:
 
         Thread(
             target=copy_context().run,
-            args=(run_dispatch_cycle, get_db_path()),
+            args=(run_dispatch_cycle,),
             daemon=True,
         ).start()
     except Exception as disp_err:

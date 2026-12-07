@@ -111,6 +111,8 @@ def _d():
 
 def get_dispatcher_lock_path() -> Path:
     """Path to the cross-process lock file for Kanban dispatch cycles."""
+    if (snapshot := _paths._dispatch_paths.get()) is not None:
+        return snapshot.lock
     env_lock = os.environ.get("ZEROFACTORY_LOCK_PATH")
     if env_lock:
         return Path(env_lock)

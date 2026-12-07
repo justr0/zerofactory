@@ -28,46 +28,96 @@ from dashboard.plugin_api import (
 )
 
 
-@pytest.mark.parametrize("role", ["operator", "zf-reviewer"])
-def test_bound_hermes_home_controls_profile_and_paths(tmp_path, monkeypatch, role):
+def test_bound_operator_home_takes_precedence_over_profile_env(tmp_path, monkeypatch):
     ambient = tmp_path.resolve()
-    home = ambient / role
+    home = ambient / "operator"
     constants = ModuleType("hermes_constants")
     constants.get_hermes_home_override = lambda: str(home)
     monkeypatch.setitem(sys.modules, "hermes_constants", constants)
     monkeypatch.setenv("HERMES_HOME", str(ambient))
     monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
+    monkeypatch.setenv("HERMES_PROFILE", "zf-reviewer")
+    assert P.get_active_profile() is None
+    assert P.get_zerofactory_db_path() == home / "zerofactory.db"
+    # Older Hermes lacks the context hook.
+    del constants.get_hermes_home_override
+    assert P.get_active_profile() == "zf-reviewer"
+    assert P.get_zerofactory_db_path() == ambient / "zerofactory.db"
 
-    if role == "operator":
-        monkeypatch.setenv("HERMES_PROFILE", "zf-reviewer")
-        assert P.get_active_profile() is None
-        assert P.get_zerofactory_db_path() == home / "zerofactory.db"
-        # Older Hermes lacks the context hook.
-        del constants.get_hermes_home_override
-        assert P.get_active_profile() == "zf-reviewer"
-        assert P.get_zerofactory_db_path() == ambient / "zerofactory.db"
-        return
 
-    monkeypatch.setenv("HERMES_PROFILE", "default")
-    shared = ambient / "scoped"
-    profiles = shared / "profiles"
-    home = profiles / role
-    profiles.mkdir(parents=True)
-    relocated = ambient / "relocated"
-    relocated.mkdir()
+def _symlink(link, target, *, directory=False):
     try:
-        home.symlink_to(relocated, target_is_directory=True)
+        link.symlink_to(target, target_is_directory=directory)
     except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"directory symlinks are unavailable: {exc}")
+        pytest.skip(f"symlinks are unavailable: {exc}")
 
-    assert P.get_active_profile() == role
+
+@pytest.mark.parametrize("context_bound", [False, True], ids=["env", "context"])
+def test_relocated_specialist_shares_board_paths(tmp_path, monkeypatch, context_bound):
+    root = tmp_path.resolve()
+    profile = root / "profiles" / "zf-reviewer"
+    relocated = root / "relocated"
+    profile.parent.mkdir()
+    relocated.mkdir()
+    _symlink(profile, relocated, directory=True)
+
+    constants = ModuleType("hermes_constants")
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
+    marker_root = root / "zerofactory-stop-markers"
+    assert P.get_zerofactory_stop_marker_root() == marker_root
+
+    monkeypatch.setenv("HERMES_PROFILE", "default" if context_bound else "")
+    monkeypatch.setenv("HERMES_HOME", str(root if context_bound else profile))
+    if context_bound:
+        constants.get_hermes_home_override = lambda: str(profile)
+
+    assert P.get_active_profile() == "zf-reviewer"
     assert P.get_hermes_home() == relocated
-    assert P.get_hermes_profiles_root() == profiles
-    assert P.get_zerofactory_db_path() == shared / "zerofactory.db"
-    marker_root = shared / "zerofactory-stop-markers"
+    assert P.get_hermes_profiles_root() == profile.parent
+    assert P.get_zerofactory_db_path() == root / "zerofactory.db"
     assert P.get_zerofactory_stop_marker_root() == marker_root
     with pytest.raises(ValueError, match="reserved stop-marker directory"):
         P.validate_zerofactory_db_path(marker_root / "board.db")
+
+
+def test_stop_marker_root_resolves_profile_home_alias(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "hermes"
+    profile = root / "profiles" / "zf-reviewer"
+    profile.mkdir(parents=True)
+    alias = tmp_path / "profile-alias"
+    _symlink(alias, profile, directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(alias))
+    assert P.get_hermes_home() == profile
+    assert P.get_zerofactory_stop_marker_root() == root / "zerofactory-stop-markers"
+
+
+@pytest.mark.parametrize("name", ["personal", "zf-reviewer", "custom"])
+def test_stop_marker_root_normalizes_every_profile_home(tmp_path, monkeypatch, name):
+    root = tmp_path.resolve() / "hermes"
+    profile = root / "profiles" / name
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    assert P.get_zerofactory_stop_marker_root() == root / "zerofactory-stop-markers"
+
+
+@pytest.mark.parametrize("aliased", [False, True], ids=["direct", "symlink"])
+def test_validate_zerofactory_db_path_rejects_reserved_paths(
+    tmp_path, monkeypatch, aliased
+):
+    home = tmp_path / "hermes"
+    marker_root = home / "zerofactory-stop-markers"
+    marker_root.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert P.validate_zerofactory_db_path(home / "zerofactory.db") is None
+    path = marker_root / "board.db"
+    if aliased:
+        alias = tmp_path / "board-alias.db"
+        _symlink(alias, path)
+        path = alias
+    with pytest.raises(ValueError, match="reserved stop-marker directory"):
+        P.validate_zerofactory_db_path(path)
 
 
 class TestPathsResolution(unittest.TestCase):
@@ -493,82 +543,6 @@ class TestPathsResolution(unittest.TestCase):
             ):
                 self.assertEqual(P.get_zerofactory_db_path(), override)
 
-    def test_stop_marker_root_shares_base_for_symlinked_profile_home(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "hermes"
-            profile = root / "profiles" / "zf-reviewer"
-            relocated_profile = Path(td) / "relocated" / "reviewer"
-            relocated_profile.mkdir(parents=True)
-            profile.parent.mkdir(parents=True)
-            try:
-                profile.symlink_to(relocated_profile, target_is_directory=True)
-            except OSError as exc:
-                self.skipTest(f"directory symlinks are unavailable: {exc}")
 
-            with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile)}):
-                profile_marker_root = P.get_zerofactory_stop_marker_root()
-            with mock.patch.dict(os.environ, {"HERMES_HOME": str(root)}):
-                gateway_marker_root = P.get_zerofactory_stop_marker_root()
-
-            expected = root.resolve() / "zerofactory-stop-markers"
-            self.assertEqual(profile_marker_root, expected)
-            self.assertEqual(gateway_marker_root, expected)
-
-    def test_stop_marker_root_resolves_profile_home_alias(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "hermes"
-            profile = root / "profiles" / "zf-reviewer"
-            profile.mkdir(parents=True)
-            alias = Path(td) / "profile-alias"
-            try:
-                alias.symlink_to(profile, target_is_directory=True)
-            except OSError as exc:
-                self.skipTest(f"directory symlinks are unavailable: {exc}")
-
-            with mock.patch.dict(os.environ, {"HERMES_HOME": str(alias)}):
-                self.assertEqual(P.get_hermes_home(), profile.resolve())
-                marker_root = P.get_zerofactory_stop_marker_root()
-
-            self.assertEqual(marker_root, root.resolve() / "zerofactory-stop-markers")
-
-
-    def test_stop_marker_root_normalizes_every_profile_home(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "hermes"
-            (root / "profiles" / "personal").mkdir(parents=True)
-            (root / "profiles" / "zf-reviewer").mkdir(parents=True)
-
-            for name in ("personal", "zf-reviewer", "custom"):
-                profile_home = root / "profiles" / name
-                profile_home.mkdir(parents=True, exist_ok=True)
-                with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile_home)}):
-                    self.assertEqual(
-                        P.get_zerofactory_stop_marker_root(),
-                        root.resolve() / "zerofactory-stop-markers",
-                    )
-
-    def test_validate_zerofactory_db_path_rejects_reserved_and_aliased_paths(self):
-        with tempfile.TemporaryDirectory() as td:
-            hermes_home = Path(td) / "hermes"
-            marker_root = hermes_home / "zerofactory-stop-markers"
-            marker_root.mkdir(parents=True)
-            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}):
-                self.assertIsNone(
-                    P.validate_zerofactory_db_path(hermes_home / "zerofactory.db")
-                )
-                with self.assertRaisesRegex(
-                    ValueError, "reserved stop-marker directory"
-                ):
-                    P.validate_zerofactory_db_path(marker_root / "board.db")
-
-                alias = Path(td) / "board-alias.db"
-                try:
-                    alias.symlink_to(marker_root / "board.db")
-                except OSError as exc:
-                    self.skipTest(f"symlinks are unavailable: {exc}")
-                with self.assertRaisesRegex(
-                    ValueError, "reserved stop-marker directory"
-                ):
-                    P.validate_zerofactory_db_path(alias)
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,7 @@ def test_dispatcher_lock_tests_run_without_repo_fcntl_imports(tmp_path: Path) ->
             windows_os.__getattr__ = lambda name: getattr(os, name)
             windows_os.name = "nt"
             lock_modules = {"dispatcher", "dispatcher.scheduler", "zf_wincompat"}
+            tests_dir = repo_root / "tests"
 
             def platform_import(name, globals=None, locals=None, fromlist=(), level=0):
                 importer = globals or {}
@@ -62,19 +63,9 @@ def test_dispatcher_lock_tests_run_without_repo_fcntl_imports(tmp_path: Path) ->
                         return windows_os
                     if name == "fcntl":
                         raise ImportError("native fcntl is unavailable on Windows")
-                source = importer.get("__file__")
-                if name == "fcntl" and source:
-                    try:
-                        relative_source = (
-                            Path(source).resolve().relative_to(repo_root).as_posix()
-                        )
-                    except ValueError:
-                        pass
-                    else:
-                        if relative_source.startswith("tests/"):
-                            raise ImportError(
-                                "native fcntl is unavailable to test modules"
-                            )
+                if name == "fcntl" and (source := importer.get("__file__")):
+                    if Path(source).resolve().is_relative_to(tests_dir):
+                        raise ImportError("native fcntl is unavailable to test modules")
                 return original_import(name, globals, locals, fromlist, level)
 
             # Fake only the adapter's platform check; pathlib and all other

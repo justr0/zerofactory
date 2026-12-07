@@ -128,8 +128,9 @@ def _build_test_app() -> FastAPI:
       hooks: window.React,
       fetchJSON: async function(url, opts) {
         const res = await fetch(url, opts || {});
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.error || "HTTP " + res.status);
+        return data;
       },
       utils: {}
     };
@@ -493,26 +494,60 @@ def _open_paused_dashboard(page, url, at=None):
     return page.get_by_role("dialog")
 
 
-@pytest.mark.parametrize("action", ["manual", "watchdog"])
+@pytest.mark.parametrize("action", ["manual", "watchdog", "start"])
 def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, action):
     page, expect, url = playwright_dashboard
+    if action == "start":
+        page.route(
+            "**/setup/status",
+            lambda route: route.fulfill(json={"ok": True, "profiles_ready": True}),
+        )
     dialog = _open_paused_dashboard(page, url)
     if action == "manual":
         endpoint = "dispatch/run"
-        trigger = page.get_by_title("Trigger a single Zero Factory Dispatcher Cycle now")
-        summary = "Dispatch cycle complete: 0 unblocked, 0 promoted, 0 dispatched, 0 reaped, 0 PRs, 0 scans."
-        success = summary
-    else:
+        trigger = page.get_by_title(
+            "Trigger a single Zero Factory Dispatcher Cycle now"
+        )
+        summary = success = (
+            "Dispatch cycle complete: 0 unblocked, 0 promoted, 0 dispatched, "
+            "0 reaped, 0 PRs, 0 scans."
+        )
+    elif action == "watchdog":
         job = "zero-factory-task-queue-check"
         endpoint = f"cron/{job}/run"
-        page.get_by_title("Configure built-in Cron schedules and periodic automation").click()
+        page.get_by_title(
+            "Configure built-in Cron schedules and periodic automation"
+        ).click()
         dialog.get_by_placeholder("Search jobs by name or ID...").fill(job)
         trigger = dialog.get_by_title("Run this job immediately")
         summary = "Dispatched cycle: 0 reaped, 0 dispatched"
         success = "Job completed successfully (running)"
+    else:
+        endpoint = "dispatch/start"
+        trigger = page.get_by_title(
+            "Start the continuous background dispatcher loop (30s interval)"
+        )
 
     path = f"/api/plugins/zerofactory/{endpoint}"
     toast = page.get_by_role("status")
+    restart = "Hermes home changed; restart the process before dispatching."
+
+    def respond(payload, status=200):
+        page.route(
+            f"**{path}",
+            lambda route: route.fulfill(status=status, json=payload),
+            times=1,
+        )
+        with _expect_response(page, path, "POST", status=status):
+            trigger.click()
+        expect(trigger).to_be_enabled()
+
+    respond({"detail": restart}, 409)
+    expect(page.get_by_role("alert")).to_contain_text(restart)
+    expect(toast).not_to_be_visible()
+    if action == "start":
+        return
+
     for reason, message in {
         "dispatcher_disabled": "Dispatch skipped: use the default-profile dashboard to run the dispatcher.",
         "concurrent_cycle_active": "Dispatch skipped: another cycle is already running.",
@@ -524,10 +559,7 @@ def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, actio
                 payload["message"] = f"Dispatch skipped: {reason}"
         else:
             payload = {"ok": True, "message": summary}
-        page.route(f"**{path}", lambda route: route.fulfill(json=payload), times=1)
-        with _expect_response(page, path, "POST"):
-            trigger.click()
-        expect(trigger).to_be_enabled()
+        respond(payload)
         expect(toast).to_have_text(message)
         expect(toast).to_be_visible()
         if reason:

@@ -2325,7 +2325,9 @@ def _recover_pending_reviewer_handoffs(
     return pending_ids, attempted_ids, recovered
 
 
-def _worker_dispatch_disabled(db_path: Path | None) -> bool:
+def _worker_dispatch_disabled(
+    db_path: Path | None, snapshot: _paths._DispatchPaths
+) -> bool:
     if not _is_dispatch_worker():
         return False
     if db_path is None:
@@ -2334,25 +2336,39 @@ def _worker_dispatch_disabled(db_path: Path | None) -> bool:
     # Worker locks may be profile-local. Veto both the conventional shared
     # board and the configured board, which can differ under ZEROFACTORY_DB.
     target = db_path.expanduser().resolve()
-    shared_db = _paths.get_hermes_profiles_root().parent / "zerofactory.db"
+    shared_db = snapshot.shared_db
     if target == shared_db.resolve():
         return True
     return target == _paths.get_zerofactory_db_path().resolve()
 
 
+def _capture_dispatch_paths() -> _paths._DispatchPaths | None:
+    try:
+        return _paths._snapshot_dispatch_paths()
+    except (OSError, RuntimeError):
+        return None
+
+
 def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
     """Execute one full dispatch cycle."""
-    if _worker_dispatch_disabled(db_path):
-        return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
-    if not _runtime_home_matches():
+    if (snapshot := _capture_dispatch_paths()) is None:
         return {"ok": False, "message": _HOME_CHANGED}
+    with _paths._use_dispatch_paths(snapshot):
+        if db_path is not None:
+            db_path = snapshot.anchor(db_path)
+        if _worker_dispatch_disabled(db_path, snapshot):
+            return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+        requested_db = db_path if db_path is not None else _d().get_db_path()
+        resolved_db = requested_db.resolve()
+        if not _runtime_home_matches(snapshot.home):
+            return {"ok": False, "message": _HOME_CHANGED}
+        validate_zerofactory_db_path(requested_db, resolved_db=resolved_db)
+        with _paths._use_dispatch_paths(snapshot._replace(database=resolved_db)):
+            return _run_dispatch_cycle(resolved_db)
 
+
+def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
     _disp = _d()
-
-    if db_path is None:
-        db_path = _disp.get_db_path()
-
-    validate_zerofactory_db_path(db_path)
 
     if not db_path.exists():
         return {"ok": False, "message": f"Database not found: {db_path}"}
@@ -10041,7 +10057,9 @@ def get_dispatcher_owner_lock_path() -> Path:
     return Path(f"{get_dispatcher_lock_path()}.owner")
 
 
-def _acquire_dispatcher_owner_lock(lock_path: Path) -> tuple[int | None, bool]:
+def _acquire_dispatcher_owner_lock(
+    lock_path: Path, *, create: bool = True
+) -> tuple[int | None, bool]:
     """Try to become the dispatch-loop owner.
 
     Returns ``(fd, acquired)``. ``acquired`` is False only when another loop
@@ -10051,8 +10069,9 @@ def _acquire_dispatcher_owner_lock(lock_path: Path) -> tuple[int | None, bool]:
     """
     lock_fd: int | None = None
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_flags = os.O_CREAT | os.O_RDWR
+        if create:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_flags = os.O_RDWR | (os.O_CREAT if create else 0)
         if hasattr(os, "O_CLOEXEC"):
             lock_flags |= os.O_CLOEXEC
         lock_fd = os.open(str(lock_path), lock_flags, 0o666)
@@ -10066,6 +10085,8 @@ def _acquire_dispatcher_owner_lock(lock_path: Path) -> tuple[int | None, bool]:
                 pass
         return None, False
     except OSError as e:
+        if not create and isinstance(e, FileNotFoundError):
+            return None, True
         _log.warning(
             "Could not lock dispatcher ownership file %s (%s); continuing without it",
             lock_path,
@@ -10079,8 +10100,11 @@ def dispatcher_owned_elsewhere() -> bool:
 
     "Someone else" is any other open file description: a loop thread in this
     process (started by another copy of the module) or a loop in another process.
+    Probing an unused path must not create a lock file.
     """
-    lock_fd, acquired = _acquire_dispatcher_owner_lock(get_dispatcher_owner_lock_path())
+    lock_fd, acquired = _acquire_dispatcher_owner_lock(
+        get_dispatcher_owner_lock_path(), create=False
+    )
     if lock_fd is not None:
         try:
             os.close(lock_fd)
@@ -10118,26 +10142,23 @@ def _dispatcher_loop(
     """
     stop_event = stop_event if stop_event is not None else _dispatcher_stop_event
     try:
-        if owner_home is None:
-            owner_home = _paths.get_hermes_home()
         while not stop_event.is_set():
-            # The copied context preserves the lexical profile path, which
-            # affects profile identity and shared board paths. A relocated
-            # profile can nevertheless be repointed while this loop owns its
-            # original lock. Resolve afresh; Hermes' home key can be cached.
             try:
-                current_home = _paths.get_hermes_home()
-            except (OSError, RuntimeError) as e:
-                _log.warning("Stopping background dispatcher: cannot resolve Hermes home (%s)", e)
-                break
-            if current_home != owner_home:
-                _log.warning(
-                    "Stopping background dispatcher: Hermes home changed from %s to %s",
-                    owner_home, current_home,
-                )
-                break
-            try:
-                (run_cycle if run_cycle is not None else run_dispatch_cycle)()
+                if run_cycle is None:
+                    # Standalone runtime scopes do not fence a changing home.
+                    snapshot = _capture_dispatch_paths()
+                    if snapshot is None or (
+                        owner_home is not None and snapshot.home != owner_home
+                    ):
+                        _log.warning(_HOME_CHANGED)
+                        break
+                    with _paths._use_dispatch_paths(snapshot):
+                        result = run_dispatch_cycle()
+                else:
+                    result = run_cycle()
+                if isinstance(result, dict) and result.get("message") == _HOME_CHANGED:
+                    _log.warning(_HOME_CHANGED)
+                    break
             except Exception as e:
                 _log.error("Unexpected error in background dispatcher loop: %s", e)
 
@@ -10151,10 +10172,9 @@ def _dispatcher_loop(
                 pass
 
 
-def _runtime_home_matches(owner_home: Path | None = None) -> bool:
+def _runtime_home_matches(home: Path) -> bool:
     if __package__ == "dispatcher":
         return True  # Standalone callers and cycles share the same import graph.
-    home = owner_home or _paths.get_hermes_home()
     return os.path.normcase(home) == _runtime_state.hermes_scope
 
 
@@ -10177,7 +10197,11 @@ def _background_cycle() -> Callable[[], dict[str, Any]] | None:
     return import_module(f"{package}.dispatcher.scheduler").run_dispatch_cycle
 
 
-def start_background_dispatcher() -> bool:
+def start_background_dispatcher(
+    *,
+    on_home_change: Callable[[str], None] | None = None,
+    before_start: Callable[[], None] | None = None,
+) -> bool:
     """Start the background dispatcher daemon thread unless a loop already exists.
 
     There is exactly one dispatch loop per machine. A second call - from this
@@ -10185,13 +10209,23 @@ def start_background_dispatcher() -> bool:
     another process - adopts the running loop or declines, and returns False.
 
     Returns True if a new thread was started, False if already running or skipped.
+    Optionally report a stale home or prepare the validated scope before starting.
     """
-    if is_worker_or_child_process():
-        _log.debug(
-            "Skipping background dispatcher in worker/child process (profile=%s)",
-            os.environ.get("HERMES_PROFILE"),
-        )
+    # Preserve the launcher's lexical Hermes context, not this start snapshot.
+    launch_context = copy_context()
+    snapshot = _capture_dispatch_paths()
+    if snapshot is None or not _runtime_home_matches(snapshot.home):
+        _log.warning(_HOME_CHANGED)
+        if on_home_change is not None:
+            on_home_change(_HOME_CHANGED)
         return False
+    with _paths._use_dispatch_paths(snapshot):
+        if before_start is not None:
+            before_start()
+        if is_worker_or_child_process():
+            _log.debug("Skipping background dispatcher in worker/child process")
+            return False
+        owner_lock_path = get_dispatcher_owner_lock_path()
     global _dispatcher_thread
     with _dispatcher_lock:
         for thread in live_dispatcher_threads():
@@ -10202,16 +10236,6 @@ def start_background_dispatcher() -> bool:
         if running:
             _dispatcher_thread = running[0]
             return False
-        owner_lock_path = get_dispatcher_owner_lock_path()
-        # The default lock is already anchored in the resolved home. Reuse that
-        # exact result so a profile move during startup cannot split the two.
-        owner_home = (
-            _paths.get_hermes_home() if os.environ.get("ZEROFACTORY_LOCK_PATH")
-            else owner_lock_path.parent
-        )
-        if not _runtime_home_matches(owner_home):
-            _log.warning(_HOME_CHANGED)
-            return False
         owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
         if not acquired:
             _log.info(
@@ -10220,14 +10244,17 @@ def start_background_dispatcher() -> bool:
             )
             return False
         try:
-            # Hermes can bind the launch home through a ContextVar rather than
-            # changing the environment; Thread doesn't always inherit context.
-            launch_context = copy_context()
             run_cycle = _background_cycle()
             _dispatcher_stop_event.clear()
             thread = threading.Thread(
                 target=launch_context.run,
-                args=(_dispatcher_loop, _dispatcher_stop_event, owner_fd, run_cycle, owner_home),
+                args=(
+                    _dispatcher_loop,
+                    _dispatcher_stop_event,
+                    owner_fd,
+                    run_cycle,
+                    snapshot.home,
+                ),
                 name=DISPATCHER_THREAD_NAME,
                 daemon=True,
             )

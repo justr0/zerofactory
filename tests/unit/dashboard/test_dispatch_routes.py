@@ -16,9 +16,10 @@ def _make_client() -> TestClient:
     return TestClient(app)
 
 
-def test_dispatch_start_rejects_when_profiles_missing(tmp_path, monkeypatch):
+@pytest.fixture
+def dispatch_setup(tmp_path, monkeypatch):
     import profile_manager
-    from dispatcher import scheduler as sched
+    from dispatcher import scheduler
 
     hermes_home = tmp_path / "hermes"
     hermes_home.mkdir()
@@ -27,43 +28,34 @@ def test_dispatch_start_rejects_when_profiles_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(
         profile_manager, "check_gh_auth_status", lambda use_cache=True: True
     )
+    monkeypatch.setattr(scheduler, "is_worker_or_child_process", lambda: False)
 
-    started_calls = []
-    monkeypatch.setattr(
-        sched, "start_background_dispatcher", lambda: started_calls.append(True) or True
-    )
 
-    client = _make_client()
-    resp = client.post("/api/plugins/zerofactory/dispatch/start")
+def test_dispatch_start_rejects_when_profiles_missing(dispatch_setup):
+    resp = _make_client().post("/api/plugins/zerofactory/dispatch/start")
     assert resp.status_code == 400
     assert "hermes zerofactory setup" in resp.json()["detail"]
-    assert started_calls == []
 
 
-def test_dispatch_start_and_stop_lifecycle(tmp_path, monkeypatch):
+def test_dispatch_start_and_stop_lifecycle(dispatch_setup, monkeypatch):
     import profile_manager
     from dashboard.routes import cron as cron_routes
     from dispatcher import scheduler as sched
 
-    hermes_home = tmp_path / "hermes"
-    hermes_home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "zf.db"))
-    monkeypatch.setattr(
-        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
-    )
     monkeypatch.setattr(cron_routes, "ensure_builtin_cron_jobs", lambda: None)
     monkeypatch.setattr(sched, "run_dispatch_cycle", lambda *a, **kw: {"ok": True})
-    monkeypatch.setattr(sched, "is_worker_or_child_process", lambda: False)
 
     profile_manager.ensure_zf_profiles()
 
     client = _make_client()
+
+    def assert_dispatcher_status(running):
+        status = client.get("/api/plugins/zerofactory/setup/status").json()
+        assert status["dispatcher_running"] is running
+        assert status["dispatcher_in_process"] is running
+
     try:
-        # Initially stopped
-        status_before = client.get("/api/plugins/zerofactory/setup/status").json()
-        assert status_before["dispatcher_running"] is False
-        assert status_before["dispatcher_in_process"] is False
+        assert_dispatcher_status(False)
 
         # Start from UI endpoint
         start_resp = client.post("/api/plugins/zerofactory/dispatch/start")
@@ -74,10 +66,7 @@ def test_dispatch_start_and_stop_lifecycle(tmp_path, monkeypatch):
         assert start_data["dispatcher_running"] is True
         assert start_data["dispatcher_in_process"] is True
 
-        # Setup status reflects in-process running dispatcher
-        status_running = client.get("/api/plugins/zerofactory/setup/status").json()
-        assert status_running["dispatcher_running"] is True
-        assert status_running["dispatcher_in_process"] is True
+        assert_dispatcher_status(True)
 
         # Second start is idempotent
         start_again = client.post("/api/plugins/zerofactory/dispatch/start").json()
@@ -92,10 +81,7 @@ def test_dispatch_start_and_stop_lifecycle(tmp_path, monkeypatch):
         assert stop_data["stopped"] is True
         assert stop_data["dispatcher_running"] is False
 
-        # Setup status reflects stopped dispatcher
-        status_after = client.get("/api/plugins/zerofactory/setup/status").json()
-        assert status_after["dispatcher_running"] is False
-        assert status_after["dispatcher_in_process"] is False
+        assert_dispatcher_status(False)
     finally:
         sched.stop_background_dispatcher()
 def test_single_task_reap_reports_deferred_worker_stop(tmp_path, monkeypatch):
@@ -144,7 +130,7 @@ def test_triage_dispatch_preserves_request_profile(
     home = ContextVar("hermes_home_override", default=None)
     constants = SimpleNamespace(get_hermes_home_override=home.get)
     monkeypatch.setitem(sys.modules, "hermes_constants", constants)
-    with get_db_conn() as conn:
+    with get_db_conn() as conn, conn:
         rows = [("parent", "done"), ("child", "blocked"), ("requested", "todo")]
         conn.executemany(
             "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at) "
@@ -154,7 +140,6 @@ def test_triage_dispatch_preserves_request_profile(
         conn.execute(
             "INSERT INTO task_links (parent_id, child_id, created_at) VALUES ('parent', 'child', 1)"
         )
-        conn.commit()
 
     threads = []
 
@@ -173,12 +158,11 @@ def test_triage_dispatch_preserves_request_profile(
     assert not thread.is_alive()
     with get_db_conn() as conn:
         if worker:
-            requested = conn.execute(
-                "SELECT status, assignee FROM tasks WHERE id = 'requested'"
-            ).fetchone()
+            child, requested = conn.execute(
+                "SELECT status, assignee FROM tasks WHERE id IN ('child', 'requested') ORDER BY id"
+            ).fetchall()
+            assert child["status"] == "blocked"
             assert tuple(requested) == ("triage", "zf-orchestrator")
-            child = conn.execute("SELECT status FROM tasks WHERE id = 'child'").fetchone()
-            assert child[0] == "blocked"
         unblocked = conn.execute(
             "SELECT 1 FROM task_activity WHERE task_id = 'child' AND action = 'unblock'"
         ).fetchone()

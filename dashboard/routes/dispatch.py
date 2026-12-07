@@ -26,13 +26,20 @@ router = APIRouter()
 
 
 def _dispatcher():
-    return import_module("dispatcher" if _FLAT_IMPORTS else "...dispatcher", __package__)
+    return import_module(
+        "dispatcher" if _FLAT_IMPORTS else "...dispatcher", __package__
+    )
 
 
 @router.post("/dispatch/run")
 def trigger_dispatch():
     """Trigger atomic dependency unblocking, WIP promotion, worktree setup, and PR review routing."""
-    return _dispatcher().run_dispatch_cycle(get_db_path())
+    result = _dispatcher().run_dispatch_cycle()
+    if not result["ok"]:
+        if message := result.get("message"):
+            raise HTTPException(409, detail=message)
+        raise HTTPException(400, detail=result["error"])
+    return result
 
 
 @router.post("/dispatch/start")
@@ -45,17 +52,23 @@ def start_dispatcher():
 
     from .cron import ensure_builtin_cron_jobs
 
-    status = check_setup_status(use_cache=False)
-    if not status.get("profiles_ready"):
-        missing = ", ".join(status.get("missing_profiles") or [])
-        raise HTTPException(
-            status_code=400,
-            detail=f"Zero Factory profiles are not set up ({missing}). Run 'hermes zerofactory setup' first.",
-        )
+    def prepare():
+        status = check_setup_status(use_cache=False)
+        if not status.get("profiles_ready"):
+            missing = ", ".join(status.get("missing_profiles") or [])
+            raise HTTPException(
+                status_code=400,
+                detail=f"Zero Factory profiles are not set up ({missing}). Run 'hermes zerofactory setup' first.",
+            )
+        ensure_builtin_cron_jobs()
 
-    ensure_builtin_cron_jobs()
+    def refuse(message):
+        raise HTTPException(409, detail=message)
+
     dispatcher = _dispatcher()
-    started = bool(dispatcher.start_background_dispatcher())
+    started = dispatcher.start_background_dispatcher(
+        before_start=prepare, on_home_change=refuse
+    )
     in_process = bool(dispatcher.live_dispatcher_threads())
     owned_elsewhere = not in_process and dispatcher.dispatcher_owned_elsewhere()
     if started:

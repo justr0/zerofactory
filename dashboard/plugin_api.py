@@ -63,44 +63,27 @@ if not __package__:
     )
 else:
     if __package__ == "dashboard":
-        # Standalone and test imports have no enclosing Zero Factory package.
-        from paths import (
-            HUMAN,
-            PROFILE_MAP,
-            UNASSIGNED,
-            VALID_ASSIGNEES,
-            normalize_assignee,
-            resolve_profile_state_db,
-        )
+        import paths as _paths
+        import settings as _settings
         from profile_manager import sync_langfuse_profiles
-        from settings import (
-            DEFAULT_AUTO_CREATE_GITHUB_ISSUES,
-            DEFAULT_SETTING_VALUES,
-            DEFAULT_ACTIVITY_RETENTION_DAYS,
-            DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-            DEFAULT_IDLE_SCAN_MAX_TODO,
-            DEFAULT_MAX_ACTIVE_TASKS,
-            load_settings,
-        )
     else:
-        from ..paths import (
-            HUMAN,
-            PROFILE_MAP,
-            UNASSIGNED,
-            VALID_ASSIGNEES,
-            normalize_assignee,
-            resolve_profile_state_db,
-        )
+        from .. import paths as _paths
+        from .. import settings as _settings
         from ..profile_manager import sync_langfuse_profiles
-        from ..settings import (
-            DEFAULT_AUTO_CREATE_GITHUB_ISSUES,
-            DEFAULT_SETTING_VALUES,
-            DEFAULT_ACTIVITY_RETENTION_DAYS,
-            DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-            DEFAULT_IDLE_SCAN_MAX_TODO,
-            DEFAULT_MAX_ACTIVE_TASKS,
-            load_settings,
-        )
+
+    HUMAN = _paths.HUMAN
+    PROFILE_MAP = _paths.PROFILE_MAP
+    UNASSIGNED = _paths.UNASSIGNED
+    VALID_ASSIGNEES = _paths.VALID_ASSIGNEES
+    normalize_assignee = _paths.normalize_assignee
+    resolve_profile_state_db = _paths.resolve_profile_state_db
+    DEFAULT_AUTO_CREATE_GITHUB_ISSUES = _settings.DEFAULT_AUTO_CREATE_GITHUB_ISSUES
+    DEFAULT_SETTING_VALUES = _settings.DEFAULT_SETTING_VALUES
+    DEFAULT_ACTIVITY_RETENTION_DAYS = _settings.DEFAULT_ACTIVITY_RETENTION_DAYS
+    DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES = _settings.DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES
+    DEFAULT_IDLE_SCAN_MAX_TODO = _settings.DEFAULT_IDLE_SCAN_MAX_TODO
+    DEFAULT_MAX_ACTIVE_TASKS = _settings.DEFAULT_MAX_ACTIVE_TASKS
+    load_settings = _settings.load_settings
 
     from .db import (
         ACTIVITY_PRUNE_INTERVAL_SECONDS,
@@ -263,8 +246,10 @@ else:
         update_task,
     )
 
-    _log = logging.getLogger(__name__)
-    try:
-        init_db()
-    except Exception as e:
-        _log.error("Failed to initialize Zero Factory Kanban database: %s", e)
+    if __package__ == "dashboard" or __package__.startswith("_zerofactory_dashboard_"):
+        try:
+            init_db()
+        except Exception as e:
+            logging.getLogger(__name__).error(
+                "Failed to initialize Zero Factory Kanban database: %s", e
+            )

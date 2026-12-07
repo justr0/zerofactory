@@ -75,6 +75,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import _paths
 from .github_pr import extract_gh_repo_info, fetch_pr_conversation_comments
 
 _log = logging.getLogger(__name__)
@@ -281,8 +282,7 @@ def is_human_review_task(task_meta: dict[str, Any] | None, tags: Any = None) -> 
 
 
 def profiles_dir() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    return home / "profiles"
+    return _paths.get_hermes_profiles_root()
 
 
 def arbiter_profile_available(arbiter: str) -> bool:
