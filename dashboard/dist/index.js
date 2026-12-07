@@ -3109,6 +3109,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			}
 		})() : selectedTask.metadata || {};
 		const prUrl = selectedTask.pr_url || "";
+		const runningPendingSpec = selectedTask.status === "running" && selectedTask.spec_approval_required;
 		return React.createElement(Modal, {
 			isOpen: Boolean(selectedTask),
 			onClose: closeTaskDetails,
@@ -3198,7 +3199,7 @@ var ZeroFactoryDashboard = (function(exports) {
 						showToast("Split failed: " + err.message, "error");
 					}
 				}
-			}, "🔀 Split into Todo"), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
+			}, "🔀 Split into Todo"), !runningPendingSpec && (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-amber-300 hover:text-white bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				title: "Reset failure counters and retry task in Todo",
@@ -3275,7 +3276,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			task: selectedTask,
 			onStop: handleStopProjectedWorker,
 			stopping: stoppingSessionId === selectedTask.id
-		}))), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-4" }, React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Priority"), React.createElement("select", {
+		}), runningPendingSpec && pipeline.activity === "worker" && pipeline.worker_execution_id && stoppingSessionId !== selectedTask.id && React.createElement("p", { className: "text-xs text-slate-400" }, "Stop the current task worker before recovering this task."))), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-4" }, React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Priority"), React.createElement("select", {
 			className: "w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors cursor-pointer",
 			value: selectedTask.priority || "P2",
 			onChange: async (e) => {

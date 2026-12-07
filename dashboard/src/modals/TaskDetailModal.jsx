@@ -90,6 +90,7 @@ export function TaskDetailModal(props) {
 
   const taskMeta = typeof selectedTask.metadata === "string" ? (() => { try { return JSON.parse(selectedTask.metadata); } catch(e) { return {}; } })() : (selectedTask.metadata || {});
   const prUrl = selectedTask.pr_url || "";
+  const runningPendingSpec = selectedTask.status === "running" && selectedTask.spec_approval_required;
 
   return React.createElement(
     Modal,
@@ -214,7 +215,7 @@ export function TaskDetailModal(props) {
               },
               "🔀 Split into Todo"
             ),
-          (selectedTask.status === "blocked" || selectedTask.status === "running") &&
+          !runningPendingSpec && (selectedTask.status === "blocked" || selectedTask.status === "running") &&
             React.createElement(
               "button",
               {
@@ -376,7 +377,12 @@ export function TaskDetailModal(props) {
                     React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Pipeline status"),
                     React.createElement(PipelineStatus, {
                       task: selectedTask, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === selectedTask.id,
-                    })
+                    }),
+                    runningPendingSpec && pipeline.activity === "worker" && pipeline.worker_execution_id &&
+                      stoppingSessionId !== selectedTask.id && React.createElement(
+                        "p", { className: "text-xs text-slate-400" },
+                        "Stop the current task worker before recovering this task."
+                      )
                   )
                 ),
 

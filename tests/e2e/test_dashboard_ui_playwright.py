@@ -961,6 +961,71 @@ def test_pipeline_status_on_cards_and_details(
     expect_pr(3, third_pr)
 
 
+def test_recover_pending_egm_only_when_parked_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    running = make_dashboard_task("Running EGM specification")
+    parked = make_dashboard_task("Parked EGM specification")
+    non_egm = make_dashboard_task("Running interview preparation")
+    draft = json.dumps({"egm": True, "triage_phase": "elephant_drafting"})
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            "UPDATE tasks SET status = ?, assignee = ?, metadata = ? WHERE id = ?",
+            [
+                ("running", "zf-orchestrator", draft, running),
+                ("blocked", "human", draft, parked),
+                ("running", "zf-orchestrator", "{}", non_egm),
+            ],
+        )
+
+    base = "/api/plugins/zerofactory/tasks"
+    dialog = _open_paused_dashboard(page, url)
+    recover = dialog.get_by_role("button", name="Recover Task")
+    close = dialog.get_by_role("button", name="Close dialog")
+
+    def open_task(task_id, title, *, status, spec_required):
+        with _expect_response(page, f"{base}/{task_id}", status=200) as loaded:
+            page.get_by_role("button", name=f"Open task {task_id}:").click()
+        task = loaded.value.json()["task"]
+        assert task["status"] == status
+        assert task["spec_approval_required"] is spec_required
+        expect(dialog.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+    open_task(
+        running, "Running EGM specification", status="running", spec_required=True
+    )
+    expect(recover).to_have_count(0)
+    close.click()
+
+    open_task(
+        non_egm, "Running interview preparation", status="running", spec_required=False
+    )
+    expect(recover).to_be_enabled()
+    close.click()
+
+    open_task(parked, "Parked EGM specification", status="blocked", spec_required=True)
+    expect(recover).to_be_visible()
+    parked_path = f"{base}/{parked}"
+    with _expect_response(page, f"{parked_path}/recover", "POST") as recovered:
+        recover.click()
+    assert recovered.value.ok, recovered.value.text()
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Spec drafting queued"
+    )
+
+    task = api_client.get(parked_path).raise_for_status().json()["task"]
+    assert (task["status"], task["assignee"], task["stage"]) == (
+        "triage",
+        "zf-orchestrator",
+        "spec_draft",
+    )
+    assert task["spec_approval_required"] is True
+    assert task["metadata"]["triage_phase"] == "elephant_drafting"
+
+
 def test_interview_read_failure_retries_without_dispatching_playwright(
     api_client, make_dashboard_task, playwright_dashboard
 ):
