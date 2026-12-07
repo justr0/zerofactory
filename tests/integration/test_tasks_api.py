@@ -315,6 +315,40 @@ def test_elephant_question_stays_bound_through_operator_reply(
     assert pair["question"]["id"] == question_id
     assert pair["reply"]["id"] == reply["comment_id"]
 
+    # Start Grill on the same task after its EGM specification is approved.
+    egm_pair = pair
+    meta = json.loads(_persisted_task(task_id)["metadata"])
+    meta.update(
+        triage_phase="human_approval",
+        spec_approval_gate_id="audit-a",
+        specification="Use stable keys.",
+    )
+    _set_egm_task(task_id, "triage", "human", **meta)
+    _post(api_client, f"{url}/approve", expected_spec_approval_gate_id="audit-a")
+    _post(api_client, f"{url}/triage", mode="grill", actor="user")
+
+    grill_id = _post(
+        api_client,
+        comments,
+        author=elephant,
+        body="Grill-with-Docs: Decision Required\nUse composite keys instead?",
+    )["id"]
+    meta = json.loads(_persisted_task(task_id)["metadata"])
+    _set_egm_task(task_id, "triage", "human", **(meta | {"awaiting_interview": True}))
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == pair["question_id"] == grill_id
+    assert pair["reply"] is None
+    assert api_client.get(url).json()["task"]["interview_question_id"] == grill_id
+    answer = {"selection": "Use composite keys", "advance": False}
+    stale = api_client.post(reply_url, json=answer | {"question_id": question_id})
+    assert stale.status_code == 409
+    reply = _post(api_client, reply_url, question_id=grill_id, **answer)
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == grill_id
+    assert pair["reply"]["id"] == reply["comment_id"]
+    history = api_client.get(comments).raise_for_status().json()["comments"]
+    assert egm_pair["question"] in history and egm_pair["reply"] in history
+
 
 @pytest.mark.parametrize(
     ("verdict", "heading"),

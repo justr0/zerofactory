@@ -3812,6 +3812,9 @@ def triage_task(
             meta["egm"] = False
             meta.pop("triage_phase", None)
             meta.pop("awaiting_interview", None)
+            meta.pop("egm_question_saved", None)
+            meta.pop("egm_interview_question_id", None)
+            meta.pop("egm_interview_reply", None)
             activity_desc = (
                 "Dispatched task to zf-orchestrator for Grill-with-Docs triage"
             )
