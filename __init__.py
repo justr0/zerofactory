@@ -14,10 +14,7 @@ from typing import Any, Dict, List, Optional
 if __package__:
     from .dashboard import plugin_api as _api
 else:
-    dashboard_root = str(Path(__file__).parent / "dashboard")
-    if dashboard_root not in sys.path:
-        sys.path.insert(0, dashboard_root)
-    import plugin_api as _api  # type: ignore
+    from dashboard import plugin_api as _api
 
 ACTIVITY_ACTORS = _api.ACTIVITY_ACTORS
 BoardCreate = _api.BoardCreate

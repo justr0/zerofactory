@@ -129,13 +129,10 @@ def _is_dispatch_worker() -> bool:
 
 def is_worker_or_child_process() -> bool:
     """Return True for workers, child CLI processes, or any ``zf-*`` profile."""
-    if (
+    return (
         os.environ.get("ZEROFACTORY_DISABLE_DISPATCHER") == "1"
         or os.environ.get("ZEROFACTORY_SKIP_DISPATCHER") == "1"
-    ):
-        return True
-    return (
-        os.environ.get("ZEROFACTORY_IDLE_SCAN") == "1"
+        or os.environ.get("ZEROFACTORY_IDLE_SCAN") == "1"
         or bool(os.environ.get("_HERMES_CRON_EXTERNAL_WORKER"))
         or _is_dispatch_worker()
     )

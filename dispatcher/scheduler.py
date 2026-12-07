@@ -30,12 +30,16 @@ from urllib.parse import urlsplit
 if __package__ == "dispatcher":
     from git_url import parse_git_url
     from paths import (
-        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+        derive_task_stage,
+        resolve_local_git_checkout,
+        validate_zerofactory_db_path,
     )
 else:
     from ..git_url import parse_git_url
     from ..paths import (
-        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+        derive_task_stage,
+        resolve_local_git_checkout,
+        validate_zerofactory_db_path,
     )
 
 from .block_reason import (
@@ -2325,23 +2329,6 @@ def _recover_pending_reviewer_handoffs(
     return pending_ids, attempted_ids, recovered
 
 
-def _worker_dispatch_disabled(
-    db_path: Path | None, snapshot: _paths._DispatchPaths
-) -> bool:
-    if not _is_dispatch_worker():
-        return False
-    if db_path is None:
-        return True
-
-    # Worker locks may be profile-local. Veto both the conventional shared
-    # board and the configured board, which can differ under ZEROFACTORY_DB.
-    target = db_path.expanduser().resolve()
-    shared_db = snapshot.shared_db
-    if target == shared_db.resolve():
-        return True
-    return target == _paths.get_zerofactory_db_path().resolve()
-
-
 def _capture_dispatch_paths() -> _paths._DispatchPaths | None:
     try:
         return _paths._snapshot_dispatch_paths()
@@ -2353,18 +2340,29 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
     """Execute one full dispatch cycle."""
     if (snapshot := _capture_dispatch_paths()) is None:
         return {"ok": False, "message": _HOME_CHANGED}
+    worker_on_board = db_path is None
+    if db_path is not None:
+        try:
+            requested_db = snapshot.anchor(db_path)
+            resolved_db = requested_db.resolve()
+        except (OSError, RuntimeError):
+            return {"ok": False, "message": _HOME_CHANGED}
+        if not snapshot.home_matches():
+            return {"ok": False, "message": _HOME_CHANGED}
+        # Profile-local worker locks cannot protect either shared board alias.
+        worker_on_board = resolved_db in (snapshot.shared_db, snapshot.database)
+        snapshot = snapshot._replace(
+            requested_database=requested_db, database=resolved_db
+        )
     with _paths._use_dispatch_paths(snapshot):
-        if db_path is not None:
-            db_path = snapshot.anchor(db_path)
-        if _worker_dispatch_disabled(db_path, snapshot):
+        if worker_on_board and _is_dispatch_worker():
             return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
-        requested_db = db_path if db_path is not None else _d().get_db_path()
-        resolved_db = requested_db.resolve()
         if not _runtime_home_matches(snapshot.home):
             return {"ok": False, "message": _HOME_CHANGED}
-        validate_zerofactory_db_path(requested_db, resolved_db=resolved_db)
-        with _paths._use_dispatch_paths(snapshot._replace(database=resolved_db)):
-            return _run_dispatch_cycle(resolved_db)
+        validate_zerofactory_db_path(
+            snapshot.requested_database, resolved_db=snapshot.database
+        )
+        return _run_dispatch_cycle(snapshot.database)
 
 
 def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
@@ -10045,7 +10043,7 @@ _dispatcher_thread: threading.Thread | None = None
 
 # Allocated only if this qualified CLI generation launches a loop.
 _dispatcher_generation: str | None = None
-_HOME_CHANGED = "Hermes home changed; restart the process before dispatching."
+_HOME_CHANGED = _paths._HOME_CHANGED
 
 
 def get_dispatcher_owner_lock_path() -> Path:
@@ -10133,7 +10131,7 @@ def _dispatcher_loop(
     stop_event: threading.Event | None = None,
     owner_fd: int | None = None,
     run_cycle: Callable[[], dict[str, Any]] | None = None,
-    owner_home: Path | None = None,
+    owner_paths: _paths._DispatchPaths | None = None,
 ):
     """Background polling daemon thread for Kanban dispatch.
 
@@ -10144,18 +10142,12 @@ def _dispatcher_loop(
     try:
         while not stop_event.is_set():
             try:
-                if run_cycle is None:
-                    # Standalone runtime scopes do not fence a changing home.
-                    snapshot = _capture_dispatch_paths()
-                    if snapshot is None or (
-                        owner_home is not None and snapshot.home != owner_home
-                    ):
-                        _log.warning(_HOME_CHANGED)
-                        break
-                    with _paths._use_dispatch_paths(snapshot):
-                        result = run_dispatch_cycle()
-                else:
-                    result = run_cycle()
+                # Refuse fresh work after the launcher's lexical home moves;
+                # the cycle itself uses the paths that preparation validated.
+                if owner_paths is not None and not owner_paths.home_matches():
+                    _log.warning(_HOME_CHANGED)
+                    break
+                result = (run_cycle or run_dispatch_cycle)()
                 if isinstance(result, dict) and result.get("message") == _HOME_CHANGED:
                     _log.warning(_HOME_CHANGED)
                     break
@@ -10178,23 +10170,35 @@ def _runtime_home_matches(home: Path) -> bool:
     return os.path.normcase(home) == _runtime_state.hermes_scope
 
 
-def _background_cycle() -> Callable[[], dict[str, Any]] | None:
-    if __package__ == "dispatcher":
-        return None  # Keep the standalone loop's local cycle seam.
-    root = sys.modules[__package__.rpartition(".")[0]]
-    if getattr(root, "_zerofactory_hermes_scope", None) is not None:
-        return run_dispatch_cycle  # Already running in the private import graph.
-    from ..dashboard.plugin_api import _stable_package_name
+def _bind_background_cycle(
+    snapshot: _paths._DispatchPaths,
+) -> Callable[[], dict[str, Any]]:
+    def tick() -> dict[str, Any]:
+        with _paths._use_dispatch_paths(snapshot):
+            return run_dispatch_cycle()
 
-    # Select the entire stable import graph, not just a retained CLI function:
-    # the cycle and its helpers can import siblings long after CLI eviction.
-    global _dispatcher_generation
-    if _dispatcher_generation is None:
-        _dispatcher_generation = uuid.uuid4().hex
-    package = _stable_package_name(
-        dispatcher_generation=_dispatcher_generation, scope=_runtime_state.hermes_scope
-    )
-    return import_module(f"{package}.dispatcher.scheduler").run_dispatch_cycle
+    return tick
+
+
+def _background_cycle() -> Callable[[], dict[str, Any]]:
+    snapshot = _paths._dispatch_paths.get()
+    assert snapshot is not None
+    if __package__ != "dispatcher":
+        root = sys.modules[__package__.rpartition(".")[0]]
+        if getattr(root, "_zerofactory_hermes_scope", None) is None:
+            from ..dashboard.plugin_api import _stable_package_name
+
+            # Use a private graph whose siblings survive Hermes' CLI eviction.
+            global _dispatcher_generation
+            if _dispatcher_generation is None:
+                _dispatcher_generation = uuid.uuid4().hex
+            package = _stable_package_name(
+                dispatcher_generation=_dispatcher_generation,
+                scope=_runtime_state.hermes_scope,
+            )
+            scheduler = import_module(f"{package}.dispatcher.scheduler")
+            return scheduler._bind_background_cycle(snapshot)
+    return _bind_background_cycle(snapshot)
 
 
 def start_background_dispatcher(
@@ -10219,57 +10223,60 @@ def start_background_dispatcher(
         if on_home_change is not None:
             on_home_change(_HOME_CHANGED)
         return False
+    global _dispatcher_thread
     with _paths._use_dispatch_paths(snapshot):
+        validate_zerofactory_db_path(
+            snapshot.requested_database, resolved_db=snapshot.database
+        )
         if before_start is not None:
             before_start()
         if is_worker_or_child_process():
             _log.debug("Skipping background dispatcher in worker/child process")
             return False
         owner_lock_path = get_dispatcher_owner_lock_path()
-    global _dispatcher_thread
-    with _dispatcher_lock:
-        for thread in live_dispatcher_threads():
-            if _thread_is_stopping(thread):
-                # A loop that was told to stop still owns the lock until it exits.
-                thread.join(timeout=2.0)
-        running = [t for t in live_dispatcher_threads() if not _thread_is_stopping(t)]
-        if running:
-            _dispatcher_thread = running[0]
-            return False
-        owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
-        if not acquired:
+        with _dispatcher_lock:
+            for thread in live_dispatcher_threads():
+                if _thread_is_stopping(thread):
+                    # A loop that was told to stop still owns the lock until it exits.
+                    thread.join(timeout=2.0)
+            for thread in live_dispatcher_threads():
+                if not _thread_is_stopping(thread):
+                    _dispatcher_thread = thread
+                    return False
+            owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
+            if not acquired:
+                _log.info(
+                    "Zero Factory Kanban background dispatcher not started here: "
+                    "another process owns the dispatch loop"
+                )
+                return False
+            try:
+                run_cycle = _background_cycle()
+                _dispatcher_stop_event.clear()
+                thread = threading.Thread(
+                    target=launch_context.run,
+                    args=(
+                        _dispatcher_loop,
+                        _dispatcher_stop_event,
+                        owner_fd,
+                        run_cycle,
+                        snapshot,
+                    ),
+                    name=DISPATCHER_THREAD_NAME,
+                    daemon=True,
+                )
+                thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
+                thread.start()
+            except Exception:
+                if owner_fd is not None:
+                    os.close(owner_fd)
+                raise
+            _dispatcher_thread = thread
             _log.info(
-                "Zero Factory Kanban background dispatcher not started here: "
-                "another process owns the dispatch loop"
+                "Zero Factory Kanban background dispatcher started (interval: %ss)",
+                DISPATCH_INTERVAL_SECONDS,
             )
-            return False
-        try:
-            run_cycle = _background_cycle()
-            _dispatcher_stop_event.clear()
-            thread = threading.Thread(
-                target=launch_context.run,
-                args=(
-                    _dispatcher_loop,
-                    _dispatcher_stop_event,
-                    owner_fd,
-                    run_cycle,
-                    snapshot.home,
-                ),
-                name=DISPATCHER_THREAD_NAME,
-                daemon=True,
-            )
-            thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
-            thread.start()
-        except Exception:
-            if owner_fd is not None:
-                os.close(owner_fd)
-            raise
-        _dispatcher_thread = thread
-        _log.info(
-            "Zero Factory Kanban background dispatcher started (interval: %ss)",
-            DISPATCH_INTERVAL_SECONDS,
-        )
-        return True
+            return True
 
 
 def stop_background_dispatcher(timeout: float = 2.0) -> bool:

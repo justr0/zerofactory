@@ -69,7 +69,7 @@ def _task_comments_context(
 ) -> str:
     """Format prior task discussion for triage prompt context."""
     try:
-        db_path = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
@@ -265,13 +265,17 @@ def build_minimal_child_env(
     for key, val in os.environ.items():
         if key.startswith("ZEROFACTORY_"):
             env[key] = val
+    if (snapshot := _paths._dispatch_paths.get()) is not None:
+        env["ZEROFACTORY_WORKSPACES_DIR"] = str(snapshot.workspaces)
+        if snapshot.lock_override is None:
+            env.pop("ZEROFACTORY_LOCK_PATH", None)
+        else:
+            env["ZEROFACTORY_LOCK_PATH"] = str(snapshot.lock_override)
     env["HERMES_HOME"] = str(_paths.get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     try:
-        selected_db = Path(
-            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-        ).expanduser().resolve()
-        if db_path is not None or selected_db.exists():
+        selected_db = Path(db_path or get_db_path()).expanduser().resolve()
+        if db_path is not None or snapshot is not None or selected_db.exists():
             env["ZEROFACTORY_DB"] = str(selected_db)
     except Exception:
         pass
@@ -285,9 +289,7 @@ def is_unattended_approvals_enabled(
 ) -> bool:
     """Return True only when allow_unattended_approvals is explicitly enabled in settings."""
     try:
-        selected_db = Path(
-            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-        )
+        selected_db = Path(db_path or get_db_path())
         if selected_db.exists():
             with closing(sqlite3.connect(str(selected_db), timeout=5.0)) as conn, conn:
                 conn.row_factory = sqlite3.Row
@@ -326,9 +328,7 @@ def spawn_agent_worker(
         _log.error("Refusing to spawn worker for task %s: %s", task_id, message)
         raise WorkerSpawnRejected(message)
 
-    effective_db_path = Path(
-        db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-    ).expanduser().resolve()
+    effective_db_path = Path(db_path or get_db_path()).expanduser().resolve()
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
@@ -373,16 +373,18 @@ def spawn_agent_worker(
     repo_header = f"Repository: {repo_alias}\n" if repo_alias else ""
     task_context = f"Task: {title}\nDescription: {description or ''}\nRepository: {repo_alias or ''}"
     memories_digest = _d().digest_board_memories_context(
-        board_slug, task_context=task_context
+        board_slug, task_context=task_context, db_path=str(effective_db_path)
     )
     memories_block = f"{memories_digest}\n\n" if memories_digest else ""
 
     arch_digest = _d().digest_board_architecture_context(
-        board_slug, current_repo_alias=repo_alias
+        board_slug, current_repo_alias=repo_alias, db_path=str(effective_db_path)
     )
     arch_block = f"{arch_digest}\n\n" if arch_digest else ""
 
-    deps_digest = _d().digest_parent_and_peer_tasks_context(task_id)
+    deps_digest = _d().digest_parent_and_peer_tasks_context(
+        task_id, db_path=str(effective_db_path)
+    )
     deps_block = f"{deps_digest}\n\n" if deps_digest else ""
 
     automerge_enabled = False

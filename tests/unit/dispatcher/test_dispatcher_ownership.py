@@ -167,16 +167,6 @@ def dispatch_board(tmp_path, monkeypatch):
     return create
 
 
-def _symlink(link, target, *, directory=False):
-    if directory:
-        target.mkdir(parents=True)
-        link.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        link.symlink_to(target, target_is_directory=directory)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"Cannot create symlink: {exc}")
-
-
 def _assert_worker_guard(worker, scratch, *protected):
     if worker.start_background_dispatcher():
         worker.stop_background_dispatcher()
@@ -209,7 +199,7 @@ def _assert_worker_guard(worker, scratch, *protected):
     ],
 )
 def test_worker_cannot_own_or_dispatch_shared_board(
-    role, override_db, dispatch_board, monkeypatch
+    role, override_db, dispatch_board, dir_link, monkeypatch
 ):
     shared = dispatch_board("zerofactory.db")
     configured = dispatch_board("custom.db") if override_db else shared
@@ -227,15 +217,23 @@ def test_worker_cannot_own_or_dispatch_shared_board(
         else:
             home = root / "profiles" / "zf-gatekeeper"
             if role == "home-alias":
-                home, target = root / "gatekeeper-alias", home
-                _symlink(home, target, directory=True)
+                home.mkdir(parents=True)
+                alias = root / "gatekeeper-alias"
+                dir_link(home, alias)
+                home = alias
             elif role in ("home-relocated", "profiles-relocated"):
                 link = home if role == "home-relocated" else home.parent
-                _symlink(link, root / "relocated", directory=True)
+                relocated = root / "relocated"
+                relocated.mkdir()
+                link.parent.mkdir(parents=True, exist_ok=True)
+                dir_link(relocated, link)
             elif role == "reviewer-board-alias":
                 home = home.with_name("zf-reviewer")
                 alias = shared.with_name("board-alias.db")
-                _symlink(alias, shared)
+                try:
+                    alias.symlink_to(shared)
+                except (OSError, NotImplementedError) as exc:
+                    pytest.skip(f"Cannot create file symlink: {exc}")
                 protected.append(alias)
             home.mkdir(parents=True, exist_ok=True)
             worker_env.setenv("HERMES_HOME", str(home))

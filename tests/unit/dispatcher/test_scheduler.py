@@ -34,8 +34,8 @@ _SPAWN_RETRY_KEYS = _SPAWN_FAILURE_KEYS - {"last_spawn_failure"}
 
 
 def _init_test_db(db_path: Path):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
             """
             CREATE TABLE tasks (
                 id TEXT PRIMARY KEY,
@@ -59,22 +59,16 @@ def _init_test_db(db_path: Path):
                 worker_pid INTEGER DEFAULT NULL,
                 started_at INTEGER DEFAULT NULL,
                 blocked_reason TEXT DEFAULT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 parent_id TEXT,
                 child_id TEXT,
                 link_type TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_activity (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT,
@@ -82,22 +76,16 @@ def _init_test_db(db_path: Path):
                 action TEXT,
                 details TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT,
                 author TEXT,
                 body TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE boards (
                 slug TEXT PRIMARY KEY,
                 name TEXT,
@@ -105,11 +93,8 @@ def _init_test_db(db_path: Path):
                 max_concurrent_running INTEGER DEFAULT 1,
                 created_at INTEGER,
                 updated_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE board_repositories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 board_slug TEXT NOT NULL,
@@ -119,19 +104,15 @@ def _init_test_db(db_path: Path):
                 additional_reviewer_usernames TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER,
                 updated_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE settings (
                 key TEXT PRIMARY KEY,
                 value TEXT,
                 updated_at INTEGER
-            )
+            );
             """
         )
-        conn.commit()
 
 _TEST_WORKER_PIDS = count(700_000)
 
@@ -318,7 +299,7 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
     )
 
 
-@pytest.mark.parametrize("scenario", ["facade", "evict", "repoint"])
+@pytest.mark.parametrize("scenario", ["facade", "evict", "repoint", "start"])
 def test_qualified_dispatch_lifecycle(
     tmp_path: Path,
     git_repo: Path,
@@ -331,7 +312,8 @@ def test_qualified_dispatch_lifecycle(
     alternate.mkdir()
     db_path, alternate_db = bound / "zerofactory.db", alternate / "zerofactory.db"
     _init_test_db(alternate_db)
-    _init_test_db(db_path)
+    if scenario != "start":
+        _init_test_db(db_path)
     if scenario == "facade":
         for database, branch in ((db_path, "release"), (alternate_db, "other")):
             with closing(sqlite3.connect(database)) as conn, conn:
@@ -341,23 +323,23 @@ def test_qualified_dispatch_lifecycle(
                     "('b1', 'release-repo', 'release-repo', ?)",
                     (branch,),
                 )
+    pr = "https://github.com/example/local/pull/7"
+    task_times = dict(updated_at=1, created_at=1)
+    if scenario in ("evict", "repoint"):
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("INSERT INTO boards (slug) VALUES ('local')")
+            conn.execute(
+                "INSERT INTO board_repositories (board_slug, repo_alias, git_url) VALUES ('local', 'local', ?)",
+                (str(git_repo.resolve()),),
+            )
+        held = dict(title="Held review", status="blocked", assignee="human")
+        metadata = '{"operator_pr_hold": true, "terminal_pr_cleanup": false}'
+        held.update(board_slug="local", repo_alias="local", pr_url=pr)
+        _insert_task(db_path, id="review", metadata=metadata, **held, **task_times)
     if scenario != "evict":
-        _insert_task(
-            db_path if scenario == "facade" else alternate_db,
-            id="review",
-            title="Orphaned review",
-            status="running",
-            assignee="zf-reviewer",
-            updated_at=1,
-            created_at=1,
-        )
-    launch = bound
-    if scenario == "repoint":
-        launch = tmp_path / "profiles" / "ops"
-        launch.parent.mkdir()
-        dir_link(bound, launch)
-        dir_link(alternate, launch.with_name("next"))
-        alternate_before = alternate_db.read_bytes()
+        orphan_db = db_path if scenario == "facade" else alternate_db
+        review = dict(title="Orphaned review", status="running", assignee="zf-reviewer")
+        _insert_task(orphan_db, id="review", **review, **task_times)
     for key in (
         "ZEROFACTORY_DB",
         "ZEROFACTORY_LOCK_PATH",
@@ -369,7 +351,18 @@ def test_qualified_dispatch_lifecycle(
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(alternate))
-    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "workspaces"))
+    launch = bound
+    if scenario in ("repoint", "start"):
+        launch = tmp_path / "profiles" / "ops"
+        launch.parent.mkdir()
+        dir_link(bound, launch)
+        dir_link(alternate, launch.with_name("next"))
+        # The DB override reaches the profile without a lexical home prefix.
+        db_alias = tmp_path / "db-link"
+        dir_link(launch, db_alias)
+        monkeypatch.setenv("ZEROFACTORY_DB", str(db_alias / db_path.name))
+        alternate_before = alternate_db.read_bytes()
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(launch / "workspaces"))
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     result = subprocess.run(
@@ -382,9 +375,9 @@ def test_qualified_dispatch_lifecycle(
                 import sqlite3
                 import subprocess
                 import sys
-                from contextlib import closing, suppress
+                from contextlib import suppress
                 from contextvars import ContextVar
-                from functools import cache
+                from functools import cache, partial
                 from importlib import import_module, reload
                 from importlib.util import module_from_spec, spec_from_file_location
                 from pathlib import Path
@@ -398,7 +391,7 @@ def test_qualified_dispatch_lifecycle(
                 from fastapi.testclient import TestClient
 
                 root, bound, launch, repo = map(Path, sys.argv[1:5])
-                scenario = sys.argv[5]
+                scenario, pr = sys.argv[5:]
                 prefix = "installed_zerofactory"
                 db = bound / "zerofactory.db"
                 home = ContextVar("hermes_home", default=None)
@@ -480,22 +473,35 @@ def test_qualified_dispatch_lifecycle(
                     scheduler.DISPATCH_INTERVAL_SECONDS = 0.01
                     return scheduler
 
+                def repoint(home_path, *, matches):
+                    assert matches(home_path)
+                    launch.rename(launch.with_name("previous"))
+                    launch.with_name("next").rename(launch)
+                    assert Path(os.environ["ZEROFACTORY_DB"]).resolve() == Path(os.environ["HERMES_HOME"]).resolve() / db.name
+                    return True
+
                 scheduler = load_scheduler()
-                pr = "https://github.com/example/local/pull/7"
-                with closing(sqlite3.connect(db)) as conn, conn:
-                    conn.execute("INSERT INTO boards (slug, created_at, updated_at) VALUES ('local', 1, 1)")
-                    conn.execute(
-                        "INSERT INTO board_repositories (board_slug, repo_alias, git_url, created_at, updated_at) "
-                        "VALUES ('local', 'local', ?, 1, 1)", (str(repo),))
-                    conn.execute(
-                        "INSERT INTO tasks (id, title, status, assignee, metadata, board_slug, repo_alias, pr_url, updated_at, created_at) "
-                        "VALUES ('review', 'Held review', 'blocked', 'human', ?, 'local', 'local', ?, 1, 1)",
-                        (json.dumps({"operator_pr_hold": True, "terminal_pr_cleanup": False}), pr))
+                if scenario == "start":
+                    with patch.object(scheduler, "_runtime_home_matches",
+                                      partial(repoint, matches=scheduler._runtime_home_matches)):
+                        assert scheduler.start_background_dispatcher(before_start=sys.modules[prefix]._prepare_dispatcher)
+                    release.set()
+                    scheduler.stop_background_dispatcher()
+                    assert db.is_file()
+                    sys.exit()
 
                 def run(args, real_run=subprocess.run, **kwargs):
                     if args[0] != "gh":
                         return real_run(args, **kwargs)
                     assert args[1:4] == ["pr", "view", pr], args
+                    if scenario == "repoint":
+                        generation = generations[0]
+                        workspaces = bound.resolve() / "workspaces"
+                        base, _ = generation._task_worktree_boundary("local", "review", repo)
+                        assert base == workspaces / "local" / "worktrees"
+                        spawner = import_module(f"{generation.__package__}.worker_spawner")
+                        child = spawner.build_minimal_child_env()
+                        assert (child["ZEROFACTORY_DB"], child["ZEROFACTORY_WORKSPACES_DIR"]) == (str(db.resolve()), str(workspaces))
                     polls.put((prefix in sys.modules, home.get(), Path(kwargs["cwd"])))
                     return subprocess.CompletedProcess(args, 0, json.dumps({"state": "OPEN", "url": pr}), "")
 
@@ -507,21 +513,16 @@ def test_qualified_dispatch_lifecycle(
                         if scenario == "repoint":
                             (thread,) = scheduler.live_dispatcher_threads()
                             mount()
-                            worker = import_module(f"{generations[0].__package__}.process_manager")
                             assert scheduler.dispatcher_owned_elsewhere()
                             generation = generations[0]
-                            def repoint(*args, matches=generation._runtime_home_matches):
-                                assert matches(*args)
-                                launch.rename(launch.with_name("previous"))
-                                launch.with_name("next").rename(launch)
-                                return True
-
                             (bound / "zerofactory_dispatcher.lock").unlink()
-                            with patch.object(generation, "_runtime_home_matches", repoint):
+                            with patch.object(generation, "_runtime_home_matches",
+                                              partial(repoint, matches=generation._runtime_home_matches)):
                                 assert generation.run_dispatch_cycle()["ok"]
                             assert polls.get_nowait() == (True, str(launch), repo)
                             assert constants.hermes_home_key() == os.path.normcase(str(bound.resolve()))
                             proc = SimpleNamespace(pid=12345)
+                            worker = import_module(f"{generation.__package__}.process_manager")
                             assert worker._register_active_worker("review", proc, db)
                             release.set()
                             thread.join(5)
@@ -542,8 +543,8 @@ def test_qualified_dispatch_lifecycle(
                             home.set(str(bound))
                             assert not scheduler.dispatcher_owned_elsewhere()
                             home.set(None)  # Control: the ambient profile has a different lexical key.
-                            os.environ["ZEROFACTORY_DB"] = str(db)  # Don't initialize the alternate DB in this control.
-                            assert mount()[1]._active_workers.get("review") is None
+                            with patch.dict(os.environ, ZEROFACTORY_DB=str(db)):
+                                assert mount()[1]._active_workers.get("review") is None
                         else:
                             evict_cli()
                             release.set()
@@ -558,9 +559,9 @@ def test_qualified_dispatch_lifecycle(
                         release.set()
                         scheduler.stop_background_dispatcher()
                 """),
-            str(Path(__file__).resolve().parents[3]),
-            *map(str, (bound, launch, git_repo.resolve())),
+            *map(str, (Path(__file__).resolve().parents[3], bound, launch, git_repo)),
             scenario,
+            pr,
         ],
         cwd=tmp_path,
         capture_output=True,
@@ -568,7 +569,8 @@ def test_qualified_dispatch_lifecycle(
         timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (bound / "zerofactory_dispatcher.lock").is_file()
+    lock_suffix = ".owner" if scenario == "start" else ""
+    assert (bound / f"zerofactory_dispatcher.lock{lock_suffix}").is_file()
     if scenario == "facade":
         review = _read_task(db_path, "review")
         assert (review["status"], review["assignee"], review["worker_pid"]) == (
@@ -576,7 +578,7 @@ def test_qualified_dispatch_lifecycle(
             "zf-reviewer",
             None,
         )
-    elif scenario == "repoint":
+    elif scenario in ("repoint", "start"):
         assert set(alternate.glob("zerofactory*")) == {alternate_db}
         assert alternate_db.read_bytes() == alternate_before
 

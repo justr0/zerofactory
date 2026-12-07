@@ -31,8 +31,7 @@ def _stable_package_name(
 ) -> str:
     """Get the private package for a mount scope or a dispatcher generation."""
     root = Path(__file__).resolve().parent.parent
-    if scope is None:
-        scope = _hermes_scope_key()
+    scope = _hermes_scope_key() if scope is None else scope
     digest = sha256(os.fsencode(os.path.normcase(root)) + b"\0" + os.fsencode(scope))
     name = f"_zerofactory_dashboard_{digest.hexdigest()}"
     if dispatcher_generation is not None:
@@ -48,28 +47,20 @@ def _stable_package_name(
     return name
 
 
-def _load_file_api():
-    return import_module(f"{_stable_package_name()}.dashboard.plugin_api")
-
-
 if not __package__:
-    _file_api = _load_file_api()
-    # Keep the flat entry's direct exports, including the private compatibility
-    # exports used by the Python CLI, without replacing the loader's module.
+    _file_api = import_module(f"{_stable_package_name()}.dashboard.plugin_api")
+    # Keep direct exports without replacing the file loader's module.
     globals().update(
         (name, value)
         for name, value in vars(_file_api).items()
         if not name.startswith("__")
     )
 else:
-    if __package__ == "dashboard":
-        import paths as _paths
-        import settings as _settings
-        from profile_manager import sync_langfuse_profiles
-    else:
-        from .. import paths as _paths
-        from .. import settings as _settings
-        from ..profile_manager import sync_langfuse_profiles
+    _prefix = "" if __package__ == "dashboard" else ".."
+    _paths = import_module(f"{_prefix}paths", __package__)
+    _settings = import_module(f"{_prefix}settings", __package__)
+    _profile_manager = import_module(f"{_prefix}profile_manager", __package__)
+    sync_langfuse_profiles = _profile_manager.sync_langfuse_profiles
 
     HUMAN = _paths.HUMAN
     PROFILE_MAP = _paths.PROFILE_MAP
@@ -248,6 +239,7 @@ else:
 
     if __package__ == "dashboard" or __package__.startswith("_zerofactory_dashboard_"):
         try:
+            # Keep serving routes if the mount's DB scope guard refuses migration.
             init_db()
         except Exception as e:
             logging.getLogger(__name__).error(

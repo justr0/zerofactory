@@ -368,6 +368,9 @@ def _home_layout(
     return home, shared, board, profiles, profile
 
 
+_HOME_CHANGED = "Hermes home changed; restart the process before dispatching."
+
+
 class _DispatchPaths(NamedTuple):
     """Frozen filesystem anchors; Hermes keeps its own lexical profile context."""
 
@@ -375,13 +378,27 @@ class _DispatchPaths(NamedTuple):
     home: Path
     profiles_root: Path
     marker_root: Path
+    resolved_marker_root: Path
     shared_db: Path
+    requested_database: Path
     database: Path
-    lock: Path
+    workspaces: Path
+    lock_override: Path | None
     profile: str | None
 
     def anchor(self, path: Path) -> Path:
         return _anchor_home(path, self.configured, self.home)
+
+    @property
+    def lock(self) -> Path:
+        return self.lock_override or self.home / "zerofactory_dispatcher.lock"
+
+    def home_matches(self) -> bool:
+        try:
+            configured = _configured_hermes_home().absolute()
+            return configured == self.configured and configured.resolve() == self.home
+        except (OSError, RuntimeError):
+            return False
 
 
 _dispatch_paths: ContextVar[_DispatchPaths | None] = ContextVar(
@@ -403,22 +420,32 @@ def _snapshot_dispatch_paths() -> _DispatchPaths:
     home, shared, board, profiles, profile = _home_layout(configured, pin_profiles=True)
     selection = _profile_selection()
     profile = profile if isinstance(selection, Path) else selection
-    shared_db = board / "zerofactory.db"
-    database = os.environ.get("ZEROFACTORY_DB")
-    lock = home / "zerofactory_dispatcher.lock"
+    marker_root = shared / "zerofactory-stop-markers"
+    requested_db = board / "zerofactory.db"
+    shared_db = requested_db.resolve()
+    if database := os.environ.get("ZEROFACTORY_DB"):
+        requested_db = _anchor_home(Path(database), configured, home)
+    workspaces = _workspaces_override() or Path.home() / ".zerofactory" / "workspaces"
+    lock = None
     if lock_override := os.environ.get("ZEROFACTORY_LOCK_PATH"):
         requested_lock = _anchor_home(Path(lock_override), configured, home)
         lock = requested_lock.parent.resolve() / requested_lock.name
-    return _DispatchPaths(
+    snapshot = _DispatchPaths(
         configured,
         home,
         profiles,
-        shared / "zerofactory-stop-markers",
+        marker_root,
+        marker_root.resolve(),
         shared_db,
-        _anchor_home(Path(database), configured, home) if database else shared_db,
+        requested_db,
+        requested_db.resolve() if database else shared_db,
+        _anchor_home(workspaces, configured, home).resolve(),
         lock,
         profile,
     )
+    if not snapshot.home_matches():
+        raise RuntimeError(_HOME_CHANGED)
+    return snapshot
 
 
 @contextmanager
@@ -457,16 +484,17 @@ def validate_zerofactory_db_path(
     if resolved_db is None:
         resolved_db = requested.resolve()
     marker_root = get_zerofactory_stop_marker_root()
+    snapshot = _dispatch_paths.get()
+    resolved_marker_root = (
+        snapshot.resolved_marker_root if snapshot is not None else marker_root.resolve()
+    )
     for candidate in (requested.absolute(), resolved_db):
-        for reserved_root in (marker_root.absolute(), marker_root.resolve()):
-            try:
-                candidate.relative_to(reserved_root)
-            except ValueError:
-                continue
-            raise ValueError(
-                "Database path is inside the reserved stop-marker directory: "
-                f"{reserved_root}"
-            )
+        for reserved_root in (marker_root.absolute(), resolved_marker_root):
+            if candidate.is_relative_to(reserved_root):
+                raise ValueError(
+                    "Database path is inside the reserved stop-marker directory: "
+                    f"{reserved_root}"
+                )
 
 
 def get_zerofactory_db_path() -> Path:
@@ -581,12 +609,16 @@ def get_workspaces_root() -> Path:
     Defaults to ``~/.zerofactory/workspaces`` unless overridden by
     ``ZEROFACTORY_WORKSPACES_DIR``.
     """
-    import os
-
-    override = os.environ.get("ZEROFACTORY_WORKSPACES_DIR")
-    if override and override.strip():
-        return Path(os.path.expanduser(override.strip())).resolve()
+    if (snapshot := _dispatch_paths.get()) is not None:
+        return snapshot.workspaces
+    if override := _workspaces_override():
+        return override.resolve()
     return Path.home() / ".zerofactory" / "workspaces"
+
+
+def _workspaces_override() -> Path | None:
+    override = (os.environ.get("ZEROFACTORY_WORKSPACES_DIR") or "").strip()
+    return Path(override).expanduser() if override else None
 
 
 def get_board_repos_dir(board_slug: str) -> Path:

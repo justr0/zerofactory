@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from functools import cache
 from hashlib import sha256
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
@@ -19,8 +20,11 @@ ROOT = Path(__file__).resolve().parents[3]
 BARE = "hermes_plugins.zerofactory"
 
 
-def test_file_mount_schema_and_worker_ownership(tmp_path, test_db_path, monkeypatch):
+def test_file_mount_and_worker_ownership(tmp_path, test_db_path, monkeypatch, dir_link):
     test_db_path.touch()
+    for name in ("bound", "alternate"):
+        (target := tmp_path / name).mkdir()
+        dir_link(target, tmp_path / f"link-{name}")
     monkeypatch.setenv("ZEROFACTORY_DB", str(test_db_path))
     monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
     subprocess.run([sys.executable, __file__], cwd=tmp_path, check=True, timeout=15)
@@ -93,7 +97,8 @@ def _scenario(db):
     dashboard_home = home = Path.cwd() / "dashboard-home"
     constants = sys.modules["hermes_constants"] = ModuleType("hermes_constants")
     constants.get_hermes_home = lambda: home
-    constants.hermes_home_key = lambda: os.path.normcase(str(home.resolve()))
+    cached_key = cache(lambda path: os.path.normcase(str(path.resolve())))
+    constants.hermes_home_key = lambda: cached_key(home)
 
     pkg = f"{BARE}.dashboard"
     decoy_api = f"{pkg}.plugin_api"
@@ -159,6 +164,21 @@ def _scenario(db):
     assert scope not in sys.modules
     reloaded = load_process_manager(scope)
     assert reloaded.get_worker_process_identity(task_id, db_path=db) == identity
+
+    # Hermes cached this lexical home before the first dashboard mount.
+    home = Path.cwd() / "link-bound"
+    constants.hermes_home_key()
+    del os.environ["ZEROFACTORY_DB"]
+    replacement = home.with_name("alternate") / "zerofactory.db"
+    replacement.touch()
+    home.rename(home.with_name("previous"))
+    home.with_name("link-alternate").rename(home)
+    _, stale = _mount()
+    assert replacement.read_bytes() == b""
+    for response in (stale.post("/dispatch/run"), stale.get("/tasks")):
+        assert response.status_code == 409, response.text
+        assert "restart" in response.json()["detail"].lower()
+    assert replacement.read_bytes() == b""
 
 
 if __name__ == "__main__":
