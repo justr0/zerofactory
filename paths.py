@@ -316,7 +316,13 @@ def _environment_hermes_home() -> Path | None:
 
 
 def _configured_hermes_home() -> Path:
-    return _context_hermes_home() or _environment_hermes_home() or Path.home() / ".hermes"
+    try:
+        from hermes_constants import get_hermes_home as configured_home
+    except ImportError:
+        return (
+            _context_hermes_home() or _environment_hermes_home() or Path.home() / ".hermes"
+        )
+    return configured_home()
 
 
 def get_hermes_home() -> Path:

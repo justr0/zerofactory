@@ -12,7 +12,8 @@ from typing import Any
 
 
 class _RuntimeState:
-    def __init__(self) -> None:
+    def __init__(self, hermes_scope: str) -> None:
+        self.hermes_scope = hermes_scope
         self.active_workers: dict[str, subprocess.Popen] = {}
         self.active_workers_lock = Lock()
         self.windows_job_guardians: dict[str, subprocess.Popen] = {}
@@ -57,5 +58,5 @@ def _get_runtime_state() -> _RuntimeState:
     with store.lock:
         state = store.states.get(key)
         if state is None:
-            state = store.states[key] = _RuntimeState()
+            state = store.states[key] = _RuntimeState(key[1])
         return state

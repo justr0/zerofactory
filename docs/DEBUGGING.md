@@ -50,6 +50,7 @@ no cycle ran. Check the dashboard process's `HERMES_PROFILE` and `HERMES_HOME`:
 a home under `<base>/profiles/zf-*` uses the shared board under `<base>` even
 when `HERMES_PROFILE` is unset. Use the default-profile dashboard or dispatcher
 instead of dispatching from a worker profile.
+After repointing a Hermes home symlink, restart the owning Hermes process (gateway or dashboard) before starting the dispatcher again.
 
 On Linux, run `lslocks --notruncate --output PID,COMMAND,PATH`, match `PATH` to
 the configured `<lock path>.owner` (normally

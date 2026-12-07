@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from importlib import import_module
 from pathlib import Path
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent.parent)
@@ -24,33 +25,22 @@ _FLAT_IMPORTS = __package__ in ("dashboard.routes", "routes")
 router = APIRouter()
 
 
+def _dispatcher():
+    return import_module("dispatcher" if _FLAT_IMPORTS else "...dispatcher", __package__)
+
+
 @router.post("/dispatch/run")
 def trigger_dispatch():
     """Trigger atomic dependency unblocking, WIP promotion, worktree setup, and PR review routing."""
-    if _FLAT_IMPORTS:
-        from dispatcher import run_dispatch_cycle  # type: ignore
-    else:
-        from ...dispatcher import run_dispatch_cycle
-
-    return run_dispatch_cycle(get_db_path())
+    return _dispatcher().run_dispatch_cycle(get_db_path())
 
 
 @router.post("/dispatch/start")
 def start_dispatcher():
     """Start the in-process background dispatcher polling loop (explicit user opt-in)."""
     if _FLAT_IMPORTS:
-        from dispatcher import (  # type: ignore
-            dispatcher_owned_elsewhere,
-            live_dispatcher_threads,
-            start_background_dispatcher,
-        )
         from profile_manager import check_setup_status  # type: ignore
     else:
-        from ...dispatcher import (
-            dispatcher_owned_elsewhere,
-            live_dispatcher_threads,
-            start_background_dispatcher,
-        )
         from ...profile_manager import check_setup_status
 
     from .cron import ensure_builtin_cron_jobs
@@ -64,9 +54,10 @@ def start_dispatcher():
         )
 
     ensure_builtin_cron_jobs()
-    started = bool(start_background_dispatcher())
-    in_process = bool(live_dispatcher_threads())
-    owned_elsewhere = not in_process and dispatcher_owned_elsewhere()
+    dispatcher = _dispatcher()
+    started = bool(dispatcher.start_background_dispatcher())
+    in_process = bool(dispatcher.live_dispatcher_threads())
+    owned_elsewhere = not in_process and dispatcher.dispatcher_owned_elsewhere()
     if started:
         message = "Background dispatcher started."
     elif in_process:
@@ -90,22 +81,10 @@ def start_dispatcher():
 @router.post("/dispatch/stop")
 def stop_dispatcher():
     """Stop the in-process background dispatcher polling loop."""
-    if _FLAT_IMPORTS:
-        from dispatcher import (  # type: ignore
-            dispatcher_owned_elsewhere,
-            live_dispatcher_threads,
-            stop_background_dispatcher,
-        )
-    else:
-        from ...dispatcher import (
-            dispatcher_owned_elsewhere,
-            live_dispatcher_threads,
-            stop_background_dispatcher,
-        )
-
-    stopped = bool(stop_background_dispatcher())
-    in_process = bool(live_dispatcher_threads())
-    owned_elsewhere = not in_process and dispatcher_owned_elsewhere()
+    dispatcher = _dispatcher()
+    stopped = bool(dispatcher.stop_background_dispatcher())
+    in_process = bool(dispatcher.live_dispatcher_threads())
+    owned_elsewhere = not in_process and dispatcher.dispatcher_owned_elsewhere()
     if stopped:
         message = "Background dispatcher stopped."
     elif owned_elsewhere:
@@ -192,12 +171,7 @@ def get_dispatch_status():
 @router.get("/health/stuck-tasks")
 def get_stuck_tasks():
     """Inspect all currently running tasks and report running/idle duration and stuckness."""
-    if _FLAT_IMPORTS:
-        from dispatcher import check_stuck_tasks  # type: ignore
-    else:
-        from ...dispatcher import check_stuck_tasks
-
-    tasks = check_stuck_tasks(db_path=get_db_path())
+    tasks = _dispatcher().check_stuck_tasks(db_path=get_db_path())
     stuck_tasks = [t for t in tasks if t["is_stuck"]]
     return {
         "ok": True,
@@ -211,23 +185,13 @@ def get_stuck_tasks():
 @router.post("/health/reap-stuck")
 def reap_all_stuck_tasks():
     """Reap all stuck running tasks, terminating processes and moving tasks to blocked."""
-    if _FLAT_IMPORTS:
-        from dispatcher import reap_stuck_tasks  # type: ignore
-    else:
-        from ...dispatcher import reap_stuck_tasks
-
-    return reap_stuck_tasks(db_path=get_db_path())
+    return _dispatcher().reap_stuck_tasks(db_path=get_db_path())
 
 
 @router.post("/tasks/{task_id}/reap")
 def reap_single_task(task_id: str):
     """Manually reap/terminate a specific running task and move it to blocked."""
-    if _FLAT_IMPORTS:
-        from dispatcher import reap_stuck_tasks  # type: ignore
-    else:
-        from ...dispatcher import reap_stuck_tasks
-
-    res = reap_stuck_tasks(task_id=task_id, db_path=get_db_path())
+    res = _dispatcher().reap_stuck_tasks(task_id=task_id, db_path=get_db_path())
     if not res.get("reaped_tasks"):
         deferred = next(
             (

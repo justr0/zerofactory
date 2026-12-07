@@ -2344,6 +2344,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
     """Execute one full dispatch cycle."""
     if _worker_dispatch_disabled(db_path):
         return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+    if not _runtime_home_matches():
+        return {"ok": False, "message": _HOME_CHANGED}
 
     _disp = _d()
 
@@ -10027,6 +10029,7 @@ _dispatcher_thread: threading.Thread | None = None
 
 # Allocated only if this qualified CLI generation launches a loop.
 _dispatcher_generation: str | None = None
+_HOME_CHANGED = "Hermes home changed; restart the process before dispatching."
 
 
 def get_dispatcher_owner_lock_path() -> Path:
@@ -10148,7 +10151,14 @@ def _dispatcher_loop(
                 pass
 
 
-def _background_cycle(owner_home: Path) -> Callable[[], dict[str, Any]] | None:
+def _runtime_home_matches(owner_home: Path | None = None) -> bool:
+    if __package__ == "dispatcher":
+        return True  # Standalone callers and cycles share the same import graph.
+    home = owner_home or _paths.get_hermes_home()
+    return os.path.normcase(home) == _runtime_state.hermes_scope
+
+
+def _background_cycle() -> Callable[[], dict[str, Any]] | None:
     if __package__ == "dispatcher":
         return None  # Keep the standalone loop's local cycle seam.
     root = sys.modules[__package__.rpartition(".")[0]]
@@ -10162,7 +10172,7 @@ def _background_cycle(owner_home: Path) -> Callable[[], dict[str, Any]] | None:
     if _dispatcher_generation is None:
         _dispatcher_generation = uuid.uuid4().hex
     package = _stable_package_name(
-        dispatcher_generation=_dispatcher_generation, scope=os.path.normcase(owner_home),
+        dispatcher_generation=_dispatcher_generation, scope=_runtime_state.hermes_scope
     )
     return import_module(f"{package}.dispatcher.scheduler").run_dispatch_cycle
 
@@ -10199,6 +10209,9 @@ def start_background_dispatcher() -> bool:
             _paths.get_hermes_home() if os.environ.get("ZEROFACTORY_LOCK_PATH")
             else owner_lock_path.parent
         )
+        if not _runtime_home_matches(owner_home):
+            _log.warning(_HOME_CHANGED)
+            return False
         owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
         if not acquired:
             _log.info(
@@ -10210,7 +10223,7 @@ def start_background_dispatcher() -> bool:
             # Hermes can bind the launch home through a ContextVar rather than
             # changing the environment; Thread doesn't always inherit context.
             launch_context = copy_context()
-            run_cycle = _background_cycle(owner_home)
+            run_cycle = _background_cycle()
             _dispatcher_stop_event.clear()
             thread = threading.Thread(
                 target=launch_context.run,

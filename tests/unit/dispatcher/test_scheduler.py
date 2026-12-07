@@ -322,12 +322,10 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
 def test_qualified_dispatch_lifecycle(
     tmp_path: Path, git_repo: Path, dir_link, monkeypatch: pytest.MonkeyPatch, scenario: str
 ):
-    bound = tmp_path / "bound"
-    alternate = tmp_path / "alternate"
+    bound, alternate = tmp_path / "bound", tmp_path / "alternate"
     bound.mkdir()
     alternate.mkdir()
-    db_path = bound / "zerofactory.db"
-    alternate_db = alternate / db_path.name
+    db_path, alternate_db = bound / "zerofactory.db", alternate / "zerofactory.db"
     _init_test_db(alternate_db)
     if scenario == "facade":
         _init_test_db(db_path)
@@ -344,6 +342,7 @@ def test_qualified_dispatch_lifecycle(
             assignee="zf-reviewer", updated_at=1, created_at=1,
         )
 
+    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
     launch = bound
     if scenario == "repoint":
         launch = tmp_path / "profiles" / "ops"
@@ -351,8 +350,8 @@ def test_qualified_dispatch_lifecycle(
         dir_link(bound, launch)
         dir_link(alternate, launch.with_name("next"))
         alternate_before = alternate_db.read_bytes()
+        monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
     for key in (
-        "ZEROFACTORY_DB",
         "ZEROFACTORY_LOCK_PATH",
         "ZEROFACTORY_SKIP_GIT",
         "ZEROFACTORY_SKIP_DISPATCHER",
@@ -382,8 +381,9 @@ def test_qualified_dispatch_lifecycle(
                 from importlib.util import module_from_spec, spec_from_file_location
                 from pathlib import Path
                 from queue import Queue
+                from runpy import run_path
                 from threading import Event
-                from types import ModuleType
+                from types import ModuleType, SimpleNamespace
                 from unittest.mock import patch
 
                 root, bound, launch, repo = map(Path, sys.argv[1:5])
@@ -398,6 +398,11 @@ def test_qualified_dispatch_lifecycle(
                 cached_key = cache(lambda path: os.path.normcase(str(path.resolve())))
                 constants.hermes_home_key = lambda: cached_key(constants.get_hermes_home())
                 sys.modules[constants.__name__] = constants
+
+                def mount():
+                    trigger = run_path(str(root / "dashboard/plugin_api.py"))["trigger_dispatch"]
+                    package = trigger.__module__.split(".", 1)[0]
+                    return trigger, import_module(f"{package}.dashboard.pipeline_status").pm
 
                 def evict_cli():
                     for name in tuple(sys.modules):
@@ -449,8 +454,8 @@ def test_qualified_dispatch_lifecycle(
                     scheduler = import_module(scheduler_name)
                     select_cycle = scheduler._background_cycle
 
-                    def select(owner):
-                        cycle = select_cycle(owner)
+                    def select():
+                        cycle = select_cycle()
                         generations.append(sys.modules[cycle.__module__])
 
                         def tick():
@@ -470,17 +475,13 @@ def test_qualified_dispatch_lifecycle(
                     conn.execute("INSERT INTO boards (slug, created_at, updated_at) VALUES ('local', 1, 1)")
                     conn.execute(
                         "INSERT INTO board_repositories (board_slug, repo_alias, git_url, created_at, updated_at) "
-                        "VALUES ('local', 'local', ?, 1, 1)", (str(repo),),
-                    )
+                        "VALUES ('local', 'local', ?, 1, 1)", (str(repo),))
                     conn.execute(
                         "INSERT INTO tasks (id, title, status, assignee, metadata, board_slug, repo_alias, pr_url, updated_at, created_at) "
                         "VALUES ('review', 'Held review', 'blocked', 'human', ?, 'local', 'local', ?, 1, 1)",
-                        (json.dumps({"operator_pr_hold": True, "terminal_pr_cleanup": False}), pr),
-                    )
+                        (json.dumps({"operator_pr_hold": True, "terminal_pr_cleanup": False}), pr))
 
-                real_run = subprocess.run
-
-                def run(args, **kwargs):
+                def run(args, real_run=subprocess.run, **kwargs):
                     if args[0] != "gh":
                         return real_run(args, **kwargs)
                     assert args[1:4] == ["pr", "view", pr], args
@@ -494,16 +495,29 @@ def test_qualified_dispatch_lifecycle(
                         assert tick_finished.wait(5)
                         if scenario == "repoint":
                             (thread,) = scheduler.live_dispatcher_threads()
-                            key = constants.hermes_home_key()
+                            mount()
+                            worker = import_module(f"{generations[0].__package__}.process_manager")
+                            proc = SimpleNamespace(pid=12345)
+                            assert worker._register_active_worker("review", proc, db)
                             assert scheduler.dispatcher_owned_elsewhere()
                             launch.rename(launch.with_name("previous"))
                             launch.with_name("next").rename(launch)
-                            assert constants.hermes_home_key() == key
+                            assert constants.hermes_home_key() == os.path.normcase(str(bound.resolve()))
                             release.set()
                             thread.join(5)
                             assert not thread.is_alive(), "loop survived the profile move"
+                            trigger, mounted_pm = mount()
+                            evict_cli()
+                            assert not load_scheduler().start_background_dispatcher()
+                            assert not import_module(f"{mounted_pm.__package__}.scheduler").start_background_dispatcher()
+                            rejected = trigger()
+                            assert not rejected["ok"] and "restart the process" in rejected["message"]
+                            assert mounted_pm._runtime_state is worker._runtime_state
+                            assert mounted_pm._active_workers.get("review") is proc
                             home.set(str(bound))
                             assert not scheduler.dispatcher_owned_elsewhere()
+                            home.set(None)  # Control: the ambient profile has a different lexical key.
+                            assert mount()[1]._active_workers.get("review") is None
                         else:
                             evict_cli()
                             release.set()
@@ -520,9 +534,7 @@ def test_qualified_dispatch_lifecycle(
                         scheduler.stop_background_dispatcher()
                 """),
             str(Path(__file__).resolve().parents[3]),
-            str(bound),
-            str(launch),
-            str(git_repo.resolve()),
+            *map(str, (bound, launch, git_repo.resolve())),
             scenario,
         ],
         cwd=tmp_path,
@@ -538,7 +550,7 @@ def test_qualified_dispatch_lifecycle(
             "todo", "zf-reviewer", None,
         )
     elif scenario == "repoint":
-        assert not (alternate / "zerofactory_dispatcher.lock").exists()
+        assert not any(alternate.glob("zerofactory_dispatcher.lock*"))
         assert alternate_db.read_bytes() == alternate_before
 
 
