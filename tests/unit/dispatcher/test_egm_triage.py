@@ -294,7 +294,8 @@ def test_clean_goldfish_exit_with_submitted_audit_waits_for_operator(test_db: Pa
         "task-gold-2",
         CommentCreate(
             author="zf-goldfish",
-            body="No blockers.\n\n### SPEC AUDIT: APPROVED",
+            body="No blockers.",
+            audit_verdict="approved",
             worker_execution_id=execution_id,
         ),
     )
@@ -545,6 +546,7 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                 prompt = prompt_from_native_worker(popen)
                 assert f"Prior draft to revise:\nDraft {round_no - 1}" in prompt
                 assert prompt.count("Latest accepted human revision feedback") == 1
+                assert prompt.count(comment["body"]) == 1
                 assert (
                     "Latest accepted human revision feedback:\n" + comment["body"]
                     in prompt
@@ -582,6 +584,12 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                 prompt = prompt_from_native_worker(popen)
                 assert f"Revision Round {round_no}" in prompt
                 assert f"```markdown\n{draft}\n```" in prompt
+                assert prompt.count("Latest accepted human revision feedback") == 1
+                assert prompt.count(comment["body"]) == 1
+                assert (
+                    "Latest accepted human revision feedback:\n" + comment["body"]
+                    in prompt
+                )
             with patch.object(
                 dispatcher, "spawn_agent_worker", return_value=(8001, "goldfish")
             ):
@@ -594,7 +602,8 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                 task_id,
                 CommentCreate(
                     author="zf-goldfish",
-                    body="### SPEC AUDIT: REVISION REQUESTED",
+                    body="The draft still needs a concrete failure policy.",
+                    audit_verdict="revision-requested",
                     worker_execution_id=execution_id,
                 ),
             )
@@ -754,7 +763,8 @@ def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, outcome)
                         "audit",
                         CommentCreate(
                             author="zf-goldfish",
-                            body="### SPEC AUDIT: APPROVED",
+                            body="No blockers.",
+                            audit_verdict="approved",
                             worker_execution_id=reported_id,
                         ),
                     )
@@ -854,8 +864,12 @@ def test_goldfish_prompt_generation(tmp_path: Path):
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt
-        assert "SPEC AUDIT: APPROVED" in prompt
-        assert "SPEC AUDIT: REVISION REQUESTED" in prompt
+        for verdict in ("approved", "revision-requested"):
+            assert (
+                'hermes zerofactory comment task-gold-p "<audit report markdown>" '
+                f"--author zf-goldfish --audit-verdict {verdict}"
+            ) in prompt
+        assert "### SPEC AUDIT:" not in prompt
 
 
 def test_triage_task_grill_mode(test_db: Path):

@@ -3509,46 +3509,10 @@ def get_interview(task_id: str):
         }
 
 
-_SPEC_AUDIT_VERDICTS = {
-    "### SPEC AUDIT: APPROVED",
-    "### SPEC AUDIT: REVISION REQUESTED",
+_SPEC_AUDIT_HEADINGS = {
+    "approved": "### SPEC AUDIT: APPROVED",
+    "revision-requested": "### SPEC AUDIT: REVISION REQUESTED",
 }
-_MARKDOWN_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
-
-
-def _has_spec_audit_verdict(body: str) -> bool:
-    """Recognize one standalone verdict, not quoted or fenced examples."""
-    verdict = False
-    fence = ""
-    html_comment = False
-    for match_line in re.finditer(r"[^\r\n]+", body):
-        raw_line = match_line.group()
-        if html_comment:
-            html_comment = "-->" not in raw_line
-            continue
-        line = raw_line.lstrip(" ")
-        if len(raw_line) - len(line) > 3:
-            continue
-        if not fence and line.startswith("<!--"):
-            html_comment = "-->" not in line
-            continue
-        match = _MARKDOWN_FENCE.fullmatch(line)
-        if fence:
-            if match:
-                delimiter, suffix = match.groups()
-                if delimiter.startswith(fence) and not suffix.strip(" \t"):
-                    fence = ""
-            continue
-        if match:
-            delimiter, suffix = match.groups()
-            if delimiter[0] == "~" or "`" not in suffix:
-                fence = delimiter
-                continue
-        if line.startswith("### SPEC AUDIT:"):
-            if verdict or line.rstrip(" \t") not in _SPEC_AUDIT_VERDICTS:
-                return False
-            verdict = True
-    return verdict
 
 
 @router.post("/tasks/{task_id}/comments")
@@ -3556,9 +3520,11 @@ def add_comment(task_id: str, req: CommentCreate):
     now = int(time.time())
     author_val = req.author or get_active_profile() or "user"
     body_str = req.body.strip()
-    audit_report = author_val == "zf-goldfish" and _has_spec_audit_verdict(req.body)
+    verdict = req.audit_verdict
+    if verdict is not None and not body_str:
+        raise HTTPException(422, "A spec audit requires a nonblank report.")
     with get_db_conn() as conn:
-        if audit_report:
+        if verdict is not None:
             conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute(
@@ -3569,13 +3535,14 @@ def add_comment(task_id: str, req: CommentCreate):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
-        if audit_report:
+        if verdict is not None:
             try:
                 meta = json.loads(task_row["metadata"] or "{}")
             except (TypeError, ValueError):
                 meta = None
             if (
-                not isinstance(meta, dict)
+                author_val != "zf-goldfish"
+                or not isinstance(meta, dict)
                 or meta.get("triage_phase") != "goldfish_auditing"
                 or meta.get("approved_at")
                 or not _matches_current_worker(
@@ -3594,6 +3561,7 @@ def add_comment(task_id: str, req: CommentCreate):
                 "UPDATE tasks SET metadata = ? WHERE id = ?",
                 (json.dumps(meta), task_id),
             )
+            body_str = f"{_SPEC_AUDIT_HEADINGS[verdict]}\n\n{body_str}"
 
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",

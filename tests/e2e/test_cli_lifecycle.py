@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import tempfile
@@ -363,13 +364,13 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert not meta.get("awaiting_pr")
         assert report("sess-newest") == f"Moved task {task_id} to done"
 
-    def test_cli_egm_artifacts_use_dispatch_handoff_context(self):
+    def test_cli_egm_draft_uses_dispatch_handoff_context(self):
         from fastapi import HTTPException
 
         from dispatcher.worker_handoff import with_execution_token
 
-        draft_id, audit_id = "zf-draft", "zf-audit"
-        draft_token, audit_token, stale = "a" * 32, "b" * 32, "c" * 32
+        draft_id = "zf-draft"
+        draft_token, stale = "a" * 32, "c" * 32
         profile_db = (
             self.fake_home / ".hermes" / "profiles" / "zf-orchestrator" / "state.db"
         )
@@ -387,36 +388,21 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             )
 
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.executemany(
+            conn.execute(
                 "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
                 "VALUES (?, ?, 'running', ?, ?, 1, 1)",
-                [
-                    (
-                        draft_id,
-                        "A drafting task",
-                        "zf-orchestrator",
-                        json.dumps(
-                            {
-                                "egm": True,
-                                "triage_phase": "elephant_drafting",
-                                "worker_execution_id": draft_token,
-                            }
-                        ),
+                (
+                    draft_id,
+                    "A drafting task",
+                    "zf-orchestrator",
+                    json.dumps(
+                        {
+                            "egm": True,
+                            "triage_phase": "elephant_drafting",
+                            "worker_execution_id": draft_token,
+                        }
                     ),
-                    (
-                        audit_id,
-                        "An auditing task",
-                        "zf-goldfish",
-                        json.dumps(
-                            {
-                                "egm": True,
-                                "triage_phase": "goldfish_auditing",
-                                "worker_execution_id": audit_token,
-                                "specification": "Review this draft",
-                            }
-                        ),
-                    ),
-                ],
+                ),
             )
 
         draft_args = ["update", draft_id, "--specification", "Fresh draft"]
@@ -436,32 +422,155 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 else:
                     self.assertIn(f"Updated task {draft_id}", self._run_cli(draft_args))
 
-        verdict = "### SPEC AUDIT: REVISION REQUESTED"
-        audit_args = ["comment", audit_id, verdict, "--author", "zf-goldfish"]
-        with patch.dict(os.environ, {"ZEROFACTORY_WORKER_EXECUTION_ID": stale}):
-            with self.assertRaises(HTTPException) as stale_audit:
-                self._run_cli(audit_args)
-            self.assertEqual(stale_audit.exception.status_code, 409)
-            self.assertIn(
-                f"Added comment to task {audit_id}",
-                self._run_cli([*audit_args, "--execution-id", audit_token]),
-            )
-
         with closing(sqlite3.connect(self.db_path)) as conn:
-            meta = {
-                task_id: json.loads(raw)
-                for task_id, raw in conn.execute("SELECT id, metadata FROM tasks")
-            }
-            self.assertEqual(meta[draft_id]["specification"], "Fresh draft")
-            self.assertEqual(meta[draft_id]["egm_draft_saved"], draft_token)
-            self.assertEqual(meta[audit_id]["egm_audit_saved"], audit_token)
-            self.assertEqual(
+            meta = json.loads(
                 conn.execute(
-                    "SELECT author, body FROM task_comments WHERE task_id = ?",
-                    (audit_id,),
-                ).fetchall(),
-                [("zf-goldfish", verdict)],
+                    "SELECT metadata FROM tasks WHERE id = ?", (draft_id,)
+                ).fetchone()[0]
             )
+        self.assertEqual(meta["specification"], "Fresh draft")
+        self.assertEqual(meta["egm_draft_saved"], draft_token)
+
+    def test_cli_goldfish_runs_prompted_audit_without_specialist_profile(self):
+        from fastapi import HTTPException
+
+        from dispatcher import worker_spawner
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
+
+        def persisted(task_id):
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                raw_metadata = conn.execute(
+                    "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()[0]
+                comments = conn.execute(
+                    "SELECT author, body FROM task_comments WHERE task_id = ?",
+                    (task_id,),
+                ).fetchall()
+            return json.loads(raw_metadata), comments
+
+        def capture_adapter_launch(task_id, metadata):
+            launches = []
+
+            def launch(_argv, *, stdin, env, **_kwargs):
+                launches.append((stdin.read().decode(), env))
+                return SimpleNamespace(pid=424242, poll=Mock(return_value=None))
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "HERMES_HOME": str(self.fake_home / ".hermes"),
+                        "ZEROFACTORY_WORKER_COMMAND": "test-adapter",
+                        "ZEROFACTORY_WORKER_ARGS": '["--prompt-file", "{prompt_file}"]',
+                    },
+                ),
+                patch.dict(worker_spawner._active_workers, clear=True),
+                patch.object(
+                    worker_spawner,
+                    "worker_identity_capture_supported",
+                    return_value=True,
+                ),
+                patch.object(
+                    worker_spawner,
+                    "_worker_identity_for_process",
+                    side_effect=lambda proc, db, token: mock_worker_identity(
+                        proc.pid, db, token
+                    ),
+                ),
+                patch.object(worker_spawner, "_wait_for_worker_launch"),
+                patch.object(worker_spawner, "_spawn_windows_job_process", launch),
+                patch.object(
+                    worker_spawner,
+                    "subprocess",
+                    SimpleNamespace(Popen=launch, STDOUT=subprocess.STDOUT),
+                ),
+            ):
+                os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+                worker_spawner.spawn_agent_worker(
+                    task_id,
+                    "Audit task",
+                    "Review this draft",
+                    "P1",
+                    "zf-goldfish",
+                    self.td,
+                    None,
+                    metadata=json.dumps(metadata),
+                    db_path=self.db_path,
+                )
+            (launched,) = launches
+            return launched
+
+        for verdict, heading, token in (
+            ("approved", "### SPEC AUDIT: APPROVED", "a" * 32),
+            ("revision-requested", "### SPEC AUDIT: REVISION REQUESTED", "b" * 32),
+        ):
+            with self.subTest(verdict=verdict):
+                task_id = f"zf-audit-{verdict}"
+                metadata = {
+                    "egm": True,
+                    "triage_phase": "goldfish_auditing",
+                    "worker_execution_id": token,
+                    "specification": "Review this draft",
+                }
+                with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+                        "VALUES (?, 'Audit task', 'running', 'zf-goldfish', ?, 1, 1)",
+                        (task_id, json.dumps(metadata)),
+                    )
+                prompt, env = capture_adapter_launch(task_id, metadata)
+                commands = [
+                    shlex.split(line)
+                    for line in prompt.splitlines()
+                    if line.startswith(f"   hermes zerofactory comment {task_id} ")
+                ]
+                command = next(parts for parts in commands if parts[-1] == verdict)
+                self.assertEqual(
+                    command,
+                    [
+                        "hermes",
+                        "zerofactory",
+                        "comment",
+                        task_id,
+                        "<audit report markdown>",
+                        "--author",
+                        "zf-goldfish",
+                        "--audit-verdict",
+                        verdict,
+                    ],
+                )
+                report = "Findings from the current draft."
+                args = command[2:]
+                args[2] = report
+                self.assertNotIn("HERMES_PROFILE", env)
+                self.assertEqual(env[EXECUTION_ID_ENV], token)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertIsNone(zf_cli.get_active_profile())
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as invalid:
+                            self._run_cli([*args[:-1], "rejected"])
+                    self.assertEqual(invalid.exception.code, 2)
+                    del os.environ[EXECUTION_ID_ENV]
+                    with self.assertRaises(HTTPException) as missing:
+                        self._run_cli(args)
+                    self.assertEqual(missing.exception.status_code, 409)
+                    os.environ[EXECUTION_ID_ENV] = "c" * 32
+                    with self.assertRaises(HTTPException) as stale:
+                        self._run_cli(args)
+                    self.assertEqual(stale.exception.status_code, 409)
+                    self.assertEqual(persisted(task_id), (metadata, []))
+                    os.environ[EXECUTION_ID_ENV] = token
+                    self.assertIn(
+                        f"Added comment to task {task_id}", self._run_cli(args)
+                    )
+                self.assertEqual(
+                    persisted(task_id),
+                    (
+                        {**metadata, "egm_audit_saved": token},
+                        [("zf-goldfish", f"{heading}\n\n{report}")],
+                    ),
+                )
 
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""

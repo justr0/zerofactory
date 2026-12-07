@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 # Ensure zerofactory plugin root is in sys.path for direct module imports
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -383,10 +383,14 @@ class TaskReportBugRequest(BaseModel):
     )
 
 
+AuditVerdict = Literal["approved", "revision-requested"]
+
+
 class CommentCreate(BaseModel):
     author: str | None = Field(default=None, max_length=64)
     body: str = Field(..., min_length=1)
     worker_execution_id: str | None = None
+    audit_verdict: AuditVerdict | None = None
 
 
 class InterviewReply(BaseModel):

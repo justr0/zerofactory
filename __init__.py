@@ -9,12 +9,14 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
 if __package__:
     from .dashboard import plugin_api as _api
+    from .dashboard.models import AuditVerdict
 else:
     from dashboard import plugin_api as _api
+    from dashboard.models import AuditVerdict
 
 ACTIVITY_ACTORS = _api.ACTIVITY_ACTORS
 BoardCreate = _api.BoardCreate
@@ -553,6 +555,11 @@ def register(ctx: Any):
             "--author",
             default=None,
             help="Author name (defaults to HERMES_PROFILE or 'user')",
+        )
+        p_comment.add_argument(
+            "--audit-verdict",
+            choices=get_args(AuditVerdict),
+            help="Record this comment as the current Goldfish execution's audit",
         )
         p_comment.add_argument("--execution-id", default=None, help=handoff_token_help)
 
@@ -1415,16 +1422,18 @@ def register(ctx: Any):
                 sys.exit(1)
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
+            audit_verdict = getattr(args, "audit_verdict", None)
             _add_comment(
                 args.task_id,
                 CommentCreate(
                     author=author,
                     body=args.body,
+                    audit_verdict=audit_verdict,
                     worker_execution_id=(
                         resolve_worker_execution_id(
                             getattr(args, "execution_id", None), actor=author
                         )
-                        if author == "zf-goldfish"
+                        if audit_verdict is not None
                         else None
                     ),
                 ),

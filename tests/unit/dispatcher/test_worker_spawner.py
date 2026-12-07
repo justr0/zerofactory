@@ -179,6 +179,94 @@ def test_triage_prompts_include_ordered_task_comments(
 
 
 @pytest.mark.parametrize(("role", "heading"), TRIAGE_COMMENT_HEADINGS)
+def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feedback(
+    tmp_path, monkeypatch, role, heading
+):
+    feedback = (
+        "  Accepted revision feedback:\n" + "π" * 20_000 + "\n  Final requirement.  "
+    )
+    interview = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Keep the current API"
+    )
+    oversized = "Oversized recent note: " + "λ" * 100_000 + " hidden end"
+    comments = [
+        ("human", feedback, 0),
+        ("human", interview, 1),
+        *[
+            ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2)
+            for i in range(80)
+        ],
+        ("user", oversized, 90),
+        ("user", "Ordinary note at the same time", 90),
+        ("user", "Newest ordinary note", 91),
+    ]
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path,
+        role,
+        monkeypatch,
+        comments,
+        metadata={
+            "egm": True,
+            "specification": "Draft",
+            "revision_count": 1,
+            "spec_revision_comment_id": 1,
+            "last_interview_reply": {
+                "selection": "Keep the current API",
+                "notes": "No migration",
+                "replied_at": 1,
+            },
+        },
+    )
+
+    discussion = prompt.split(f"{heading}\n", 1)[1]
+    timestamp_tie = discussion.index("Ordinary note at the same time")
+    assert discussion.startswith(
+        "### Comment #1 (by @human) — Latest accepted human revision feedback:\n"
+        f"{feedback}\n\n"
+    )
+    assert prompt.count(feedback) == 1
+    assert (
+        discussion.index("History entry 079")
+        < discussion.index("Oversized recent note:")
+        < timestamp_tie
+        < discussion.index("Newest ordinary note")
+    )
+    assert "History entry 000" not in discussion
+    assert "hidden end" not in discussion
+    discussion, omitted_marker, remainder = discussion.partition(
+        "[Some discussion was omitted or truncated.]"
+    )
+    assert omitted_marker
+    assert len(discussion) - len(feedback) < 16_500
+    assert (
+        "Latest recorded human interview response:\nKeep the current API" in remainder
+    )
+    assert "Additional notes:\nNo migration" in remainder
+    with sqlite3.connect(tmp_path / f"{role}.db") as conn:
+        stored_comments = conn.execute(
+            "SELECT author, body, created_at FROM task_comments "
+            "WHERE task_id = 'task-context' ORDER BY id"
+        ).fetchall()
+    assert stored_comments == comments
+
+
+@pytest.mark.parametrize(("role", "_heading"), TRIAGE_COMMENT_HEADINGS)
+def test_triage_prompts_do_not_pin_feedback_from_another_task(
+    tmp_path, monkeypatch, role, _heading
+):
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path,
+        role,
+        monkeypatch,
+        [("human", "Same-task comment", 1)],
+        metadata={"spec_revision_comment_id": 2},
+    )
+    assert "Same-task comment" in prompt
+    assert "Latest accepted human revision feedback" not in prompt
+    assert "Unrelated task comment" not in prompt
+
+
+@pytest.mark.parametrize(("role", "heading"), TRIAGE_COMMENT_HEADINGS)
 def test_triage_prompts_omit_context_for_empty_comment_set(
     tmp_path, monkeypatch, role, heading
 ):

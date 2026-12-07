@@ -206,9 +206,15 @@ def test_egm_specification_save_requires_the_claimed_execution(
     assert _task_snapshot(api_client, task_id, url) == after_save
 
 
-@pytest.mark.parametrize("verdict", ["APPROVED", "REVISION REQUESTED"])
-def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
-    api_client, create_task, claim_egm_execution, verdict
+@pytest.mark.parametrize(
+    ("verdict", "heading"),
+    [
+        ("approved", "### SPEC AUDIT: APPROVED"),
+        ("revision-requested", "### SPEC AUDIT: REVISION REQUESTED"),
+    ],
+)
+def test_goldfish_audit_binds_one_explicit_report_to_the_claimed_execution(
+    api_client, create_task, claim_egm_execution, verdict, heading
 ):
     task_id, url = create_task("Audit the specification")
     comments_url = f"{url}/comments"
@@ -217,7 +223,8 @@ def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
         api_client,
         comments_url,
         author="zf-goldfish",
-        body="### SPEC AUDIT: APPROVED",
+        body="Audit findings for draft one.",
+        audit_verdict="approved",
         worker_execution_id=old,
     )
     current = claim_egm_execution(
@@ -225,10 +232,10 @@ def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
     )
     assert current != old
 
-    heading = f"### SPEC AUDIT: {verdict}"
     report = {
         "author": "zf-goldfish",
-        "body": f"Audit findings for draft two.\n\n{heading}",
+        "body": "Audit findings for draft two.",
+        "audit_verdict": verdict,
     }
     before = _task_snapshot(api_client, task_id, url)
     assert (
@@ -238,8 +245,14 @@ def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
         ).status_code
         == 400
     )
-    for payload in (report, {**report, "worker_execution_id": old}):
-        assert api_client.post(comments_url, json=payload).status_code == 409
+    for payload, status in (
+        (report, 409),
+        ({**report, "worker_execution_id": old}, 409),
+        ({**report, "author": "user", "worker_execution_id": current}, 409),
+        ({**report, "body": " \n\t", "worker_execution_id": current}, 422),
+        ({**report, "audit_verdict": "rejected", "worker_execution_id": current}, 422),
+    ):
+        assert api_client.post(comments_url, json=payload).status_code == status
     assert (
         api_client.patch(
             url, json={"metadata": {"egm_audit_saved": current}}
@@ -248,40 +261,44 @@ def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
     )
     assert _task_snapshot(api_client, task_id, url) == before
 
-    for body in (
-        "Review in progress",
-        f"> {heading}",
-        f"```markdown\n{heading}\n```",
-        f"<!--\n{heading}\n-->",
-        f"{heading}\n\n{heading}",
-        "### SPEC AUDIT: APPROVED\n\n### SPEC AUDIT: REVISION REQUESTED",
-    ):
-        _post(
+    for author in ("zf-goldfish", "user"):
+        ordinary = _post(
             api_client,
             comments_url,
-            author="zf-goldfish",
-            body=body,
+            author=author,
+            body=heading,
             worker_execution_id=current,
         )
-    _post(
-        api_client,
-        comments_url,
-        author="user",
-        body=report["body"],
-        worker_execution_id=current,
-        metadata={"egm_audit_saved": current},
-    )
+        comment = next(
+            row
+            for row in api_client.get(comments_url).json()["comments"]
+            if row["id"] == ordinary["id"]
+        )
+        assert (comment["author"], comment["body"]) == (author, heading)
     state, _, comments_before = _task_snapshot(api_client, task_id, url)
     assert state == before[0]
 
-    submitted = _post(api_client, comments_url, **report, worker_execution_id=current)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda _: api_client.post(
+                    comments_url, json={**report, "worker_execution_id": current}
+                ),
+                range(2),
+            )
+        )
+    assert sorted(result.status_code for result in results) == [200, 409]
+    submitted = next(result.json() for result in results if result.is_success)
     state, _, page = accepted = _task_snapshot(api_client, task_id, url)
     meta = json.loads(state["metadata"])
     assert meta["egm_audit_saved"] == current
     assert not meta.get("awaiting_approval")
     assert page["comment_count"] == comments_before["comment_count"] + 1
     comment = next(row for row in page["comments"] if row["id"] == submitted["id"])
-    assert (comment["author"], comment["body"]) == (report["author"], report["body"])
+    assert (comment["author"], comment["body"]) == (
+        report["author"],
+        f"{heading}\n\n{report['body']}",
+    )
 
     duplicate = api_client.post(
         comments_url, json={**report, "worker_execution_id": current}

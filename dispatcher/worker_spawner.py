@@ -62,32 +62,94 @@ def _stop_owned_spawned_process(
     return terminate_unidentified_spawned_process(proc, token=token, db_path=db_path)
 
 
+_TRIAGE_DISCUSSION_MAX_COMMENTS = 50
+_TRIAGE_DISCUSSION_MAX_CHARS = 16_000
+_TRIAGE_COMMENT_MAX_CHARS = 4_000
+_TRIAGE_AUTHOR_MAX_CHARS = 256
+
+
 def _task_comments_context(
     task_id: str,
     role: str,
     heading: str,
     db_path: str | Path | None = None,
     revision_comment_id: int | None = None,
+    interview_reply: dict | None = None,
 ) -> str:
-    """Format prior task discussion for triage prompt context."""
+    """Include the exact accepted feedback before a bounded recent discussion."""
     try:
         db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            accepted = None
+            if revision_comment_id is not None:
+                accepted = conn.execute(
+                    "SELECT author, body FROM task_comments WHERE id = ? AND task_id = ?",
+                    (revision_comment_id, task_id),
+                ).fetchone()
+
+            # The task/created_at index (with implicit id) supports a reverse
+            # index walk. Bound individual projections as well as the row count.
             rows = conn.execute(
-                "SELECT id, author, body FROM task_comments "
-                "WHERE task_id = ? ORDER BY created_at, id",
-                (task_id,),
-            ).fetchall()
-        if not rows:
+                "SELECT substr(author, 1, ?) AS author, substr(body, 1, ?) AS body "
+                "FROM task_comments WHERE task_id = ? AND id IS NOT ? "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (
+                    _TRIAGE_AUTHOR_MAX_CHARS + 1,
+                    _TRIAGE_COMMENT_MAX_CHARS + 1,
+                    task_id,
+                    revision_comment_id,
+                    _TRIAGE_DISCUSSION_MAX_COMMENTS + 1,
+                ),
+            )
+            recent = []
+            remaining = _TRIAGE_DISCUSSION_MAX_CHARS
+            incomplete = False
+            for idx, row in enumerate(rows):
+                author, body = row["author"], row["body"]
+                if (
+                    len(author) > _TRIAGE_AUTHOR_MAX_CHARS
+                    or len(body) > _TRIAGE_COMMENT_MAX_CHARS
+                ):
+                    incomplete = True
+                    author = author[:_TRIAGE_AUTHOR_MAX_CHARS]
+                    body = body[:_TRIAGE_COMMENT_MAX_CHARS]
+                # Reserve room for the two-digit comment number and separator.
+                remaining -= len(f"### Comment #00 (by @{author}):\n") + len(body) + 2
+                if idx == _TRIAGE_DISCUSSION_MAX_COMMENTS or remaining < 0:
+                    incomplete = True
+                    break
+                recent.append((author, body))
+
+        comment_blocks = []
+        if accepted is not None:
+            comment_blocks.append(
+                f"### Comment #1 (by @{accepted['author']}) — Latest accepted human revision feedback:\n"
+                f"{accepted['body']}"
+            )
+        comment_blocks.extend(
+            f"### Comment #{idx} (by @{author}):\n{body}"
+            for idx, (author, body) in enumerate(
+                reversed(recent), len(comment_blocks) + 1
+            )
+        )
+        if incomplete:
+            comment_blocks.append("[Some discussion was omitted or truncated.]")
+            # Keep the recorded decision available when its comment may have
+            # fallen out of the recent discussion.
+            if isinstance(interview_reply, dict):
+                selection = interview_reply.get("selection")
+                notes = interview_reply.get("notes")
+                if isinstance(selection, str) and selection:
+                    reply = f"### Latest recorded human interview response:\n{selection[:2_000]}"
+                    if isinstance(notes, str) and notes:
+                        reply += f"\n\nAdditional notes:\n{notes[:2_000]}"
+                    comment_blocks.append(reply)
+        if not comment_blocks:
             return ""
-        comment_blocks = [
-            f"### Comment #{idx} (by @{row['author']})"
-            f"{' — Latest accepted human revision feedback' if row['id'] == revision_comment_id else ''}:\n{row['body']}"
-            for idx, row in enumerate(rows, 1)
-        ]
         return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
     except Exception as exc:
         _log.debug(f"Could not inspect task_comments for {role} prompt: %s", exc)
@@ -530,6 +592,7 @@ def spawn_agent_worker(
             "### 💬 Previous Discussion & Human Responses:",
             db_path=effective_db_path,
             revision_comment_id=task_meta.get("spec_revision_comment_id"),
+            interview_reply=task_meta.get("last_interview_reply"),
         )
 
         openwiki_info = ""
@@ -696,6 +759,8 @@ def spawn_agent_worker(
             "goldfish",
             "### 💬 Previous Discussion & Revision History:",
             db_path=effective_db_path,
+            revision_comment_id=task_meta.get("spec_revision_comment_id"),
+            interview_reply=task_meta.get("last_interview_reply"),
         )
 
         goal_instructions = (
@@ -716,12 +781,12 @@ def spawn_agent_worker(
             f"   - 🔴 **Blocker**: Critical flaws, missing contracts, or severe over-engineering that must be revised.\n"
             f"   - 🟡 **Major**: Notable design concerns or testing gaps that should be addressed.\n"
             f"   - 🟢 **Nit**: Minor suggestions or style preferences.\n"
-            f"2. Conclude with an unambiguous recommendation:\n"
-            f"   - `### SPEC AUDIT: APPROVED` (if no Blockers exist)\n"
-            f"   - `### SPEC AUDIT: REVISION REQUESTED` (if one or more Blockers exist)\n"
-            f"3. Post your audit report directly to the task discussion:\n"
-            f'   hermes zerofactory comment {task_id} "<audit report markdown>"\n'
-            f"4. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
+            f"2. Post one audit report with an explicit recommendation. Put your findings in the comment body; no verdict heading is required.\n"
+            f"   If no Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict approved\n'
+            f"   If one or more Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict revision-requested\n'
+            f"3. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
         )
 
         prompt = (
