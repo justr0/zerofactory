@@ -10,12 +10,14 @@ import sys
 from pathlib import Path
 import sqlite3
 from contextlib import closing, contextmanager
+from contextvars import copy_context
+from importlib import import_module
 
 if os.name == "nt":
-    try:
+    if __package__ == "dispatcher":
         import zf_wincompat as fcntl
-    except ImportError:
-        from .. import zf_wincompat as fcntl  # type: ignore
+    else:
+        from .. import zf_wincompat as fcntl
 else:
     import fcntl
 import subprocess
@@ -25,18 +27,19 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-try:
-    from ..git_url import parse_git_url
-except (ImportError, ValueError):
+if __package__ == "dispatcher":
     from git_url import parse_git_url
-
-try:
-    from ..paths import (
-        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
-    )
-except (ImportError, ValueError):
     from paths import (
-        derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
+        derive_task_stage,
+        resolve_local_git_checkout,
+        validate_zerofactory_db_path,
+    )
+else:
+    from ..git_url import parse_git_url
+    from ..paths import (
+        derive_task_stage,
+        resolve_local_git_checkout,
+        validate_zerofactory_db_path,
     )
 
 from .block_reason import (
@@ -57,9 +60,13 @@ from .config import (
     VALID_TODO_ASSIGNEES,
     _active_scanners,
     _active_workers,
+    _d,
     _dispatcher_lock,
+    _is_dispatch_worker,
     _last_idle_scan_times,
     _log,
+    _paths,
+    _runtime_state,
     get_dispatcher_lock_path,
     is_worker_or_child_process,
     load_settings,
@@ -131,7 +138,7 @@ class _DisplayQueueProbeBudget:
 
 
 # Display-only scheduling state, isolated per database and guarded by _dispatcher_lock.
-_display_queue_probe_waiting: dict[str, list[str]] = {}
+_display_queue_probe_waiting = _runtime_state.display_queue_probe_waiting
 
 
 def _apply_child_free_spawn_failure(
@@ -145,7 +152,7 @@ def _apply_child_free_spawn_failure(
     now: int,
 ) -> bool:
     """Release the child-free reservation and update only its own dispatch claim."""
-    import dispatcher as _disp
+    _disp = _d()
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -394,9 +401,7 @@ def _task_worktree_boundary(
 
     safe_task_id = _validate_worktree_component(task_id, "task_id")
     if board_slug:
-        from paths import get_board_worktrees_dir
-
-        worktree_base = get_board_worktrees_dir(board_slug)
+        worktree_base = _paths.get_board_worktrees_dir(board_slug)
     else:
         if repo_path is None:
             raise ValueError("repository path is required for an unboarded task")
@@ -431,7 +436,7 @@ def _remove_packaging_worktrees(
     *, park_fence_fd: int | None = None,
 ) -> bool:
     """Remove only the checkout within the validated workspace boundary."""
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _validate_worktree_destination
 
     if not workspace_path:
@@ -1065,10 +1070,7 @@ def _quarantined_worker_is_counted_for_llm(row, db_path, execution_id):
 
 # A worker spawned for a task that was re-routed before attachment must not be
 # interpreted by the normal reaper as the new assignee's worker.
-_superseded_worker_quarantine: dict[
-    tuple[str, str, str | None],
-    tuple[int, dict[str, Any] | None, str | None, str | None, str | None],
-] = {}
+_superseded_worker_quarantine = _runtime_state.superseded_worker_quarantine
 
 
 def _database_identity(db_path: Path) -> str:
@@ -1966,7 +1968,7 @@ def _reap_active_workers_excluding(
     post_commit_callbacks: list[Callable[[], None]],
 ) -> int:
     """Reap workers except task-local handoffs or quarantined spawns."""
-    import dispatcher as _disp
+    _disp = _d()
 
     reaper_handoff_exclusions = pending_handoff_ids.copy()
     if reaper_handoff_exclusions:
@@ -2095,7 +2097,7 @@ def _recover_pending_reviewer_handoffs(
     now: int,
 ) -> tuple[set[str], set[str], int]:
     """Recover accepted-PR handoffs before reaping or dispatching workers."""
-    import dispatcher as _disp
+    _disp = _d()
 
     cursor.execute(
         """
@@ -2327,14 +2329,48 @@ def _recover_pending_reviewer_handoffs(
     return pending_ids, attempted_ids, recovered
 
 
-def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
-    """Execute one full dispatch cycle."""
-    import dispatcher as _disp
+def _capture_dispatch_paths() -> _paths._DispatchPaths | None:
+    try:
+        return _paths._snapshot_dispatch_paths()
+    except (OSError, RuntimeError):
+        return None
 
-    if db_path is None:
-        db_path = _disp.get_db_path()
 
-    validate_zerofactory_db_path(db_path)
+def run_dispatch_cycle(
+    db_path: Path | None = None, *, prepare: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """Execute a dispatch cycle, preparing the validated board if requested."""
+    if (snapshot := _capture_dispatch_paths()) is None:
+        return {"ok": False, "message": _HOME_CHANGED}
+    worker_on_board = db_path is None
+    if db_path is not None:
+        try:
+            requested_db = snapshot.anchor(db_path)
+            resolved_db = requested_db.resolve()
+        except (OSError, RuntimeError):
+            return {"ok": False, "message": _HOME_CHANGED}
+        if not snapshot.home_matches():
+            return {"ok": False, "message": _HOME_CHANGED}
+        # Profile-local worker locks cannot protect either shared board alias.
+        worker_on_board = resolved_db in (snapshot.shared_db, snapshot.database)
+        snapshot = snapshot._replace(
+            requested_database=requested_db, database=resolved_db
+        )
+    with _paths._use_dispatch_paths(snapshot):
+        if worker_on_board and _is_dispatch_worker():
+            return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+        if not _runtime_home_matches(snapshot.home):
+            return {"ok": False, "message": _HOME_CHANGED}
+        validate_zerofactory_db_path(
+            snapshot.requested_database, resolved_db=snapshot.database
+        )
+        if prepare is not None:
+            prepare()
+        return _run_dispatch_cycle(snapshot.database)
+
+
+def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
+    _disp = _d()
 
     if not db_path.exists():
         return {"ok": False, "message": f"Database not found: {db_path}"}
@@ -5409,7 +5445,7 @@ def _authenticate_legacy_arbitration_request(
     renamed_from: tuple[str, str, int] | None = None,
 ) -> tuple[str, list[dict]] | None:
     """Use the original posted comment, not branch discovery, to prove the thread."""
-    import dispatcher as _disp
+    _disp = _d()
 
     saved_identity = _github_pr_identity(saved_pr_url)
     live_url = pr_data.get("url")
@@ -5477,7 +5513,7 @@ def _poll_arbitration_park(
     and finally the deadline. Any other outcome keeps the task parked until the
     PR is merged/closed or an operator recovers it.
     """
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
@@ -5814,7 +5850,7 @@ def _poll_pr_and_route_review_impl(
     finalization, GitHub CONFLICTING -> builder conflict flow, and deterministic
     verdict routing (blocked_reason_type code or GitHub reviewDecision).
     """
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _matches_validated_checkout
 
     if "pending_checkout_add" in meta:
@@ -8375,7 +8411,7 @@ def _stop_worker_for_cleanup(
     worker_teardown_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Only let cleanup proceed after worker termination is confirmed."""
-    import dispatcher as _disp
+    _disp = _d()
 
     stop_kwargs: dict[str, Any] = {}
     if pid is not None:
@@ -8706,7 +8742,7 @@ def _route_pr_to_reviewer(
     steps: StepTracker,
 ) -> bool:
     """Stop the builder and complete the accepted-PR reviewer handoff."""
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     steps.start("package.route_reviewer")
@@ -8956,7 +8992,7 @@ def _package_and_open_pr(
     reviewer. On failure the task is left in place and the next cycle retries
     idempotently. "No commits between" completes the task as done.
     """
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     title = row["title"]
@@ -9835,7 +9871,7 @@ def _finalize_terminal_done(
     now: int,
 ) -> None:
     """Clean committed Done tasks without authorizing a different checkout."""
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _provisioned_terminal_inventory
 
     if "pending_checkout_add" in meta:
@@ -10009,6 +10045,10 @@ _dispatcher_stop_event = threading.Event()
 # callers that inspect it; ``live_dispatcher_threads()`` is the process-wide view.
 _dispatcher_thread: threading.Thread | None = None
 
+# Allocated only if this qualified CLI generation launches a loop.
+_dispatcher_generation: str | None = None
+_HOME_CHANGED = _paths._HOME_CHANGED
+
 
 def get_dispatcher_owner_lock_path() -> Path:
     """Path of the lock held for the whole life of the dispatch loop.
@@ -10019,7 +10059,9 @@ def get_dispatcher_owner_lock_path() -> Path:
     return Path(f"{get_dispatcher_lock_path()}.owner")
 
 
-def _acquire_dispatcher_owner_lock() -> tuple[int | None, bool]:
+def _acquire_dispatcher_owner_lock(
+    lock_path: Path, *, create: bool = True
+) -> tuple[int | None, bool]:
     """Try to become the dispatch-loop owner.
 
     Returns ``(fd, acquired)``. ``acquired`` is False only when another loop
@@ -10027,11 +10069,11 @@ def _acquire_dispatcher_owner_lock() -> tuple[int | None, bool]:
     Ownership is advisory: when the filesystem refuses ``flock`` outright we fail
     open, exactly like the per-cycle lock, rather than never dispatching again.
     """
-    lock_path = get_dispatcher_owner_lock_path()
     lock_fd: int | None = None
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_flags = os.O_CREAT | os.O_RDWR
+        if create:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_flags = os.O_RDWR | (os.O_CREAT if create else 0)
         if hasattr(os, "O_CLOEXEC"):
             lock_flags |= os.O_CLOEXEC
         lock_fd = os.open(str(lock_path), lock_flags, 0o666)
@@ -10045,6 +10087,8 @@ def _acquire_dispatcher_owner_lock() -> tuple[int | None, bool]:
                 pass
         return None, False
     except OSError as e:
+        if not create and isinstance(e, FileNotFoundError):
+            return None, True
         _log.warning(
             "Could not lock dispatcher ownership file %s (%s); continuing without it",
             lock_path,
@@ -10058,8 +10102,11 @@ def dispatcher_owned_elsewhere() -> bool:
 
     "Someone else" is any other open file description: a loop thread in this
     process (started by another copy of the module) or a loop in another process.
+    Probing an unused path must not create a lock file.
     """
-    lock_fd, acquired = _acquire_dispatcher_owner_lock()
+    lock_fd, acquired = _acquire_dispatcher_owner_lock(
+        get_dispatcher_owner_lock_path(), create=False
+    )
     if lock_fd is not None:
         try:
             os.close(lock_fd)
@@ -10085,7 +10132,10 @@ def live_dispatcher_threads() -> list[threading.Thread]:
 
 
 def _dispatcher_loop(
-    stop_event: threading.Event | None = None, owner_fd: int | None = None
+    stop_event: threading.Event | None = None,
+    owner_fd: int | None = None,
+    run_cycle: Callable[[], dict[str, Any]] | None = None,
+    owner_paths: _paths._DispatchPaths | None = None,
 ):
     """Background polling daemon thread for Kanban dispatch.
 
@@ -10096,7 +10146,15 @@ def _dispatcher_loop(
     try:
         while not stop_event.is_set():
             try:
-                run_dispatch_cycle()
+                # Refuse fresh work after the launcher's lexical home moves;
+                # the cycle itself uses the paths that preparation validated.
+                if owner_paths is not None and not owner_paths.home_matches():
+                    _log.warning(_HOME_CHANGED)
+                    break
+                result = (run_cycle or run_dispatch_cycle)()
+                if isinstance(result, dict) and result.get("message") == _HOME_CHANGED:
+                    _log.warning(_HOME_CHANGED)
+                    break
             except Exception as e:
                 _log.error("Unexpected error in background dispatcher loop: %s", e)
 
@@ -10110,7 +10168,48 @@ def _dispatcher_loop(
                 pass
 
 
-def start_background_dispatcher() -> bool:
+def _runtime_home_matches(home: Path) -> bool:
+    if __package__ == "dispatcher":
+        return True  # Standalone callers and cycles share the same import graph.
+    return os.path.normcase(home) == _runtime_state.hermes_scope
+
+
+def _bind_background_cycle(
+    snapshot: _paths._DispatchPaths,
+) -> Callable[[], dict[str, Any]]:
+    def tick() -> dict[str, Any]:
+        with _paths._use_dispatch_paths(snapshot):
+            return run_dispatch_cycle()
+
+    return tick
+
+
+def _background_cycle() -> Callable[[], dict[str, Any]]:
+    snapshot = _paths._dispatch_paths.get()
+    assert snapshot is not None
+    if __package__ != "dispatcher":
+        root = sys.modules[__package__.rpartition(".")[0]]
+        if getattr(root, "_zerofactory_hermes_scope", None) is None:
+            from ..dashboard.plugin_api import _stable_package_name
+
+            # Use a private graph whose siblings survive Hermes' CLI eviction.
+            global _dispatcher_generation
+            if _dispatcher_generation is None:
+                _dispatcher_generation = uuid.uuid4().hex
+            package = _stable_package_name(
+                dispatcher_generation=_dispatcher_generation,
+                scope=_runtime_state.hermes_scope,
+            )
+            scheduler = import_module(f"{package}.dispatcher.scheduler")
+            return scheduler._bind_background_cycle(snapshot)
+    return _bind_background_cycle(snapshot)
+
+
+def start_background_dispatcher(
+    *,
+    on_home_change: Callable[[str], None] | None = None,
+    before_start: Callable[[], None] | None = None,
+) -> bool:
     """Start the background dispatcher daemon thread unless a loop already exists.
 
     There is exactly one dispatch loop per machine. A second call - from this
@@ -10118,45 +10217,70 @@ def start_background_dispatcher() -> bool:
     another process - adopts the running loop or declines, and returns False.
 
     Returns True if a new thread was started, False if already running or skipped.
+    Optionally report a stale home or prepare the validated scope before starting.
     """
-    if is_worker_or_child_process():
-        _log.debug(
-            "Skipping background dispatcher in worker/child process (profile=%s)",
-            os.environ.get("HERMES_PROFILE"),
-        )
+    # Preserve the launcher's lexical Hermes context, not this start snapshot.
+    launch_context = copy_context()
+    snapshot = _capture_dispatch_paths()
+    if snapshot is None or not _runtime_home_matches(snapshot.home):
+        _log.warning(_HOME_CHANGED)
+        if on_home_change is not None:
+            on_home_change(_HOME_CHANGED)
         return False
     global _dispatcher_thread
-    with _dispatcher_lock:
-        for thread in live_dispatcher_threads():
-            if _thread_is_stopping(thread):
-                # A loop that was told to stop still owns the lock until it exits.
-                thread.join(timeout=2.0)
-        running = [t for t in live_dispatcher_threads() if not _thread_is_stopping(t)]
-        if running:
-            _dispatcher_thread = running[0]
+    with _paths._use_dispatch_paths(snapshot):
+        validate_zerofactory_db_path(
+            snapshot.requested_database, resolved_db=snapshot.database
+        )
+        if before_start is not None:
+            before_start()
+        if is_worker_or_child_process():
+            _log.debug("Skipping background dispatcher in worker/child process")
             return False
-        owner_fd, acquired = _acquire_dispatcher_owner_lock()
-        if not acquired:
+        owner_lock_path = get_dispatcher_owner_lock_path()
+        with _dispatcher_lock:
+            for thread in live_dispatcher_threads():
+                if _thread_is_stopping(thread):
+                    # A loop that was told to stop still owns the lock until it exits.
+                    thread.join(timeout=2.0)
+            for thread in live_dispatcher_threads():
+                if not _thread_is_stopping(thread):
+                    _dispatcher_thread = thread
+                    return False
+            owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
+            if not acquired:
+                _log.info(
+                    "Zero Factory Kanban background dispatcher not started here: "
+                    "another process owns the dispatch loop"
+                )
+                return False
+            try:
+                run_cycle = _background_cycle()
+                _dispatcher_stop_event.clear()
+                thread = threading.Thread(
+                    target=launch_context.run,
+                    args=(
+                        _dispatcher_loop,
+                        _dispatcher_stop_event,
+                        owner_fd,
+                        run_cycle,
+                        snapshot,
+                    ),
+                    name=DISPATCHER_THREAD_NAME,
+                    daemon=True,
+                )
+                thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
+                thread.start()
+            except Exception:
+                if owner_fd is not None:
+                    os.close(owner_fd)
+                raise
+            _dispatcher_thread = thread
             _log.info(
-                "Zero Factory Kanban background dispatcher not started here: "
-                "another process owns the dispatch loop"
+                "Zero Factory Kanban background dispatcher started (interval: %ss)",
+                DISPATCH_INTERVAL_SECONDS,
             )
-            return False
-        _dispatcher_stop_event.clear()
-        thread = threading.Thread(
-            target=_dispatcher_loop,
-            args=(_dispatcher_stop_event, owner_fd),
-            name=DISPATCHER_THREAD_NAME,
-            daemon=True,
-        )
-        thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
-        thread.start()
-        _dispatcher_thread = thread
-        _log.info(
-            "Zero Factory Kanban background dispatcher started (interval: %ss)",
-            DISPATCH_INTERVAL_SECONDS,
-        )
-        return True
+            return True
 
 
 def stop_background_dispatcher(timeout: float = 2.0) -> bool:

@@ -21,6 +21,12 @@ import { SettingsModal } from "./modals/SettingsModal.jsx";
 import { CronModal } from "./modals/CronModal.jsx";
 import { AddMemoryModal } from "./modals/AddMemoryModal.jsx";
 
+function dispatchSkipMessage(reason) {
+  return reason === "dispatcher_disabled"
+    ? "Dispatch skipped: use the default-profile dashboard to run the dispatcher."
+    : "Dispatch skipped: another cycle is already running.";
+}
+
 export function ZeroFactoryKanbanApp() {
     const [boards, setBoards] = useState([]);
     const [boardSelection, setBoardSelection] = useState(() => ({ slug: "all" }));
@@ -778,6 +784,10 @@ export function ZeroFactoryKanbanApp() {
           method: "POST"
         });
         if (res && res.ok) {
+          if (res.skipped) {
+            showToast(dispatchSkipMessage(res.reason));
+            return;
+          }
           const detail = (res.message && res.returncode !== undefined) ? res.message : (res.pid ? `PID: ${res.pid}` : "running");
           showToast(`Job completed successfully (${detail})`, "success");
           setTimeout(() => loadCronJobs(), 1500);
@@ -1891,6 +1901,11 @@ export function ZeroFactoryKanbanApp() {
       setIsDispatching(true);
       try {
         const res = await fetchJSON(API_BASE + "/dispatch/run", { method: "POST" });
+        if (!res.ok) throw new Error(res.error || res.message);
+        if (res.skipped) {
+          showToast(dispatchSkipMessage(res.reason));
+          return;
+        }
         showToast(res.message || "Dispatch cycle finished", "success");
         loadTasksAndStats();
       } catch (err) {

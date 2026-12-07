@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
+
 # Ensure zerofactory plugin root is in sys.path for direct module imports
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
@@ -30,6 +32,7 @@ if _PLUGIN_ROOT not in sys.path:
 
 try:
     from ..git_url import parse_git_url as parse_git_url  # type: ignore
+    from .. import paths as _paths
     from ..paths import derive_task_stage, derive_ui_column  # type: ignore
     from ..settings import (  # type: ignore
         DEFAULT_ACTIVITY_RETENTION_DAYS,
@@ -38,6 +41,7 @@ try:
     )
 except (ImportError, ValueError):
     from git_url import parse_git_url as parse_git_url  # type: ignore
+    import paths as _paths
     from paths import derive_task_stage, derive_ui_column  # type: ignore
     from settings import (  # type: ignore
         DEFAULT_ACTIVITY_RETENTION_DAYS,
@@ -61,11 +65,7 @@ def _mark_scanner_task_created(board_slug: str, repo_alias: str | None = None) -
     if state_override:
         state_file = Path(state_override)
     else:
-        try:
-            from ..paths import get_hermes_home
-        except (ImportError, ValueError):
-            from paths import get_hermes_home  # type: ignore
-        state_file = get_hermes_home() / "scanner_state.json"
+        state_file = _paths.get_hermes_home() / "scanner_state.json"
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = state_file.with_name(state_file.name + ".lock")
@@ -116,50 +116,56 @@ def _mark_scanner_task_created(board_slug: str, repo_alias: str | None = None) -
 # --- Database Setup & Connection ---------------------------------------------
 
 
+_mount_package = sys.modules.get((__package__ or "").rpartition(".")[0])
+_MOUNT_SCOPE = getattr(_mount_package, "_zerofactory_hermes_scope", None)
+
+
+def _db_snapshot() -> _paths._DispatchPaths | None:
+    if _MOUNT_SCOPE is None:
+        return _paths._dispatch_paths.get()
+    try:
+        snapshot = _paths._snapshot_dispatch_paths()
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(409, detail=_paths._HOME_CHANGED) from exc
+    if os.path.normcase(snapshot.home) != _MOUNT_SCOPE:
+        raise HTTPException(409, detail=_paths._HOME_CHANGED)
+    return snapshot
+
+
 def get_db_path() -> Path:
-    try:
-        from ..paths import get_zerofactory_db_path
-    except (ImportError, ValueError):
-        from paths import get_zerofactory_db_path  # type: ignore
-    return get_zerofactory_db_path()
+    if (snapshot := _db_snapshot()) is not None:
+        return snapshot.database
+    return _paths.get_zerofactory_db_path()
 
 
-def _validate_database_path(db_path: str | Path) -> None:
-    """Reject SQLite files that overlap the reserved worker-marker tree."""
-    try:
-        from ..paths import get_zerofactory_stop_marker_root  # type: ignore
-    except (ImportError, ValueError):
-        from paths import get_zerofactory_stop_marker_root  # type: ignore
-
-    requested = Path(db_path).expanduser().absolute()
-    resolved = requested.resolve()
-    marker_root = get_zerofactory_stop_marker_root().expanduser().absolute()
-    resolved_marker_root = marker_root.resolve()
-    for candidate in (requested, resolved):
-        for root in (marker_root, resolved_marker_root):
-            try:
-                candidate.relative_to(root)
-            except ValueError:
-                continue
-            raise ValueError(
-                "Database path is inside the reserved stop-marker directory: "
-                f"{root}"
+def _validated_db_path() -> Path:
+    if (snapshot := _db_snapshot()) is not None:
+        with _paths._use_dispatch_paths(snapshot):
+            _paths.validate_zerofactory_db_path(
+                snapshot.requested_database, resolved_db=snapshot.database
             )
+        return snapshot.database
+    db_path = Path(get_db_path()).expanduser()
+    _paths.validate_zerofactory_db_path(db_path)
+    return db_path
+
+
+def get_db_conn():
+    return _connect_db()
 
 
 @contextmanager
-def get_db_conn():
-    # If get_db_conn is mocked on dashboard.plugin_api, defer to that mock
-    disp = sys.modules.get("dashboard.plugin_api") or sys.modules.get("plugin_api")
-    if disp is not None:
-        target = getattr(disp, "get_db_conn", None)
-        if target is not None and target is not get_db_conn:
-            with target() as c:
-                yield c
-            return
+def _connect_db(db_path: Path | None = None):
+    # Honor API-level mocks only within this dashboard package.
+    api_name = f"{__package__}.plugin_api" if __package__ else "plugin_api"
+    target = getattr(sys.modules.get(api_name), "get_db_conn", None)
+    if target is not None and target is not get_db_conn:
+        with target() as conn:
+            yield conn
+        return
 
-    db_path = Path(get_db_path()).expanduser()
-    _validate_database_path(db_path)
+    if db_path is None:
+        db_path = _validated_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -188,8 +194,7 @@ def prune_old_activity(
     """Delete expired activity except active recovery journals and checkout lineage cutoffs."""
     _close = False
     if conn is None:
-        db_path = Path(get_db_path()).expanduser()
-        _validate_database_path(db_path)
+        db_path = _validated_db_path()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=10.0)
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -251,18 +256,19 @@ def prune_old_activity(
 
 def init_db(force: bool = False):
     """Idempotently initialize all database tables for the current DB path."""
-    global _DB_INITIALIZED_PATHS
-    db_path = Path(get_db_path()).expanduser()
-    _validate_database_path(db_path)
+    db_path = _validated_db_path()
     if not force and db_path in _DB_INITIALIZED_PATHS:
         return
-    with get_db_conn() as conn:
+    with _connect_db(db_path) as conn:
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
         except Exception:
             pass
         with conn:
-            from migrations import run_migrations
+            if __package__ in (None, "", "dashboard"):
+                from migrations import run_migrations
+            else:
+                from ..migrations import run_migrations
 
             run_migrations(conn)
 

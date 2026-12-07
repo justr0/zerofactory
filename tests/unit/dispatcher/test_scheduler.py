@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import count
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -33,8 +34,8 @@ _SPAWN_RETRY_KEYS = _SPAWN_FAILURE_KEYS - {"last_spawn_failure"}
 
 
 def _init_test_db(db_path: Path):
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
             """
             CREATE TABLE tasks (
                 id TEXT PRIMARY KEY,
@@ -58,22 +59,16 @@ def _init_test_db(db_path: Path):
                 worker_pid INTEGER DEFAULT NULL,
                 started_at INTEGER DEFAULT NULL,
                 blocked_reason TEXT DEFAULT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 parent_id TEXT,
                 child_id TEXT,
                 link_type TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_activity (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT,
@@ -81,22 +76,16 @@ def _init_test_db(db_path: Path):
                 action TEXT,
                 details TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE task_comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT,
                 author TEXT,
                 body TEXT,
                 created_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE boards (
                 slug TEXT PRIMARY KEY,
                 name TEXT,
@@ -104,11 +93,8 @@ def _init_test_db(db_path: Path):
                 max_concurrent_running INTEGER DEFAULT 1,
                 created_at INTEGER,
                 updated_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE board_repositories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 board_slug TEXT NOT NULL,
@@ -118,19 +104,15 @@ def _init_test_db(db_path: Path):
                 additional_reviewer_usernames TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER,
                 updated_at INTEGER
-            )
-            """
-        )
-        conn.execute(
-            """
+            );
+
             CREATE TABLE settings (
                 key TEXT PRIMARY KEY,
                 value TEXT,
                 updated_at INTEGER
-            )
+            );
             """
         )
-        conn.commit()
 
 _TEST_WORKER_PIDS = count(700_000)
 
@@ -230,8 +212,10 @@ def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
     return stack
 
 
-def _run_dispatch_cycles(db_path: Path, count: int) -> bool:
-    return all(run_dispatch_cycle(db_path)["ok"] for _ in range(count))
+def _run_dispatch_cycles(db_path: Path, count: int) -> None:
+    for _ in range(count):
+        result = run_dispatch_cycle(db_path)
+        assert result["ok"] and not result.get("skipped"), result
 
 
 def _read_task(db_path: Path, task_id: str) -> dict:
@@ -313,6 +297,290 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
         cursor.connection, cursor, row, meta, row["workspace_path"],
         repo_path, board_slug, None, db_path, now,
     )
+
+
+@pytest.mark.parametrize("scenario", ["facade", "evict", "repoint", "start"])
+def test_qualified_dispatch_lifecycle(
+    tmp_path: Path,
+    git_repo: Path,
+    dir_link,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+):
+    bound, alternate = tmp_path / "bound", tmp_path / "alternate"
+    bound.mkdir()
+    alternate.mkdir()
+    db_path, alternate_db = bound / "zerofactory.db", alternate / "zerofactory.db"
+    _init_test_db(alternate_db)
+    if scenario != "start":
+        _init_test_db(db_path)
+    if scenario == "facade":
+        for database, branch in ((db_path, "release"), (alternate_db, "other")):
+            with closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
+                    "VALUES ('b1', 'primary', 'primary', 'main'), "
+                    "('b1', 'release-repo', 'release-repo', ?)",
+                    (branch,),
+                )
+    pr = "https://github.com/example/local/pull/7"
+    task_times = dict(updated_at=1, created_at=1)
+    if scenario in ("evict", "repoint"):
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("INSERT INTO boards (slug) VALUES ('local')")
+            conn.execute(
+                "INSERT INTO board_repositories (board_slug, repo_alias, git_url) VALUES ('local', 'local', ?)",
+                (str(git_repo.resolve()),),
+            )
+        held = dict(title="Held review", status="blocked", assignee="human")
+        metadata = '{"operator_pr_hold": true, "terminal_pr_cleanup": false}'
+        held.update(board_slug="local", repo_alias="local", pr_url=pr)
+        _insert_task(db_path, id="review", metadata=metadata, **held, **task_times)
+    if scenario != "evict":
+        orphan_db = db_path if scenario == "facade" else alternate_db
+        review = dict(title="Orphaned review", status="running", assignee="zf-reviewer")
+        _insert_task(orphan_db, id="review", **review, **task_times)
+    for key in (
+        "ZEROFACTORY_DB",
+        "ZEROFACTORY_LOCK_PATH",
+        "ZEROFACTORY_SKIP_GIT",
+        "ZEROFACTORY_SKIP_DISPATCHER",
+        "ZEROFACTORY_DISABLE_DISPATCHER",
+        "ZEROFACTORY_IDLE_SCAN",
+        "_HERMES_CRON_EXTERNAL_WORKER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(alternate))
+    launch = bound
+    if scenario in ("repoint", "start"):
+        launch = tmp_path / "profiles" / "ops"
+        launch.parent.mkdir()
+        dir_link(bound, launch)
+        dir_link(alternate, launch.with_name("next"))
+        # The DB override reaches the profile without a lexical home prefix.
+        db_alias = tmp_path / "db-link"
+        dir_link(launch, db_alias)
+        monkeypatch.setenv("ZEROFACTORY_DB", str(db_alias / db_path.name))
+        alternate_before = alternate_db.read_bytes()
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(launch / "workspaces"))
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""\
+                import json
+                import os
+                import sqlite3
+                import subprocess
+                import sys
+                from contextlib import suppress
+                from contextvars import ContextVar
+                from functools import cache, partial
+                from importlib import import_module, reload
+                from importlib.util import module_from_spec, spec_from_file_location
+                from pathlib import Path
+                from queue import Queue
+                from runpy import run_path
+                from threading import Event
+                from types import ModuleType, SimpleNamespace
+                from unittest.mock import patch
+
+                from fastapi import FastAPI
+                from fastapi.testclient import TestClient
+
+                root, bound, launch, repo = map(Path, sys.argv[1:5])
+                scenario, pr = sys.argv[5:]
+                prefix = "installed_zerofactory"
+                db = bound / "zerofactory.db"
+                home = ContextVar("hermes_home", default=None)
+                home.set(str(launch))
+                constants = ModuleType("hermes_constants")
+                constants.get_hermes_home_override = home.get
+                constants.get_hermes_home = lambda: Path(home.get() or os.environ["HERMES_HOME"])
+                cached_key = cache(lambda path: os.path.normcase(str(path.resolve())))
+                constants.hermes_home_key = lambda: cached_key(constants.get_hermes_home())
+                sys.modules[constants.__name__] = constants
+
+                def mount():
+                    api = run_path(str(root / "dashboard/plugin_api.py"))
+                    package = api["trigger_dispatch"].__module__.split(".", 1)[0]
+                    return api["router"], import_module(f"{package}.dashboard.pipeline_status").pm
+
+                def evict_cli():
+                    for name in tuple(sys.modules):
+                        if name == prefix or name.startswith(prefix + "."):
+                            del sys.modules[name]
+
+                scheduler_name = f"{prefix}.dispatcher.scheduler"
+                if scenario == "facade":
+                    pkg = sys.modules[prefix] = ModuleType(prefix)
+                    pkg.__path__ = [str(root)]
+                    sys.modules["dispatcher"] = ModuleType("dispatcher")
+                    cycle = import_module(scheduler_name).run_dispatch_cycle
+                    dispatcher = reload(import_module(f"{prefix}.dispatcher"))
+                    worker = import_module(f"{prefix}.dispatcher.worker_spawner")
+                    worker.worker_identity_capture_supported = lambda: True
+                    dispatcher.digest_board_memories_context = lambda *args, **kwargs: ""
+                    os.environ["ZEROFACTORY_SKIP_GIT"] = "1"
+
+                    ambient_db = str(Path(os.environ["HERMES_HOME"]) / db.name)
+                    with (
+                        patch.dict(os.environ, ZEROFACTORY_DB=ambient_db, ZEROFACTORY_SKIP_WORKER_SPAWN=""),
+                        patch.object(dispatcher, "digest_reviewer_git_context",
+                                     side_effect=SystemExit) as digest,
+                        patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")),
+                        suppress(SystemExit),
+                    ):
+                        dispatcher.spawn_agent_worker(
+                            "review", "Orphaned review", "", "P0", "zf-reviewer",
+                            None, None, board_slug="b1", repo_alias="release-repo", db_path=db,
+                        )
+                    assert digest.call_args.kwargs["target_branch"] == "release"
+
+                    evict_cli()
+                    sys.modules[dispatcher.__name__] = ModuleType(dispatcher.__name__)
+                    os.environ["ZEROFACTORY_SPAWN_GRACE_SECONDS"] = "9999999999"
+                    dispatcher.get_spawn_grace_seconds = lambda: 5
+                    assert cycle()["reaped"] == 1
+                    sys.exit()
+
+                polls = Queue()
+                tick_finished, release = Event(), Event()
+                generations = []
+
+                def load_scheduler():
+                    spec = spec_from_file_location(prefix, root / "__init__.py")
+                    plugin = sys.modules[prefix] = module_from_spec(spec)
+                    spec.loader.exec_module(plugin)
+                    scheduler = import_module(scheduler_name)
+                    select_cycle = scheduler._background_cycle
+
+                    def select():
+                        cycle = select_cycle()
+                        generations.append(sys.modules[cycle.__module__])
+
+                        def tick():
+                            result = cycle()
+                            tick_finished.set()
+                            assert release.wait(5)
+                            return result
+
+                        return tick
+
+                    scheduler._background_cycle = select
+                    scheduler.DISPATCH_INTERVAL_SECONDS = 0.01
+                    return scheduler
+
+                def repoint(home_path, *, matches):
+                    assert matches(home_path)
+                    launch.rename(launch.with_name("previous"))
+                    launch.with_name("next").rename(launch)
+                    assert Path(os.environ["ZEROFACTORY_DB"]).resolve() == Path(os.environ["HERMES_HOME"]).resolve() / db.name
+                    return True
+
+                scheduler = load_scheduler()
+                if scenario == "start":
+                    with patch.object(scheduler, "_runtime_home_matches",
+                                      partial(repoint, matches=scheduler._runtime_home_matches)):
+                        assert scheduler.start_background_dispatcher(before_start=sys.modules[prefix]._prepare_dispatcher)
+                    release.set()
+                    scheduler.stop_background_dispatcher()
+                    assert db.is_file()
+                    sys.exit()
+
+                def run(args, real_run=subprocess.run, **kwargs):
+                    if args[0] != "gh":
+                        return real_run(args, **kwargs)
+                    assert args[1:4] == ["pr", "view", pr], args
+                    if scenario == "repoint":
+                        generation = generations[0]
+                        workspaces = bound.resolve() / "workspaces"
+                        base, _ = generation._task_worktree_boundary("local", "review", repo)
+                        assert base == workspaces / "local" / "worktrees"
+                        spawner = import_module(f"{generation.__package__}.worker_spawner")
+                        child = spawner.build_minimal_child_env()
+                        assert (child["ZEROFACTORY_DB"], child["ZEROFACTORY_WORKSPACES_DIR"]) == (str(db.resolve()), str(workspaces))
+                    polls.put((prefix in sys.modules, home.get(), Path(kwargs["cwd"])))
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"state": "OPEN", "url": pr}), "")
+
+                with patch.object(subprocess, "run", run):
+                    try:
+                        assert scheduler.start_background_dispatcher()
+                        assert polls.get(timeout=5) == (True, str(launch), repo)
+                        assert tick_finished.wait(5)
+                        if scenario == "repoint":
+                            (thread,) = scheduler.live_dispatcher_threads()
+                            mount()
+                            assert scheduler.dispatcher_owned_elsewhere()
+                            generation = generations[0]
+                            (bound / "zerofactory_dispatcher.lock").unlink()
+                            with patch.object(generation, "_runtime_home_matches",
+                                              partial(repoint, matches=generation._runtime_home_matches)):
+                                assert generation.run_dispatch_cycle()["ok"]
+                            assert polls.get_nowait() == (True, str(launch), repo)
+                            assert constants.hermes_home_key() == os.path.normcase(str(bound.resolve()))
+                            proc = SimpleNamespace(pid=12345)
+                            worker = import_module(f"{generation.__package__}.process_manager")
+                            assert worker._register_active_worker("review", proc, db)
+                            release.set()
+                            thread.join(5)
+                            assert not thread.is_alive(), "loop survived the profile move"
+                            router, mounted_pm = mount()
+                            evict_cli()
+                            assert not load_scheduler().start_background_dispatcher()
+                            assert not import_module(f"{mounted_pm.__package__}.scheduler").start_background_dispatcher()
+                            with TestClient(FastAPI(routes=router.routes)) as client:
+                                for path in ("/dispatch/start", "/cron/zero-factory-task-queue-check/run", "/dispatch/run"):
+                                    response = client.post(path)
+                                    assert response.status_code == 409
+                                    assert response.json() == {
+                                        "detail": "Hermes home changed; restart the process before dispatching."
+                                    }
+                            assert mounted_pm._runtime_state is worker._runtime_state
+                            assert mounted_pm._active_workers.get("review") is proc
+                            home.set(str(bound))
+                            assert not scheduler.dispatcher_owned_elsewhere()
+                            home.set(None)  # Control: the ambient profile has a different lexical key.
+                            with patch.dict(os.environ, ZEROFACTORY_DB=str(db)):
+                                assert mount()[1]._active_workers.get("review") is None
+                        else:
+                            evict_cli()
+                            release.set()
+                            assert polls.get(timeout=5) == (False, str(launch), repo)
+                            assert scheduler.stop_background_dispatcher()
+                            polls = Queue()
+                            # Restart must poll with new code, not the retired generation.
+                            generations[0].run_dispatch_cycle = lambda: polls.put("stale cycle")
+                            assert load_scheduler().start_background_dispatcher()
+                            assert polls.get(timeout=5) == (True, str(launch), repo)
+                    finally:
+                        release.set()
+                        scheduler.stop_background_dispatcher()
+                """),
+            *map(str, (Path(__file__).resolve().parents[3], bound, launch, git_repo)),
+            scenario,
+            pr,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    lock_suffix = ".owner" if scenario == "start" else ""
+    assert (bound / f"zerofactory_dispatcher.lock{lock_suffix}").is_file()
+    if scenario == "facade":
+        review = _read_task(db_path, "review")
+        assert (review["status"], review["assignee"], review["worker_pid"]) == (
+            "todo",
+            "zf-reviewer",
+            None,
+        )
+    elif scenario in ("repoint", "start"):
+        assert set(alternate.glob("zerofactory*")) == {alternate_db}
+        assert alternate_db.read_bytes() == alternate_before
 
 
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
@@ -1479,7 +1747,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
     reroute = reassignment_method is not None
     with _dispatch_context(db_path, tmp_path, spawn):
-        assert _run_dispatch_cycles(db_path, 1 if reroute else 3)
+        _run_dispatch_cycles(db_path, 1 if reroute else 3)
         if reroute:
             if reassignment_method == "move":
                 move_task(
@@ -1490,7 +1758,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
                 update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
             meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
             assert not _SPAWN_FAILURE_KEYS & meta.keys()
-            assert _run_dispatch_cycles(db_path, 3)
+            _run_dispatch_cycles(db_path, 3)
 
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
@@ -1546,7 +1814,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             )
             assert diagnosis["orchestrator_recovery_count"] == 1
 
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
 
     row = _read_task(db_path, "t-spawn-e2big")
     assert row["status"] == "blocked"
@@ -1626,7 +1894,7 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
         assert "blocked_reason" not in conflict_meta
         assert conflict_meta["failure_summary"] == conflict_summary
 
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
         parked = _read_task(db_path, task_id)
         parked_meta = json.loads(parked["metadata"])
         assert (parked["status"], parked["assignee"]) == ("blocked", "human")
@@ -1706,7 +1974,7 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
             conn.commit()
         os.environ["ZEROFACTORY_WORKER_COMMAND"] = str(missing_adapter)
         os.environ["ZEROFACTORY_WORKER_ARGS"] = '["--prompt-file", "{prompt_file}"]'
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
         parked_new = _read_task(db_path, task_id)
         parked_new_meta = json.loads(parked_new["metadata"])
         assert parked_new_meta["failure_summary"] == precommit_summary
@@ -1929,7 +2197,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
             assert worker.wait(timeout=10) == 0
             assert _read_task(db_path, "t-missing-worker")["status"] == "running"
         else:
-            assert _run_dispatch_cycles(db_path, 3)
+            _run_dispatch_cycles(db_path, 3)
 
             row = _read_task(db_path, "t-missing-worker")
             assert row["status"] == "blocked"

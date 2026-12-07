@@ -17,6 +17,7 @@ from .config import (
     _active_workers as _active_workers,
     _d,
     _log,
+    _paths,
     StepTracker,
     get_db_path,
     load_settings,
@@ -39,9 +40,9 @@ from .process_manager import (
 )
 from . import review_cap_arbitration as _cap_arb
 
-try:
+if __package__ == "dispatcher":
     from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
-except ImportError:  # package-mode import without plugin root on sys.path
+else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
 from .worker_handoff import with_execution_token
 
@@ -68,7 +69,7 @@ def _task_comments_context(
 ) -> str:
     """Format prior task discussion for triage prompt context."""
     try:
-        db_path = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
@@ -239,8 +240,6 @@ def build_minimal_child_env(
     db_path: str | Path | None = None,
 ) -> dict[str, str]:
     """Build a minimal whitelisted environment for spawned Hermes child processes."""
-    from paths import get_hermes_home
-
     env: dict[str, str] = {}
     for key in (
         "PATH",
@@ -266,13 +265,17 @@ def build_minimal_child_env(
     for key, val in os.environ.items():
         if key.startswith("ZEROFACTORY_"):
             env[key] = val
-    env["HERMES_HOME"] = str(get_hermes_home())
+    if (snapshot := _paths._dispatch_paths.get()) is not None:
+        env["ZEROFACTORY_WORKSPACES_DIR"] = str(snapshot.workspaces)
+        if snapshot.lock_override is None:
+            env.pop("ZEROFACTORY_LOCK_PATH", None)
+        else:
+            env["ZEROFACTORY_LOCK_PATH"] = str(snapshot.lock_override)
+    env["HERMES_HOME"] = str(_paths.get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     try:
-        selected_db = Path(
-            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-        ).expanduser().resolve()
-        if db_path is not None or selected_db.exists():
+        selected_db = Path(db_path or get_db_path()).expanduser().resolve()
+        if db_path is not None or snapshot is not None or selected_db.exists():
             env["ZEROFACTORY_DB"] = str(selected_db)
     except Exception:
         pass
@@ -286,9 +289,7 @@ def is_unattended_approvals_enabled(
 ) -> bool:
     """Return True only when allow_unattended_approvals is explicitly enabled in settings."""
     try:
-        selected_db = Path(
-            db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-        )
+        selected_db = Path(db_path or get_db_path())
         if selected_db.exists():
             with closing(sqlite3.connect(str(selected_db), timeout=5.0)) as conn, conn:
                 conn.row_factory = sqlite3.Row
@@ -327,9 +328,7 @@ def spawn_agent_worker(
         _log.error("Refusing to spawn worker for task %s: %s", task_id, message)
         raise WorkerSpawnRejected(message)
 
-    effective_db_path = Path(
-        db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path()
-    ).expanduser().resolve()
+    effective_db_path = Path(db_path or get_db_path()).expanduser().resolve()
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
@@ -374,16 +373,18 @@ def spawn_agent_worker(
     repo_header = f"Repository: {repo_alias}\n" if repo_alias else ""
     task_context = f"Task: {title}\nDescription: {description or ''}\nRepository: {repo_alias or ''}"
     memories_digest = _d().digest_board_memories_context(
-        board_slug, task_context=task_context
+        board_slug, task_context=task_context, db_path=str(effective_db_path)
     )
     memories_block = f"{memories_digest}\n\n" if memories_digest else ""
 
     arch_digest = _d().digest_board_architecture_context(
-        board_slug, current_repo_alias=repo_alias
+        board_slug, current_repo_alias=repo_alias, db_path=str(effective_db_path)
     )
     arch_block = f"{arch_digest}\n\n" if arch_digest else ""
 
-    deps_digest = _d().digest_parent_and_peer_tasks_context(task_id)
+    deps_digest = _d().digest_parent_and_peer_tasks_context(
+        task_id, db_path=str(effective_db_path)
+    )
     deps_block = f"{deps_digest}\n\n" if deps_digest else ""
 
     automerge_enabled = False
@@ -430,12 +431,11 @@ def spawn_agent_worker(
     if assignee == "zf-reviewer":
         target_branch = ""
         if board_slug:
+            uri = f"{effective_db_path.as_uri()}?mode=ro"
             try:
-                try:
-                    from ..dashboard.plugin_api import get_db_conn
-                except (ImportError, ValueError):
-                    from dashboard.plugin_api import get_db_conn
-                with get_db_conn() as conn:
+                with closing(sqlite3.connect(uri, timeout=2, uri=True)) as conn:
+                    # Use the worker's selected database, not the dashboard's
+                    # ambient database or import-time initialization.
                     row = None
                     if repo_alias:
                         row = conn.execute(
@@ -449,7 +449,7 @@ def spawn_agent_worker(
                         ).fetchone()
                     if row and row[0]:
                         target_branch = str(row[0]).strip()
-            except Exception:
+            except sqlite3.Error:
                 pass
         current_review_round = (
             int(task_meta.get("review_round", task_meta.get("commit_review_count", 0)))
@@ -957,8 +957,6 @@ def spawn_agent_worker(
                 f"{goal_instructions}"
             )
 
-    from paths import get_hermes_home
-
     try:
         execution_id = json.loads(metadata or "{}").get("worker_execution_id")
     except (AttributeError, TypeError, ValueError):
@@ -970,7 +968,7 @@ def spawn_agent_worker(
     prompt = with_execution_token(prompt, execution_id)
 
     group_token = uuid.uuid4().hex
-    log_dir = get_hermes_home() / "logs"
+    log_dir = _paths.get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
     exit_prefix = log_dir / f"worker_{task_id}.{group_token}"
     prompt_file_path = Path(f"{exit_prefix}.prompt")

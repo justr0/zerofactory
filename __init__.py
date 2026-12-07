@@ -11,188 +11,58 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# Import the database logic from dashboard.plugin_api
-try:
-    from .dashboard.plugin_api import (
-        ACTIVITY_ACTORS,
-        BoardCreate,
-        BoardUpdate as _BoardUpdate,
-        CommentCreate,
-        MemoryCreate,
-        TaskApproveRequest,
-        TaskCreate,
-        TaskMove,
-        TaskRecoverRequest,
-        TaskRejectRequest,
-        TaskReportBugRequest,
-        TaskSplitRequest,
-        TaskUpdate,
-        get_db_conn,
-        init_db,
-    )
-    from .dashboard.plugin_api import (
-        MEMORY_CONTENT_MAX_LENGTH as _MEMORY_CONTENT_MAX_LENGTH,
-    )
-    from .dashboard.plugin_api import (
-        approve_task as _approve_task,
-        recover_task as _recover_task,
-        reject_task as _reject_task,
-        report_task_bug as _report_task_bug,
-        triage_task as _triage_task,
-    )
-    from .dashboard.plugin_api import (
-        TaskTriageRequest as _TaskTriageRequest,
-    )
-    from .dashboard.plugin_api import (
-        split_task as _split_task,
-    )
-    from .dashboard.plugin_api import (
-        add_comment as _add_comment,
-    )
-    from .dashboard.plugin_api import (
-        check_board_openwiki_status as _check_board_openwiki_status,
-    )
-    from .dashboard.plugin_api import (
-        check_board_precommit_status as _check_board_precommit_status,
-    )
-    from .dashboard.plugin_api import (
-        create_board as _create_board,
-    )
-    from .dashboard.plugin_api import (
-        create_memory as _create_memory,
-    )
-    from .dashboard.plugin_api import (
-        create_openwiki_setup_task as _create_openwiki_setup_task,
-    )
-    from .dashboard.plugin_api import (
-        create_precommit_setup_task as _create_precommit_setup_task,
-    )
-    from .dashboard.plugin_api import (
-        create_task as _create_task,
-    )
-    from .dashboard.plugin_api import (
-        delete_board as _delete_board,
-    )
-    from .dashboard.plugin_api import (
-        delete_memory as _delete_memory,
-    )
-    from .dashboard.plugin_api import (
-        get_stats as _get_stats,
-    )
-    from .dashboard.plugin_api import (
-        list_boards as _list_boards,
-    )
-    from .dashboard.plugin_api import (
-        list_memories as _list_memories,
-    )
-    from .dashboard.plugin_api import (
-        list_tasks as _list_tasks,
-    )
-    from .dashboard.plugin_api import (
-        move_task as _move_task,
-    )
-    from .dashboard.plugin_api import (
-        trigger_dispatch as _trigger_dispatch,
-    )
-    from .dashboard.plugin_api import (
-        update_task as _update_task,
-    )
-    from .dashboard.plugin_api import (
-        update_board as _update_board,
-    )
-except ImportError:
-    current_dir = Path(__file__).parent
-    if str(current_dir / "dashboard") not in sys.path:
-        sys.path.insert(0, str(current_dir / "dashboard"))
-    from plugin_api import (  # type: ignore
-        ACTIVITY_ACTORS,
-        BoardCreate,
-        BoardUpdate as _BoardUpdate,
-        CommentCreate,
-        MemoryCreate,
-        TaskApproveRequest,
-        TaskCreate,
-        TaskMove,
-        TaskRecoverRequest,
-        TaskRejectRequest,
-        TaskReportBugRequest,
-        TaskSplitRequest,
-        TaskUpdate,
-        get_db_conn,
-        init_db,
-    )
-    from plugin_api import (
-        MEMORY_CONTENT_MAX_LENGTH as _MEMORY_CONTENT_MAX_LENGTH,
-    )
-    from plugin_api import (
-        approve_task as _approve_task,
-        recover_task as _recover_task,
-        reject_task as _reject_task,
-        report_task_bug as _report_task_bug,
-        triage_task as _triage_task,
-    )
-    from plugin_api import (
-        TaskTriageRequest as _TaskTriageRequest,
-    )
-    from plugin_api import (
-        split_task as _split_task,
-    )
-    from plugin_api import (
-        add_comment as _add_comment,
-    )
-    from plugin_api import (
-        check_board_openwiki_status as _check_board_openwiki_status,
-    )
-    from plugin_api import (
-        check_board_precommit_status as _check_board_precommit_status,
-    )
-    from plugin_api import (
-        create_board as _create_board,
-    )
-    from plugin_api import (
-        create_memory as _create_memory,
-    )
-    from plugin_api import (
-        create_openwiki_setup_task as _create_openwiki_setup_task,
-    )
-    from plugin_api import (
-        create_precommit_setup_task as _create_precommit_setup_task,
-    )
-    from plugin_api import (
-        create_task as _create_task,
-    )
-    from plugin_api import (
-        delete_board as _delete_board,
-    )
-    from plugin_api import (
-        delete_memory as _delete_memory,
-    )
-    from plugin_api import (
-        get_stats as _get_stats,
-    )
-    from plugin_api import (
-        list_boards as _list_boards,
-    )
-    from plugin_api import (
-        list_memories as _list_memories,
-    )
-    from plugin_api import (
-        list_tasks as _list_tasks,
-    )
-    from plugin_api import (
-        move_task as _move_task,
-    )
-    from plugin_api import (
-        trigger_dispatch as _trigger_dispatch,
-    )
-    from plugin_api import (
-        update_task as _update_task,
-    )
-    from plugin_api import (
-        update_board as _update_board,
-    )
+if __package__:
+    from .dashboard import plugin_api as _api
+else:
+    from dashboard import plugin_api as _api
 
-try:
+ACTIVITY_ACTORS = _api.ACTIVITY_ACTORS
+BoardCreate = _api.BoardCreate
+CommentCreate = _api.CommentCreate
+MemoryCreate = _api.MemoryCreate
+TaskApproveRequest = _api.TaskApproveRequest
+TaskCreate = _api.TaskCreate
+TaskMove = _api.TaskMove
+TaskRecoverRequest = _api.TaskRecoverRequest
+TaskRejectRequest = _api.TaskRejectRequest
+TaskReportBugRequest = _api.TaskReportBugRequest
+TaskSplitRequest = _api.TaskSplitRequest
+TaskUpdate = _api.TaskUpdate
+get_db_conn = _api.get_db_conn
+init_db = _api.init_db
+_BoardUpdate = _api.BoardUpdate
+_MEMORY_CONTENT_MAX_LENGTH = _api.MEMORY_CONTENT_MAX_LENGTH
+_TaskTriageRequest = _api.TaskTriageRequest
+_add_comment = _api.add_comment
+_approve_task = _api.approve_task
+_check_board_openwiki_status = _api.check_board_openwiki_status
+_check_board_precommit_status = _api.check_board_precommit_status
+_create_board = _api.create_board
+_create_memory = _api.create_memory
+_create_openwiki_setup_task = _api.create_openwiki_setup_task
+_create_precommit_setup_task = _api.create_precommit_setup_task
+_create_task = _api.create_task
+_delete_board = _api.delete_board
+_delete_memory = _api.delete_memory
+_get_stats = _api.get_stats
+_list_boards = _api.list_boards
+_list_memories = _api.list_memories
+_list_tasks = _api.list_tasks
+_move_task = _api.move_task
+_recover_task = _api.recover_task
+_reject_task = _api.reject_task
+_report_task_bug = _api.report_task_bug
+_split_task = _api.split_task
+_triage_task = _api.triage_task
+_update_board = _api.update_board
+_update_task = _api.update_task
+
+if __package__:
+    from .dashboard.routes.cron import (
+        ensure_builtin_cron_jobs,
+        list_builtin_jobs,
+        trigger_builtin_job,
+    )
     from .dispatcher import (
         dispatcher_owned_elsewhere,
         is_worker_or_child_process,
@@ -200,7 +70,12 @@ try:
         start_background_dispatcher,
     )
     from .dispatcher.worker_handoff import resolve_worker_execution_id
-except ImportError:
+else:
+    from dashboard.routes.cron import (
+        ensure_builtin_cron_jobs,
+        list_builtin_jobs,
+        trigger_builtin_job,
+    )
     from dispatcher import (  # type: ignore
         dispatcher_owned_elsewhere,
         is_worker_or_child_process,
@@ -208,30 +83,6 @@ except ImportError:
         start_background_dispatcher,
     )
     from dispatcher.worker_handoff import resolve_worker_execution_id  # type: ignore
-
-try:
-    from .dashboard.routes.cron import (
-        ensure_builtin_cron_jobs,
-        list_builtin_jobs,
-        trigger_builtin_job,
-    )
-except ImportError:
-    try:
-        from dashboard.routes.cron import (
-            ensure_builtin_cron_jobs,
-            list_builtin_jobs,
-            trigger_builtin_job,
-        )  # type: ignore
-    except ImportError:
-
-        def ensure_builtin_cron_jobs(*args, **kwargs):  # type: ignore
-            return {"ok": True, "synced": 0, "synced_targets": []}
-
-        def list_builtin_jobs(*args, **kwargs):  # type: ignore
-            return []
-
-        def trigger_builtin_job(*args, **kwargs):  # type: ignore
-            return {"ok": False, "error": "Cron subsystem not available"}
 
 
 try:
@@ -388,15 +239,18 @@ def _should_auto_start_dispatcher() -> bool:
         return False
 
 
+def _prepare_dispatcher():
+    init_db()
+    ensure_builtin_cron_jobs()
+
+
 def register(ctx: Any):
     """Register plugin CLI commands and lifecycle hooks with Hermes."""
 
     # Passive registration: never mutate profiles or start background threads unless opted in.
     try:
         if _should_auto_start_dispatcher():
-            init_db()
-            ensure_builtin_cron_jobs()
-            start_background_dispatcher()
+            start_background_dispatcher(before_start=_prepare_dispatcher)
     except Exception as e:
         print(f"[zerofactory] Initialization error: {e}")
 
@@ -1018,8 +872,12 @@ def register(ctx: Any):
         )
 
     def cmd_run(args: argparse.Namespace):
-        init_db()
         action = getattr(args, "action", "list")
+        if action not in ("dispatch", "start") and not (
+            action == "cron"
+            and getattr(args, "job_id", None) == "zero-factory-task-queue-check"
+        ):
+            init_db()
 
         if action == "setup":
             force = getattr(args, "force", False)
@@ -1076,8 +934,8 @@ def register(ctx: Any):
 
             import signal
 
-            ensure_builtin_cron_jobs()
-            start_background_dispatcher()
+            if not start_background_dispatcher(before_start=_prepare_dispatcher):
+                sys.exit("Zero Factory dispatcher was not started.")
             stop_requested = False
 
             def _handle_stop(signum, frame):
@@ -1555,8 +1413,13 @@ def register(ctx: Any):
             print()
 
         elif action == "dispatch":
-            res = _trigger_dispatch()
-            print(f"Dispatch result: {res.get('message', res)}")
+            res = run_dispatch_cycle(prepare=init_db)
+            if res.get("skipped"):
+                print(f"Dispatch skipped: {res['reason']}")
+            elif not res["ok"]:
+                sys.exit(res.get("message") or res["error"])
+            else:
+                print(f"Dispatch result: {res.get('message', res)}")
 
         elif action == "check-stuck":
             try:
@@ -1718,10 +1581,13 @@ def register(ctx: Any):
                     print(f"  ✓ {t}")
             elif cron_act == "run":
                 res = trigger_builtin_job(args.job_id)
-                if res.get("ok"):
+                if res.get("skipped"):
+                    print(f"Dispatch skipped: {res['reason']}")
+                elif res.get("ok"):
                     print(f"✓ {res.get('message')}")
                 else:
-                    print(f"✗ Failed to trigger job: {res.get('error')}")
+                    message = res.get("error") or res.get("message")
+                    sys.exit(message or "Failed to trigger job")
 
         elif action == "board":
             b_act = getattr(args, "board_action", "list") or "list"

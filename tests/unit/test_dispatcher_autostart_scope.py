@@ -230,7 +230,11 @@ def test_gateway_runtime_auto_starts_when_the_setting_is_on(tmp_path):
         ),
         patch.object(zf, "init_db") as mock_init,
         patch.object(zf, "ensure_builtin_cron_jobs") as mock_cron,
-        patch.object(zf, "start_background_dispatcher") as mock_start,
+        patch.object(
+            zf,
+            "start_background_dispatcher",
+            side_effect=lambda *, before_start: before_start(),
+        ) as mock_start,
     ):
         assert zf._should_auto_start_dispatcher() is True
         zf.register(MagicMock())

@@ -571,6 +571,8 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"
           ),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Use Run Dispatcher from the default-profile dashboard. When the dashboard runs under a zf-* profile such as zf-gatekeeper, POST /dispatch/run skips the shared board with reason dispatcher_disabled; no tasks are changed."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
           React.createElement(
             "div",

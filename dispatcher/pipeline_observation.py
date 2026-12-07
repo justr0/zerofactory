@@ -15,10 +15,10 @@ from errno import EEXIST, ENOTEMPTY
 from pathlib import Path
 from typing import Any, Mapping
 
-try:
-    from ..paths import get_zerofactory_stop_marker_root
-except ImportError:
+if __package__ == "dispatcher":
     from paths import get_zerofactory_stop_marker_root
+else:
+    from ..paths import get_zerofactory_stop_marker_root
 
 DIGEST_FIELDS = (
     "id",
@@ -340,10 +340,10 @@ def _try_packaging_store_lock(root: Path):
     # but don't wait for a display-only write.
     path = root / ".stop-marker.lock"
     if os.name == "nt":
-        try:
-            from ..zf_wincompat import LOCK_NB
-        except ImportError:
+        if __package__ == "dispatcher":
             from zf_wincompat import LOCK_NB
+        else:
+            from ..zf_wincompat import LOCK_NB
 
         fd = _open_windows_stop_marker_lock(path)
     else:

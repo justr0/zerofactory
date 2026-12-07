@@ -6,9 +6,11 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.routes import cron as cron_routes
+from dispatcher import scheduler
 from settings import DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES, DEFAULT_IDLE_SCAN_MAX_TODO
 
 
@@ -312,17 +314,45 @@ def test_scanner_update_accepts_zero_and_rejects_negative(
     assert scanner["idle_scan_max_todo"] == 3
 
 
-def test_cron_run_job(api_client: TestClient, default_board: str):
-    """Verify triggering an immediate run of a cron job."""
+@pytest.mark.parametrize(
+    "reason",
+    [None, "dispatcher_disabled", "concurrent_cycle_active", "error", "import_error"],
+)
+def test_cron_run_job(api_client: TestClient, monkeypatch, reason):
+    if reason == "import_error":
+        original_import = builtins.__import__
+
+        def fail_scheduler_import(name, *args, **kwargs):
+            if name == "dispatcher.scheduler":
+                raise ImportError("dispatcher scheduler unavailable")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fail_scheduler_import)
+        expected = {"detail": "Dispatch cycle error: dispatcher scheduler unavailable"}
+    else:
+        if reason == "error":
+            cycle = {"ok": False, "error": "Dispatch transaction failed"}
+            expected = {"detail": cycle["error"]}
+        elif reason:
+            cycle = {"ok": True, "skipped": True, "reason": reason}
+            expected = {**cycle, "message": f"Dispatch skipped: {reason}"}
+        else:
+            cycle = {"ok": True, "reaped": 2, "dispatched": 1}
+            expected = {
+                "ok": True,
+                "message": "Dispatched cycle: 2 reaped, 1 dispatched",
+            }
+        monkeypatch.setattr(scheduler, "run_dispatch_cycle", lambda *, prepare: cycle)
     res = api_client.post(
         "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
     )
-    assert res.status_code == 200
-    assert res.json()["ok"] is True
+    assert res.status_code == (400 if "detail" in expected else 200)
+    assert res.json() == expected
 
-    # Unknown job
-    res_unknown = api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run")
-    assert res_unknown.status_code == 400
+
+def test_cron_run_unknown_job(api_client: TestClient):
+    res = api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run")
+    assert res.status_code == 400
 
 
 def test_cron_job_pause_persists_status(api_client: TestClient, default_board: str):

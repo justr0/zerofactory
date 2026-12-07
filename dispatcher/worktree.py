@@ -29,6 +29,7 @@ from .config import (
     StepTracker,
     _d,
     _log,
+    _paths,
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
@@ -47,7 +48,11 @@ from .worktree_provision import (
     plan_checkout_add,
     supports_durable_checkout_add,
 )
-from paths import resolve_local_git_checkout
+
+if __package__ == "dispatcher":
+    from paths import resolve_local_git_checkout
+else:
+    from ..paths import resolve_local_git_checkout
 
 
 def _find_checked_out_worktree(repo_path: Path, branch_name: str) -> Path | None:
@@ -114,15 +119,8 @@ def _validate_worktree_destination(
 
 
 def _get_board_repos_dir(board_slug: str) -> Path:
-    """Return a board's repository directory across package and flat imports."""
-    try:
-        from paths import get_board_repos_dir  # type: ignore
-    except Exception:
-        try:
-            from ..paths import get_board_repos_dir  # type: ignore
-        except Exception:
-            return Path.home() / ".zerofactory" / "workspaces" / board_slug / "repos"
-    return get_board_repos_dir(board_slug)
+    """Return a board's repository directory."""
+    return _paths.get_board_repos_dir(board_slug)
 
 
 def resolve_board_repo_path(board: dict[str, Any]) -> Path | None:
@@ -141,9 +139,7 @@ def resolve_board_repo_path(board: dict[str, Any]) -> Path | None:
 
     repo = ""
     if git_url:
-        from paths import repository_name_from_git_url
-
-        repo = repository_name_from_git_url(git_url)
+        repo = _paths.repository_name_from_git_url(git_url)
     elif "-" in slug:
         parts = slug.split("-", 1)
         repo = parts[1]
@@ -869,16 +865,7 @@ def setup_worktree(
     )
     try:
         if board_slug:
-            try:
-                from paths import get_board_worktrees_dir  # type: ignore
-            except Exception:
-                try:
-                    from ..paths import get_board_worktrees_dir  # type: ignore
-                except Exception:
-                    get_board_worktrees_dir = lambda b: (
-                        Path.home() / ".zerofactory" / "workspaces" / b / "worktrees"
-                    )  # type: ignore
-            worktree_base = get_board_worktrees_dir(board_slug)
+            worktree_base = _paths.get_board_worktrees_dir(board_slug)
         else:
             worktree_base = repo_path.parent / f"{repo_path.name}-worktrees"
         task_root = worktree_base / str(task_id)

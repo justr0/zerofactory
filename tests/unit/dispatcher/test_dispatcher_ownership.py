@@ -13,9 +13,25 @@ import os
 import sqlite3
 import sys
 import threading
+from contextlib import closing
+from contextvars import ContextVar
+from importlib import import_module
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import MagicMock
 
 import pytest
+import dispatcher
 from dispatcher import fcntl
+
+_DISPATCHER_ROLE_ENV = (
+    "ZEROFACTORY_SKIP_DISPATCHER",
+    "ZEROFACTORY_DISABLE_DISPATCHER",
+    "ZEROFACTORY_IDLE_SCAN",
+    "HERMES_KANBAN_TASK",
+    "ZEROFACTORY_WORKER_EXECUTION_ID",
+    "_HERMES_CRON_EXTERNAL_WORKER",
+)
 
 
 def _hold_lock(path) -> int:
@@ -40,26 +56,25 @@ def _configure_autostart_environment(
     db_path = tmp_path / "zerofactory.db"
     _enable_dispatcher_autostart(db_path)
     hermes_home = tmp_path / "hermes"
-    if profile_home:
-        assert profile is not None
-        hermes_home = hermes_home / "profiles" / profile
-        monkeypatch.delenv("HERMES_PROFILE", raising=False)
-    elif profile is not None:
+    if profile is not None and not profile_home:
         monkeypatch.setenv("HERMES_PROFILE", profile)
     else:
         monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    if profile_home:
+        assert profile is not None
+        hermes_home = hermes_home / "profiles" / profile
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
     # The Windows port auto-starts only in the gateway runtime.
     monkeypatch.setattr(sys, "argv", ["hermes-gateway"])
-    for name in (
-        "ZEROFACTORY_SKIP_DISPATCHER",
-        "ZEROFACTORY_DISABLE_DISPATCHER",
-        "ZEROFACTORY_IDLE_SCAN",
-        "HERMES_KANBAN_TASK",
-        "_HERMES_CRON_EXTERNAL_WORKER",
-    ):
+    for name in _DISPATCHER_ROLE_ENV:
         monkeypatch.delenv(name, raising=False)
+
+
+def _register_hooks(plugin):
+    ctx = MagicMock()
+    plugin.register(ctx)
+    return dict(call.args for call in ctx.register_hook.call_args_list)
 
 
 @pytest.mark.parametrize("profile", ["zf-gatekeeper", "zf-auditor"])
@@ -92,8 +107,6 @@ def test_default_profile_auto_start_behavior_is_unchanged(tmp_path, monkeypatch)
 def test_register_under_gatekeeper_does_not_start_or_tick_dispatcher(
     tmp_path, monkeypatch, profile_home
 ):
-    from unittest.mock import MagicMock
-
     import __init__ as plugin_init
 
     _configure_autostart_environment(
@@ -104,15 +117,12 @@ def test_register_under_gatekeeper_does_not_start_or_tick_dispatcher(
     init_mock = MagicMock()
     cron_mock = MagicMock()
     dispatch_mock = MagicMock()
-    hooks = {}
     monkeypatch.setattr(plugin_init, "start_background_dispatcher", start_mock)
     monkeypatch.setattr(plugin_init, "init_db", init_mock)
     monkeypatch.setattr(plugin_init, "ensure_builtin_cron_jobs", cron_mock)
     monkeypatch.setattr(plugin_init, "run_dispatch_cycle", dispatch_mock)
 
-    ctx = MagicMock()
-    ctx.register_hook.side_effect = lambda name, fn: hooks.__setitem__(name, fn)
-    plugin_init.register(ctx)
+    hooks = _register_hooks(plugin_init)
 
     start_mock.assert_not_called()
     init_mock.assert_not_called()
@@ -123,6 +133,169 @@ def test_register_under_gatekeeper_does_not_start_or_tick_dispatcher(
         "reason": "dispatcher_disabled",
     }
     dispatch_mock.assert_not_called()
+
+
+@pytest.fixture
+def dispatch_board(tmp_path, monkeypatch):
+    """Seed a board with a blocked task that a real dispatch cycle can release."""
+    from migrations import run_migrations
+
+    for key in (
+        *_DISPATCHER_ROLE_ENV,
+        "HERMES_PROFILE",
+        "ZEROFACTORY_DB",
+        "ZEROFACTORY_LOCK_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+
+    def create(name):
+        path = tmp_path / name
+        with closing(sqlite3.connect(path)) as conn:
+            run_migrations(conn)
+            conn.executescript("""
+                INSERT INTO boards (slug, created_at, updated_at) VALUES ('board', 1, 1);
+                INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at)
+                VALUES ('parent', 'board', 'Parent', 'done', 'human', 1, 1),
+                       ('child', 'board', 'Child', 'blocked', 'zf-builder', 1, 1);
+                INSERT INTO task_links (parent_id, child_id, created_at) VALUES ('parent', 'child', 1);
+            """)
+        return path
+
+    return create
+
+
+def _assert_worker_guard(worker, scratch, *protected):
+    if worker.start_background_dispatcher():
+        worker.stop_background_dispatcher()
+        pytest.fail("Worker acquired background dispatcher ownership")
+    assert not worker.get_dispatcher_owner_lock_path().exists()
+
+    cycle_lock = worker.get_dispatcher_lock_path()
+    original = {path: path.read_bytes() for path in protected}
+    skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+    for target in (None, *protected):
+        assert worker.run_dispatch_cycle(target) == skipped
+    assert not cycle_lock.exists()
+    assert worker.run_dispatch_cycle(scratch)["unblocked"] == 1
+    assert cycle_lock.is_file()
+    assert {path: path.read_bytes() for path in protected} == original
+
+
+@pytest.mark.parametrize(
+    ("role", "override_db"),
+    [
+        ("HERMES_KANBAN_TASK", False),
+        ("HERMES_KANBAN_TASK", True),
+        ("ZEROFACTORY_WORKER_EXECUTION_ID", True),
+        ("profile-env", False),
+        ("home-env", True),
+        ("home-alias", True),
+        ("home-relocated", False),
+        ("profiles-relocated", True),
+        ("reviewer-board-alias", True),
+    ],
+)
+def test_worker_cannot_own_or_dispatch_shared_board(
+    role, override_db, dispatch_board, dir_link, monkeypatch
+):
+    shared = dispatch_board("zerofactory.db")
+    configured = dispatch_board("custom.db") if override_db else shared
+    protected = [shared]
+    if override_db:
+        monkeypatch.setenv("ZEROFACTORY_DB", str(configured))
+        protected.append(configured)
+
+    root = shared.parent
+    with monkeypatch.context() as worker_env:
+        if role in _DISPATCHER_ROLE_ENV:
+            worker_env.setenv(role, "1" * 32)
+        elif role == "profile-env":
+            worker_env.setenv("HERMES_PROFILE", "zf-gatekeeper")
+        else:
+            home = root / "profiles" / "zf-gatekeeper"
+            if role == "home-alias":
+                home.mkdir(parents=True)
+                alias = root / "gatekeeper-alias"
+                dir_link(home, alias)
+                home = alias
+            elif role in ("home-relocated", "profiles-relocated"):
+                link = home if role == "home-relocated" else home.parent
+                relocated = root / "relocated"
+                relocated.mkdir()
+                link.parent.mkdir(parents=True, exist_ok=True)
+                dir_link(relocated, link)
+            elif role == "reviewer-board-alias":
+                home = home.with_name("zf-reviewer")
+                alias = shared.with_name("board-alias.db")
+                try:
+                    alias.symlink_to(shared)
+                except (OSError, NotImplementedError) as exc:
+                    pytest.skip(f"Cannot create file symlink: {exc}")
+                protected.append(alias)
+            home.mkdir(parents=True, exist_ok=True)
+            worker_env.setenv("HERMES_HOME", str(home))
+            assert dispatcher.get_dispatcher_lock_path().parent == home.resolve()
+
+        assert dispatcher.get_db_path().resolve() == configured.resolve()
+        _assert_worker_guard(dispatcher, dispatch_board("scratch.db"), *protected)
+
+    assert dispatcher.run_dispatch_cycle()["unblocked"] == 1
+    if role in _DISPATCHER_ROLE_ENV:
+        assert dispatcher.start_background_dispatcher()
+        try:
+            assert dispatcher.get_dispatcher_owner_lock_path().is_file()
+        finally:
+            dispatcher.stop_background_dispatcher()
+
+
+def test_bound_specialist_uses_worker_scope(tmp_path, monkeypatch, dispatch_board):
+    from dispatcher._runtime import _get_runtime_state
+
+    scope = tmp_path / "scoped"
+    profile = scope / "profiles" / "zf-reviewer"
+    profile.mkdir(parents=True)
+    shared = dispatch_board("scoped/zerofactory.db")
+    configured = dispatch_board("configured.db")
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(configured))
+    ambient_env = dict(os.environ)
+
+    # Model Hermes' context-local home and registry key without an installation.
+    active_home = ContextVar("hermes_home_override", default=None)
+    constants = ModuleType("hermes_constants")
+    constants.get_hermes_home_override = active_home.get
+    constants.hermes_home_key = lambda: os.path.normcase(
+        str(Path(active_home.get() or os.environ["HERMES_HOME"]).resolve())
+    )
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    ambient_runtime = _get_runtime_state()
+
+    package = ModuleType("_zf_context_ownership_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[3])]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    token = active_home.set(str(profile))
+    try:
+        worker = import_module(f"{package.__name__}.dispatcher")
+        config = import_module(f"{worker.__name__}.config")
+        assert config._dispatcher_lock is _get_runtime_state().dispatcher_lock
+        assert config._dispatcher_lock is not ambient_runtime.dispatcher_lock
+        assert worker.get_dispatcher_lock_path().parent == profile.resolve()
+        _assert_worker_guard(worker, dispatch_board("scratch.db"), shared, configured)
+        assert dict(os.environ) == ambient_env
+
+        active_home.set(str(scope))
+        for target in (None, shared):
+            assert dispatcher.run_dispatch_cycle(target)["unblocked"] == 1
+        assert (scope / "zerofactory_dispatcher.lock").is_file()
+        assert dict(os.environ) == ambient_env
+    finally:
+        active_home.reset(token)
+        for name in tuple(sys.modules):
+            if name.startswith(f"{package.__name__}."):
+                sys.modules.pop(name)
 
 
 @pytest.fixture
@@ -242,10 +415,8 @@ def test_loop_releases_ownership_when_it_exits(scheduler):
     assert sched.dispatcher_owned_elsewhere() is False
 
 
-def test_tick_hook_defers_to_the_loop_owner(tmp_path, monkeypatch):
-    """A non-owning process (e.g. the dashboard) must not run its own cycles."""
-    import __init__ as plugin_init
-
+@pytest.fixture
+def gateway_owner_lock(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes"
     hermes_home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
@@ -253,28 +424,23 @@ def test_tick_hook_defers_to_the_loop_owner(tmp_path, monkeypatch):
     # The Windows port auto-starts only in the gateway runtime.
     monkeypatch.setattr(sys, "argv", ["hermes-gateway"])
     monkeypatch.setenv("ZEROFACTORY_LOCK_PATH", str(tmp_path / "dispatch.lock"))
+    return tmp_path / "dispatch.lock.owner"
+
+
+def test_tick_hook_defers_to_the_loop_owner(gateway_owner_lock, monkeypatch):
+    """A non-owning process (e.g. the dashboard) must not run its own cycles."""
+    import __init__ as plugin_init
+
     monkeypatch.setattr(plugin_init, "_should_auto_start_dispatcher", lambda: True)
     monkeypatch.setattr(plugin_init, "init_db", lambda: None)
     monkeypatch.setattr(plugin_init, "ensure_builtin_cron_jobs", lambda: None)
     ticks: list[int] = []
     monkeypatch.setattr(plugin_init, "run_dispatch_cycle", lambda: ticks.append(1))
 
-    hooks = {}
-
-    class _Ctx:
-        def register_cli_command(self, *args, **kwargs):
-            pass
-
-        def register_dashboard(self, *args, **kwargs):
-            pass
-
-        def register_hook(self, name, fn):
-            hooks[name] = fn
-
-    fd = _hold_lock(tmp_path / "dispatch.lock.owner")
+    fd = _hold_lock(gateway_owner_lock)
     try:
         # Loading the plugin in a process that does not own the loop starts nothing.
-        plugin_init.register(_Ctx())
+        hooks = _register_hooks(plugin_init)
         assert "on_kanban_dispatch_tick" in hooks
         from dispatcher import scheduler as sched
 
@@ -294,19 +460,14 @@ def test_tick_hook_defers_to_the_loop_owner(tmp_path, monkeypatch):
     assert ticks == [1]
 
 
-def test_dispatch_routes_report_a_loop_owned_by_another_process(tmp_path, monkeypatch):
+def test_dispatch_routes_report_a_loop_owned_by_another_process(
+    gateway_owner_lock, monkeypatch
+):
     import profile_manager
     from dashboard.routes import cron as cron_routes
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    hermes_home = tmp_path / "hermes"
-    hermes_home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "zf.db"))
-    # The Windows port auto-starts only in the gateway runtime.
-    monkeypatch.setattr(sys, "argv", ["hermes-gateway"])
-    monkeypatch.setenv("ZEROFACTORY_LOCK_PATH", str(tmp_path / "dispatch.lock"))
     monkeypatch.setattr(
         profile_manager, "check_gh_auth_status", lambda use_cache=True: True
     )
@@ -319,7 +480,7 @@ def test_dispatch_routes_report_a_loop_owned_by_another_process(tmp_path, monkey
     app.include_router(router, prefix="/api/plugins/zerofactory")
     client = TestClient(app)
 
-    fd = _hold_lock(tmp_path / "dispatch.lock.owner")
+    fd = _hold_lock(gateway_owner_lock)
     try:
         status = client.get("/api/plugins/zerofactory/setup/status").json()
         assert status["dispatcher_running"] is True

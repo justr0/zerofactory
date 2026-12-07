@@ -14,24 +14,14 @@ if _DASHBOARD_ROOT not in sys.path:
 
 from fastapi import APIRouter, Response
 
-try:
-    from .agents import router as agents_router
-    from .boards import router as boards_router
-    from .cron import router as cron_router
-    from .dispatch import router as dispatch_router
-    from .memories import router as memories_router
-    from .settings import router as settings_router
-    from .stats import router as stats_router
-    from .tasks import router as tasks_router
-except (ImportError, ValueError):
-    from routes.agents import router as agents_router  # type: ignore
-    from routes.boards import router as boards_router  # type: ignore
-    from routes.cron import router as cron_router  # type: ignore
-    from routes.dispatch import router as dispatch_router  # type: ignore
-    from routes.memories import router as memories_router  # type: ignore
-    from routes.settings import router as settings_router  # type: ignore
-    from routes.stats import router as stats_router  # type: ignore
-    from routes.tasks import router as tasks_router  # type: ignore
+from .agents import router as agents_router
+from .boards import router as boards_router
+from .cron import router as cron_router
+from .dispatch import router as dispatch_router
+from .memories import router as memories_router
+from .settings import router as settings_router
+from .stats import router as stats_router
+from .tasks import router as tasks_router
 
 router = APIRouter()
 router.include_router(boards_router)

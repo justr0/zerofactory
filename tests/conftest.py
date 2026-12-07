@@ -65,6 +65,14 @@ def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     override this with ``monkeypatch.delenv``/``setenv`` of their own.
     """
     monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "zerofactory_default.db"))
+    # A disposable database is still the configured board for these tests.
+    # Only tests that intentionally exercise worker dispatch should set identity.
+    for key in (
+        "HERMES_PROFILE",
+        "HERMES_KANBAN_TASK",
+        "ZEROFACTORY_WORKER_EXECUTION_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 # ``Path.home()`` and ``expanduser("~")`` read ``HOME`` on POSIX but ``USERPROFILE``

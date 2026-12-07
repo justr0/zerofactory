@@ -10,8 +10,10 @@ import sqlite3
 import sys
 import time
 from contextlib import ExitStack, closing
+from contextvars import copy_context
 from hashlib import sha256
 from pathlib import Path
+from threading import Thread
 from typing import Annotated, Any
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent.parent)
@@ -239,14 +241,15 @@ def _clear_spawn_failure_state(meta: dict) -> None:
 def _trigger_async_dispatch(log_context: str) -> None:
     """Spawn a daemon thread running one dispatch cycle (best-effort, silent on failure)."""
     try:
-        import threading
-
-        try:
-            from ...dispatcher import run_dispatch_cycle
-        except Exception:
+        if __package__ in ("dashboard.routes", "routes"):
             from dispatcher import run_dispatch_cycle  # type: ignore
-        threading.Thread(
-            target=run_dispatch_cycle, args=(get_db_path(),), daemon=True
+        else:
+            from ...dispatcher import run_dispatch_cycle
+
+        Thread(
+            target=copy_context().run,
+            args=(run_dispatch_cycle,),
+            daemon=True,
         ).start()
     except Exception as disp_err:
         _log.debug("Async dispatch trigger after %s failed: %s", log_context, disp_err)

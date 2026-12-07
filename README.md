@@ -108,6 +108,12 @@ The dispatcher is opt-in (disabled by default on plugin load). Start it explicit
 ```bash
 hermes zerofactory start
 ```
+
+Run dispatch from the default Hermes profile, not a `zf-*` profile (including
+auxiliary profiles such as `zf-gatekeeper`). If the dashboard itself is running
+under a `zf-*` profile, `POST /dispatch/run` skips the shared board without
+changing tasks and returns `skipped: true` with reason `dispatcher_disabled`.
+
 Workers run with normal profile approval settings by default (`allow_unattended_approvals: false`). Start the Hermes Gateway or dashboard in another terminal:
 ```bash
 hermes dashboard

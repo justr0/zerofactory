@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,6 +104,27 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         # 2. Sync profiles
         out_sync = self._run_cli(["sync-profiles"])
         self.assertIn("Zero Factory Profiles Synced", out_sync)
+
+    def test_cli_cold_dispatch_and_watchdog(self):
+        commands = (
+            (["dispatch"], "Dispatch result: Dispatch cycle complete:"),
+            (["cron", "run", "zero-factory-task-queue-check"], "Dispatched cycle:"),
+        )
+        for args, success in commands:
+            db = self.db_path.with_name(f"{args[0]}-cold.db")
+            env = dict(ZEROFACTORY_DB=str(db), HERMES_PROFILE="zf-reviewer")
+            with self.subTest(command=args), patch.dict(os.environ, env):
+                for key in ("HERMES_KANBAN_TASK", "ZEROFACTORY_WORKER_EXECUTION_ID"):
+                    os.environ.pop(key, None)
+                self.assertEqual(
+                    self._run_cli(args).strip(), "Dispatch skipped: dispatcher_disabled"
+                )
+                self.assertFalse(db.exists())
+                os.environ["HERMES_PROFILE"] = "default"
+                self.assertIn(success, self._run_cli(args))
+                uri = f"{db.as_uri()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM tasks").fetchone())
 
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.
@@ -781,11 +802,6 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 "SELECT status FROM tasks WHERE id = 'zf-stuck-1'"
             ).fetchone()[0]
             self.assertEqual(status, "blocked")
-
-    def test_05_cli_dispatch(self):
-        """CLI dispatch trigger."""
-        out_disp = self._run_cli(["dispatch"])
-        self.assertIn("Dispatch result", out_disp)
 
     def test_06_cli_setup_repo(self):
         """CLI setup-repo command creates P0 setup task."""

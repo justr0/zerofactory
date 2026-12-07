@@ -15,6 +15,7 @@ from .config import (
     _d,
     _dispatcher_lock,
     _log,
+    _paths,
     log_step_state,
 )
 from .process_manager import (
@@ -1034,9 +1035,7 @@ def _apply_pending_worker_transition(
 
 def _worker_log_path(task_id: str) -> Path:
     """Return the canonical worker log path for a task."""
-    from paths import get_hermes_home
-
-    return get_hermes_home() / "logs" / f"worker_{task_id}.log"
+    return _paths.get_hermes_home() / "logs" / f"worker_{task_id}.log"
 
 
 def _parse_task_metadata(metadata: str | None) -> dict[str, Any]:
@@ -2444,9 +2443,7 @@ def reap_stuck_tasks(
     can never abort the watchdog tick again.
     """
     db: Path = db_path if db_path is not None else _d().get_db_path()
-    from paths import validate_zerofactory_db_path
-
-    validate_zerofactory_db_path(db)
+    _paths.validate_zerofactory_db_path(db)
 
     now = int(time.time())
     max_wait = 30.0

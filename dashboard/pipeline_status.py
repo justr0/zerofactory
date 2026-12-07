@@ -7,22 +7,30 @@ from itertools import chain
 from pathlib import Path
 from time import time
 
-from dispatcher.pipeline_observation import (
-    _attempt_dir,
-    _private_dir,
-    _read_packaging_attempt,
-    _read_pointer,
-    approved_park,
-    digest,
-    packaging_active,
-)
-
-# Use the embedded plugin's dispatcher registry when loaded as a plugin package.
-try:
+# Use the embedded plugin's dispatcher and registry when loaded as a package.
+if "." in __package__:
     from ..dispatcher import process_manager as pm
+    from ..dispatcher.pipeline_observation import (
+        _attempt_dir,
+        _private_dir,
+        _read_packaging_attempt,
+        _read_pointer,
+        approved_park,
+        digest,
+        packaging_active,
+    )
     from ..dispatcher.reaper import _valid_worker_identity
-except ImportError:
+else:
     from dispatcher import process_manager as pm
+    from dispatcher.pipeline_observation import (
+        _attempt_dir,
+        _private_dir,
+        _read_packaging_attempt,
+        _read_pointer,
+        approved_park,
+        digest,
+        packaging_active,
+    )
     from dispatcher.reaper import _valid_worker_identity
 
 AGENT_STAGES = {
@@ -55,7 +63,10 @@ def _pr_link_problem(pr_url: object) -> tuple[str, str] | None:
     if pr_url is None or (isinstance(pr_url, str) and not pr_url.strip()):
         return "pr_link_missing", "PR link missing"
 
-    from dispatcher.scheduler import _github_pr_identity
+    if "." in __package__:
+        from ..dispatcher.scheduler import _github_pr_identity
+    else:
+        from dispatcher.scheduler import _github_pr_identity
 
     if _github_pr_identity(pr_url) is None:
         return "pr_link_invalid", "PR link invalid"
