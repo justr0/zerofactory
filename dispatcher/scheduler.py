@@ -3137,10 +3137,12 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             if is_egm_task:
                                 meta["egm"] = True
                                 meta["triage_phase"] = "elephant_drafting"
+                                meta.pop("egm_draft_saved", None)
                             else:
                                 meta["egm"] = False
                                 meta.pop("triage_phase", None)
                         elif assignee == "zf-goldfish":
+                            meta["egm"] = True
                             meta["triage_phase"] = "goldfish_auditing"
                         meta.pop("legacy_packaging_worker_detached", None)
                         if assignee == "zf-reviewer":

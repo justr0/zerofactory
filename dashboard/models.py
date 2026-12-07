@@ -337,6 +337,7 @@ class TaskSplitRequest(BaseModel):
 
 
 class TaskApproveRequest(BaseModel):
+    expected_spec_approval_gate_id: str | None = None
     split: bool | None = Field(
         default=False,
         description="Whether to split into sub-tasks (if multi-repo or explicitly requested)",
@@ -347,6 +348,7 @@ class TaskApproveRequest(BaseModel):
 
 
 class TaskRejectRequest(BaseModel):
+    expected_spec_approval_gate_id: str | None = None
     feedback: str = Field(
         ...,
         min_length=1,

@@ -338,6 +338,11 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         else:
             d["target_repos"] = []
     if "status" in d and "assignee" in d:
+        meta = d["metadata"] if isinstance(d.get("metadata"), dict) else {}
+        d["spec_approval_required"] = _paths.is_egm_spec(meta) and not bool(
+            meta.get("approved_at")
+        )
+        d["spec_approval_open"] = _paths.spec_approval_open(d, meta)
         d["stage"] = derive_task_stage(
             d.get("status"),
             d.get("assignee"),

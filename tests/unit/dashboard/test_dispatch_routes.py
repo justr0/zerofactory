@@ -1198,7 +1198,6 @@ def test_recover_serializes_with_current_worker_ownership(
         ("move", {"status": "blocked", "reason": "Different human gate"}, "blocked"),
         ("triage", {"actor": "user"}, "triage"),
         ("approve", {"actor": "user"}, "todo"),
-        ("reject", {"feedback": "Revise", "actor": "user"}, "triage"),
     ],
 )
 def test_review_park_departure_retires_checkout_intent(
@@ -1288,6 +1287,14 @@ def test_review_park_departure_retires_checkout_intent(
     )
     assert response.status_code == 200, response.text
     assert read_task()[3] == metadata
+    assert retirement_events() == []
+
+    # A spec revision is not a way to leave a PR review park.
+    rejected = api_client.post(
+        f"{task_url}/reject", json={"feedback": "Revise", "actor": "user"}
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert read_task() == ("blocked", pr_url, str(checkout), metadata)
     assert retirement_events() == []
 
     response = api_client.post(f"{task_url}/{departure}", json=payload)

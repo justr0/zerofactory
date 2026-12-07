@@ -1495,7 +1495,9 @@ def register(ctx: Any):
                     task_id=task_id,
                     req=TaskRecoverRequest(guidance=guidance, actor=actor),
                 )
-                print(f"✓ Recovered task '{task_id}' back to todo for zf-builder.")
+                print(
+                    f"✓ Recovered task '{task_id}' back to {res['status']} for {res['assignee']}."
+                )
                 if guidance:
                     print(f"  Guidance: {guidance}")
                 rec_cnt = res.get("orchestrator_recovery_count", 0)

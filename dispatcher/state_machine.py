@@ -7,6 +7,11 @@ import sqlite3
 import time
 from typing import Any, Dict, Mapping, Optional
 
+try:
+    from ..paths import is_egm_spec
+except ImportError:
+    from paths import is_egm_spec
+
 from .block_reason import (
     _take_legacy_review_cap_checkout,
     keeps_block_reason,
@@ -633,7 +638,9 @@ def transition_task(
             else:
                 meta[key] = value
 
-    if is_operator:
+    if is_operator and not (
+        is_egm_spec(current_meta) and not current_meta.get("approved_at")
+    ):
         meta.pop("last_worker_failure", None)
         if target_status != "blocked" or not (
             metadata_patch and metadata_patch.get("permanently_blocked") is True

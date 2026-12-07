@@ -3,6 +3,7 @@
 import json
 import subprocess
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +11,138 @@ from fastapi.testclient import TestClient
 import pytest
 
 from dashboard.db import get_db_conn
+
+
+@pytest.fixture
+def spec_gate(create_task):
+    task_id, url = create_task(
+        "Audited specification", status="triage", assignee="human"
+    )
+    _set_block_reason(
+        task_id,
+        None,
+        {
+            "triage_phase": "human_approval",
+            "spec_approval_gate_id": "audit-a",
+            "specification": "An audited draft",
+            "revision_count": 2,
+        },
+    )
+    return task_id, url
+
+
+def test_spec_gate_rejects_invalid_requests_without_side_effects(
+    api_client, spec_gate, monkeypatch
+):
+    task_id, url = spec_gate
+    initial = _persisted_task(task_id)
+    activities = _persisted_activity(task_id)
+    for path, body, status in (
+        ("reject", {"feedback": " "}, 422),
+        ("reject", {"feedback": "Revise", "actor": " ZF-Goldfish "}, 403),
+        ("reject", {"feedback": "Revise", "expected_spec_approval_gate_id": None}, 409),
+        ("split", {}, 409),
+        ("move", {"status": "todo"}, 409),
+        ("move", {"status": "todo", "assignee": "zf-goldfish"}, 409),
+        ("approve", {"split": True}, 400),
+    ):
+        assert api_client.post(f"{url}/{path}", json=body).status_code == status
+    for key in (
+        "revision_count",
+        "spec_revision_comment_id",
+        "spec_approval_gate_id",
+        "triage_phase",
+        "worker_failure_retries",
+        "spawn_failure_retries",
+        "orchestrator_recovery_count",
+    ):
+        assert api_client.patch(url, json={"metadata": {key: None}}).status_code == 400
+    assert (
+        api_client.patch(url, json={"specification": "Different text"}).status_code
+        == 409
+    )
+    assert api_client.patch(url, json={"target_repos": []}).status_code == 409
+    monkeypatch.setenv("HERMES_PROFILE", "zf-orchestrator")
+    for path, body in (
+        ("triage", {"mode": "egm"}),
+        ("reject", {"feedback": "Revise"}),
+        ("approve", {}),
+    ):
+        assert (
+            api_client.post(f"{url}/{path}", json={**body, "actor": "user"}).status_code
+            == 403
+        )
+    assert _persisted_task(task_id) == initial
+    assert _persisted_activity(task_id) == activities
+    assert not api_client.get(url).json()["task"]["comments"]
+
+
+def test_one_decision_wins_concurrent_spec_gate(api_client, spec_gate):
+    _, url = spec_gate
+    body = {"expected_spec_approval_gate_id": "audit-a"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approve = pool.submit(api_client.post, f"{url}/approve", json=body)
+        reject = pool.submit(
+            api_client.post, f"{url}/reject", json={**body, "feedback": "Revise"}
+        )
+        assert sorted((approve.result().status_code, reject.result().status_code)) == [
+            200,
+            409,
+        ]
+    detail = api_client.get(url).json()
+    assert len(detail["task"]["comments"]) == 1
+
+
+def test_approved_spec_keeps_egm_membership(api_client, spec_gate):
+    task_id, url = spec_gate
+    _post(api_client, f"{url}/approve")
+    approved = _persisted_task(task_id)
+    assert json.loads(approved["metadata"])["egm"] is True
+    assert api_client.patch(url, json={"metadata": {"egm": False}}).status_code == 400
+    assert api_client.post(f"{url}/approve").status_code == 409
+    assert api_client.post(f"{url}/split").status_code == 409
+    assert _persisted_task(task_id) == approved
+
+
+def test_generic_reassignment_cannot_start_spec_audit(api_client, create_task):
+    task_id, url = create_task("Ordinary task", status="todo", assignee="zf-builder")
+    initial = _persisted_task(task_id)
+    assert api_client.patch(url, json={"assignee": "zf-goldfish"}).status_code == 409
+    assert (
+        api_client.post(
+            f"{url}/move", json={"status": "todo", "assignee": "zf-goldfish"}
+        ).status_code
+        == 409
+    )
+    assert _persisted_task(task_id) == initial
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_stop_cannot_release_or_revive_pending_spec(api_client, spec_gate, running):
+    task_id, url = spec_gate
+    if running:
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'running', assignee = 'zf-orchestrator', metadata = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            "triage_phase": "elephant_drafting",
+                            "worker_failure_retries": 1,
+                        }
+                    ),
+                    task_id,
+                ),
+            )
+    response = api_client.post(f"{url}/stop", params={"to_status": "todo"})
+    assert response.status_code == 200, response.text
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"]) == ("blocked", "human")
+    meta = json.loads(row["metadata"])
+    assert meta["egm"] is True
+    assert meta.get("worker_failure_retries", 0) == int(running)
+    _post(api_client, f"{url}/move", status="triage", assignee="human")
+    assert api_client.post(f"{url}/approve").status_code == 409
 
 
 def test_task_lifecycle_crud(api_client, create_task):
@@ -399,7 +532,6 @@ def test_recover_retires_legacy_review_cap_checkout_and_terminal_authority(
         ("duplicate", (None, None)),
         ("failed", (None, None)),
         ("created", ("zf_bug_reported", None)),
-        ("reject", ("reject_spec", "reject_spec")),
     ],
 )
 def test_dashboard_park_history_survives_recovery(
@@ -411,40 +543,29 @@ def test_dashboard_park_history_survives_recovery(
     now = 1_800_000_000
     monkeypatch.setattr(tasks_routes, "time", SimpleNamespace(time=lambda: now))
     title = "Worker queue stalls\non an empty board"
-    rejecting, linked_issue = path == "reject", path in ("created", "duplicate")
-    if rejecting:
-        endpoint, payload = "reject", {"feedback": "Revise."}
-        reason = (
-            "Maximum spec revision rounds reached (2/2). Human intervention required."
-        )
-    else:
-        _stub_bug_issues(monkeypatch, path, f"[Bug]: {title}")
-        endpoint, payload = (
-            "report-bug",
-            {"title": title, "create_issue": path != "local"},
-        )
-        reason = (
-            f"Waiting on Zero Factory bug fix: {ISSUE_URL}"
-            if linked_issue
-            else f"Internal Zero Factory defect: {title}"
-        )
-    task_id, url = create_task(title, status="triage" if rejecting else "blocked")
-    _set_block_reason(
-        task_id,
-        None if rejecting else "Different active reason",
-        {"revision_count": 1, "blocked_reason": reason},
+    linked_issue = path in ("created", "duplicate")
+    _stub_bug_issues(monkeypatch, path, f"[Bug]: {title}")
+    reason = (
+        f"Waiting on Zero Factory bug fix: {ISSUE_URL}"
+        if linked_issue
+        else f"Internal Zero Factory defect: {title}"
     )
+    task_id, url = create_task(title, status="blocked")
+    _set_block_reason(task_id, "Different active reason", {"blocked_reason": reason})
     setup = _persisted_activity(task_id)
     expected_actions, expected_history = [], []
     for actor, action in zip(("reporter", "repeat-reporter"), actions, strict=True):
-        result = _post(api_client, f"{url}/{endpoint}", actor=actor, **payload)
-        if not rejecting:
-            created_issue = action == "zf_bug_reported"
-            assert result["issue_created"] == created_issue
-            assert result.get("duplicate", False) == (
-                linked_issue and not created_issue
-            )
-            assert result["issue_url"] == (ISSUE_URL if linked_issue else None)
+        result = _post(
+            api_client,
+            f"{url}/report-bug",
+            actor=actor,
+            title=title,
+            create_issue=path != "local",
+        )
+        created_issue = action == "zf_bug_reported"
+        assert result["issue_created"] == created_issue
+        assert result.get("duplicate", False) == (linked_issue and not created_issue)
+        assert result["issue_url"] == (ISSUE_URL if linked_issue else None)
         row = _persisted_task(task_id)
         assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert (row["blocked_reason"], row["updated_at"]) == (reason, now)

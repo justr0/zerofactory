@@ -7,18 +7,27 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 import dispatcher
 from dashboard.db import init_db
 from dashboard.models import (
     TaskApproveRequest,
+    TaskRecoverRequest,
     TaskRejectRequest,
     TaskTriageRequest,
+    TaskUpdate,
 )
-from dashboard.routes.tasks import approve_task, reject_task, triage_task
+from dashboard.routes.tasks import (
+    approve_task,
+    recover_task,
+    reject_task,
+    triage_task,
+    update_task,
+)
 from dispatcher.config import _active_workers
 from dispatcher.process_manager import _register_active_worker
-from dispatcher.reaper import reap_active_workers
+from dispatcher.reaper import ProcessState, reap_active_workers
 from dispatcher.scheduler import run_dispatch_cycle
 from dispatcher.worker_spawner import spawn_agent_worker
 from tests.unit.dispatcher.test_reviewer_prompt import (
@@ -28,7 +37,7 @@ from tests.unit.dispatcher.test_reviewer_prompt import (
 )
 
 
-def reap_mock_worker(db_path: Path, task_id: str, now: int) -> None:
+def reap_mock_worker(db_path: Path, task_id: str, now: int, retcode: int = 0) -> None:
     """Reap a successful worker with matching persisted and registered evidence."""
     with (
         sqlite3.connect(str(db_path)) as conn,
@@ -50,7 +59,7 @@ def reap_mock_worker(db_path: Path, task_id: str, now: int) -> None:
         )
         conn.commit()
         proc = MagicMock(pid=pid, _zerofactory_worker_execution_id=execution_id)
-        proc.poll.return_value = 0
+        proc.poll.return_value = retcode
         assert _register_active_worker(task_id, proc, db_path, identity=identity)
 
         assert reap_active_workers(conn.cursor(), now) == 1
@@ -159,6 +168,7 @@ def test_reaper_elephant_exit_transitions_to_goldfish(test_db: Path):
                         "triage_phase": "elephant_drafting",
                         "egm": True,
                         "specification": "### System Architecture\nDefined components and contracts.",
+                        "egm_draft_saved": "test-task-egm-2",
                         "worker_pid": 8888,
                         "sessions": [{"status": "ongoing", "started_at": now}],
                     }
@@ -373,6 +383,9 @@ def test_approve_multi_repo_splits(test_db: Path):
     res = approve_task("task-split-1", TaskApproveRequest(actor="tech-lead"))
     assert "created_tasks" in res
     assert len(res["created_tasks"]) == 2
+    with pytest.raises(HTTPException) as repeated:
+        approve_task("task-split-1", TaskApproveRequest(actor="tech-lead"))
+    assert repeated.value.status_code == 409
 
     # Original parent task should be done
     with sqlite3.connect(str(test_db)) as conn:
@@ -448,22 +461,152 @@ def test_reject_first_round_returns_to_elephant(test_db: Path):
         assert "Please remove unnecessary abstractions" in comments[0]["body"]
 
 
-def test_reject_second_round_blocks_task(test_db: Path):
-    """When revision_count reaches 2, task is permanently blocked for human intervention."""
+def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
     now = int(time.time())
-    with sqlite3.connect(str(test_db)) as conn:
+    task_id = "task-revisions"
+    with sqlite3.connect(test_db) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute(
             """
             INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at)
-            VALUES ('task-rej-2', 'Spec Second Rejection', 'triage', 'human', 'P1', ?, ?, ?)
+            VALUES (?, 'Revise Spec', 'triage', 'human', 'P1', ?, ?, ?)
             """,
+            (
+                task_id,
+                json.dumps({"awaiting_approval": True, "specification": "Draft 0"}),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+
+        gate = None
+        accepted = []
+        for round_no in range(1, 5):
+            feedback = f"Address requirement {round_no}."
+            req = TaskRejectRequest(
+                feedback=f"  {feedback}  ", expected_spec_approval_gate_id=gate
+            )
+            res = reject_task(task_id, req)
+            assert (res["status"], res["assignee"]) == ("triage", "zf-orchestrator")
+            meta = res["metadata"]
+            assert meta["revision_count"] == round_no
+            assert not meta.get("permanently_blocked")
+            assert not res["spec_approval_open"]
+            comment_id = meta["spec_revision_comment_id"]
+            comment = conn.execute(
+                "SELECT body, created_at FROM task_comments WHERE id = ?", (comment_id,)
+            ).fetchone()
+            assert f"Revision Requested (Round {round_no})" in comment["body"]
+            assert comment["body"].endswith(f"\n\n{feedback}")
+            accepted.append(comment_id)
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'user', 'Ordinary note', ?)",
+                (task_id, comment["created_at"]),
+            )
+            conn.commit()
+
+            with mock_native_worker(test_db, pid=7000) as popen:
+                spawn_agent_worker(
+                    task_id,
+                    "Revise Spec",
+                    "Goal",
+                    "P1",
+                    "zf-orchestrator",
+                    str(test_db.parent),
+                    "main",
+                    metadata=json.dumps(meta),
+                )
+                prompt = prompt_from_native_worker(popen)
+                assert f"Prior draft to revise:\nDraft {round_no - 1}" in prompt
+                assert prompt.count("Latest accepted human revision feedback") == 1
+                assert (
+                    "Latest accepted human revision feedback:\n" + comment["body"]
+                    in prompt
+                )
+
+            with patch.object(
+                dispatcher, "spawn_agent_worker", return_value=(8000, "elephant")
+            ):
+                assert run_dispatch_cycle(db_path=test_db)["ok"]
+            draft = "Draft 3" if round_no == 4 else f"Draft {round_no}"
+            update_task(task_id, TaskUpdate(specification=draft))
+            reap_mock_worker(test_db, task_id, now)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (row["status"], row["assignee"]) == ("todo", "zf-goldfish")
+            with mock_native_worker(test_db, pid=7001) as popen:
+                spawn_agent_worker(
+                    task_id,
+                    "Revise Spec",
+                    "Goal",
+                    "P1",
+                    "zf-goldfish",
+                    str(test_db.parent),
+                    "main",
+                    metadata=row["metadata"],
+                )
+                prompt = prompt_from_native_worker(popen)
+                assert f"Revision Round {round_no}" in prompt
+                assert f"```markdown\n{draft}\n```" in prompt
+            with patch.object(
+                dispatcher, "spawn_agent_worker", return_value=(8001, "goldfish")
+            ):
+                assert run_dispatch_cycle(db_path=test_db)["ok"]
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-goldfish', '### SPEC AUDIT: REVISION REQUESTED', ?)",
+                (task_id, now),
+            )
+            conn.commit()
+            reap_mock_worker(test_db, task_id, now)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert (row["status"], row["assignee"]) == ("triage", "human")
+            gate = json.loads(row["metadata"])["spec_approval_gate_id"]
+            assert gate != req.expected_spec_approval_gate_id
+            with pytest.raises(HTTPException) as stale_reject:
+                reject_task(task_id, req)
+            with pytest.raises(HTTPException) as stale_approve:
+                approve_task(
+                    task_id,
+                    TaskApproveRequest(
+                        expected_spec_approval_gate_id=req.expected_spec_approval_gate_id
+                    ),
+                )
+            assert (
+                stale_reject.value.status_code == stale_approve.value.status_code == 409
+            )
+
+        assert [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM task_comments WHERE task_id = ? AND body LIKE '%[Revision Requested%' ORDER BY id",
+                (task_id,),
+            )
+        ] == accepted
+        result = approve_task(
+            task_id, TaskApproveRequest(expected_spec_approval_gate_id=gate)
+        )
+        assert (result["status"], result["assignee"]) == ("todo", "zf-builder")
+        assert result["metadata"]["revision_count"] == 4
+
+
+@pytest.mark.parametrize("prior_spec", ["Stale draft", " "])
+def test_clean_elephant_exit_without_save_uses_failure_budget(test_db, prior_spec):
+    now = int(time.time())
+    with sqlite3.connect(test_db) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+            "VALUES ('draft', 'Draft', 'running', 'zf-orchestrator', 'P1', ?, ?, ?)",
             (
                 json.dumps(
                     {
-                        "triage_phase": "human_approval",
-                        "awaiting_approval": True,
-                        "revision_count": 1,
-                        "specification": "Second spec draft",
+                        "egm": True,
+                        "triage_phase": "elephant_drafting",
+                        "worker_pid": 8899,
+                        "specification": prior_spec,
                     }
                 ),
                 now,
@@ -471,21 +614,100 @@ def test_reject_second_round_blocks_task(test_db: Path):
             ),
         )
         conn.commit()
+        reap_mock_worker(test_db, "draft", now)
+        status, assignee, metadata = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = 'draft'"
+        ).fetchone()
+        assert (status, assignee) == ("triage", "zf-orchestrator")
+        meta = json.loads(metadata)
+        assert meta["worker_failure_retries"] == 1
+        assert "without saving a draft" in meta["last_worker_failure"]["reason"]
+        assert meta["specification"] == prior_spec
 
-    res = reject_task(
-        "task-rej-2", TaskRejectRequest(feedback="Still too complex", actor="reviewer")
-    )
-    assert res["status"] == "blocked"
-    assert res["assignee"] == "human"
 
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM tasks WHERE id = 'task-rej-2'").fetchone()
-        meta = json.loads(row["metadata"])
-        assert meta["revision_count"] == 2
-        assert meta.get("permanently_blocked") is True
-        assert "Maximum spec revision rounds reached" in meta.get("blocked_reason", "")
-        assert row["blocked_reason"] == meta["blocked_reason"]
+@pytest.mark.parametrize("lost", [False, True])
+def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, lost):
+    now = int(time.time())
+    with sqlite3.connect(test_db) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+            "VALUES ('audit', 'Audit', 'todo', 'zf-goldfish', 'P1', ?, ?, ?)",
+            (
+                json.dumps(
+                    {
+                        "egm": True,
+                        "triage_phase": "goldfish_auditing",
+                        "specification": "Revised draft",
+                        "revision_count": 3,
+                    }
+                ),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        for retry in range(1, dispatcher.get_max_worker_retries() + 1):
+            with patch.object(
+                dispatcher, "spawn_agent_worker", return_value=(8900, "goldfish")
+            ):
+                assert run_dispatch_cycle(db_path=test_db)["ok"]
+            if lost:
+                identity = mock_worker_identity(8900, test_db, f"{8900:032x}")
+                conn.execute(
+                    "UPDATE tasks SET metadata = json_set(metadata, '$.worker_process_identity', json(?)) WHERE id = 'audit'",
+                    (json.dumps(identity),),
+                )
+                conn.commit()
+                with (
+                    patch.dict(_active_workers, clear=True),
+                    patch(
+                        "dispatcher.reaper._probe_worker",
+                        return_value=(None, ProcessState.CRASHED),
+                    ),
+                    patch.object(
+                        dispatcher, "terminate_worker_process", return_value=True
+                    ),
+                ):
+                    conn.row_factory = sqlite3.Row
+                    assert reap_active_workers(conn.cursor(), now) == 1
+                    conn.commit()
+            else:
+                reap_mock_worker(test_db, "audit", now, retcode=1)
+            status, assignee, metadata = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = 'audit'"
+            ).fetchone()
+            meta = json.loads(metadata)
+            assert meta["worker_failure_retries"] == retry
+            if lost:
+                assert meta["last_worker_failure"]["reason"] == "PID not found"
+        status, assignee, metadata = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = 'audit'"
+        ).fetchone()
+        assert (status, assignee, json.loads(metadata)["triage_phase"]) == (
+            "todo",
+            "zf-orchestrator",
+            "recovery",
+        )
+        with pytest.raises(HTTPException) as auto_recover:
+            recover_task("audit", TaskRecoverRequest(actor="zf-orchestrator"))
+        assert auto_recover.value.status_code == 409
+        with pytest.raises(HTTPException) as premature:
+            approve_task("audit")
+        assert premature.value.status_code == 409
+        with patch.object(
+            dispatcher, "spawn_agent_worker", return_value=(8901, "diagnosis")
+        ):
+            assert run_dispatch_cycle(db_path=test_db)["ok"]
+        reap_mock_worker(test_db, "audit", now)
+        res = recover_task("audit", TaskRecoverRequest(actor="operator"))
+        assert (res["status"], res["assignee"]) == ("triage", "zf-orchestrator")
+        assert res["orchestrator_recovery_count"] == 1
+        meta = json.loads(
+            conn.execute("SELECT metadata FROM tasks WHERE id = 'audit'").fetchone()[0]
+        )
+        assert meta["revision_count"] == 3
+        assert meta["triage_phase"] == "elephant_drafting"
+        assert not meta.get("awaiting_approval")
 
 
 def test_goldfish_prompt_generation(tmp_path: Path):

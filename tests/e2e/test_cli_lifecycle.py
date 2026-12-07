@@ -126,6 +126,35 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 with closing(sqlite3.connect(uri, uri=True)) as conn:
                     self.assertIsNone(conn.execute("SELECT 1 FROM tasks").fetchone())
 
+    def test_spec_cli_actor_override_does_not_grant_operator_authority(self):
+        from fastapi import HTTPException
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+                "VALUES ('gate', 'Gate', 'triage', 'human', 'P2', ?, 1, 1)",
+                (
+                    '{"awaiting_approval":true,"specification":"Draft","revision_count":3}',
+                ),
+            )
+        with patch.dict(os.environ, {"HERMES_PROFILE": "zf-orchestrator"}):
+            for action, args in (
+                ("triage", ["--mode", "egm"]),
+                ("reject", ["--feedback", "Revise"]),
+                ("approve", []),
+            ):
+                with self.assertRaises(HTTPException) as refused:
+                    self._run_cli([action, "gate", "--actor", "user", *args])
+                self.assertEqual(refused.exception.status_code, 403)
+        out = self._run_cli(["reject", "gate", "--feedback", "Human revision four"])
+        self.assertIn("Revision requested", out)
+        with sqlite3.connect(self.db_path) as conn:
+            owner, metadata = conn.execute(
+                "SELECT assignee, metadata FROM tasks WHERE id = 'gate'"
+            ).fetchone()
+        self.assertEqual(owner, "zf-orchestrator")
+        self.assertEqual(json.loads(metadata)["revision_count"], 4)
+
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.
 

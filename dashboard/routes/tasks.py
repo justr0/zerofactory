@@ -37,15 +37,21 @@ try:
     from ...paths import (
         AGENT_ROLES,
         get_active_profile,
+        is_egm_spec,
         normalize_assignee,
         resolve_profile_state_db,
+        spec_approval_open,
+        spec_worker_pending,
     )
 except (ImportError, ValueError):
     from paths import (  # type: ignore
         AGENT_ROLES,
         get_active_profile,
+        is_egm_spec,
         normalize_assignee,
         resolve_profile_state_db,
+        spec_approval_open,
+        spec_worker_pending,
     )
 
 try:
@@ -206,6 +212,14 @@ _TASK_INTENT_METADATA = frozenset(
         "worker_execution_id",
         "worker_pid",
         "worker_process_identity",
+        "egm",
+        "awaiting_approval",
+        "approved_at",
+        "approved_by",
+        "egm_draft_saved",
+        "revision_count",
+        "spec_approval_gate_id",
+        "spec_revision_comment_id",
     }
 )
 
@@ -218,6 +232,13 @@ def _validate_task_intent_metadata(metadata: dict[str, Any] | None) -> None:
             status_code=400, detail="Checkout provisioning metadata is reserved."
         )
     protected = _TASK_INTENT_METADATA.intersection(metadata or {})
+    if (metadata or {}).get("triage_phase") in (
+        "elephant_drafting",
+        "goldfish_auditing",
+        "human_approval",
+        "approved",
+    ):
+        protected = protected | {"triage_phase"}
     if protected:
         raise HTTPException(
             status_code=400,
@@ -230,6 +251,53 @@ def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None
         raise HTTPException(
             status_code=409,
             detail=f"Resolve pending checkout provisioning before {action}.",
+        )
+
+
+def _automation_actor(actor: str | None) -> bool:
+    name = (actor or "").strip().lower()
+    return name.startswith("zf-") or name in ("dispatcher", "system")
+
+
+def _spec_actor(requested: str | None) -> str:
+    active = get_active_profile()
+    return (
+        active
+        if active and _automation_actor(active)
+        else requested or active or "user"
+    )
+
+
+def _require_spec_gate(
+    task: dict, meta: dict, req: TaskApproveRequest | TaskRejectRequest, actor: str
+) -> None:
+    if _automation_actor(actor):
+        raise HTTPException(403, "Only an operator may decide on an EGM specification.")
+    if not spec_approval_open(task, meta) or (
+        "expected_spec_approval_gate_id" in req.model_fields_set
+        and req.expected_spec_approval_gate_id != meta.get("spec_approval_gate_id")
+    ):
+        raise HTTPException(
+            409,
+            "The specification approval gate is closed or has changed. Refresh the task.",
+        )
+
+
+def _clear_spec_gate(meta: dict) -> None:
+    meta["egm"] = True
+    for key in ("awaiting_approval", "spec_approval_gate_id"):
+        meta.pop(key, None)
+    if meta.get("triage_phase") == "human_approval":
+        meta.pop("triage_phase")
+
+
+def _guard_pending_spec_move(task: sqlite3.Row, status: str, assignee: str) -> None:
+    if assignee == "human" and status in ("triage", "blocked"):
+        return
+    if (status, assignee) != (task["status"], task["assignee"]) or status != "running":
+        raise HTTPException(
+            409,
+            "Use EGM triage or Recover to resume drafting/auditing, or approve the audited spec to release it.",
         )
 
 
@@ -646,6 +714,8 @@ def create_task(req: TaskCreate):
         status_val,
         target_assignee=req.assignee,
     )
+    if assignee_val == "zf-goldfish":
+        raise HTTPException(409, "Only EGM drafting can queue a Goldfish audit.")
     tags_json = json.dumps(req.tags or [])
     metadata_json = "{}"
 
@@ -1030,6 +1100,8 @@ def _get_task_sessions(task_id: str):
                 "ui_column",
                 "pr_url",
                 "pipeline_status",
+                "spec_approval_open",
+                "spec_approval_required",
                 "metadata",
                 "assignee",
                 "parents",
@@ -1458,7 +1530,13 @@ def stop_task_session(
                             s["ended_at"] = now
 
         active_sid = meta.get("session_id")
-        target_status = to_status if to_status in ["blocked", "todo"] else "blocked"
+        pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
+        cleared_phase = pending_spec and meta.get("triage_phase") == "human_approval"
+        if pending_spec:
+            _clear_spec_gate(meta)
+        target_status = (
+            "todo" if to_status == "todo" and not pending_spec else "blocked"
+        )
         blocked_reason = (
             "AI session stopped by user" if target_status == "blocked" else None
         )
@@ -1474,6 +1552,14 @@ def stop_task_session(
         transition_metadata_patch = meta
         if stop_cleanup_targets or resolved_quarantine:
             transition_metadata_patch = dict(meta)
+        if pending_spec:
+            transition_metadata_patch = {
+                **transition_metadata_patch,
+                "awaiting_approval": None,
+                "spec_approval_gate_id": None,
+            }
+            if cleared_phase:
+                transition_metadata_patch["triage_phase"] = None
         if stop_cleanup_targets:
             transition_metadata_patch["reviewer_handoff_worker_stop_unconfirmed"] = None
             transition_metadata_patch["worker_teardown_unconfirmed"] = None
@@ -1755,6 +1841,25 @@ def update_task(task_id: str, req: TaskUpdate):
                 cursor, effective_board, req.target_repos
             )
         cleaned_metadata = dict(req.metadata) if req.metadata is not None else None
+        pending_spec = is_egm_spec(existing_meta) and not existing_meta.get(
+            "approved_at"
+        )
+        if pending_spec and set(cleaned_metadata or {}).intersection(
+            {
+                "triage_phase",
+                "worker_failure_retries",
+                "spawn_failure_retries",
+                "spawn_failure_origin",
+                "last_spawn_failure",
+                "orchestrator_recovery_count",
+                "permanently_blocked",
+                "awaiting_interview",
+                "spawning_at",
+            }
+        ):
+            raise HTTPException(
+                400, "EGM lifecycle and retry metadata are managed by task transitions."
+            )
         if cleaned_metadata and {"blocked_reason", "blocked_reason_type"}.intersection(
             cleaned_metadata
         ):
@@ -1780,6 +1885,60 @@ def update_task(task_id: str, req: TaskUpdate):
             params.append(cleaned_repo_alias or None)
             changes.append(f"repo_alias set to {req.repo_alias}")
 
+        proposed = cleaned_metadata or {}
+        spec = proposed.get("specification", req.specification)
+        if pending_spec and (
+            "specification" in proposed or req.specification is not None
+        ):
+            drafting = (
+                m_row["status"],
+                m_row["assignee"],
+                existing_meta.get("triage_phase"),
+            ) == (
+                "running",
+                "zf-orchestrator",
+                "elephant_drafting",
+            )
+            if not drafting:
+                raise HTTPException(
+                    409, "Start a new EGM drafting run to change the specification."
+                )
+            existing_meta["egm_draft_saved"] = (
+                existing_meta.get("worker_execution_id")
+                if str(spec or "").strip()
+                else None
+            )
+        if (
+            pending_spec
+            and (
+                board_changed
+                or (
+                    req.repo_alias is not None
+                    and cleaned_repo_alias != m_row["repo_alias"]
+                )
+                or (req.pr_url is not None and req.pr_url != m_row["pr_url"])
+                or (
+                    ("target_repos" in proposed or req.target_repos is not None)
+                    and proposed.get("target_repos", cleaned_target_repos)
+                    != existing_meta.get("target_repos")
+                )
+            )
+            and (
+                spec_worker_pending(dict(m_row), existing_meta)
+                or existing_meta.get("triage_phase")
+                in (
+                    "goldfish_auditing",
+                    "human_approval",
+                )
+                or existing_meta.get("awaiting_approval")
+                or req.pr_url
+            )
+        ):
+            raise HTTPException(
+                409,
+                "Park the EGM task and redraft before changing its repository scope.",
+            )
+
         assignee_changed = False
         if req.assignee is not None:
             asgn = resolve_status_assignee(
@@ -1792,6 +1951,10 @@ def update_task(task_id: str, req: TaskUpdate):
             params.append(asgn)
             changes.append(f"assignee changed to {asgn}")
             assignee_changed = asgn != m_row["assignee"]
+            if assignee_changed and (pending_spec or asgn == "zf-goldfish"):
+                raise HTTPException(
+                    409, "Use the EGM workflow to change specification ownership."
+                )
         if (
             assignee_changed
             or any(
@@ -2115,6 +2278,7 @@ def move_task(
         except Exception:
             pass
         _require_checkout_provisioned(meta, "moving this task")
+        pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         move_t0 = log_step_start(
             "move",
             task_id,
@@ -2523,7 +2687,7 @@ def move_task(
             meta["blocked_reason_type"] = "human-gate"
         should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
-        if req.status in ("todo", "running", "done"):
+        if req.status in ("todo", "running", "done") and not pending_spec:
             if "last_worker_failure" in meta:
                 meta.pop("last_worker_failure", None)
                 meta_updated = True
@@ -2563,6 +2727,26 @@ def move_task(
             target_assignee=getattr(req, "assignee", None),
             metadata=meta,
         )
+        if pending_spec:
+            cancel_spec = new_status == "done" and not _automation_actor(
+                _spec_actor(req.actor)
+            )
+            if cancel_spec:
+                should_stop_worker = True
+            else:
+                _guard_pending_spec_move(curr, new_status, resolved_assignee)
+            if cancel_spec or (
+                resolved_assignee == "human"
+                and (new_status, resolved_assignee) != (prev_status, curr["assignee"])
+            ):
+                clear_phase = meta.get("triage_phase") == "human_approval"
+                _clear_spec_gate(meta)
+                meta.update(awaiting_approval=None, spec_approval_gate_id=None)
+                if clear_phase:
+                    meta["triage_phase"] = None
+                meta_updated = True
+        elif resolved_assignee == "zf-goldfish" and curr["assignee"] != "zf-goldfish":
+            raise HTTPException(409, "Only EGM drafting can queue a Goldfish audit.")
         if meta.get("reviewer_orphan_recovered") and (
             new_status != "todo" or resolved_assignee != "zf-reviewer"
         ):
@@ -2594,7 +2778,7 @@ def move_task(
                 meta_updated = True
         assignee_changed = resolved_assignee != curr["assignee"]
         new_assignee = resolved_assignee
-        if assignee_changed:
+        if assignee_changed and not pending_spec:
             _clear_spawn_failure_state(meta)
             meta_updated = True
 
@@ -3445,7 +3629,7 @@ def triage_task(
     init_db()
     now = int(time.time())
     effective_mode = (mode or (req.mode if req else None) or "grill").strip().lower()
-    actor = (req.actor if req and req.actor else None) or get_active_profile() or "user"
+    actor = _spec_actor(req.actor if req else None)
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -3463,6 +3647,24 @@ def triage_task(
             meta = {}
 
         _require_checkout_provisioned(meta, "sending this task to triage")
+        pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
+        if effective_mode == "egm" or pending_spec:
+            if _automation_actor(actor):
+                raise HTTPException(403, "Only an operator may start EGM drafting.")
+            if (
+                effective_mode != "egm"
+                or task.get("pr_url")
+                or spec_worker_pending(task, meta)
+            ):
+                raise HTTPException(
+                    409,
+                    "An EGM restart requires a worker-free task without a PR and EGM mode.",
+                )
+            if meta.get("permanently_blocked"):
+                raise HTTPException(409, "Use Recover to resume a failed EGM worker.")
+            _clear_spec_gate(meta)
+            meta.pop("approved_at", None)
+            meta.pop("approved_by", None)
 
         meta.pop("blocked_reason", None)
         meta.pop("blocked_reason_type", None)
@@ -3528,7 +3730,12 @@ def split_task(task_id: str, req: TaskSplitRequest | None = None):
 
 
 def _split_task(
-    conn: sqlite3.Connection, task_id: str, req: TaskSplitRequest, now: int
+    conn: sqlite3.Connection,
+    task_id: str,
+    req: TaskSplitRequest,
+    now: int,
+    *,
+    approved_egm: bool = False,
 ):
     with conn:
         cursor = conn.cursor()
@@ -3546,6 +3753,10 @@ def _split_task(
                 meta = {}
 
         _require_checkout_provisioned(meta, "splitting this task")
+        if is_egm_spec(meta) and not approved_egm:
+            raise HTTPException(
+                409, "Use approve --split at the EGM specification approval gate."
+            )
 
         # 1. Determine repos to split into
         target_repos: list[str] = []
@@ -3561,8 +3772,8 @@ def _split_task(
             target_repos = [
                 str(r).strip() for r in meta["target_repos"] if str(r).strip()
             ]
-        else:
-            # Fallback to all repositories on the board
+        elif not approved_egm:
+            # Legacy non-EGM fallback to all repositories on the board
             cursor.execute(
                 "SELECT repo_alias FROM board_repositories WHERE board_slug = ? ORDER BY id ASC",
                 (board_slug,),
@@ -3578,6 +3789,9 @@ def _split_task(
                 status_code=400,
                 detail=f"At least 2 target repositories are required to split task (found: {target_repos})",
             )
+
+        if approved_egm:
+            _validate_linked_repo_aliases(cursor, board_slug, target_repos)
 
         # 2. Build child tasks per repo
         created_tasks: list[dict[str, Any]] = []
@@ -3626,6 +3840,8 @@ def _split_task(
                 "sessions",
                 "target_repos",
                 "decomposed_into",
+                "spec_approval_gate_id",
+                "spec_revision_comment_id",
             ):
                 child_meta.pop(k, None)
             child_meta["decomposed_from"] = task_id
@@ -3766,6 +3982,17 @@ def reply_interview(task_id: str, req: InterviewReply):
                 detail=f"Task '{task_id}' does not have a pending interview",
             )
         _require_checkout_provisioned(meta, "resuming triage for this task")
+        if is_egm_spec(meta) and not meta.get("approved_at"):
+            if _automation_actor(get_active_profile()):
+                raise HTTPException(
+                    403, "Only an operator may answer an EGM interview."
+                )
+            if spec_worker_pending(task, meta):
+                raise HTTPException(
+                    409, "Wait for the EGM worker to finish before resuming triage."
+                )
+            _clear_spec_gate(meta)
+            meta["spec_approval_gate_id"] = None
 
         selection = req.selection.strip()
         if not selection:
@@ -3855,6 +4082,20 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             meta = {}
 
         _require_checkout_provisioned(meta, "recovering this task")
+        pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
+        spec_phase = meta.get("triage_phase")
+        if pending_spec:
+            actor = _spec_actor(req.actor)
+            if _automation_actor(actor):
+                raise HTTPException(
+                    409,
+                    "EGM recovery requires an operator; block with findings or report a platform defect.",
+                )
+            if task["status"] != "blocked" or spec_worker_pending(task, meta):
+                raise HTTPException(
+                    409, "Only a parked, worker-free EGM task can be recovered."
+                )
+            _clear_spec_gate(meta)
 
         if meta.get("operator_pr_hold") is True and (
             is_agent or actor in ("system", "dispatcher")
@@ -4044,6 +4285,21 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 meta.pop("triage_phase", None)
         else:
             meta.pop("triage_phase", None)
+
+        if pending_spec:
+            if (
+                assignee == "zf-goldfish"
+                and meta.get("triage_phase") == "goldfish_auditing"
+            ) or (
+                spec_phase == "goldfish_auditing"
+                and str(meta.get("specification") or "").strip()
+            ):
+                target_status, assignee = "todo", "zf-goldfish"
+                meta["triage_phase"] = "goldfish_auditing"
+            else:
+                target_status, assignee = "triage", "zf-orchestrator"
+                meta["triage_phase"] = "elephant_drafting"
+            meta.pop("awaiting_interview", None)
 
         if not (
             target_status in ("todo", "triage")
@@ -4415,6 +4671,8 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
 
         recovery_count = _bug_report_recovery_count(meta, outcome=f" {not_recorded}")
         now = int(time.time())
+        if is_egm_spec(meta) and not meta.get("approved_at"):
+            _clear_spec_gate(meta)
         meta.pop("triage_phase", None)
         cursor = conn.cursor()
         if current["status"] == "done":
@@ -4473,7 +4731,7 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         req = TaskApproveRequest()
     init_db()
     now = int(time.time())
-    actor = req.actor or get_active_profile() or "user"
+    actor = _spec_actor(req.actor)
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -4492,6 +4750,14 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
 
         _require_checkout_provisioned(meta, "approving this task")
 
+        egm = is_egm_spec(meta)
+        if egm or "expected_spec_approval_gate_id" in req.model_fields_set:
+            _require_spec_gate(task, meta, req, actor)
+            aliases = meta.get("target_repos") or (
+                [task["repo_alias"]] if task.get("repo_alias") else []
+            )
+            _validate_linked_repo_aliases(cursor, task.get("board_slug"), aliases)
+            _clear_spec_gate(meta)
         meta.pop("awaiting_approval", None)
         meta["approved_at"] = now
         meta["approved_by"] = actor
@@ -4507,7 +4773,9 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
                 "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(meta), now, task_id),
             )
-            return _split_task(conn, task_id, TaskSplitRequest(actor=actor), now)
+            return _split_task(
+                conn, task_id, TaskSplitRequest(actor=actor), now, approved_egm=egm
+            )
         else:
             target_status = "todo"
             assignee = "zf-builder"
@@ -4552,7 +4820,10 @@ def reject_task(task_id: str, req: TaskRejectRequest):
     """Reject or request revision on a drafted specification in triage."""
     init_db()
     now = int(time.time())
-    actor = req.actor or get_active_profile() or "user"
+    actor = _spec_actor(req.actor)
+    feedback = req.feedback.strip()
+    if not feedback:
+        raise HTTPException(422, "Revision feedback must not be blank.")
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -4571,28 +4842,27 @@ def reject_task(task_id: str, req: TaskRejectRequest):
 
         _require_checkout_provisioned(meta, "requesting a revision of this task")
 
-        meta.pop("awaiting_approval", None)
-        if task["status"] == "done":
-            meta.pop("manual_close_renewal_pr", None)
-        retire_review_park(cursor, task_id, meta, actor=actor, now=now)
-        revision_count = int(meta.get("revision_count", 0)) + 1
+        _require_spec_gate(task, meta, req, actor)
+        _clear_spec_gate(meta)
+        revision_count = _session_counter(meta.get("revision_count")) + 1
         meta["revision_count"] = revision_count
 
         comment_body = (
-            f"🔄 **[Revision Requested (Round {revision_count}/2)]** by `{actor}`:\n\n"
-            f"{req.feedback.strip()}"
+            f"🔄 **[Revision Requested (Round {revision_count})]** by `{actor}`:\n\n"
+            f"{feedback}"
         )
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
             (task_id, actor, comment_body, now),
         )
 
+        meta["spec_revision_comment_id"] = cursor.lastrowid
         # Capture human rejection feedback as a reusable rejected_path anti-pattern memory
         try:
             record_rejection_memory(
                 conn,
                 board_slug=task.get("board_slug"),
-                feedback=req.feedback,
+                feedback=feedback,
                 task_id=task_id,
                 task_title=task.get("title"),
                 author=actor,
@@ -4600,45 +4870,20 @@ def reject_task(task_id: str, req: TaskRejectRequest):
         except Exception as _mem_err:
             _log.debug("Auto-record memory from reject_task failed: %s", _mem_err)
 
-        if revision_count >= 2:
-            meta["permanently_blocked"] = True
-            meta["blocked_reason"] = (
-                "Maximum spec revision rounds reached (2/2). Human intervention required."
-            )
-            meta["blocked_reason_type"] = "human-gate"
-            park_task_with_reason(
-                cursor,
-                task_id,
-                actor=actor,
-                now=now,
-                previous_status=task_row["status"],
-                previous_reason=task_row["blocked_reason"],
-                reason=meta["blocked_reason"],
-                metadata_json=json.dumps(meta),
-                explicit_block=True,
-            )
-            log_activity(
-                conn,
-                task_id,
-                actor,
-                "reject_spec",
-                f"Max revision rounds reached (2/2); task blocked by {actor}",
-            )
-        else:
-            meta["triage_phase"] = "elephant_drafting"
-            meta.pop("blocked_reason", None)
-            meta.pop("blocked_reason_type", None)
-            cursor.execute(
-                "UPDATE tasks SET status = 'triage', assignee = 'zf-orchestrator', blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
-            )
-            log_activity(
-                conn,
-                task_id,
-                actor,
-                "reject_spec",
-                f"Revision requested by {actor} (round {revision_count}/2); returned to zf-orchestrator",
-            )
+        meta["triage_phase"] = "elephant_drafting"
+        meta.pop("blocked_reason", None)
+        meta.pop("blocked_reason_type", None)
+        cursor.execute(
+            "UPDATE tasks SET status = 'triage', assignee = 'zf-orchestrator', blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(meta), now, task_id),
+        )
+        log_activity(
+            conn,
+            task_id,
+            actor,
+            "reject_spec",
+            f"Revision requested by {actor} (round {revision_count}); returned to zf-orchestrator",
+        )
 
         conn.commit()
 

@@ -63,7 +63,11 @@ def _stop_owned_spawned_process(
 
 
 def _task_comments_context(
-    task_id: str, role: str, heading: str, db_path: str | Path | None = None
+    task_id: str,
+    role: str,
+    heading: str,
+    db_path: str | Path | None = None,
+    revision_comment_id: int | None = None,
 ) -> str:
     """Format prior task discussion for triage prompt context."""
     try:
@@ -73,14 +77,15 @@ def _task_comments_context(
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT author, body, created_at FROM task_comments "
-                "WHERE task_id = ? ORDER BY created_at ASC",
+                "SELECT id, author, body FROM task_comments "
+                "WHERE task_id = ? ORDER BY created_at, id",
                 (task_id,),
             ).fetchall()
         if not rows:
             return ""
         comment_blocks = [
-            f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
+            f"### Comment #{idx} (by @{row['author']})"
+            f"{' — Latest accepted human revision feedback' if row['id'] == revision_comment_id else ''}:\n{row['body']}"
             for idx, row in enumerate(rows, 1)
         ]
         return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
@@ -524,6 +529,7 @@ def spawn_agent_worker(
             "orchestrator",
             "### 💬 Previous Discussion & Human Responses:",
             db_path=effective_db_path,
+            revision_comment_id=task_meta.get("spec_revision_comment_id"),
         )
 
         openwiki_info = ""
@@ -557,20 +563,32 @@ def spawn_agent_worker(
                 f"- Last Worker Failure: {failure_info}\n"
                 f"- Last Precommit Error:\n{precommit_err}\n\n"
                 f"Diagnose the root cause and execute EXACTLY ONE of the following CLI actions before exiting:\n"
-                f"1. RECOVERABLE PROJECT CODE / TEST FAILURE:\n"
-                f"   If zf-builder can fix this with concrete diagnostic guidance:\n"
-                f'   hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
-                f"2. ZERO FACTORY INTERNAL PLATFORM BUG:\n"
+                + (
+                    "This task has a pending EGM specification. Do not run Recover; only a human can resume drafting or auditing.\n"
+                    if task_meta.get("egm") and not task_meta.get("approved_at")
+                    else f'For a recoverable project failure: hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
+                )
+                + f"ZERO FACTORY INTERNAL PLATFORM BUG:\n"
                 f"   If the failure was caused by a defect in Zero Factory itself (dispatcher, worktree, CLI, state machine):\n"
                 f'   hermes zerofactory report-bug --task {task_id} --title "<bug summary>" --root-cause "<diagnosis>"\n'
-                f"3. EXTERNAL / INFRASTRUCTURE BLOCKER REQUIRING HUMAN:\n"
+                f"OTHER FAILURE REQUIRING HUMAN (include your findings):\n"
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
                 f'   hermes zerofactory block {task_id} --reason "<clear explanation for the human operator>"\n'
             )
         elif is_egm:
+            prior_draft = (
+                task_meta.get("specification")
+                if task_meta.get("revision_count")
+                else None
+            )
             goal_instructions = (
-                f"Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
-                f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
+                "Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
+                + (
+                    f"### Prior draft to revise:\n{prior_draft}\n\n"
+                    if prior_draft
+                    else ""
+                )
+                + f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
                 f"Your job is to deeply investigate the codebase, resolve ambiguities, and draft an airtight, minimal technical specification.\n"
                 f"Zero Factory adheres to 'stateless workers, stateful substrate': all decisions must be recorded in durable documentation (openwiki/, memory, and task metadata) so downstream workers operate without ambiguity.\n\n"
                 f"1. GROUND IN DOCUMENTATION & REPOSITORY PATTERNS:\n"
@@ -600,7 +618,7 @@ def spawn_agent_worker(
                 f"     * Step-by-step implementation plan\n"
                 f"     * Concrete, testable acceptance criteria\n"
                 f"     * YAGNI & Ponytail justification\n"
-                f"   - Record the finalized specification:\n"
+                f"   - Save the finalized specification on this run, even if it matches the prior draft:\n"
                 f'     hermes zerofactory update {task_id} --specification "<full specification markdown>"\n'
                 f"   - Record any new conventions or architectural decisions into board memory:\n"
                 f'     hermes zerofactory memory add --board {board_slug or "default"} "<rule or decision>" --category decision\n'

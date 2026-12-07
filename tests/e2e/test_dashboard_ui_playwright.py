@@ -289,6 +289,72 @@ def test_board_creation_git_slug_fallbacks_playwright(tmp_path, monkeypatch):
         thread.join(timeout=5)
 
 
+def test_spec_revision_dialog_rejects_superseded_gate_playwright(
+    make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    title = "Spec with an open revision dialog"
+    task_id = make_dashboard_task(title, status="triage", assignee="human")
+    metadata = {
+        "triage_phase": "human_approval",
+        "specification": "Audited draft",
+        "revision_count": 2,
+    }
+
+    def open_gate(gate_id):
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            **metadata,
+                            "spec_approval_gate_id": gate_id,
+                            "specification": f"Draft for {gate_id}",
+                        }
+                    ),
+                    task_id,
+                ),
+            )
+
+    open_gate("first-audit")
+    page.goto(url)
+    page.locator(f'[role="button"][aria-label$="{title}"]').click()
+    revision = page.get_by_role("button", name="Request Revision")
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Split into Todo")).to_have_count(0)
+    revision.click()
+    open_gate("second-audit")  # A rerun replaces the gate without incrementing history.
+    path = f"/api/plugins/zerofactory/tasks/{task_id}/reject"
+    feedback = page.get_by_placeholder(
+        "Describe what needs to change in the specification..."
+    )
+    send = page.get_by_role("button", name="Send Revision Feedback")
+    feedback.fill("Clarify the accepted input.")
+    with _expect_response(page, path, "POST") as stale:
+        send.click()
+    assert stale.value.status == 409
+    assert (
+        stale.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "first-audit"
+    )
+    expect(page.get_by_text("Revision request failed:", exact=False)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    revision.click()
+    feedback.fill("Clarify the updated input.")
+    with _expect_response(page, path, "POST") as accepted:
+        send.click()
+    assert accepted.value.status == 200
+    assert (
+        accepted.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "second-audit"
+    )
+    expect(page.get_by_text("Human revisions: 3", exact=True)).to_be_visible()
+
+
 def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):
     from dashboard.db import get_db_conn
 
@@ -913,11 +979,22 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
 
     task_path = create(pending_title, awaiting_interview=True)
     create(empty_title)
-    approval_path = create(
-        approval_title,
-        triage_phase="human_approval",
-        specification="Use stable keys in the public API.",
-    )
+    from dashboard.db import get_db_conn
+
+    approval_path = create(approval_title)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (
+                json.dumps(
+                    {
+                        "triage_phase": "human_approval",
+                        "specification": "Use stable keys in the public API.",
+                    }
+                ),
+                approval_path.rsplit("/", 1)[1],
+            ),
+        )
     interview_path = f"{task_path}/interview"
     question = "Which key format should we use?"
     body = (

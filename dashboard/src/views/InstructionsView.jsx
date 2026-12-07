@@ -287,7 +287,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   title: "Human Release Gate",
                   badge: "Human ➔ Todo",
                   bcolor: "text-sky-100 bg-sky-900/90 border-sky-500/70",
-                  desc: "Operator approves in Human (spec_approval) via UI or CLI (approve [--split]), promoting single-repo tasks to Todo (building) or splitting multi-repo epics."
+                  desc: "At spec_approval, approve to release work (approve --split for multi-repo specs), or request another revision with feedback. Human requests have no fixed cap. Each revision is redrafted by zf-orchestrator and audited again by zf-goldfish before the next decision. Worker retry and PR review limits are unchanged. Recover on a parked, unapproved EGM task resumes drafting or auditing, not implementation."
                 },
                 {
                   num: "4",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator
@@ -1484,6 +1485,29 @@ def reap_active_workers(
                 )
                 reaped += 1
                 continue
+            missing_draft = (
+                retcode == 0
+                and row_status == "running"
+                and not meta.get("awaiting_interview")
+                and (
+                    (
+                        curr_asgn == "zf-orchestrator"
+                        and meta.get("triage_phase") == "elephant_drafting"
+                        and (
+                            not worker_execution_id
+                            or meta.get("egm_draft_saved") != worker_execution_id
+                        )
+                    )
+                    or (
+                        curr_asgn == "zf-goldfish"
+                        and not str(meta.get("specification") or "").strip()
+                    )
+                )
+            )
+            if missing_draft:
+                retcode = (
+                    1  # Treat missing output as a failure under the existing budget.
+                )
             if retcode == 0:
                 cursor.execute(
                     "SELECT assignee, status, title FROM tasks WHERE id = ?",
@@ -1558,8 +1582,10 @@ def reap_active_workers(
                 elif curr_asgn == "zf-goldfish":
                     target_status = "triage"
                     target_asgn = "human"
+                    meta["egm"] = True
                     meta["triage_phase"] = "human_approval"
                     meta["awaiting_approval"] = True
+                    meta["spec_approval_gate_id"] = uuid.uuid4().hex
                 elif curr_asgn == "zf-orchestrator" and (
                     meta.get("triage_phase") == "elephant_drafting"
                     or meta.get("egm")
@@ -1567,6 +1593,8 @@ def reap_active_workers(
                 ):
                     target_status = "todo"
                     target_asgn = "zf-goldfish"
+                    meta["egm"] = True
+                    meta["egm_draft_saved"] = None
                     meta["triage_phase"] = "goldfish_auditing"
                 elif curr_stat in ("blocked", "todo", "triage"):
                     target_status = curr_stat
@@ -1701,9 +1729,18 @@ def reap_active_workers(
                 fail_retries = int(meta.get("worker_failure_retries", 0)) + 1
                 meta["worker_failure_retries"] = fail_retries
                 meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
+                failure = (
+                    "Worker exited without saving a draft for this run"
+                    if missing_draft
+                    else f"Worker process exited with code {retcode}"
+                )
+                if missing_draft:
+                    meta["last_worker_failure"]["reason"] = failure
                 max_worker_retries = _d().get_max_worker_retries()
                 if fail_retries >= max_worker_retries:
                     reason = f"Worker process failed {fail_retries} times (limit {max_worker_retries})"
+                    if missing_draft:
+                        reason += f": {failure}"
                     meta["blocked_reason"] = reason
                     if (
                         curr_asgn != "zf-orchestrator"
@@ -1765,7 +1802,7 @@ def reap_active_workers(
                         retcode,
                     )
                 else:
-                    reason = f"Worker process exited with code {retcode} (attempt {fail_retries}/{max_worker_retries})"
+                    reason = f"{failure} (attempt {fail_retries}/{max_worker_retries})"
                     meta["blocked_reason"] = reason
                     retry_status = (
                         "triage"

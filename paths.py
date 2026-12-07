@@ -230,6 +230,56 @@ def resolve_status_assignee(
     return cand if cand != UNASSIGNED else "zf-builder"
 
 
+def is_egm_spec(meta: dict[str, Any]) -> bool:
+    return bool(
+        meta.get("egm") is True
+        or meta.get("awaiting_approval")
+        or meta.get("triage_phase")
+        in ("elephant_drafting", "goldfish_auditing", "human_approval")
+    )
+
+
+def spec_worker_pending(task: dict[str, Any], meta: dict[str, Any]) -> bool:
+    return bool(
+        task.get("status") == "running"
+        or task.get("worker_pid")
+        or any(
+            meta.get(key)
+            for key in (
+                "worker_pid",
+                "worker_execution_id",
+                "worker_process_identity",
+                "spawning_at",
+                "pending_worker_transition",
+                "pending_worker_timeout",
+                "superseded_worker_stop_pending",
+                "worker_teardown_unconfirmed",
+                "reviewer_handoff_worker_stop_unconfirmed",
+            )
+        )
+    )
+
+
+def spec_approval_open(task: dict[str, Any], meta: dict[str, Any]) -> bool:
+    phase = meta.get("triage_phase")
+    return bool(
+        (task.get("status"), task.get("assignee")) == ("triage", "human")
+        and (phase == "human_approval" or (not phase and meta.get("awaiting_approval")))
+        and str(meta.get("specification") or "").strip()
+        and not task.get("pr_url")
+        and "pending_checkout_add" not in meta
+        and not any(
+            meta.get(key)
+            for key in (
+                "approved_at",
+                "awaiting_interview",
+                "permanently_blocked",
+            )
+        )
+        and not spec_worker_pending(task, meta)
+    )
+
+
 def derive_task_stage(
     status: str | None,
     assignee: str | None,

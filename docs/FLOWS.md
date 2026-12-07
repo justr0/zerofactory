@@ -475,6 +475,12 @@ flowchart LR
   persist a deduplicated `rejected_path` memory into `board_memories` + Mem0 so future runs on
   the board avoid repeating rejected approaches.
 
+### Human-requested EGM revisions
+
+At an open `spec_approval` gate, an operator can approve (including EGM splits) or request another revision. `POST /tasks/{id}/reject` trims and records the feedback in a task comment, increments `revision_count`, and queues Elephant drafting. The prior draft and the accepted comment go into its prompt. The current draft worker must save a nonblank spec, even if unchanged, before Goldfish audits it. Missing output uses the existing worker failure budget. Goldfish opens the next human gate; its recommendation alone never starts another revision. Stop parks a pending spec; a human Recover resumes drafting/auditing without releasing implementation. Worker retries, autonomous recovery limits, and PR review caps are independent of the uncapped human count.
+
+Each audit opens a new `spec_approval_gate_id`. Approve and reject accept an optional `expected_spec_approval_gate_id`: omit it to act on the gate open at write time, or send the displayed ID (`null` only for a legacy gate with no ID). Stale decisions fail with HTTP 409. Repository targets and spec text cannot change under an audit or open gate; park and redraft to change the scope. An EGM split requires explicit linked targets from the audited task, not the board's current repository list.
+
 ---
 
 ## 7. Git & PR Pipeline (all deterministic)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import site
 import sqlite3
 import stat
 import subprocess
@@ -38,6 +39,9 @@ def _subprocess_env(hermes_home: Path, db_path: Path, bin_dir: Path) -> dict[str
     env = os.environ.copy()
     env.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
     env.update(fake_home_env(hermes_home.parent))
+    # Changing HOME must not hide dependencies installed via pip --user.
+    if site.ENABLE_USER_SITE and (user_base := site.getuserbase()):
+        env.setdefault("PYTHONUSERBASE", user_base)
     env["HERMES_HOME"] = str(hermes_home)
     env["ZEROFACTORY_DB"] = str(db_path)
     env["ZEROFACTORY_DISABLE_DISPATCHER"] = "0"
@@ -53,9 +57,13 @@ def _subprocess_env(hermes_home: Path, db_path: Path, bin_dir: Path) -> dict[str
 def test_subprocess_env_preserves_existing_pythonpath(tmp_path, monkeypatch):
     existing_pythonpath = str(tmp_path / "runtime-dependencies")
     ambient_home = str(tmp_path / "ambient-home")
+    user_base = str(tmp_path / "python-user-base")
     monkeypatch.setenv("PYTHONPATH", existing_pythonpath)
     monkeypatch.setenv("HOME", ambient_home)
     monkeypatch.setenv("USERPROFILE", ambient_home)
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", True)
+    monkeypatch.setattr(site, "USER_BASE", user_base)
 
     env = _subprocess_env(tmp_path / "hermes", tmp_path / "db", tmp_path / "bin")
 
@@ -65,6 +73,7 @@ def test_subprocess_env_preserves_existing_pythonpath(tmp_path, monkeypatch):
     ]
     assert env["HOME"] == str(tmp_path)
     assert env["USERPROFILE"] == str(tmp_path)
+    assert env["PYTHONUSERBASE"] == user_base
 
 
 def _run_py(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

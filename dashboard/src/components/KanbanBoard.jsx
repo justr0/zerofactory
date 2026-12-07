@@ -316,7 +316,7 @@ export function KanbanBoard(props) {
                                           { className: "inline-flex items-center px-1.5 py-0.5 rounded text-[0.6875rem] bg-slate-700/50 text-slate-300 hover:text-white cursor-pointer", title: t.comment_count + " comments" },
                                           "💬 " + t.comment_count
                                         ),
-                                        t.status !== "done" &&
+                                        t.status !== "done" && !t.spec_approval_required &&
                                         React.createElement(
                                           "button",
                                           {

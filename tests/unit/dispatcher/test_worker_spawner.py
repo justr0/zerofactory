@@ -97,14 +97,14 @@ def _spawn_triage_prompt(
         if create_comments_table:
             conn.execute(
                 "CREATE TABLE task_comments "
-                "(task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
+                "(id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
             )
             conn.executemany(
-                "INSERT INTO task_comments VALUES ('task-context', ?, ?, ?)",
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('task-context', ?, ?, ?)",
                 comments or [],
             )
             conn.execute(
-                "INSERT INTO task_comments VALUES ('other-task', 'human', ?, 5)",
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('other-task', 'human', ?, 5)",
                 ("Unrelated task comment",),
             )
 
