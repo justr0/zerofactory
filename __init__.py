@@ -1556,7 +1556,10 @@ def register(ctx: Any):
 
         elif action == "dispatch":
             res = _trigger_dispatch()
-            print(f"Dispatch result: {res.get('message', res)}")
+            if res.get("skipped"):
+                print(f"Dispatch skipped: {res['reason']}")
+            else:
+                print(f"Dispatch result: {res.get('message', res)}")
 
         elif action == "check-stuck":
             try:
@@ -1718,7 +1721,9 @@ def register(ctx: Any):
                     print(f"  ✓ {t}")
             elif cron_act == "run":
                 res = trigger_builtin_job(args.job_id)
-                if res.get("ok"):
+                if res.get("skipped"):
+                    print(f"Dispatch skipped: {res['reason']}")
+                elif res.get("ok"):
                     print(f"✓ {res.get('message')}")
                 else:
                     print(f"✗ Failed to trigger job: {res.get('error')}")

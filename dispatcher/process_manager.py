@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from pathlib import Path
@@ -40,8 +39,6 @@ _SCANNER_PROCESS_CREATION_ATTR = "_zerofactory_scanner_process_creation_time"
 _PROC_STAT_UNKNOWN = object()
 _WINDOWS_JOB_HANDLE_ENV = "ZEROFACTORY_WORKER_JOB_HANDLE"
 _WINDOWS_WRAPPER_WAIT_JOB_IDLE_ENV = "ZEROFACTORY_WORKER_WRAPPER_WAIT_JOB_IDLE"
-_WINDOWS_JOB_GUARDIANS: dict[str, subprocess.Popen] = {}
-_active_workers_lock = threading.Lock()
 
 if __package__ == "dispatcher":
     from paths import (
@@ -56,9 +53,9 @@ else:
         get_zerofactory_stop_marker_root,
     )
 
-from .config import _active_workers, _log
+from .config import _active_workers, _log, _runtime_state
 
-try:
+if __package__ == "dispatcher":
     from zf_wincompat import (
         IS_WINDOWS,
         LOCK_EX as _WIN_LOCK_EX,
@@ -66,7 +63,7 @@ try:
         flock as _win_flock,
     )
     from zf_wincompat import is_pid_alive as _win_pid_alive
-except ImportError:  # package-mode import without plugin root on sys.path
+else:
     from ..zf_wincompat import (  # type: ignore
         IS_WINDOWS,
         LOCK_EX as _WIN_LOCK_EX,
@@ -74,6 +71,9 @@ except ImportError:  # package-mode import without plugin root on sys.path
         flock as _win_flock,
     )
     from ..zf_wincompat import is_pid_alive as _win_pid_alive  # type: ignore
+
+_WINDOWS_JOB_GUARDIANS = _runtime_state.windows_job_guardians
+_active_workers_lock = _runtime_state.active_workers_lock
 
 if IS_WINDOWS:
     _MARKER_LOCK_EX = _WIN_LOCK_EX

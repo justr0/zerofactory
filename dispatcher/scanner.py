@@ -18,13 +18,12 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Any
 
 if os.name == "nt":
-    try:
+    if __package__ == "dispatcher":
         import zf_wincompat as fcntl
-    except ImportError:
+    else:
         from .. import zf_wincompat as fcntl  # type: ignore
 else:
     import fcntl
@@ -42,6 +41,7 @@ from .config import (
     _active_scanners,
     _last_idle_scan_times,
     _log,
+    _runtime_state,
     get_db_path,
 )
 from .process_manager import (
@@ -79,13 +79,13 @@ from .process_manager import (
 from .git_ops import sync_repo_main
 from .worker_spawner import build_minimal_child_env, is_unattended_approvals_enabled
 
-try:
+if __package__ == "dispatcher":
     from zf_wincompat import (
         IS_WINDOWS,
         detached_popen_kwargs,
         resolve_hermes_bin,
     )
-except ImportError:  # package-mode import without plugin root on sys.path
+else:
     from ..zf_wincompat import (  # type: ignore
         IS_WINDOWS,
         detached_popen_kwargs,
@@ -95,7 +95,7 @@ _PROC_ROOT = Path("/proc")
 _SCANNER_SCOPE_MANAGED_ATTR = "_zerofactory_scanner_scope_managed"
 _SCANNER_SCOPE_TOKEN_ATTR = "_zerofactory_scanner_scope_token"
 _SCANNER_RETIREMENT_CLAIM_ATTR = "_zerofactory_scanner_retirement_claimed"
-_scanner_registry_lock = Lock()
+_scanner_registry_lock = _runtime_state.scanner_registry_lock
 _SCANNER_SCOPE_PREFIX = "zf-scanner-"
 _LINUX_BOOT_ID_PATTERN = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"

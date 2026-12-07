@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import count
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -230,8 +231,10 @@ def _dispatch_context(db_path: Path, root: Path, spawn: MagicMock, **env: str):
     return stack
 
 
-def _run_dispatch_cycles(db_path: Path, count: int) -> bool:
-    return all(run_dispatch_cycle(db_path)["ok"] for _ in range(count))
+def _run_dispatch_cycles(db_path: Path, count: int) -> None:
+    for _ in range(count):
+        result = run_dispatch_cycle(db_path)
+        assert result["ok"] and not result.get("skipped"), result
 
 
 def _read_task(db_path: Path, task_id: str) -> dict:
@@ -313,6 +316,172 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
         cursor.connection, cursor, row, meta, row["workspace_path"],
         repo_path, board_slug, None, db_path, now,
     )
+
+
+def test_qualified_dispatch_cycle_recovers_orphan_without_using_stale_dispatcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db_path = tmp_path / "dispatch.db"
+    _init_test_db(db_path)
+    _insert_task(
+        db_path, id="review", title="Orphaned review", status="running",
+        assignee="zf-reviewer", updated_at=1, created_at=1,
+    )
+    _insert_task(
+        db_path, id="prerequisite", title="Open prerequisite", status="triage",
+        assignee="human", updated_at=1, created_at=1,
+    )
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
+            "VALUES ('prerequisite', 'review', 'blocks', 1)"
+        )
+
+    ambient_db = tmp_path / "ambient.db"
+    _init_test_db(ambient_db)
+    for database, branch in ((db_path, "release"), (ambient_db, "ambient")):
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute(
+                "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
+                "VALUES ('b1', 'primary', 'primary', 'main'), "
+                "('b1', 'release-repo', 'release-repo', ?)",
+                (branch,),
+            )
+
+    home = tmp_path / "hermes"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("ZEROFACTORY_LOCK_PATH", raising=False)
+    monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setenv("ZEROFACTORY_SPAWN_GRACE_SECONDS", "9999999999")
+    result = subprocess.run(
+        [
+            sys.executable, "-c",
+            dedent("""\
+                import os
+                import sys
+                from importlib import import_module, reload
+                from pathlib import Path
+                from types import ModuleType
+
+                # Load the real flat sibling before importing the qualified
+                # package, as a standalone invocation in this interpreter would.
+                sys.path.insert(0, sys.argv[1])
+                flat_wincompat = import_module("zf_wincompat")
+                sys.path.pop(0)
+
+                stale = ModuleType("dispatcher")
+                stale.__path__ = []
+                stale.get_db_path = lambda: Path(os.environ["ZEROFACTORY_DB"])
+                stale.get_dispatcher_lock_path = lambda: Path("stale.lock")
+                stale.reap_active_workers = lambda cursor, now: 0
+                sys.modules["dispatcher"] = stale
+                sys.modules["paths"] = ModuleType("paths")
+                sys.modules["settings"] = ModuleType("settings")
+
+                installed = ModuleType("installed_zerofactory")
+                installed.__path__ = [sys.argv[1]]
+                sys.modules[installed.__name__] = installed
+                dispatcher = import_module(f"{installed.__name__}.dispatcher")
+                scheduler = import_module(f"{dispatcher.__name__}.scheduler")
+                retained_cycle = scheduler.run_dispatch_cycle
+                reload(dispatcher)
+                wincompat = import_module(f"{installed.__name__}.zf_wincompat")
+                assert wincompat is not flat_wincompat
+                process_manager = import_module(f"{dispatcher.__name__}.process_manager")
+                scanner = import_module(f"{dispatcher.__name__}.scanner")
+                worker_spawner = import_module(f"{dispatcher.__name__}.worker_spawner")
+                assert process_manager._win_pid_alive is wincompat.is_pid_alive
+                assert process_manager._win_flock is wincompat.flock
+                for module in (scanner, worker_spawner):
+                    assert module.detached_popen_kwargs is wincompat.detached_popen_kwargs
+                    assert module.resolve_hermes_bin is wincompat.resolve_hermes_bin
+                if os.name == "nt":
+                    assert dispatcher.fcntl is scheduler.fcntl is scanner.fcntl is wincompat
+                    assert process_manager._marker_flock is wincompat.flock
+
+                selected_db = os.environ["ZEROFACTORY_DB"]
+                os.environ["HERMES_PROFILE"] = "zf-reviewer"
+                skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+                assert dispatcher.run_dispatch_cycle() == skipped
+                assert dispatcher.run_dispatch_cycle(Path(selected_db)) == skipped
+                assert not dispatcher.get_dispatcher_lock_path().exists()
+                del os.environ["HERMES_PROFILE"]
+
+                dispatcher.get_spawn_grace_seconds = lambda: 5
+                result = retained_cycle()
+                assert result["ok"] and result["reaped"] == 1, result
+                assert result["dispatched"] == 0, result
+
+                # A reviewer must get the repository base from its explicit
+                # lifecycle database, even if the ambient database disagrees.
+                os.environ["ZEROFACTORY_DB"] = sys.argv[2]
+                del os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"]
+                worker_spawner.worker_identity_capture_supported = lambda: True
+                dispatcher.digest_board_memories_context = lambda *args, **kwargs: ""
+
+                class ReviewerContextReached(Exception):
+                    pass
+
+                def check_reviewer_base(_workdir, *, target_branch, **kwargs):
+                    assert target_branch == "release", target_branch
+                    raise ReviewerContextReached
+
+                dispatcher.digest_reviewer_git_context = check_reviewer_base
+                try:
+                    dispatcher.spawn_agent_worker(
+                        "review", "Orphaned review", "", "P0", "zf-reviewer",
+                        None, None, board_slug="b1", repo_alias="release-repo",
+                        db_path=selected_db,
+                    )
+                except ReviewerContextReached:
+                    pass
+                else:
+                    raise AssertionError("reviewer context was not reached")
+
+                # Hermes may evict the plugin namespace while a previously
+                # started loop still holds its scheduler. Use the original
+                # reaper seam during the gap and after a replacement appears.
+                os.environ["ZEROFACTORY_DB"] = selected_db
+                os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"] = "1"
+                original_reaper = dispatcher.reap_active_workers
+                reaped_databases = []
+
+                def track_reaper(*args, **kwargs):
+                    reaped_databases.append(kwargs["db_path"])
+                    return original_reaper(*args, **kwargs)
+
+                dispatcher.reap_active_workers = track_reaper
+                for name in tuple(sys.modules):
+                    if name == installed.__name__ or name.startswith(installed.__name__ + "."):
+                        del sys.modules[name]
+
+                result = retained_cycle()
+                assert result["ok"] and result["reaped"] == 0, result
+                sys.modules[dispatcher.__name__] = ModuleType(dispatcher.__name__)
+                result = retained_cycle()
+                assert result["ok"] and result["reaped"] == 0, result
+                assert reaped_databases == [Path(selected_db), Path(selected_db)]
+                """),
+            str(Path(__file__).resolve().parents[3]),
+            str(ambient_db),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (home / "zerofactory_dispatcher.lock").is_file()
+    review = _read_task(db_path, "review")
+    assert (review["status"], review["assignee"], review["worker_pid"]) == (
+        "todo", "zf-reviewer", None,
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        actions = [action for _, action, _, _ in _task_activity(conn, "review")]
+    assert "worker_recovered" in actions
 
 
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
@@ -1479,7 +1648,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
     reroute = reassignment_method is not None
     with _dispatch_context(db_path, tmp_path, spawn):
-        assert _run_dispatch_cycles(db_path, 1 if reroute else 3)
+        _run_dispatch_cycles(db_path, 1 if reroute else 3)
         if reroute:
             if reassignment_method == "move":
                 move_task(
@@ -1490,7 +1659,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
                 update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
             meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
             assert not _SPAWN_FAILURE_KEYS & meta.keys()
-            assert _run_dispatch_cycles(db_path, 3)
+            _run_dispatch_cycles(db_path, 3)
 
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
@@ -1546,7 +1715,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             )
             assert diagnosis["orchestrator_recovery_count"] == 1
 
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
 
     row = _read_task(db_path, "t-spawn-e2big")
     assert row["status"] == "blocked"
@@ -1626,7 +1795,7 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
         assert "blocked_reason" not in conflict_meta
         assert conflict_meta["failure_summary"] == conflict_summary
 
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
         parked = _read_task(db_path, task_id)
         parked_meta = json.loads(parked["metadata"])
         assert (parked["status"], parked["assignee"]) == ("blocked", "human")
@@ -1706,7 +1875,7 @@ def test_recovery_diagnostics_are_scoped_to_incident_in_real_worker_prompts(
             conn.commit()
         os.environ["ZEROFACTORY_WORKER_COMMAND"] = str(missing_adapter)
         os.environ["ZEROFACTORY_WORKER_ARGS"] = '["--prompt-file", "{prompt_file}"]'
-        assert _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
         parked_new = _read_task(db_path, task_id)
         parked_new_meta = json.loads(parked_new["metadata"])
         assert parked_new_meta["failure_summary"] == precommit_summary
@@ -1929,7 +2098,7 @@ def test_external_worker_exec_failures_are_bounded_at_real_launch(
             assert worker.wait(timeout=10) == 0
             assert _read_task(db_path, "t-missing-worker")["status"] == "running"
         else:
-            assert _run_dispatch_cycles(db_path, 3)
+            _run_dispatch_cycles(db_path, 3)
 
             row = _read_task(db_path, "t-missing-worker")
             assert row["status"] == "blocked"

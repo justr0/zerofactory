@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import sys
 from pathlib import Path
 
@@ -15,12 +14,12 @@ if _DASHBOARD_ROOT not in sys.path:
 
 from fastapi import APIRouter, HTTPException
 
-try:
-    from ..db import get_db_conn, get_db_path
-except (ImportError, ValueError):
+if __package__ == "routes":
     from db import get_db_conn, get_db_path  # type: ignore
+else:
+    from ..db import get_db_conn, get_db_path
 
-_log = logging.getLogger(__name__)
+_FLAT_IMPORTS = __package__ in ("dashboard.routes", "routes")
 
 router = APIRouter()
 
@@ -28,15 +27,10 @@ router = APIRouter()
 @router.post("/dispatch/run")
 def trigger_dispatch():
     """Trigger atomic dependency unblocking, WIP promotion, worktree setup, and PR review routing."""
-    try:
-        from ...dispatcher import run_dispatch_cycle
-    except Exception:
-        import sys
-
-        parent_dir = str(Path(__file__).resolve().parent.parent.parent)
-        if parent_dir not in sys.path:
-            sys.path.insert(0, parent_dir)
+    if _FLAT_IMPORTS:
         from dispatcher import run_dispatch_cycle  # type: ignore
+    else:
+        from ...dispatcher import run_dispatch_cycle
 
     return run_dispatch_cycle(get_db_path())
 
@@ -44,25 +38,22 @@ def trigger_dispatch():
 @router.post("/dispatch/start")
 def start_dispatcher():
     """Start the in-process background dispatcher polling loop (explicit user opt-in)."""
-    try:
-        from ...profile_manager import check_setup_status
-        from ...dispatcher import (
-            dispatcher_owned_elsewhere,
-            live_dispatcher_threads,
-            start_background_dispatcher,
-        )
-    except (ImportError, ValueError):
-        from profile_manager import check_setup_status  # type: ignore
+    if _FLAT_IMPORTS:
         from dispatcher import (  # type: ignore
             dispatcher_owned_elsewhere,
             live_dispatcher_threads,
             start_background_dispatcher,
         )
+        from profile_manager import check_setup_status  # type: ignore
+    else:
+        from ...dispatcher import (
+            dispatcher_owned_elsewhere,
+            live_dispatcher_threads,
+            start_background_dispatcher,
+        )
+        from ...profile_manager import check_setup_status
 
-    try:
-        from .cron import ensure_builtin_cron_jobs
-    except (ImportError, ValueError):
-        from routes.cron import ensure_builtin_cron_jobs  # type: ignore
+    from .cron import ensure_builtin_cron_jobs
 
     status = check_setup_status(use_cache=False)
     if not status.get("profiles_ready"):
@@ -99,14 +90,14 @@ def start_dispatcher():
 @router.post("/dispatch/stop")
 def stop_dispatcher():
     """Stop the in-process background dispatcher polling loop."""
-    try:
-        from ...dispatcher import (
+    if _FLAT_IMPORTS:
+        from dispatcher import (  # type: ignore
             dispatcher_owned_elsewhere,
             live_dispatcher_threads,
             stop_background_dispatcher,
         )
-    except (ImportError, ValueError):
-        from dispatcher import (  # type: ignore
+    else:
+        from ...dispatcher import (
             dispatcher_owned_elsewhere,
             live_dispatcher_threads,
             stop_background_dispatcher,
@@ -139,37 +130,28 @@ def get_setup_status():
     import os
 
     if os.name == "nt":
-        try:
+        if _FLAT_IMPORTS:
             import zf_wincompat as fcntl
-        except ImportError:
-            from ... import zf_wincompat as fcntl  # type: ignore
+        else:
+            from ... import zf_wincompat as fcntl
     else:
         import fcntl
 
-    try:
-        from ...profile_manager import check_setup_status
-        from ...dispatcher.config import get_dispatcher_lock_path
-    except (ImportError, ValueError):
-        from profile_manager import check_setup_status  # type: ignore
+    if _FLAT_IMPORTS:
+        from dispatcher import scheduler as _sched  # type: ignore
         from dispatcher.config import get_dispatcher_lock_path  # type: ignore
+        from profile_manager import check_setup_status  # type: ignore
+    else:
+        from ...dispatcher import scheduler as _sched
+        from ...dispatcher.config import get_dispatcher_lock_path
+        from ...profile_manager import check_setup_status
 
     status = check_setup_status(use_cache=True)
-    dispatcher_running = False
-    dispatcher_in_process = False
-    try:
-        from ...dispatcher import scheduler as _sched
-    except (ImportError, ValueError):
-        try:
-            from dispatcher import scheduler as _sched  # type: ignore
-        except Exception:
-            _sched = None
-
-    if _sched is not None:
-        # Process-wide: a loop started by any copy of the scheduler module counts.
-        dispatcher_in_process = bool(_sched.live_dispatcher_threads())
-        dispatcher_running = dispatcher_in_process or bool(
-            _sched.dispatcher_owned_elsewhere()
-        )
+    # Process-wide: a loop started by any copy of the scheduler module counts.
+    dispatcher_in_process = bool(_sched.live_dispatcher_threads())
+    dispatcher_running = dispatcher_in_process or bool(
+        _sched.dispatcher_owned_elsewhere()
+    )
 
     if not dispatcher_running:
         lock_path = get_dispatcher_lock_path()
@@ -210,15 +192,10 @@ def get_dispatch_status():
 @router.get("/health/stuck-tasks")
 def get_stuck_tasks():
     """Inspect all currently running tasks and report running/idle duration and stuckness."""
-    try:
-        from ...dispatcher import check_stuck_tasks
-    except Exception:
-        import sys
-
-        parent_dir = str(Path(__file__).resolve().parent.parent.parent)
-        if parent_dir not in sys.path:
-            sys.path.insert(0, parent_dir)
+    if _FLAT_IMPORTS:
         from dispatcher import check_stuck_tasks  # type: ignore
+    else:
+        from ...dispatcher import check_stuck_tasks
 
     tasks = check_stuck_tasks(db_path=get_db_path())
     stuck_tasks = [t for t in tasks if t["is_stuck"]]
@@ -234,15 +211,10 @@ def get_stuck_tasks():
 @router.post("/health/reap-stuck")
 def reap_all_stuck_tasks():
     """Reap all stuck running tasks, terminating processes and moving tasks to blocked."""
-    try:
-        from ...dispatcher import reap_stuck_tasks
-    except Exception:
-        import sys
-
-        parent_dir = str(Path(__file__).resolve().parent.parent.parent)
-        if parent_dir not in sys.path:
-            sys.path.insert(0, parent_dir)
+    if _FLAT_IMPORTS:
         from dispatcher import reap_stuck_tasks  # type: ignore
+    else:
+        from ...dispatcher import reap_stuck_tasks
 
     return reap_stuck_tasks(db_path=get_db_path())
 
@@ -250,15 +222,10 @@ def reap_all_stuck_tasks():
 @router.post("/tasks/{task_id}/reap")
 def reap_single_task(task_id: str):
     """Manually reap/terminate a specific running task and move it to blocked."""
-    try:
-        from ...dispatcher import reap_stuck_tasks
-    except Exception:
-        import sys
-
-        parent_dir = str(Path(__file__).resolve().parent.parent.parent)
-        if parent_dir not in sys.path:
-            sys.path.insert(0, parent_dir)
+    if _FLAT_IMPORTS:
         from dispatcher import reap_stuck_tasks  # type: ignore
+    else:
+        from ...dispatcher import reap_stuck_tasks
 
     res = reap_stuck_tasks(task_id=task_id, db_path=get_db_path())
     if not res.get("reaped_tasks"):

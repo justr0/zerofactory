@@ -17,6 +17,7 @@ from .config import (
     _active_workers as _active_workers,
     _d,
     _log,
+    _paths,
     StepTracker,
     get_db_path,
     load_settings,
@@ -39,9 +40,9 @@ from .process_manager import (
 )
 from . import review_cap_arbitration as _cap_arb
 
-try:
+if __package__ == "dispatcher":
     from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
-except ImportError:  # package-mode import without plugin root on sys.path
+else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
 from .worker_handoff import with_execution_token
 
@@ -239,8 +240,6 @@ def build_minimal_child_env(
     db_path: str | Path | None = None,
 ) -> dict[str, str]:
     """Build a minimal whitelisted environment for spawned Hermes child processes."""
-    from paths import get_hermes_home
-
     env: dict[str, str] = {}
     for key in (
         "PATH",
@@ -266,7 +265,7 @@ def build_minimal_child_env(
     for key, val in os.environ.items():
         if key.startswith("ZEROFACTORY_"):
             env[key] = val
-    env["HERMES_HOME"] = str(get_hermes_home())
+    env["HERMES_HOME"] = str(_paths.get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     try:
         selected_db = Path(
@@ -430,12 +429,11 @@ def spawn_agent_worker(
     if assignee == "zf-reviewer":
         target_branch = ""
         if board_slug:
+            uri = f"{effective_db_path.as_uri()}?mode=ro"
             try:
-                try:
-                    from ..dashboard.plugin_api import get_db_conn
-                except (ImportError, ValueError):
-                    from dashboard.plugin_api import get_db_conn
-                with get_db_conn() as conn:
+                with closing(sqlite3.connect(uri, timeout=2, uri=True)) as conn:
+                    # Use the worker's selected database, not the dashboard's
+                    # ambient database or import-time initialization.
                     row = None
                     if repo_alias:
                         row = conn.execute(
@@ -449,7 +447,7 @@ def spawn_agent_worker(
                         ).fetchone()
                     if row and row[0]:
                         target_branch = str(row[0]).strip()
-            except Exception:
+            except sqlite3.Error:
                 pass
         current_review_round = (
             int(task_meta.get("review_round", task_meta.get("commit_review_count", 0)))
@@ -957,8 +955,6 @@ def spawn_agent_worker(
                 f"{goal_instructions}"
             )
 
-    from paths import get_hermes_home
-
     try:
         execution_id = json.loads(metadata or "{}").get("worker_execution_id")
     except (AttributeError, TypeError, ValueError):
@@ -970,7 +966,7 @@ def spawn_agent_worker(
     prompt = with_execution_token(prompt, execution_id)
 
     group_token = uuid.uuid4().hex
-    log_dir = get_hermes_home() / "logs"
+    log_dir = _paths.get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
     exit_prefix = log_dir / f"worker_{task_id}.{group_token}"
     prompt_file_path = Path(f"{exit_prefix}.prompt")

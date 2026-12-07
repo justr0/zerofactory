@@ -12,10 +12,10 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 if os.name == "nt":
-    try:
+    if __package__ == "dispatcher":
         import zf_wincompat as fcntl
-    except ImportError:
-        from .. import zf_wincompat as fcntl  # type: ignore
+    else:
+        from .. import zf_wincompat as fcntl
 else:
     import fcntl
 import subprocess
@@ -25,17 +25,14 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-try:
-    from ..git_url import parse_git_url
-except (ImportError, ValueError):
+if __package__ == "dispatcher":
     from git_url import parse_git_url
-
-try:
-    from ..paths import (
+    from paths import (
         derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
     )
-except (ImportError, ValueError):
-    from paths import (
+else:
+    from ..git_url import parse_git_url
+    from ..paths import (
         derive_task_stage, resolve_local_git_checkout, validate_zerofactory_db_path,
     )
 
@@ -57,9 +54,13 @@ from .config import (
     VALID_TODO_ASSIGNEES,
     _active_scanners,
     _active_workers,
+    _d,
     _dispatcher_lock,
+    _is_dispatch_worker,
     _last_idle_scan_times,
     _log,
+    _paths,
+    _runtime_state,
     get_dispatcher_lock_path,
     is_worker_or_child_process,
     load_settings,
@@ -131,7 +132,7 @@ class _DisplayQueueProbeBudget:
 
 
 # Display-only scheduling state, isolated per database and guarded by _dispatcher_lock.
-_display_queue_probe_waiting: dict[str, list[str]] = {}
+_display_queue_probe_waiting = _runtime_state.display_queue_probe_waiting
 
 
 def _apply_child_free_spawn_failure(
@@ -145,7 +146,7 @@ def _apply_child_free_spawn_failure(
     now: int,
 ) -> bool:
     """Release the child-free reservation and update only its own dispatch claim."""
-    import dispatcher as _disp
+    _disp = _d()
 
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -394,9 +395,7 @@ def _task_worktree_boundary(
 
     safe_task_id = _validate_worktree_component(task_id, "task_id")
     if board_slug:
-        from paths import get_board_worktrees_dir
-
-        worktree_base = get_board_worktrees_dir(board_slug)
+        worktree_base = _paths.get_board_worktrees_dir(board_slug)
     else:
         if repo_path is None:
             raise ValueError("repository path is required for an unboarded task")
@@ -431,7 +430,7 @@ def _remove_packaging_worktrees(
     *, park_fence_fd: int | None = None,
 ) -> bool:
     """Remove only the checkout within the validated workspace boundary."""
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _validate_worktree_destination
 
     if not workspace_path:
@@ -1065,10 +1064,7 @@ def _quarantined_worker_is_counted_for_llm(row, db_path, execution_id):
 
 # A worker spawned for a task that was re-routed before attachment must not be
 # interpreted by the normal reaper as the new assignee's worker.
-_superseded_worker_quarantine: dict[
-    tuple[str, str, str | None],
-    tuple[int, dict[str, Any] | None, str | None, str | None, str | None],
-] = {}
+_superseded_worker_quarantine = _runtime_state.superseded_worker_quarantine
 
 
 def _database_identity(db_path: Path) -> str:
@@ -1966,7 +1962,7 @@ def _reap_active_workers_excluding(
     post_commit_callbacks: list[Callable[[], None]],
 ) -> int:
     """Reap workers except task-local handoffs or quarantined spawns."""
-    import dispatcher as _disp
+    _disp = _d()
 
     reaper_handoff_exclusions = pending_handoff_ids.copy()
     if reaper_handoff_exclusions:
@@ -2095,7 +2091,7 @@ def _recover_pending_reviewer_handoffs(
     now: int,
 ) -> tuple[set[str], set[str], int]:
     """Recover accepted-PR handoffs before reaping or dispatching workers."""
-    import dispatcher as _disp
+    _disp = _d()
 
     cursor.execute(
         """
@@ -2327,9 +2323,27 @@ def _recover_pending_reviewer_handoffs(
     return pending_ids, attempted_ids, recovered
 
 
+def _worker_dispatch_disabled(db_path: Path | None) -> bool:
+    if not _is_dispatch_worker():
+        return False
+    if db_path is None:
+        return True
+
+    # Worker locks may be profile-local. Veto both the conventional shared
+    # board and the configured board, which can differ under ZEROFACTORY_DB.
+    target = db_path.expanduser().resolve()
+    shared_db = _paths.get_hermes_profiles_root().parent / "zerofactory.db"
+    if target == shared_db.resolve():
+        return True
+    return target == _paths.get_zerofactory_db_path().resolve()
+
+
 def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
     """Execute one full dispatch cycle."""
-    import dispatcher as _disp
+    if _worker_dispatch_disabled(db_path):
+        return {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+
+    _disp = _d()
 
     if db_path is None:
         db_path = _disp.get_db_path()
@@ -5409,7 +5423,7 @@ def _authenticate_legacy_arbitration_request(
     renamed_from: tuple[str, str, int] | None = None,
 ) -> tuple[str, list[dict]] | None:
     """Use the original posted comment, not branch discovery, to prove the thread."""
-    import dispatcher as _disp
+    _disp = _d()
 
     saved_identity = _github_pr_identity(saved_pr_url)
     live_url = pr_data.get("url")
@@ -5477,7 +5491,7 @@ def _poll_arbitration_park(
     and finally the deadline. Any other outcome keeps the task parked until the
     PR is merged/closed or an operator recovers it.
     """
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
@@ -5814,7 +5828,7 @@ def _poll_pr_and_route_review_impl(
     finalization, GitHub CONFLICTING -> builder conflict flow, and deterministic
     verdict routing (blocked_reason_type code or GitHub reviewDecision).
     """
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _matches_validated_checkout
 
     if "pending_checkout_add" in meta:
@@ -8375,7 +8389,7 @@ def _stop_worker_for_cleanup(
     worker_teardown_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Only let cleanup proceed after worker termination is confirmed."""
-    import dispatcher as _disp
+    _disp = _d()
 
     stop_kwargs: dict[str, Any] = {}
     if pid is not None:
@@ -8706,7 +8720,7 @@ def _route_pr_to_reviewer(
     steps: StepTracker,
 ) -> bool:
     """Stop the builder and complete the accepted-PR reviewer handoff."""
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     steps.start("package.route_reviewer")
@@ -8956,7 +8970,7 @@ def _package_and_open_pr(
     reviewer. On failure the task is left in place and the next cycle retries
     idempotently. "No commits between" completes the task as done.
     """
-    import dispatcher as _disp
+    _disp = _d()
 
     task_id = str(row["id"])
     title = row["title"]
@@ -9835,7 +9849,7 @@ def _finalize_terminal_done(
     now: int,
 ) -> None:
     """Clean committed Done tasks without authorizing a different checkout."""
-    import dispatcher as _disp
+    _disp = _d()
     from .worktree import _provisioned_terminal_inventory
 
     if "pending_checkout_add" in meta:

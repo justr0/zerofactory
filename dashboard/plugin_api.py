@@ -17,47 +17,33 @@ from importlib.util import module_from_spec
 from pathlib import Path
 
 
-def _load_file_api():
-    """Bind a Hermes file import to this checkout, not the ambient import path."""
-    api_file = Path(__file__).resolve()
-    # Hermes may already have loaded the CLI plugin under a profile-scoped
-    # package name. Reuse its actual API so the dispatcher registry is shared.
-    root = api_file.parent.parent
-    names = []
-    for name, module in sys.modules.copy().items():
-        if not name.endswith(".dashboard"):
-            continue
-        parent = sys.modules.get(name.removesuffix(".dashboard"))
-        if not any(
-            Path(path).resolve() == root for path in getattr(parent, "__path__", ())
-        ):
-            continue
-        if not any(
-            Path(path).resolve() == api_file.parent
-            for path in getattr(module, "__path__", ())
-        ):
-            continue
-        qualified = f"{name}.plugin_api"
-        loaded = sys.modules.get(qualified)
-        if loaded is None or (
-            (filename := getattr(loaded, "__file__", None))
-            and Path(filename).resolve() == api_file
-        ):
-            names.append(qualified)
-    if names:
-        name = min(
-            names, key=lambda name: (not name.startswith("hermes_plugins."), name)
-        )
-        return import_module(name)
+def _hermes_scope_key() -> str:
+    try:
+        from hermes_constants import hermes_home_key
+    except ImportError:
+        home = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
+        return os.path.normcase(str(Path(home).expanduser().resolve()))
+    return hermes_home_key()
 
-    # In a dashboard-only process, use a private package rooted at the file.
-    # Do not execute the CLI entrypoint merely to give relative imports a root.
-    name = f"_zerofactory_dashboard_{sha256(os.fsencode(root)).hexdigest()}"
+
+def _load_file_api():
+    """Bind a Hermes file import to this checkout and launch profile."""
+    root = Path(__file__).resolve().parent.parent
+    scope = _hermes_scope_key()
+    digest = sha256(os.fsencode(os.path.normcase(root)) + b"\0" + os.fsencode(scope))
+    name = f"_zerofactory_dashboard_{digest.hexdigest()}"
+    private_api = f"{name}.dashboard.plugin_api"
+
+    # Keep mounted routes independent of Hermes evicting the CLI namespace.
+    # Relative imports stay in this package; the dispatcher shares runtime state
+    # separately by checkout and launch profile.
     if name not in sys.modules:
         spec = ModuleSpec(name, loader=None, is_package=True)
         spec.submodule_search_locations = [str(root)]
-        sys.modules[name] = module_from_spec(spec)
-    return import_module(f"{name}.dashboard.plugin_api")
+        package = module_from_spec(spec)
+        package._zerofactory_hermes_scope = scope
+        sys.modules.setdefault(name, package)
+    return import_module(private_api)
 
 
 if not __package__:

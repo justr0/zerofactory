@@ -360,19 +360,15 @@ def get_zerofactory_db_path() -> Path:
 
     Precedence:
     1. ``ZEROFACTORY_DB`` environment override when set.
-    2. When ``HERMES_HOME`` points to a Zero Factory specialist profile
-       (``<base>/profiles/<zf-*>``), resolve to ``<base>/zerofactory.db`` so
-       worker CLIs share the dispatcher's database even if the terminal sandbox
-       strips ``ZEROFACTORY_DB``.
+    2. When ``HERMES_HOME`` points to any ``<base>/profiles/zf-*`` profile,
+       use ``<base>/zerofactory.db`` so worker CLIs share the dispatcher's
+       database even if the terminal sandbox strips ``ZEROFACTORY_DB``.
     3. Otherwise ``get_hermes_home() / "zerofactory.db"``.
     """
     override = os.environ.get("ZEROFACTORY_DB")
     if override:
         return Path(override).expanduser()
-    hermes_home = get_hermes_home()
-    if hermes_home.parent.name == "profiles" and hermes_home.name in PROFILE_MAP:
-        return hermes_home.parent.parent / "zerofactory.db"
-    return hermes_home / "zerofactory.db"
+    return get_hermes_profiles_root().parent / "zerofactory.db"
 
 
 def get_active_profile() -> str | None:
@@ -380,27 +376,49 @@ def get_active_profile() -> str | None:
 
     Hermes's sandboxed terminal tool sets ``HERMES_HOME=<base>/profiles/<name>``
     but may omit ``HERMES_PROFILE``; falling back to the ``profiles/<name>``
-    segment preserves agent identity across CLI invocations.
+    segment preserves agent identity across CLI invocations. Prefer the configured
+    name for relocated profiles; otherwise resolve aliases to profile directories.
     """
     profile = (os.environ.get("HERMES_PROFILE") or "").strip()
     if profile:
         return profile
     env_home = (os.environ.get("HERMES_HOME") or "").strip()
     if env_home:
-        p = Path(env_home).expanduser()
-        if p.parent.name == "profiles" and p.name:
-            return p.name
+        home = Path(env_home).expanduser()
+        if home.parent.name == "profiles":
+            return home.name
+        resolved_home = home.resolve()
+        if resolved_home.parent.name == "profiles":
+            return resolved_home.name
     return None
+
+
+def is_zerofactory_profile(profile: str | None) -> bool:
+    """Recognize any profile in the ``zf-*`` namespace, not just task assignees."""
+    return bool(profile and profile.startswith("zf-"))
 
 
 def get_hermes_profiles_root(hermes_home: Path | None = None) -> Path:
     """Return the shared directory holding Hermes profile directories.
 
     Worker environments may set ``HERMES_HOME`` to an active Zero Factory
-    profile. Resolve those homes back to their shared Hermes profile root.
+    profile. Use the configured profile's base even if the profile or its
+    containing directory is a symlink. Otherwise resolve aliases as usual.
     """
-    hermes_home = hermes_home or get_hermes_home()
-    if hermes_home.parent.name == "profiles" and hermes_home.name in PROFILE_MAP:
+    if hermes_home is None:
+        configured_home = (os.environ.get("HERMES_HOME") or "").strip()
+        if configured_home:
+            home = Path(configured_home).expanduser()
+            if home.parent.name == "profiles" and is_zerofactory_profile(home.name):
+                # Keep the profiles entry under the shared base: DB callers
+                # need that base, not the target of a symlinked profiles dir.
+                return home.parent.parent.resolve() / "profiles"
+            hermes_home = home.resolve()
+        else:
+            hermes_home = get_hermes_home()
+    if hermes_home.parent.name == "profiles" and is_zerofactory_profile(
+        hermes_home.name
+    ):
         return hermes_home.parent
     return hermes_home / "profiles"
 

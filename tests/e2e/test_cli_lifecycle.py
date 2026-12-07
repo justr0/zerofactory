@@ -105,6 +105,18 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         out_sync = self._run_cli(["sync-profiles"])
         self.assertIn("Zero Factory Profiles Synced", out_sync)
 
+    def test_cli_dispatch_reports_worker_profile_skip(self):
+        with patch.dict(os.environ, {"HERMES_PROFILE": "zf-reviewer"}):
+            out = self._run_cli(["dispatch"])
+
+        self.assertEqual(out.strip(), "Dispatch skipped: dispatcher_disabled")
+
+    def test_cli_cron_run_watchdog_reports_worker_profile_skip(self):
+        with patch.dict(os.environ, {"HERMES_PROFILE": "zf-reviewer"}):
+            out = self._run_cli(["cron", "run", "zero-factory-task-queue-check"])
+
+        self.assertEqual(out.strip(), "Dispatch skipped: dispatcher_disabled")
+
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.
 
@@ -784,7 +796,10 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
 
     def test_05_cli_dispatch(self):
         """CLI dispatch trigger."""
-        out_disp = self._run_cli(["dispatch"])
+        with patch.dict(os.environ, {"HERMES_PROFILE": "default"}):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            os.environ.pop("ZEROFACTORY_WORKER_EXECUTION_ID", None)
+            out_disp = self._run_cli(["dispatch"])
         self.assertIn("Dispatch result", out_disp)
 
     def test_06_cli_setup_repo(self):

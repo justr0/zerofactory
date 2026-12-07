@@ -45,6 +45,12 @@ the reserved directory are rejected.
 In this deployment, the default-profile Hermes gateway is the expected board
 dispatcher owner; an explicitly started `hermes zerofactory start` process may
 also own it. Auxiliary `zf-*` profiles must not auto-start their own dispatcher.
+If `POST /dispatch/run` returns `skipped: true` with `reason: "dispatcher_disabled"`,
+no cycle ran. Check the dashboard process's `HERMES_PROFILE` and `HERMES_HOME`:
+a home under `<base>/profiles/zf-*` uses the shared board under `<base>` even
+when `HERMES_PROFILE` is unset. Use the default-profile dashboard or dispatcher
+instead of dispatching from a worker profile.
+
 On Linux, run `lslocks --notruncate --output PID,COMMAND,PATH`, match `PATH` to
 the configured `<lock path>.owner` (normally
 `~/.hermes/zerofactory_dispatcher.lock.owner`), then check that PID with
