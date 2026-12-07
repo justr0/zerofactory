@@ -130,31 +130,90 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
     def test_spec_cli_actor_override_does_not_grant_operator_authority(self):
         from fastapi import HTTPException
 
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        def snapshot():
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                return (
+                    conn.execute("SELECT * FROM tasks ORDER BY id").fetchall(),
+                    conn.execute("SELECT * FROM task_comments ORDER BY id").fetchall(),
+                    conn.execute("SELECT * FROM task_activity ORDER BY id").fetchall(),
+                )
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
                 "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
-                "VALUES ('gate', 'Gate', 'triage', 'human', 'P2', ?, 1, 1)",
+                "VALUES (?, ?, ?, 'human', 'P2', ?, 1, 1)",
                 (
-                    '{"awaiting_approval":true,"specification":"Draft","revision_count":3}',
+                    (
+                        "gate",
+                        "Audited draft",
+                        "triage",
+                        '{"awaiting_approval":true,"specification":"Draft","revision_count":3}',
+                    ),
+                    (
+                        "parked",
+                        "Failed audit",
+                        "blocked",
+                        json.dumps(
+                            {
+                                "egm": True,
+                                "triage_phase": "goldfish_auditing",
+                                "specification": "Draft",
+                                "permanently_blocked": True,
+                                "worker_failure_retries": 3,
+                                "orchestrator_recovery_count": 1,
+                            }
+                        ),
+                    ),
                 ),
             )
-        with patch.dict(os.environ, {"HERMES_PROFILE": "zf-orchestrator"}):
-            for action, args in (
-                ("triage", ["--mode", "egm"]),
-                ("reject", ["--feedback", "Revise"]),
-                ("approve", []),
+        initial = snapshot()
+        with patch.dict(os.environ):
+            os.environ.pop("HERMES_HOME", None)
+            os.environ.pop("HERMES_PROFILE", None)
+            os.environ.pop(EXECUTION_ID_ENV, None)
+            for identity in (
+                {"HERMES_PROFILE": "zf-orchestrator"},
+                {EXECUTION_ID_ENV: "a" * 32},
             ):
-                with self.assertRaises(HTTPException) as refused:
-                    self._run_cli([action, "gate", "--actor", "user", *args])
-                self.assertEqual(refused.exception.status_code, 403)
-        out = self._run_cli(["reject", "gate", "--feedback", "Human revision four"])
-        self.assertIn("Revision requested", out)
-        with sqlite3.connect(self.db_path) as conn:
+                with (
+                    self.subTest(identity=next(iter(identity))),
+                    patch.dict(os.environ, identity),
+                ):
+                    for args, status in (
+                        (["triage", "gate", "--mode", "egm"], 403),
+                        (["reject", "gate", "--feedback", "Revise"], 403),
+                        (["approve", "gate"], 403),
+                        (["move", "gate", "done"], 409),
+                    ):
+                        with self.assertRaises(HTTPException) as refused:
+                            self._run_cli([*args, "--actor", "user"])
+                        self.assertEqual(refused.exception.status_code, status)
+                        self.assertEqual(snapshot(), initial)
+                    with self.assertRaises(SystemExit) as refused:
+                        self._run_cli(["recover", "parked", "--actor", "user"])
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertEqual(snapshot(), initial)
+
+            out = self._run_cli(["reject", "gate", "--feedback", "Human revision four"])
+            self.assertIn("Revision requested", out)
+            out = self._run_cli(["recover", "parked"])
+            self.assertIn("back to todo for zf-goldfish", out)
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
             owner, metadata = conn.execute(
                 "SELECT assignee, metadata FROM tasks WHERE id = 'gate'"
             ).fetchone()
+            recovered = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = 'parked'"
+            ).fetchone()
         self.assertEqual(owner, "zf-orchestrator")
         self.assertEqual(json.loads(metadata)["revision_count"], 4)
+        self.assertEqual(recovered[:2], ("todo", "zf-goldfish"))
+        recovered_metadata = json.loads(recovered[2])
+        self.assertEqual(recovered_metadata["recovered_by"], "user")
+        self.assertEqual(recovered_metadata["orchestrator_recovery_count"], 1)
 
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.

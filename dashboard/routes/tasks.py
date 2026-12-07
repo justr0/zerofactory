@@ -260,13 +260,20 @@ def _automation_actor(actor: str | None) -> bool:
     return name.startswith("zf-") or name in ("dispatcher", "system")
 
 
-def _spec_actor(requested: str | None) -> str:
+def _spec_actor(requested: str | None, *, operator_only: bool = True) -> str:
     active = get_active_profile()
-    return (
-        active
-        if active and _automation_actor(active)
-        else requested or active or "user"
-    )
+    if active and _automation_actor(active):
+        return active
+    # An adapter can carry a dispatch token without a specialist profile.
+    # Resolve only ambient execution context, not the requested actor's session
+    # or the target task's ownership (operator gates are normally worker-free).
+    if (
+        operator_only
+        and resolve_worker_execution_id is not None
+        and resolve_worker_execution_id()
+    ):
+        return "dispatcher"
+    return requested or active or "user"
 
 
 def _matches_current_worker(
@@ -3673,7 +3680,6 @@ def triage_task(
     init_db()
     now = int(time.time())
     effective_mode = (mode or (req.mode if req else None) or "grill").strip().lower()
-    actor = _spec_actor(req.actor if req else None)
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -3692,7 +3698,9 @@ def triage_task(
 
         _require_checkout_provisioned(meta, "sending this task to triage")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
-        if effective_mode == "egm" or pending_spec:
+        operator_only = effective_mode == "egm" or pending_spec
+        actor = _spec_actor(req.actor if req else None, operator_only=operator_only)
+        if operator_only:
             if _automation_actor(actor):
                 raise HTTPException(403, "Only an operator may start EGM drafting.")
             if (
@@ -4027,7 +4035,7 @@ def reply_interview(task_id: str, req: InterviewReply):
             )
         _require_checkout_provisioned(meta, "resuming triage for this task")
         if is_egm_spec(meta) and not meta.get("approved_at"):
-            if _automation_actor(get_active_profile()):
+            if _automation_actor(_spec_actor(None)):
                 raise HTTPException(
                     403, "Only an operator may answer an EGM interview."
                 )
@@ -4775,7 +4783,6 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         req = TaskApproveRequest()
     init_db()
     now = int(time.time())
-    actor = _spec_actor(req.actor)
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -4795,7 +4802,9 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         _require_checkout_provisioned(meta, "approving this task")
 
         egm = is_egm_spec(meta)
-        if egm or "expected_spec_approval_gate_id" in req.model_fields_set:
+        operator_only = egm or "expected_spec_approval_gate_id" in req.model_fields_set
+        actor = _spec_actor(req.actor, operator_only=operator_only)
+        if operator_only:
             _require_spec_gate(task, meta, req, actor)
             aliases = meta.get("target_repos") or (
                 [task["repo_alias"]] if task.get("repo_alias") else []

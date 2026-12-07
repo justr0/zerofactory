@@ -73,16 +73,32 @@ def _task_comments_context(
     role: str,
     heading: str,
     db_path: str | Path | None = None,
+    *,
+    bounded: bool,
     revision_comment_id: int | None = None,
     interview_reply: dict | None = None,
 ) -> str:
-    """Include the exact accepted feedback before a bounded recent discussion."""
+    """Format full triage history or an EGM-specific, bounded excerpt."""
     try:
         db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
             conn.row_factory = sqlite3.Row
+            if not bounded:
+                rows = conn.execute(
+                    "SELECT author, body, created_at FROM task_comments "
+                    "WHERE task_id = ? ORDER BY created_at ASC",
+                    (task_id,),
+                )
+                comment_blocks = [
+                    f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
+                    for idx, row in enumerate(rows, 1)
+                ]
+                if not comment_blocks:
+                    return ""
+                return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
+
             conn.execute("BEGIN")
             accepted = None
             if revision_comment_id is not None:
@@ -138,8 +154,8 @@ def _task_comments_context(
         )
         if incomplete:
             comment_blocks.append("[Some discussion was omitted or truncated.]")
-            # Keep the recorded decision available when its comment may have
-            # fallen out of the recent discussion.
+            # EGM drafting can resume after a Grill interview. Preserve its
+            # latest recorded decision if the reply fell out of the excerpt.
             if isinstance(interview_reply, dict):
                 selection = interview_reply.get("selection")
                 notes = interview_reply.get("notes")
@@ -586,15 +602,6 @@ def spawn_agent_worker(
             f"7. Provide a clear review summary.\n"
         )
     elif assignee == "zf-orchestrator":
-        task_comments_context = _task_comments_context(
-            task_id,
-            "orchestrator",
-            "### 💬 Previous Discussion & Human Responses:",
-            db_path=effective_db_path,
-            revision_comment_id=task_meta.get("spec_revision_comment_id"),
-            interview_reply=task_meta.get("last_interview_reply"),
-        )
-
         openwiki_info = ""
         wiki_dir = Path(workdir) / "openwiki"
         if wiki_dir.exists() and wiki_dir.is_dir():
@@ -604,11 +611,20 @@ def spawn_agent_worker(
 
         target_repos_val = task_meta.get("target_repos") or []
         is_recovery = task_meta.get("triage_phase") == "recovery"
-        is_egm = bool(
+        is_egm_drafting = not is_recovery and bool(
             task_meta.get("egm")
             or task_meta.get("triage_phase") == "elephant_drafting"
             or (isinstance(target_repos_val, list) and len(target_repos_val) > 1)
             or task_meta.get("category") == "epic"
+        )
+        task_comments_context = _task_comments_context(
+            task_id,
+            "orchestrator",
+            "### 💬 Previous Discussion & Human Responses:",
+            db_path=effective_db_path,
+            bounded=is_egm_drafting,
+            revision_comment_id=task_meta.get("spec_revision_comment_id"),
+            interview_reply=task_meta.get("last_interview_reply"),
         )
 
         if is_recovery:
@@ -638,7 +654,7 @@ def spawn_agent_worker(
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
                 f'   hermes zerofactory block {task_id} --reason "<clear explanation for the human operator>"\n'
             )
-        elif is_egm:
+        elif is_egm_drafting:
             prior_draft = (
                 task_meta.get("specification")
                 if task_meta.get("revision_count")
@@ -759,6 +775,7 @@ def spawn_agent_worker(
             "goldfish",
             "### 💬 Previous Discussion & Revision History:",
             db_path=effective_db_path,
+            bounded=True,
             revision_comment_id=task_meta.get("spec_revision_comment_id"),
             interview_reply=task_meta.get("last_interview_reply"),
         )

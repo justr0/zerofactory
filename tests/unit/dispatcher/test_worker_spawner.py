@@ -148,7 +148,11 @@ def _spawn_triage_prompt(
             branch_name="task/context",
             metadata=json.dumps(
                 metadata
-                or {"specification": "Draft specification", "revision_count": 1}
+                or {
+                    "egm": True,
+                    "specification": "Draft specification",
+                    "revision_count": 1,
+                }
             ),
         )
         prompt = _prompt_from_spawn(mock_popen)
@@ -176,6 +180,67 @@ def test_triage_prompts_include_ordered_task_comments(
     )
     assert expected in prompt
     assert "Unrelated task comment" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("metadata", "protocol"),
+    [
+        ({}, "Grill-with-Docs Triage Protocol"),
+        (
+            {
+                "triage_phase": "recovery",
+                "egm": True,
+                "approved_at": 1,
+                "spec_revision_comment_id": 2,
+            },
+            "Autonomous Stuck-Task Recovery & Bug Reporting Protocol",
+        ),
+    ],
+)
+def test_non_drafting_orchestrator_preserves_full_discussion(
+    tmp_path, monkeypatch, metadata, protocol
+):
+    first_answer = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Keep the public API"
+        "\n\n**Additional Notes / Constraints:**\n" + "π" * 6_000 + "  "
+    )
+    second_answer = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Retain stable keys"
+    )
+    comments = [
+        ("user", "Newest ordinary note", 100),
+        ("human", first_answer, 1),
+        ("zf-orchestrator", "Earlier question", 0),
+        ("human", second_answer, 2),
+        *[
+            ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2)
+            for i in range(80)
+        ],
+    ]
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path,
+        "zf-orchestrator",
+        monkeypatch,
+        comments,
+        metadata={
+            **metadata,
+            "last_interview_reply": {
+                "selection": "Retain stable keys",
+                "notes": "",
+                "replied_at": 2,
+            },
+        },
+    )
+
+    history = prompt.split("### 💬 Previous Discussion & Human Responses:\n", 1)[1]
+    history = history.split(f"Your goal as Orchestrator ({protocol}):\n", 1)[0]
+    expected = "".join(
+        f"### Comment #{idx} (by @{author}):\n{body}\n\n"
+        for idx, (author, body, _) in enumerate(
+            sorted(comments, key=lambda comment: comment[2]), 1
+        )
+    )
+    assert history == expected
 
 
 @pytest.mark.parametrize(("role", "heading"), TRIAGE_COMMENT_HEADINGS)
@@ -259,7 +324,7 @@ def test_triage_prompts_do_not_pin_feedback_from_another_task(
         role,
         monkeypatch,
         [("human", "Same-task comment", 1)],
-        metadata={"spec_revision_comment_id": 2},
+        metadata={"egm": True, "spec_revision_comment_id": 2},
     )
     assert "Same-task comment" in prompt
     assert "Latest accepted human revision feedback" not in prompt

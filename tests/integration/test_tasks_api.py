@@ -107,6 +107,21 @@ def test_approved_spec_keeps_egm_membership(api_client, spec_gate):
     assert _persisted_task(task_id) == approved
 
 
+def test_execution_context_preserves_ordinary_approval_attribution(
+    api_client, create_task, monkeypatch
+):
+    from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+    task_id, url = create_task("Ordinary triage", status="triage", assignee="human")
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv(EXECUTION_ID_ENV, "c" * 32)
+    _post(api_client, f"{url}/approve", actor="user")
+    approved = _persisted_task(task_id)
+    assert (approved["status"], approved["assignee"]) == ("todo", "zf-builder")
+    assert json.loads(approved["metadata"])["approved_by"] == "user"
+
+
 def test_generic_reassignment_cannot_start_spec_audit(api_client, create_task):
     task_id, url = create_task("Ordinary task", status="todo", assignee="zf-builder")
     initial = _persisted_task(task_id)
@@ -2019,6 +2034,35 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     assert "Option A" in text and "consistent hashing" in text
     assert "awaiting_interview" not in task_after["metadata"]
     _assert_no_block_reason(task_after)
+
+
+@pytest.mark.parametrize("egm", [False, True], ids=["grill", "egm"])
+def test_execution_context_cannot_answer_egm_interview(
+    api_client, create_task, monkeypatch, egm
+):
+    from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+    task_id, url = create_task("Pending interview", status="triage", assignee="human")
+    _set_block_reason(task_id, None, {"egm": egm, "awaiting_interview": True})
+    before = _task_snapshot(api_client, task_id, url)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv(EXECUTION_ID_ENV, "b" * 32)
+    payload = {"selection": "Use stable keys", "advance": False}
+    result = api_client.post(f"{url}/interview-reply", json=payload)
+    if egm:
+        assert result.status_code == 403
+        assert (
+            result.json()["detail"] == "Only an operator may answer an EGM interview."
+        )
+        assert _task_snapshot(api_client, task_id, url) == before
+        monkeypatch.delenv(EXECUTION_ID_ENV)
+        _post(api_client, f"{url}/interview-reply", **payload)
+    else:
+        result.raise_for_status()
+    updated = _persisted_task(task_id)
+    assert updated["assignee"] == "zf-orchestrator"
+    assert not json.loads(updated["metadata"]).get("awaiting_interview")
 
 
 @pytest.mark.parametrize("takeover", [False, True], ids=["metadata", "comment"])
