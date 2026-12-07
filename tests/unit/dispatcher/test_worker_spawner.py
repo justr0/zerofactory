@@ -740,9 +740,8 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
 
             assert pid == 99999
             assert sess == "sess-mine"
-            assert (
-                mock_proc._zerofactory_worker_db_path
-                == str(process_manager._effective_marker_db_path(db_path))
+            assert mock_proc._zerofactory_worker_db_path == str(
+                process_manager._effective_marker_db_path(db_path)
             )
             launch = mock_windows_spawn if windows else mock_popen
             if windows:
@@ -786,9 +785,10 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
                     "--report-launch",
                     *native_cmd,
                 ]
-                assert kwargs["token"] == spawn_env[
-                    process_manager._WORKER_GROUP_TOKEN_ENV
-                ]
+                assert (
+                    kwargs["token"]
+                    == spawn_env[process_manager._WORKER_GROUP_TOKEN_ENV]
+                )
                 assert kwargs["creationflags"] == 0x08000200
                 expected_isolation = {"creationflags": 0x08000200}
             else:
@@ -854,16 +854,17 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
                         )
                     assert raised.value.process is mock_proc
                     assert process_manager._active_workers["zf-mine"] is mock_proc
-                    assert getattr(
-                        mock_proc, "_zerofactory_worker_job_handle"
-                    ) == 0x1234
-                    failed_prefix = hermes_home / "logs" / (
-                        f"worker_zf-mine.{raised.value.identity['token']}"
+                    assert (
+                        getattr(mock_proc, "_zerofactory_worker_job_handle") == 0x1234
+                    )
+                    failed_prefix = (
+                        hermes_home
+                        / "logs"
+                        / (f"worker_zf-mine.{raised.value.identity['token']}")
                     )
                     assert Path(f"{failed_prefix}.prompt").exists()
                 finally:
                     process_manager._active_workers.pop("zf-mine", None)
-
 
 
 def test_spawn_agent_worker_uses_explicit_db_for_child_and_registry(
@@ -898,8 +899,12 @@ def test_spawn_agent_worker_uses_explicit_db_for_child_and_registry(
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
-        patch.object(worker_spawner, "_worker_identity_for_process", side_effect=identity_for),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner, "_worker_identity_for_process", side_effect=identity_for
+        ),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("subprocess.Popen") as mock_popen,
@@ -937,10 +942,8 @@ def test_spawn_agent_worker_uses_explicit_db_for_child_and_registry(
         assert identity["db_path"] == str(effective_db)
         assert identity["token"] == child_env[process_manager._WORKER_GROUP_TOKEN_ENV]
         assert mock_proc._zerofactory_worker_db_path == str(effective_db)
-        assert (
-            mock_proc._zerofactory_worker_process_identity
-            == identity
-        )
+        assert mock_proc._zerofactory_worker_process_identity == identity
+
 
 def test_profile_state_discovery_failure_preserves_registered_child(
     tmp_path, monkeypatch
@@ -964,7 +967,9 @@ def test_profile_state_discovery_failure_preserves_registered_child(
             side_effect=RuntimeError("profile database discovery failed"),
         ),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("subprocess.Popen") as mock_popen,
@@ -1028,8 +1033,12 @@ def test_spawn_registration_collision_preserves_unconfirmed_worker(
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
-        patch.object(worker_spawner, "_worker_identity_for_process", return_value=identity),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner, "_worker_identity_for_process", return_value=identity
+        ),
         patch.object(worker_spawner, "_register_active_worker", return_value=False),
         patch.object(worker_spawner, "terminate_worker_process", return_value=False),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
@@ -1060,9 +1069,7 @@ def test_spawn_registration_collision_preserves_unconfirmed_worker(
     assert raised.value.is_worker_teardown_unconfirmed is True
 
 
-def test_spawn_identity_capture_failure_stops_child_and_rejects(
-    tmp_path, monkeypatch
-):
+def test_spawn_identity_capture_failure_stops_child_and_rejects(tmp_path, monkeypatch):
     explicit_db = tmp_path / "explicit.sqlite"
     hermes_home = tmp_path / "hermes"
     monkeypatch.delenv("ZEROFACTORY_WORKER_COMMAND", raising=False)
@@ -1077,7 +1084,9 @@ def test_spawn_identity_capture_failure_stops_child_and_rejects(
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
         patch.object(worker_spawner, "_worker_identity_for_process", return_value=None),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(worker_spawner, "_register_active_worker") as register,
@@ -1092,7 +1101,9 @@ def test_spawn_identity_capture_failure_stops_child_and_rejects(
         mock_proc.pid = 43210
         mock_popen.return_value = mock_proc
 
-        with pytest.raises(WorkerSpawnRejected, match="Could not capture managed identity"):
+        with pytest.raises(
+            WorkerSpawnRejected, match="Could not capture managed identity"
+        ):
             spawn_agent_worker(
                 "identity-failure-task",
                 "Identity failure",
@@ -1112,9 +1123,7 @@ def test_spawn_identity_capture_failure_stops_child_and_rejects(
         assert "identity-failure-task" not in worker_spawner._active_workers
 
 
-def test_spawn_identity_capture_failure_preserves_unknown_worker(
-    tmp_path, monkeypatch
-):
+def test_spawn_identity_capture_failure_preserves_unknown_worker(tmp_path, monkeypatch):
     explicit_db = tmp_path / "explicit.sqlite"
     hermes_home = tmp_path / "hermes"
     monkeypatch.delenv("ZEROFACTORY_WORKER_COMMAND", raising=False)
@@ -1129,7 +1138,9 @@ def test_spawn_identity_capture_failure_preserves_unknown_worker(
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch.object(worker_spawner, "_worker_identity_for_process", return_value=None),
         patch.object(worker_spawner, "_register_active_worker") as register,
@@ -1197,10 +1208,18 @@ def test_spawn_registration_collision_rejects_after_confirmed_cleanup(
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
         patch.object(worker_spawner, "resolve_hermes_bin", return_value="hermes-test"),
-        patch.object(worker_spawner, "is_unattended_approvals_enabled", return_value=False),
-        patch.object(worker_spawner, "_worker_identity_for_process", return_value=identity),
-        patch.object(worker_spawner, "_register_active_worker", return_value=False) as register,
-        patch.object(worker_spawner, "terminate_worker_process", return_value=True) as stop,
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch.object(
+            worker_spawner, "_worker_identity_for_process", return_value=identity
+        ),
+        patch.object(
+            worker_spawner, "_register_active_worker", return_value=False
+        ) as register,
+        patch.object(
+            worker_spawner, "terminate_worker_process", return_value=True
+        ) as stop,
         patch.object(worker_spawner, "_wait_for_worker_launch"),
         patch("paths.get_hermes_home", return_value=hermes_home),
         patch("subprocess.Popen") as mock_popen,
@@ -1253,7 +1272,9 @@ def test_failed_exec_cleans_only_its_owned_launch_artifacts(
     db_path = tmp_path / "board.db"
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     if not capture_identity:
-        monkeypatch.setattr(worker_spawner, "_worker_identity_for_process", lambda *_: None)
+        monkeypatch.setattr(
+            worker_spawner, "_worker_identity_for_process", lambda *_: None
+        )
     proc = MagicMock()
     proc.pid = 23456
     proc.stdin = None
@@ -1288,13 +1309,17 @@ def test_failed_exec_cleans_only_its_owned_launch_artifacts(
     expected_error = OSError if stopped else process_manager.WorkerTeardownUnconfirmed
     with (
         patch("paths.get_hermes_home", return_value=hermes_home),
-        patch.object(worker_spawner, "resolve_hermes_bin", return_value="missing-hermes"),
+        patch.object(
+            worker_spawner, "resolve_hermes_bin", return_value="missing-hermes"
+        ),
         patch.object(worker_spawner, "_close_windows_job_for_process") as close_job,
         patch.object(
             worker_spawner, "terminate_process_group", return_value=stopped
         ) as stop,
         patch.object(
-            worker_spawner, "terminate_unidentified_spawned_process", return_value=stopped
+            worker_spawner,
+            "terminate_unidentified_spawned_process",
+            return_value=stopped,
         ) as provisional_stop,
         patch("subprocess.Popen", side_effect=fail_exec) as popen,
         pytest.raises(expected_error) as raised,
@@ -1560,7 +1585,10 @@ def test_spawn_builder_arbitration_fix_round_prompt_is_the_verdict_only():
     state["decision_pr_url"] = "https://github.com/org/repo/pull/1"
     state["decision_builder"] = "zf-builder"
     comments = PRIOR_FINDINGS + [
-        ("zf-dispatcher", f"[AI:zf-dispatcher] Arbitration fix round (1/2)\n\n{verdict}")
+        (
+            "zf-dispatcher",
+            f"[AI:zf-dispatcher] Arbitration fix round (1/2)\n\n{verdict}",
+        )
     ]
 
     # Recover can requeue the builder without review counters while checkout

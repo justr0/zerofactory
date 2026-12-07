@@ -492,9 +492,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             self.assertRaises(SystemExit) as raised,
         ):
             self.cli_handler(
-                self.parser.parse_args(
-                    ["update", "zf-task", "--status", "done"]
-                )
+                self.parser.parse_args(["update", "zf-task", "--status", "done"])
             )
 
         self.assertEqual(raised.exception.code, 1)
@@ -509,14 +507,11 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 zf_cli, "_move_task", return_value={"ok": True, "status": "done"}
             ) as move_task,
         ):
-            output = self._run_cli(
-                ["update", "zf-task", "--status", "done"]
-            )
+            output = self._run_cli(["update", "zf-task", "--status", "done"])
 
         self.assertIn("Updated task zf-task", output)
         move_task.assert_called_once()
         self.assertEqual(move_task.call_args.args[1].status, "done")
-
 
     def test_cli_block_rejects_ignored_stale_or_missing_execution_context(self):
         stderr = io.StringIO()
