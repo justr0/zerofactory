@@ -80,6 +80,53 @@ def test_spec_gate_rejects_invalid_requests_without_side_effects(
     assert not api_client.get(url).json()["task"]["comments"]
 
 
+def test_triage_start_cannot_replace_queued_spec_revision(api_client, spec_gate):
+    task_id, url = spec_gate
+    feedback = "Preserve the transaction's original deadline."
+    _post(
+        api_client,
+        f"{url}/reject",
+        actor="user",
+        feedback=feedback,
+        expected_spec_approval_gate_id="audit-a",
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    row, _, comments = before
+    meta = json.loads(row["metadata"])
+    assert (row["status"], row["assignee"], meta["triage_phase"]) == (
+        "triage",
+        "zf-orchestrator",
+        "elephant_drafting",
+    )
+    assert (meta["specification"], meta["revision_count"]) == ("An audited draft", 3)
+    (comment,) = comments["comments"]
+    assert comment["id"] == meta["spec_revision_comment_id"]
+    assert comment["author"] == "user"
+    assert comment["body"].endswith(f"\n\n{feedback}")
+    for mode in ("grill", "egm"):
+        response = api_client.post(
+            f"{url}/triage", json={"mode": mode, "actor": "user"}
+        )
+        assert response.status_code == 409, response.text
+        assert _task_snapshot(api_client, task_id, url) == before
+
+
+def test_triage_start_cannot_replace_queued_goldfish_audit(api_client, spec_gate):
+    task_id, url = spec_gate
+    _set_block_reason(
+        task_id, None, {"triage_phase": "goldfish_auditing", "specification": "Draft"}
+    )
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', assignee = 'zf-goldfish' WHERE id = ?",
+            (task_id,),
+        )
+    before = _task_snapshot(api_client, task_id, url)
+    response = api_client.post(f"{url}/triage", json={"mode": "egm", "actor": "user"})
+    assert response.status_code == 409, response.text
+    assert _task_snapshot(api_client, task_id, url) == before
+
+
 def test_one_decision_wins_concurrent_spec_gate(api_client, spec_gate):
     _, url = spec_gate
     body = {"expected_spec_approval_gate_id": "audit-a"}

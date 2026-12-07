@@ -562,6 +562,7 @@ export function TaskDetailModal(props) {
                   task: selectedTask,
                   lastInterviewReply: taskMeta?.last_interview_reply,
                   canStartTriage: selectedTask.status === "triage" &&
+                    !selectedTask.spec_approval_required &&
                     !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval &&
                     taskMeta?.triage_phase !== "human_approval",
                   loadTaskDetails,

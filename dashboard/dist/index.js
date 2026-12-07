@@ -3344,7 +3344,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			detailVersion,
 			task: selectedTask,
 			lastInterviewReply: taskMeta?.last_interview_reply,
-			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
+			canStartTriage: selectedTask.status === "triage" && !selectedTask.spec_approval_required && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
 			loadTaskDetails,
 			loadTasksAndStats,
 			showToast

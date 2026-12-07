@@ -320,20 +320,26 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
             )
 
     open_gate("first-audit")
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    path = f"{task_path}/reject"
+    interview_path = f"{task_path}/interview"
     page.goto(url)
-    page.locator(f'[role="button"][aria-label$="{title}"]').click()
+    with _expect_response(page, interview_path):
+        page.locator(f'[role="button"][aria-label$="{title}"]').click()
     revision = page.get_by_role("button", name="Request Revision")
     expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Split into Todo")).to_have_count(0)
     revision.click()
     open_gate("second-audit")  # A rerun replaces the gate without incrementing history.
-    path = f"/api/plugins/zerofactory/tasks/{task_id}/reject"
     feedback = page.get_by_placeholder(
         "Describe what needs to change in the specification..."
     )
     send = page.get_by_role("button", name="Send Revision Feedback")
     feedback.fill("Clarify the accepted input.")
-    with _expect_response(page, path, "POST") as stale:
+    with (
+        _expect_response(page, path, "POST") as stale,
+        _expect_response(page, interview_path),
+    ):
         send.click()
     assert stale.value.status == 409
     assert (
@@ -345,7 +351,10 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
     expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
     revision.click()
     feedback.fill("Clarify the updated input.")
-    with _expect_response(page, path, "POST") as accepted:
+    with (
+        _expect_response(page, path, "POST") as accepted,
+        _expect_response(page, interview_path) as interview,
+    ):
         send.click()
     assert accepted.value.status == 200
     assert (
@@ -353,6 +362,16 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
         == "second-audit"
     )
     expect(page.get_by_text("Human revisions: 3", exact=True)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    # Give the interview panel a render after its refreshed read finishes.
+    interview.value.finished()
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame("
+        "() => requestAnimationFrame(resolve)))"
+    )
+    dialog = page.get_by_role("dialog")
+    for action in ("Grill Me", "Run EGM Spec"):
+        expect(dialog.get_by_role("button", name=action)).to_have_count(0)
 
 
 def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):

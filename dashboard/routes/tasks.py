@@ -3704,6 +3704,16 @@ def triage_task(
             if _automation_actor(actor):
                 raise HTTPException(403, "Only an operator may start EGM drafting.")
             if (
+                pending_spec
+                and task["status"] in ("triage", "todo")
+                and (meta.get("triage_phase"), task["assignee"])
+                in (
+                    ("elephant_drafting", "zf-orchestrator"),
+                    ("goldfish_auditing", "zf-goldfish"),
+                )
+            ):
+                raise HTTPException(409, "EGM drafting or auditing is already queued.")
+            if (
                 effective_mode != "egm"
                 or task.get("pr_url")
                 or spec_worker_pending(task, meta)
