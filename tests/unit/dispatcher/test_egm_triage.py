@@ -233,8 +233,12 @@ def assert_interview_failure(metadata, retries, prior_draft):
     assert "pending_worker_transition" not in metadata
 
 
-def test_claim_elephant_drafting(egm_task):
-    egm_task.insert("triage", ELEPHANT, egm=True, category="epic")
+@pytest.mark.parametrize(
+    "metadata",
+    [{"category": "epic"}, {"egm": False, "target_repos": ["backend", "frontend"]}],
+)
+def test_claim_elephant_drafting(egm_task, metadata):
+    egm_task.insert("triage", ELEPHANT, **metadata)
     meta = egm_task.start(ELEPHANT)
     assert meta["triage_phase"] == "elephant_drafting"
     assert meta["egm"] is True
@@ -830,87 +834,56 @@ def test_goldfish_prompt_generation(tmp_path: Path):
         assert "### SPEC AUDIT:" not in prompt
 
 
-def test_triage_task_grill_mode(test_db: Path):
-    """Triggering triage with mode='grill' sets up Grill triage without egm or elephant_drafting."""
-    now = int(time.time())
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at)
-            VALUES ('task-grill-1', 'Small Fix', 'triage', 'human', 'P2', '{}', ?, ?)
-            """,
-            (now, now),
-        )
-        conn.commit()
+def test_triage_task_grill_mode(egm_task):
+    task = egm_task
+    task.insert(
+        "triage",
+        "human",
+        category="epic",
+        egm=True,
+        triage_phase="human_approval",
+        awaiting_approval=True,
+        specification="Use stable keys.",
+        spec_approval_gate_id="audit-a",
+    )
+    approve_task(task.id, TaskApproveRequest(expected_spec_approval_gate_id="audit-a"))
+    task.assert_state("todo", "zf-builder")
 
-    res = triage_task("task-grill-1", TaskTriageRequest(mode="grill"))
+    res = triage_task(task.id, TaskTriageRequest(mode="grill"))
     assert res["ok"] is True
     assert res["mode"] == "grill"
-    assert res["status"] == "triage"
-    assert res["assignee"] == "zf-orchestrator"
+    assert (res["status"], res["assignee"]) == ("triage", ELEPHANT)
+    queued = task.assert_state("triage", ELEPHANT)
+    with mock_native_worker(task.path, pid=888) as popen:
+        assert run_dispatch_cycle(db_path=task.path)["ok"]
+        prompt = prompt_from_native_worker(popen)
+        assert "Grill-with-Docs Triage Protocol" in prompt
+        assert "Elephant Drafting Protocol" not in prompt
+        for meta in (queued, task.assert_state("running", ELEPHANT)):
+            assert meta["egm"] is False
+            assert "triage_phase" not in meta
 
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM tasks WHERE id = 'task-grill-1'").fetchone()
-        meta = json.loads(row["metadata"])
-        assert meta.get("egm") is False
-        assert "triage_phase" not in meta
-
-    with patch.object(
-        dispatcher, "spawn_agent_worker", return_value=(888, "sess-grill")
-    ):
-        run_res = run_dispatch_cycle(db_path=test_db)
-        assert run_res.get("ok")
-
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT * FROM tasks WHERE id = 'task-grill-1'").fetchone()
-        assert row["status"] == "running"
-        assert row["assignee"] == "zf-orchestrator"
-        meta = json.loads(row["metadata"])
-        assert meta.get("egm") is False
-        assert "triage_phase" not in meta
+        description = "Use composite keys; test duplicate IDs."
+        update_task(task.id, TaskUpdate(description=description))
+        with patch("dispatcher.state_machine.terminate_task_worker"):
+            move_task(
+                task.id, TaskMove(status="todo", assignee="zf-builder", actor=ELEPHANT)
+            )
+    task.assert_state("todo", "zf-builder")
+    row = task.conn.execute(
+        "SELECT description FROM tasks WHERE id = ?", (task.id,)
+    ).fetchone()
+    assert row["description"] == description
 
 
-def test_triage_task_egm_mode(test_db: Path):
-    """Triggering triage with mode='egm' sets up Sequential EGM with elephant_drafting phase."""
-    now = int(time.time())
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.execute(
-            """
-            INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at)
-            VALUES ('task-egm-mode-1', 'Epic Initiative', 'triage', 'human', 'P1', '{}', ?, ?)
-            """,
-            (now, now),
-        )
-        conn.commit()
-
-    res = triage_task("task-egm-mode-1", TaskTriageRequest(mode="egm"))
+def test_triage_task_egm_mode(egm_task):
+    task = egm_task
+    task.insert("triage", "human")
+    res = triage_task(task.id, TaskTriageRequest(mode="egm"))
     assert res["ok"] is True
     assert res["mode"] == "egm"
-    assert res["status"] == "triage"
-    assert res["assignee"] == "zf-orchestrator"
-
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE id = 'task-egm-mode-1'"
-        ).fetchone()
-        meta = json.loads(row["metadata"])
-        assert meta.get("egm") is True
-        assert meta.get("triage_phase") == "elephant_drafting"
-
-    with patch.object(dispatcher, "spawn_agent_worker", return_value=(777, "sess-egm")):
-        run_res = run_dispatch_cycle(db_path=test_db)
-        assert run_res.get("ok")
-
-    with sqlite3.connect(str(test_db)) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE id = 'task-egm-mode-1'"
-        ).fetchone()
-        assert row["status"] == "running"
-        assert row["assignee"] == "zf-orchestrator"
-        meta = json.loads(row["metadata"])
-        assert meta.get("egm") is True
-        assert meta.get("triage_phase") == "elephant_drafting"
+    assert (res["status"], res["assignee"]) == ("triage", ELEPHANT)
+    queued = task.assert_state("triage", ELEPHANT)
+    for meta in (queued, task.start(ELEPHANT)):
+        assert meta["egm"] is True
+        assert meta["triage_phase"] == "elephant_drafting"

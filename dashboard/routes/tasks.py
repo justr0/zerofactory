@@ -41,6 +41,7 @@ try:
         is_egm_spec,
         normalize_assignee,
         resolve_profile_state_db,
+        should_draft_egm,
         spec_approval_open,
         spec_worker_pending,
     )
@@ -52,6 +53,7 @@ except (ImportError, ValueError):
         is_egm_spec,
         normalize_assignee,
         resolve_profile_state_db,
+        should_draft_egm,
         spec_approval_open,
         spec_worker_pending,
     )
@@ -215,6 +217,7 @@ _TASK_INTENT_METADATA = frozenset(
         "worker_pid",
         "worker_process_identity",
         "egm",
+        "triage_mode",
         "awaiting_approval",
         "approved_at",
         "approved_by",
@@ -3751,7 +3754,11 @@ def triage_task(
     """Trigger Grill-with-Docs or Sequential EGM triage dispatch for a task by zf-orchestrator."""
     init_db()
     now = int(time.time())
-    effective_mode = (mode or (req.mode if req else None) or "grill").strip().lower()
+    mode = mode if mode is not None else (req.mode if req else None)
+    if mode is not None:
+        mode = mode.strip().lower()
+        if mode not in ("grill", "egm"):
+            raise HTTPException(400, "Triage mode must be grill or egm.")
 
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -3761,6 +3768,11 @@ def triage_task(
 
         _require_checkout_provisioned(meta, "sending this task to triage")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
+        if mode is not None:
+            meta["triage_mode"] = mode
+        else:
+            meta.pop("triage_mode", None)
+        effective_mode = "egm" if should_draft_egm(meta) else "grill"
         operator_only = effective_mode == "egm" or pending_spec
         actor = _spec_actor(req.actor if req else None, operator_only=operator_only)
         if operator_only:
@@ -3777,7 +3789,7 @@ def triage_task(
             ):
                 raise HTTPException(409, "EGM drafting or auditing is already queued.")
             if (
-                effective_mode != "egm"
+                (pending_spec and mode != "egm")
                 or task.get("pr_url")
                 or spec_worker_pending(task, meta)
             ):
@@ -3963,6 +3975,7 @@ def _split_task(
                 "manual_close_renewal_pr",
                 "sessions",
                 "target_repos",
+                "triage_mode",
                 "decomposed_into",
                 "spec_approval_gate_id",
                 "spec_revision_comment_id",

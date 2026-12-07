@@ -47,6 +47,7 @@ def test_spec_gate_rejects_invalid_requests_without_side_effects(
         "spec_revision_comment_id",
         "spec_approval_gate_id",
         "triage_phase",
+        "triage_mode",
         "egm_audit_saved",
         "egm_draft_saved",
         "worker_execution_id",

@@ -233,6 +233,19 @@ def resolve_status_assignee(
 INTERVIEW_QUESTION_PREFIX = "### 🎯 Grill-with-Docs: Decision Required\n**Question:** "
 
 
+def should_draft_egm(meta: dict[str, Any]) -> bool:
+    mode = meta.get("triage_mode")
+    if mode in ("grill", "egm"):
+        return mode == "egm"
+    repos = meta.get("target_repos")
+    return bool(
+        meta.get("egm")
+        or meta.get("triage_phase") == "elephant_drafting"
+        or meta.get("category") == "epic"
+        or (isinstance(repos, list) and len(repos) > 1)
+    )
+
+
 def is_egm_spec(meta: dict[str, Any]) -> bool:
     return bool(
         meta.get("egm") is True

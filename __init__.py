@@ -635,8 +635,7 @@ def register(ctx: Any):
         p_triage.add_argument(
             "--mode",
             choices=["grill", "egm"],
-            default="grill",
-            help="Triage mode: 'grill' (Grill-with-Docs) or 'egm' (Sequential EGM)",
+            help="Triage mode: 'grill' or 'egm' (omit to infer the mode)",
         )
         p_triage.add_argument(
             "--actor",
@@ -1338,7 +1337,7 @@ def register(ctx: Any):
 
         elif action == "triage":
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
-            mode = getattr(args, "mode", "grill")
+            mode = getattr(args, "mode", None)
             res = _triage_task(args.task_id, _TaskTriageRequest(mode=mode, actor=actor))
             print(f"\n✓ {res.get('message', 'Task dispatched for triage')}\n")
 

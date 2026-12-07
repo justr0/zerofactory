@@ -325,8 +325,8 @@ class TaskMove(BaseModel):
 
 class TaskTriageRequest(BaseModel):
     mode: str | None = Field(
-        default="grill",
-        description="Triage mode: 'grill' (Grill-with-Docs) or 'egm' (Sequential Elephant-Goldfish Model)",
+        default=None,
+        description="Triage mode: 'grill', 'egm', or omitted to infer the mode",
     )
     actor: str | None = Field(default="user", description="Actor triggering triage")
 

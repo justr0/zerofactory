@@ -609,14 +609,8 @@ def spawn_agent_worker(
             if wiki_files:
                 openwiki_info = f"Documentation substrate available in openwiki/: {', '.join(sorted(wiki_files))}\n\n"
 
-        target_repos_val = task_meta.get("target_repos") or []
         is_recovery = task_meta.get("triage_phase") == "recovery"
-        is_egm_drafting = not is_recovery and bool(
-            task_meta.get("egm")
-            or task_meta.get("triage_phase") == "elephant_drafting"
-            or (isinstance(target_repos_val, list) and len(target_repos_val) > 1)
-            or task_meta.get("category") == "epic"
-        )
+        is_egm_drafting = not is_recovery and _paths.should_draft_egm(task_meta)
         task_comments_context = _task_comments_context(
             task_id,
             "orchestrator",

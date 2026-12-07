@@ -3123,18 +3123,9 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         if (
                             task_orig_status == "triage"
                             and assignee == "zf-orchestrator"
+                            and meta.get("triage_phase") != "recovery"
                         ):
-                            target_repos_c = meta.get("target_repos") or []
-                            is_egm_task = bool(
-                                meta.get("egm")
-                                or (
-                                    isinstance(target_repos_c, list)
-                                    and len(target_repos_c) > 1
-                                )
-                                or meta.get("category") == "epic"
-                                or meta.get("triage_phase") == "elephant_drafting"
-                            )
-                            if is_egm_task:
+                            if _paths.should_draft_egm(meta):
                                 meta["egm"] = True
                                 meta["triage_phase"] = "elephant_drafting"
                                 meta.pop("egm_draft_saved", None)
