@@ -26,24 +26,30 @@ def _hermes_scope_key() -> str:
     return hermes_home_key()
 
 
-def _load_file_api():
-    """Bind a Hermes file import to this checkout and launch profile."""
+def _stable_package_name(
+    *, dispatcher_generation: str | None = None, scope: str | None = None,
+) -> str:
+    """Get the private package for a mount scope or a dispatcher generation."""
     root = Path(__file__).resolve().parent.parent
-    scope = _hermes_scope_key()
+    if scope is None:
+        scope = _hermes_scope_key()
     digest = sha256(os.fsencode(os.path.normcase(root)) + b"\0" + os.fsencode(scope))
     name = f"_zerofactory_dashboard_{digest.hexdigest()}"
-    private_api = f"{name}.dashboard.plugin_api"
-
-    # Keep mounted routes independent of Hermes evicting the CLI namespace.
-    # Relative imports stay in this package; the dispatcher shares runtime state
-    # separately by checkout and launch profile.
+    if dispatcher_generation is not None:
+        name = f"{name}_dispatch_{dispatcher_generation}"
+    # Keep mounted routes and each launched generation importable after CLI
+    # eviction. The generation suffix does not enter the shared runtime key.
     if name not in sys.modules:
         spec = ModuleSpec(name, loader=None, is_package=True)
         spec.submodule_search_locations = [str(root)]
         package = module_from_spec(spec)
         package._zerofactory_hermes_scope = scope
         sys.modules.setdefault(name, package)
-    return import_module(private_api)
+    return name
+
+
+def _load_file_api():
+    return import_module(f"{_stable_package_name()}.dashboard.plugin_api")
 
 
 if not __package__:

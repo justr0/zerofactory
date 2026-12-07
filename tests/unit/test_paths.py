@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 import dispatcher as D
@@ -447,6 +449,60 @@ class TestPathsResolution(unittest.TestCase):
                 clear=False,
             ):
                 self.assertEqual(P.get_zerofactory_db_path(), override)
+
+    def test_bound_hermes_home_keeps_raw_relocated_profile_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "scoped"
+            profile = root / "profiles" / "zf-reviewer"
+            profile.parent.mkdir(parents=True)
+            relocated = Path(td) / "relocated"
+            relocated.mkdir()
+            try:
+                profile.symlink_to(relocated, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory symlinks are unavailable: {exc}")
+
+            constants = ModuleType("hermes_constants")
+            constants.get_hermes_home_override = lambda: str(profile)
+            ambient = Path(td) / "ambient"
+            env = {"HERMES_HOME": str(ambient), "HERMES_PROFILE": "default"}
+            with (
+                mock.patch.dict(sys.modules, {"hermes_constants": constants}),
+                mock.patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(P.get_active_profile(), "zf-reviewer")
+                self.assertEqual(P.get_hermes_home(), relocated.resolve())
+                self.assertEqual(P.get_hermes_profiles_root(), root.resolve() / "profiles")
+                self.assertEqual(
+                    P.get_zerofactory_db_path(), root.resolve() / "zerofactory.db"
+                )
+                marker_root = root.resolve() / "zerofactory-stop-markers"
+                self.assertEqual(P.get_zerofactory_stop_marker_root(), marker_root)
+                with self.assertRaisesRegex(
+                    ValueError, "reserved stop-marker directory"
+                ):
+                    P.validate_zerofactory_db_path(marker_root / "board.db")
+
+    def test_bound_operator_home_does_not_inherit_ambient_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "operator"
+            constants = ModuleType("hermes_constants")
+            constants.get_hermes_home_override = lambda: str(home)
+            env = {"HERMES_HOME": td, "HERMES_PROFILE": "zf-reviewer"}
+            with (
+                mock.patch.dict(sys.modules, {"hermes_constants": constants}),
+                mock.patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertIsNone(P.get_active_profile())
+                self.assertEqual(
+                    P.get_zerofactory_db_path(), home.resolve() / "zerofactory.db"
+                )
+                # Older Hermes has no context hook; standalone behavior remains intact.
+                del constants.get_hermes_home_override
+                self.assertEqual(P.get_active_profile(), "zf-reviewer")
+                self.assertEqual(
+                    P.get_zerofactory_db_path(), Path(td).resolve() / "zerofactory.db"
+                )
 
     def test_stop_marker_root_shares_base_for_symlinked_profile_home(self):
         with tempfile.TemporaryDirectory() as td:

@@ -299,16 +299,30 @@ def derive_ui_column(status: str | None, stage: str | None) -> str:
     return "todo"
 
 
-def get_hermes_home() -> Path:
-    """Return the active Hermes home directory.
+def _context_hermes_home() -> Path | None:
+    # The Hermes plugin loader binds home per context, not per process.
+    # Older Hermes versions and standalone installations lack this hook.
+    try:
+        from hermes_constants import get_hermes_home_override
+    except ImportError:
+        return None
+    override = get_hermes_home_override()
+    return Path(override) if override else None
 
-    Uses ``HERMES_HOME`` directly (without stripping ``profiles/``) when set,
-    falling back to ``~/.hermes`` otherwise.
-    """
-    env_home = os.environ.get("HERMES_HOME")
-    if env_home and env_home.strip():
-        return Path(env_home.strip()).expanduser().resolve()
-    return (Path.home() / ".hermes").resolve()
+
+def _environment_hermes_home() -> Path | None:
+    configured = (os.environ.get("HERMES_HOME") or "").strip()
+    return Path(configured).expanduser() if configured else None
+
+
+def _configured_hermes_home() -> Path:
+    return _context_hermes_home() or _environment_hermes_home() or Path.home() / ".hermes"
+
+
+def get_hermes_home() -> Path:
+    """Return the resolved home: Hermes context, ``HERMES_HOME``, then ``~/.hermes``."""
+    return _configured_hermes_home().resolve()
+
 
 def get_zerofactory_stop_marker_root() -> Path:
     """Return the reserved, profile-shared directory for worker-stop markers.
@@ -317,11 +331,7 @@ def get_zerofactory_stop_marker_root() -> Path:
     This directory is reserved for Zero Factory metadata; SQLite databases
     must not be placed inside it.
     """
-    configured_home = os.environ.get("HERMES_HOME")
-    if configured_home and configured_home.strip():
-        hermes_home = Path(configured_home.strip()).expanduser().absolute()
-    else:
-        hermes_home = (Path.home() / ".hermes").absolute()
+    hermes_home = _configured_hermes_home().absolute()
 
     # Inspect the configured path before resolving it: a profile directory may
     # itself be relocated by symlink, and its canonical shared home is still
@@ -360,10 +370,9 @@ def get_zerofactory_db_path() -> Path:
 
     Precedence:
     1. ``ZEROFACTORY_DB`` environment override when set.
-    2. When ``HERMES_HOME`` points to any ``<base>/profiles/zf-*`` profile,
-       use ``<base>/zerofactory.db`` so worker CLIs share the dispatcher's
-       database even if the terminal sandbox strips ``ZEROFACTORY_DB``.
-    3. Otherwise ``get_hermes_home() / "zerofactory.db"``.
+    2. When the active home is a ``<base>/profiles/zf-*`` profile, use
+       ``<base>/zerofactory.db`` so specialists share the dispatcher's board.
+    3. Otherwise use ``zerofactory.db`` inside the active home.
     """
     override = os.environ.get("ZEROFACTORY_DB")
     if override:
@@ -372,25 +381,24 @@ def get_zerofactory_db_path() -> Path:
 
 
 def get_active_profile() -> str | None:
-    """Return the active Hermes profile name from HERMES_PROFILE or HERMES_HOME.
+    """Return the profile selected by the Hermes context or standalone environment.
 
-    Hermes's sandboxed terminal tool sets ``HERMES_HOME=<base>/profiles/<name>``
-    but may omit ``HERMES_PROFILE``; falling back to the ``profiles/<name>``
-    segment preserves agent identity across CLI invocations. Prefer the configured
-    name for relocated profiles; otherwise resolve aliases to profile directories.
+    A bound context owns profile identity, even if the process environment names
+    another profile. Without one, prefer ``HERMES_PROFILE`` and infer the name
+    from ``HERMES_HOME`` when the sandboxed terminal omits that variable.
     """
-    profile = (os.environ.get("HERMES_PROFILE") or "").strip()
-    if profile:
-        return profile
-    env_home = (os.environ.get("HERMES_HOME") or "").strip()
-    if env_home:
-        home = Path(env_home).expanduser()
-        if home.parent.name == "profiles":
-            return home.name
-        resolved_home = home.resolve()
-        if resolved_home.parent.name == "profiles":
-            return resolved_home.name
-    return None
+    home = _context_hermes_home()
+    if home is None:
+        profile = (os.environ.get("HERMES_PROFILE") or "").strip()
+        if profile:
+            return profile
+        home = _environment_hermes_home()
+    if home is None:
+        return None
+    # A relocated profile keeps its configured name; resolve only to find aliases.
+    if home.parent.name != "profiles":
+        home = home.resolve()
+    return home.name if home.parent.name == "profiles" else None
 
 
 def is_zerofactory_profile(profile: str | None) -> bool:
@@ -401,21 +409,16 @@ def is_zerofactory_profile(profile: str | None) -> bool:
 def get_hermes_profiles_root(hermes_home: Path | None = None) -> Path:
     """Return the shared directory holding Hermes profile directories.
 
-    Worker environments may set ``HERMES_HOME`` to an active Zero Factory
-    profile. Use the configured profile's base even if the profile or its
+    Use the configured specialist profile's base even if the profile or its
     containing directory is a symlink. Otherwise resolve aliases as usual.
     """
     if hermes_home is None:
-        configured_home = (os.environ.get("HERMES_HOME") or "").strip()
-        if configured_home:
-            home = Path(configured_home).expanduser()
-            if home.parent.name == "profiles" and is_zerofactory_profile(home.name):
-                # Keep the profiles entry under the shared base: DB callers
-                # need that base, not the target of a symlinked profiles dir.
-                return home.parent.parent.resolve() / "profiles"
-            hermes_home = home.resolve()
-        else:
-            hermes_home = get_hermes_home()
+        home = _configured_hermes_home()
+        if home.parent.name == "profiles" and is_zerofactory_profile(home.name):
+            # Keep the profiles entry under the shared base, not the target
+            # of a symlinked profiles directory.
+            return home.parent.parent.resolve() / "profiles"
+        hermes_home = home.resolve()
     if hermes_home.parent.name == "profiles" and is_zerofactory_profile(
         hermes_home.name
     ):

@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 import sqlite3
 from contextlib import closing, contextmanager
+from contextvars import copy_context
+from importlib import import_module
 
 if os.name == "nt":
     if __package__ == "dispatcher":
@@ -10023,6 +10025,9 @@ _dispatcher_stop_event = threading.Event()
 # callers that inspect it; ``live_dispatcher_threads()`` is the process-wide view.
 _dispatcher_thread: threading.Thread | None = None
 
+# Allocated only if this qualified CLI generation launches a loop.
+_dispatcher_generation: str | None = None
+
 
 def get_dispatcher_owner_lock_path() -> Path:
     """Path of the lock held for the whole life of the dispatch loop.
@@ -10033,7 +10038,7 @@ def get_dispatcher_owner_lock_path() -> Path:
     return Path(f"{get_dispatcher_lock_path()}.owner")
 
 
-def _acquire_dispatcher_owner_lock() -> tuple[int | None, bool]:
+def _acquire_dispatcher_owner_lock(lock_path: Path) -> tuple[int | None, bool]:
     """Try to become the dispatch-loop owner.
 
     Returns ``(fd, acquired)``. ``acquired`` is False only when another loop
@@ -10041,7 +10046,6 @@ def _acquire_dispatcher_owner_lock() -> tuple[int | None, bool]:
     Ownership is advisory: when the filesystem refuses ``flock`` outright we fail
     open, exactly like the per-cycle lock, rather than never dispatching again.
     """
-    lock_path = get_dispatcher_owner_lock_path()
     lock_fd: int | None = None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -10073,7 +10077,7 @@ def dispatcher_owned_elsewhere() -> bool:
     "Someone else" is any other open file description: a loop thread in this
     process (started by another copy of the module) or a loop in another process.
     """
-    lock_fd, acquired = _acquire_dispatcher_owner_lock()
+    lock_fd, acquired = _acquire_dispatcher_owner_lock(get_dispatcher_owner_lock_path())
     if lock_fd is not None:
         try:
             os.close(lock_fd)
@@ -10099,7 +10103,10 @@ def live_dispatcher_threads() -> list[threading.Thread]:
 
 
 def _dispatcher_loop(
-    stop_event: threading.Event | None = None, owner_fd: int | None = None
+    stop_event: threading.Event | None = None,
+    owner_fd: int | None = None,
+    run_cycle: Callable[[], dict[str, Any]] | None = None,
+    owner_home: Path | None = None,
 ):
     """Background polling daemon thread for Kanban dispatch.
 
@@ -10108,9 +10115,26 @@ def _dispatcher_loop(
     """
     stop_event = stop_event if stop_event is not None else _dispatcher_stop_event
     try:
+        if owner_home is None:
+            owner_home = _paths.get_hermes_home()
         while not stop_event.is_set():
+            # The copied context preserves the lexical profile path, which
+            # affects profile identity and shared board paths. A relocated
+            # profile can nevertheless be repointed while this loop owns its
+            # original lock. Resolve afresh; Hermes' home key can be cached.
             try:
-                run_dispatch_cycle()
+                current_home = _paths.get_hermes_home()
+            except (OSError, RuntimeError) as e:
+                _log.warning("Stopping background dispatcher: cannot resolve Hermes home (%s)", e)
+                break
+            if current_home != owner_home:
+                _log.warning(
+                    "Stopping background dispatcher: Hermes home changed from %s to %s",
+                    owner_home, current_home,
+                )
+                break
+            try:
+                (run_cycle if run_cycle is not None else run_dispatch_cycle)()
             except Exception as e:
                 _log.error("Unexpected error in background dispatcher loop: %s", e)
 
@@ -10122,6 +10146,25 @@ def _dispatcher_loop(
                 os.close(owner_fd)
             except Exception:
                 pass
+
+
+def _background_cycle(owner_home: Path) -> Callable[[], dict[str, Any]] | None:
+    if __package__ == "dispatcher":
+        return None  # Keep the standalone loop's local cycle seam.
+    root = sys.modules[__package__.rpartition(".")[0]]
+    if getattr(root, "_zerofactory_hermes_scope", None) is not None:
+        return run_dispatch_cycle  # Already running in the private import graph.
+    from ..dashboard.plugin_api import _stable_package_name
+
+    # Select the entire stable import graph, not just a retained CLI function:
+    # the cycle and its helpers can import siblings long after CLI eviction.
+    global _dispatcher_generation
+    if _dispatcher_generation is None:
+        _dispatcher_generation = uuid.uuid4().hex
+    package = _stable_package_name(
+        dispatcher_generation=_dispatcher_generation, scope=os.path.normcase(owner_home),
+    )
+    return import_module(f"{package}.dispatcher.scheduler").run_dispatch_cycle
 
 
 def start_background_dispatcher() -> bool:
@@ -10149,22 +10192,38 @@ def start_background_dispatcher() -> bool:
         if running:
             _dispatcher_thread = running[0]
             return False
-        owner_fd, acquired = _acquire_dispatcher_owner_lock()
+        owner_lock_path = get_dispatcher_owner_lock_path()
+        # The default lock is already anchored in the resolved home. Reuse that
+        # exact result so a profile move during startup cannot split the two.
+        owner_home = (
+            _paths.get_hermes_home() if os.environ.get("ZEROFACTORY_LOCK_PATH")
+            else owner_lock_path.parent
+        )
+        owner_fd, acquired = _acquire_dispatcher_owner_lock(owner_lock_path)
         if not acquired:
             _log.info(
                 "Zero Factory Kanban background dispatcher not started here: "
                 "another process owns the dispatch loop"
             )
             return False
-        _dispatcher_stop_event.clear()
-        thread = threading.Thread(
-            target=_dispatcher_loop,
-            args=(_dispatcher_stop_event, owner_fd),
-            name=DISPATCHER_THREAD_NAME,
-            daemon=True,
-        )
-        thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
-        thread.start()
+        try:
+            # Hermes can bind the launch home through a ContextVar rather than
+            # changing the environment; Thread doesn't always inherit context.
+            launch_context = copy_context()
+            run_cycle = _background_cycle(owner_home)
+            _dispatcher_stop_event.clear()
+            thread = threading.Thread(
+                target=launch_context.run,
+                args=(_dispatcher_loop, _dispatcher_stop_event, owner_fd, run_cycle, owner_home),
+                name=DISPATCHER_THREAD_NAME,
+                daemon=True,
+            )
+            thread._zf_stop_event = _dispatcher_stop_event  # type: ignore[attr-defined]
+            thread.start()
+        except Exception:
+            if owner_fd is not None:
+                os.close(owner_fd)
+            raise
         _dispatcher_thread = thread
         _log.info(
             "Zero Factory Kanban background dispatcher started (interval: %ss)",

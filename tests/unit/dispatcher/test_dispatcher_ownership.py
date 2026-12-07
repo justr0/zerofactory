@@ -14,6 +14,10 @@ import sqlite3
 import sys
 import threading
 from contextlib import closing
+from contextvars import ContextVar
+from importlib import import_module
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 from dispatcher import fcntl
@@ -254,6 +258,82 @@ def test_auxiliary_profile_cannot_dispatch_shared_board(
     assert (home.resolve() / "zerofactory_dispatcher.lock").is_file()
     for path, contents in protected.items():
         assert path.read_bytes() == contents
+
+
+def test_context_bound_specialist_cannot_own_or_dispatch_shared_boards(
+    tmp_path, monkeypatch, dispatch_board
+):
+    from dispatcher._runtime import _get_runtime_state
+    from dispatcher.scheduler import run_dispatch_cycle
+
+    scope = tmp_path / "scoped"
+    profile = scope / "profiles" / "zf-reviewer"
+    profile.mkdir(parents=True)
+    conventional = dispatch_board("scoped/zerofactory.db")
+    configured = dispatch_board("configured.db")
+    scratch = dispatch_board("scratch.db")
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(configured))
+    monkeypatch.delenv("ZEROFACTORY_LOCK_PATH")
+    ambient_env = dict(os.environ)
+
+    # Model the Hermes loader's context-local home and its registry key,
+    # without depending on a local Hermes installation.
+    active_home = ContextVar("hermes_home_override", default=None)
+    constants = ModuleType("hermes_constants")
+    constants.get_hermes_home_override = active_home.get
+
+    def hermes_home_key():
+        home = active_home.get() or os.environ["HERMES_HOME"]
+        return os.path.normcase(str(Path(home).resolve()))
+
+    constants.hermes_home_key = hermes_home_key
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    ambient_runtime = _get_runtime_state()
+
+    package = ModuleType("_zf_context_ownership_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[3])]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    token = active_home.set(str(profile))
+    try:
+        worker = import_module(f"{package.__name__}.dispatcher")
+        config = import_module(f"{worker.__name__}.config")
+        assert config._dispatcher_lock is _get_runtime_state().dispatcher_lock
+        assert config._dispatcher_lock is not ambient_runtime.dispatcher_lock
+        assert config.get_db_path() == configured
+        assert config.is_worker_or_child_process()
+
+        cycle_lock = worker.get_dispatcher_lock_path()
+        owner_lock = worker.get_dispatcher_owner_lock_path()
+        assert cycle_lock == profile.resolve() / "zerofactory_dispatcher.lock"
+        if worker.start_background_dispatcher():
+            worker.stop_background_dispatcher()
+            pytest.fail("The specialist acquired background dispatcher ownership")
+        skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+        protected = {path: path.read_bytes() for path in (conventional, configured)}
+        for target in (None, configured, conventional):
+            assert worker.run_dispatch_cycle(target) == skipped
+        assert not owner_lock.exists()
+        assert not cycle_lock.exists()
+        assert worker.run_dispatch_cycle(scratch)["unblocked"] == 1
+        assert cycle_lock.is_file()
+        for path, contents in protected.items():
+            assert path.read_bytes() == contents
+        assert dict(os.environ) == ambient_env
+    finally:
+        active_home.reset(token)
+        for name in tuple(sys.modules):
+            if name.startswith(f"{package.__name__}."):
+                sys.modules.pop(name)
+
+    token = active_home.set(str(scope))
+    try:
+        assert run_dispatch_cycle()["unblocked"] == 1
+        assert run_dispatch_cycle(conventional)["unblocked"] == 1
+        assert (scope / "zerofactory_dispatcher.lock").is_file()
+        assert dict(os.environ) == ambient_env
+    finally:
+        active_home.reset(token)
 
 
 @pytest.mark.parametrize(

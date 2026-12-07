@@ -484,6 +484,231 @@ def test_qualified_dispatch_cycle_recovers_orphan_without_using_stale_dispatcher
     assert "worker_recovered" in actions
 
 
+@pytest.mark.parametrize("scenario", ["evict", "repoint", "reload"])
+def test_qualified_background_loop_polls_pr_after_cli_namespace_eviction(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+):
+    bound_home = tmp_path / "bound-home"
+    bound_home.mkdir()
+    launch_home = bound_home
+    alternate_home = tmp_path / "alternate-home"
+    if scenario == "repoint":
+        launch_home = tmp_path / "profiles" / "ops"
+        launch_home.parent.mkdir()
+        try:
+            launch_home.symlink_to(bound_home, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            pytest.skip("Directory symlinks are unavailable")
+        alternate_home.mkdir()
+        alternate_db = alternate_home / "zerofactory.db"
+        _init_test_db(alternate_db)
+        alternate_before = alternate_db.read_bytes()
+    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    for key in (
+        "ZEROFACTORY_LOCK_PATH",
+        "ZEROFACTORY_SKIP_GIT",
+        "ZEROFACTORY_SKIP_DISPATCHER",
+        "ZEROFACTORY_DISABLE_DISPATCHER",
+        "ZEROFACTORY_IDLE_SCAN",
+        "_HERMES_CRON_EXTERNAL_WORKER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    result = subprocess.run(
+        [
+            sys.executable, "-c",
+            dedent("""\
+                import json
+                import os
+                import sqlite3
+                import subprocess
+                import sys
+                import threading
+                from contextlib import closing
+                from contextvars import ContextVar
+                from importlib import import_module
+                from importlib.util import module_from_spec, spec_from_file_location
+                from pathlib import Path
+                from queue import Queue
+                from types import ModuleType
+                from unittest.mock import patch
+
+                root, bound_home, launch_home, alternate_home, repo = map(Path, sys.argv[1:6])
+                scenario = sys.argv[6]
+                prefix = "hermes_plugins.zerofactory"
+                host = ModuleType("hermes_plugins")
+                host.__path__ = []
+                sys.modules[host.__name__] = host
+
+                # Model Hermes' context-only plugin home without changing the
+                # process home, or depending on a local Hermes installation.
+                home = ContextVar("hermes_home", default=None)
+                constants = ModuleType("hermes_constants")
+                constants.get_hermes_home_override = home.get
+                constants.get_hermes_home = lambda: Path(home.get() or os.environ["HERMES_HOME"])
+                cached_keys = {}
+
+                def home_key():
+                    raw = constants.get_hermes_home()
+                    if raw not in cached_keys:
+                        cached_keys[raw] = os.path.normcase(str(raw.resolve()))
+                    return cached_keys[raw]
+
+                constants.hermes_home_key = home_key
+                sys.modules[constants.__name__] = constants
+
+                selected_cycles = []
+                first_tick_finished = threading.Event()
+                release_tick = threading.Event()
+
+                def load_scheduler():
+                    spec = spec_from_file_location(
+                        prefix, root / "__init__.py", submodule_search_locations=[str(root)],
+                    )
+                    plugin = module_from_spec(spec)
+                    sys.modules[prefix] = plugin
+                    spec.loader.exec_module(plugin)
+                    scheduler = import_module(f"{prefix}.dispatcher.scheduler")
+                    select_cycle = scheduler._background_cycle
+
+                    def observe_cycle(*args):
+                        cycle = select_cycle(*args)
+                        selected_cycles.append(cycle)
+                        if scenario == "repoint":
+                            def pause_after_cycle():
+                                result = cycle()
+                                first_tick_finished.set()
+                                assert release_tick.wait(5)
+                                return result
+
+                            return pause_after_cycle
+                        return cycle
+
+                    scheduler._background_cycle = observe_cycle
+                    scheduler.DISPATCH_INTERVAL_SECONDS = 0.01
+                    return scheduler
+
+                pr_url = "https://github.com/example/local/pull/7"
+                polls = Queue()
+                real_run = subprocess.run
+
+                def run(args, **kwargs):
+                    if args[0] != "gh":
+                        return real_run(args, **kwargs)
+                    assert args[1:4] == ["pr", "view", pr_url], args
+                    polls.put((prefix in sys.modules, home.get(), Path(kwargs["cwd"])))
+                    if scenario != "repoint":
+                        assert release_tick.wait(5)
+                    return subprocess.CompletedProcess(
+                        args, 0, json.dumps({"state": "OPEN", "url": pr_url}), "",
+                    )
+
+                with patch.object(subprocess, "run", run):
+                    token = home.set(str(launch_home))
+                    try:
+                        scheduler = load_scheduler()
+                        with closing(sqlite3.connect(bound_home / "zerofactory.db")) as conn, conn:
+                            conn.execute(
+                                "INSERT INTO boards (slug, created_at, updated_at) "
+                                "VALUES ('local', 1, 1)"
+                            )
+                            conn.execute(
+                                "INSERT INTO board_repositories "
+                                "(board_slug, repo_alias, git_url, created_at, updated_at) "
+                                "VALUES ('local', 'local', ?, 1, 1)", (str(repo),),
+                            )
+                            conn.execute(
+                                "INSERT INTO tasks (id, title, status, assignee, metadata, "
+                                "board_slug, repo_alias, pr_url, updated_at, created_at) "
+                                "VALUES ('review', 'Held review', 'blocked', 'human', ?, "
+                                "'local', 'local', ?, 1, 1)",
+                                (json.dumps({
+                                    "operator_pr_hold": True, "terminal_pr_cleanup": False,
+                                }), pr_url),
+                            )
+                        assert scheduler.start_background_dispatcher()
+                    finally:
+                        home.reset(token)
+                    try:
+                        assert polls.get(timeout=5) == (True, str(launch_home), repo)
+                        if scenario == "repoint":
+                            assert first_tick_finished.wait(5)
+                            (thread,) = scheduler.live_dispatcher_threads()
+                            token = home.set(str(launch_home))
+                            try:
+                                assert scheduler.dispatcher_owned_elsewhere()
+                                original_key = home_key()
+                                launch_home.unlink()
+                                launch_home.symlink_to(alternate_home, target_is_directory=True)
+                                assert home_key() == original_key
+                            finally:
+                                home.reset(token)
+                            release_tick.set()
+                            thread.join(5)
+                            assert not thread.is_alive(), "loop survived the profile move"
+                            token = home.set(str(bound_home))
+                            try:
+                                assert not scheduler.dispatcher_owned_elsewhere()
+                            finally:
+                                home.reset(token)
+                        else:
+                            # Hermes can leave a gap between evicting the whole
+                            # prefix and installing the next CLI generation.
+                            for name in tuple(sys.modules):
+                                if name == prefix or name.startswith(f"{prefix}."):
+                                    del sys.modules[name]
+                            release_tick.set()
+                            assert polls.get(timeout=5) == (False, str(launch_home), repo)
+                    finally:
+                        release_tick.set()
+                        scheduler.stop_background_dispatcher()
+                    assert not scheduler.live_dispatcher_threads()
+
+                    if scenario == "reload":
+                        previous = sys.modules[selected_cycles[0].__module__]
+                        previous.run_dispatch_cycle = lambda: polls.put("previous generation")
+                        while not polls.empty():
+                            polls.get_nowait()
+                        token = home.set(str(launch_home))
+                        try:
+                            replacement = load_scheduler()
+                            assert replacement.start_background_dispatcher()
+                            assert polls.get(timeout=5) == (True, str(launch_home), repo)
+                            fresh_cycle = selected_cycles[-1]
+                            assert fresh_cycle is not selected_cycles[0]
+                            fresh = sys.modules[fresh_cycle.__module__]
+                            assert fresh._runtime_state is previous._runtime_state
+                            assert replacement._runtime_state is fresh._runtime_state
+                            assert replacement.stop_background_dispatcher()
+                            assert replacement.start_background_dispatcher()
+                            assert selected_cycles[-1] is fresh_cycle
+                        finally:
+                            scheduler.stop_background_dispatcher()
+                            home.reset(token)
+                """),
+            str(Path(__file__).resolve().parents[3]),
+            str(bound_home),
+            str(launch_home),
+            str(alternate_home),
+            str(git_repo.resolve()),
+            scenario,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (bound_home / "zerofactory_dispatcher.lock").is_file()
+    if scenario == "repoint":
+        assert not (alternate_home / "zerofactory_dispatcher.lock").exists()
+        assert alternate_db.read_bytes() == alternate_before
+
+
 def test_run_dispatch_cycle_concurrent_flock_skipped(tmp_path: Path):
     """When cross-process lock is already held, cycle skips with concurrent_cycle_active."""
     db_path = tmp_path / "test.db"
