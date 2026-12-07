@@ -260,17 +260,13 @@ def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
             else:
                 from ...dispatcher.scheduler import run_dispatch_cycle
 
-            res = run_dispatch_cycle()
+            res = run_dispatch_cycle(prepare=init_db)
             if not res["ok"]:
                 return res
             if res.get("skipped"):
                 reason = res["reason"]
-                return {
-                    "ok": True,
-                    "skipped": True,
-                    "reason": reason,
-                    "message": f"Dispatch skipped: {reason}",
-                }
+                msg = f"Dispatch skipped: {reason}"
+                return {"ok": True, "skipped": True, "reason": reason, "message": msg}
             return {
                 "ok": True,
                 "message": f"Dispatched cycle: {res.get('reaped', 0)} reaped, {res.get('dispatched', 0)} dispatched",

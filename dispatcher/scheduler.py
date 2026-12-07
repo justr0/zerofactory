@@ -2336,8 +2336,10 @@ def _capture_dispatch_paths() -> _paths._DispatchPaths | None:
         return None
 
 
-def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
-    """Execute one full dispatch cycle."""
+def run_dispatch_cycle(
+    db_path: Path | None = None, *, prepare: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """Execute a dispatch cycle, preparing the validated board if requested."""
     if (snapshot := _capture_dispatch_paths()) is None:
         return {"ok": False, "message": _HOME_CHANGED}
     worker_on_board = db_path is None
@@ -2362,6 +2364,8 @@ def run_dispatch_cycle(db_path: Path | None = None) -> dict[str, Any]:
         validate_zerofactory_db_path(
             snapshot.requested_database, resolved_db=snapshot.database
         )
+        if prepare is not None:
+            prepare()
         return _run_dispatch_cycle(snapshot.database)
 
 

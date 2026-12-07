@@ -1413,7 +1413,7 @@ def register(ctx: Any):
             print()
 
         elif action == "dispatch":
-            res = run_dispatch_cycle()
+            res = run_dispatch_cycle(prepare=init_db)
             if res.get("skipped"):
                 print(f"Dispatch skipped: {res['reason']}")
             elif not res["ok"]:

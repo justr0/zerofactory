@@ -342,7 +342,7 @@ def test_cron_run_job(api_client: TestClient, monkeypatch, reason):
                 "ok": True,
                 "message": "Dispatched cycle: 2 reaped, 1 dispatched",
             }
-        monkeypatch.setattr(scheduler, "run_dispatch_cycle", lambda: cycle)
+        monkeypatch.setattr(scheduler, "run_dispatch_cycle", lambda *, prepare: cycle)
     res = api_client.post(
         "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
     )
