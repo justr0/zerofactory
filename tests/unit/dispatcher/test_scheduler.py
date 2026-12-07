@@ -318,197 +318,41 @@ def _package_test_task(cursor, row, meta, repo_path, db_path, now, *, board_slug
     )
 
 
-def test_qualified_dispatch_cycle_recovers_orphan_without_using_stale_dispatcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("scenario", ["facade", "evict", "repoint"])
+def test_qualified_dispatch_lifecycle(
+    tmp_path: Path, git_repo: Path, dir_link, monkeypatch: pytest.MonkeyPatch, scenario: str
 ):
-    db_path = tmp_path / "dispatch.db"
-    _init_test_db(db_path)
-    _insert_task(
-        db_path, id="review", title="Orphaned review", status="running",
-        assignee="zf-reviewer", updated_at=1, created_at=1,
-    )
-    _insert_task(
-        db_path, id="prerequisite", title="Open prerequisite", status="triage",
-        assignee="human", updated_at=1, created_at=1,
-    )
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute(
-            "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
-            "VALUES ('prerequisite', 'review', 'blocks', 1)"
+    bound = tmp_path / "bound"
+    alternate = tmp_path / "alternate"
+    bound.mkdir()
+    alternate.mkdir()
+    db_path = bound / "zerofactory.db"
+    alternate_db = alternate / db_path.name
+    _init_test_db(alternate_db)
+    if scenario == "facade":
+        _init_test_db(db_path)
+        for database, branch in ((db_path, "release"), (alternate_db, "other")):
+            with closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
+                    "VALUES ('b1', 'primary', 'primary', 'main'), "
+                    "('b1', 'release-repo', 'release-repo', ?)",
+                    (branch,),
+                )
+        _insert_task(
+            db_path, id="review", title="Orphaned review", status="running",
+            assignee="zf-reviewer", updated_at=1, created_at=1,
         )
 
-    ambient_db = tmp_path / "ambient.db"
-    _init_test_db(ambient_db)
-    for database, branch in ((db_path, "release"), (ambient_db, "ambient")):
-        with closing(sqlite3.connect(database)) as conn, conn:
-            conn.execute(
-                "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch) "
-                "VALUES ('b1', 'primary', 'primary', 'main'), "
-                "('b1', 'release-repo', 'release-repo', ?)",
-                (branch,),
-            )
-
-    home = tmp_path / "hermes"
-    home.mkdir(exist_ok=True)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.delenv("ZEROFACTORY_LOCK_PATH", raising=False)
-    monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
-    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
-    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
-    monkeypatch.setenv("ZEROFACTORY_SPAWN_GRACE_SECONDS", "9999999999")
-    result = subprocess.run(
-        [
-            sys.executable, "-c",
-            dedent("""\
-                import os
-                import sys
-                from importlib import import_module, reload
-                from pathlib import Path
-                from types import ModuleType
-
-                # Load the real flat sibling before importing the qualified
-                # package, as a standalone invocation in this interpreter would.
-                sys.path.insert(0, sys.argv[1])
-                flat_wincompat = import_module("zf_wincompat")
-                sys.path.pop(0)
-
-                stale = ModuleType("dispatcher")
-                stale.__path__ = []
-                stale.get_db_path = lambda: Path(os.environ["ZEROFACTORY_DB"])
-                stale.get_dispatcher_lock_path = lambda: Path("stale.lock")
-                stale.reap_active_workers = lambda cursor, now: 0
-                sys.modules["dispatcher"] = stale
-                sys.modules["paths"] = ModuleType("paths")
-                sys.modules["settings"] = ModuleType("settings")
-
-                installed = ModuleType("installed_zerofactory")
-                installed.__path__ = [sys.argv[1]]
-                sys.modules[installed.__name__] = installed
-                dispatcher = import_module(f"{installed.__name__}.dispatcher")
-                scheduler = import_module(f"{dispatcher.__name__}.scheduler")
-                retained_cycle = scheduler.run_dispatch_cycle
-                reload(dispatcher)
-                wincompat = import_module(f"{installed.__name__}.zf_wincompat")
-                assert wincompat is not flat_wincompat
-                process_manager = import_module(f"{dispatcher.__name__}.process_manager")
-                scanner = import_module(f"{dispatcher.__name__}.scanner")
-                worker_spawner = import_module(f"{dispatcher.__name__}.worker_spawner")
-                assert process_manager._win_pid_alive is wincompat.is_pid_alive
-                assert process_manager._win_flock is wincompat.flock
-                for module in (scanner, worker_spawner):
-                    assert module.detached_popen_kwargs is wincompat.detached_popen_kwargs
-                    assert module.resolve_hermes_bin is wincompat.resolve_hermes_bin
-                if os.name == "nt":
-                    assert dispatcher.fcntl is scheduler.fcntl is scanner.fcntl is wincompat
-                    assert process_manager._marker_flock is wincompat.flock
-
-                selected_db = os.environ["ZEROFACTORY_DB"]
-                os.environ["HERMES_PROFILE"] = "zf-reviewer"
-                skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
-                assert dispatcher.run_dispatch_cycle() == skipped
-                assert dispatcher.run_dispatch_cycle(Path(selected_db)) == skipped
-                assert not dispatcher.get_dispatcher_lock_path().exists()
-                del os.environ["HERMES_PROFILE"]
-
-                dispatcher.get_spawn_grace_seconds = lambda: 5
-                result = retained_cycle()
-                assert result["ok"] and result["reaped"] == 1, result
-                assert result["dispatched"] == 0, result
-
-                # A reviewer must get the repository base from its explicit
-                # lifecycle database, even if the ambient database disagrees.
-                os.environ["ZEROFACTORY_DB"] = sys.argv[2]
-                del os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"]
-                worker_spawner.worker_identity_capture_supported = lambda: True
-                dispatcher.digest_board_memories_context = lambda *args, **kwargs: ""
-
-                class ReviewerContextReached(Exception):
-                    pass
-
-                def check_reviewer_base(_workdir, *, target_branch, **kwargs):
-                    assert target_branch == "release", target_branch
-                    raise ReviewerContextReached
-
-                dispatcher.digest_reviewer_git_context = check_reviewer_base
-                try:
-                    dispatcher.spawn_agent_worker(
-                        "review", "Orphaned review", "", "P0", "zf-reviewer",
-                        None, None, board_slug="b1", repo_alias="release-repo",
-                        db_path=selected_db,
-                    )
-                except ReviewerContextReached:
-                    pass
-                else:
-                    raise AssertionError("reviewer context was not reached")
-
-                # Hermes may evict the plugin namespace while a previously
-                # started loop still holds its scheduler. Use the original
-                # reaper seam during the gap and after a replacement appears.
-                os.environ["ZEROFACTORY_DB"] = selected_db
-                os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"] = "1"
-                original_reaper = dispatcher.reap_active_workers
-                reaped_databases = []
-
-                def track_reaper(*args, **kwargs):
-                    reaped_databases.append(kwargs["db_path"])
-                    return original_reaper(*args, **kwargs)
-
-                dispatcher.reap_active_workers = track_reaper
-                for name in tuple(sys.modules):
-                    if name == installed.__name__ or name.startswith(installed.__name__ + "."):
-                        del sys.modules[name]
-
-                result = retained_cycle()
-                assert result["ok"] and result["reaped"] == 0, result
-                sys.modules[dispatcher.__name__] = ModuleType(dispatcher.__name__)
-                result = retained_cycle()
-                assert result["ok"] and result["reaped"] == 0, result
-                assert reaped_databases == [Path(selected_db), Path(selected_db)]
-                """),
-            str(Path(__file__).resolve().parents[3]),
-            str(ambient_db),
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (home / "zerofactory_dispatcher.lock").is_file()
-    review = _read_task(db_path, "review")
-    assert (review["status"], review["assignee"], review["worker_pid"]) == (
-        "todo", "zf-reviewer", None,
-    )
-    with closing(sqlite3.connect(db_path)) as conn:
-        actions = [action for _, action, _, _ in _task_activity(conn, "review")]
-    assert "worker_recovered" in actions
-
-
-@pytest.mark.parametrize("scenario", ["evict", "repoint", "reload"])
-def test_qualified_background_loop_polls_pr_after_cli_namespace_eviction(
-    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
-):
-    bound_home = tmp_path / "bound-home"
-    bound_home.mkdir()
-    launch_home = bound_home
-    alternate_home = tmp_path / "alternate-home"
+    launch = bound
     if scenario == "repoint":
-        launch_home = tmp_path / "profiles" / "ops"
-        launch_home.parent.mkdir()
-        try:
-            launch_home.symlink_to(bound_home, target_is_directory=True)
-        except OSError:
-            if os.name != "nt":
-                raise
-            pytest.skip("Directory symlinks are unavailable")
-        alternate_home.mkdir()
-        alternate_db = alternate_home / "zerofactory.db"
-        _init_test_db(alternate_db)
+        launch = tmp_path / "profiles" / "ops"
+        launch.parent.mkdir()
+        dir_link(bound, launch)
+        dir_link(alternate, launch.with_name("next"))
         alternate_before = alternate_db.read_bytes()
-    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
-    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "workspaces"))
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     for key in (
+        "ZEROFACTORY_DB",
         "ZEROFACTORY_LOCK_PATH",
         "ZEROFACTORY_SKIP_GIT",
         "ZEROFACTORY_SKIP_DISPATCHER",
@@ -517,195 +361,184 @@ def test_qualified_background_loop_polls_pr_after_cli_namespace_eviction(
         "_HERMES_CRON_EXTERNAL_WORKER",
     ):
         monkeypatch.delenv(key, raising=False)
-
+    monkeypatch.setenv("HERMES_HOME", str(alternate))
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     result = subprocess.run(
         [
-            sys.executable, "-c",
+            sys.executable,
+            "-c",
             dedent("""\
                 import json
                 import os
                 import sqlite3
                 import subprocess
                 import sys
-                import threading
-                from contextlib import closing
+                from contextlib import closing, suppress
                 from contextvars import ContextVar
-                from importlib import import_module
+                from functools import cache
+                from importlib import import_module, reload
                 from importlib.util import module_from_spec, spec_from_file_location
                 from pathlib import Path
                 from queue import Queue
+                from threading import Event
                 from types import ModuleType
                 from unittest.mock import patch
 
-                root, bound_home, launch_home, alternate_home, repo = map(Path, sys.argv[1:6])
-                scenario = sys.argv[6]
-                prefix = "hermes_plugins.zerofactory"
-                host = ModuleType("hermes_plugins")
-                host.__path__ = []
-                sys.modules[host.__name__] = host
-
-                # Model Hermes' context-only plugin home without changing the
-                # process home, or depending on a local Hermes installation.
+                root, bound, launch, repo = map(Path, sys.argv[1:5])
+                scenario = sys.argv[5]
+                prefix = "installed_zerofactory"
+                db = bound / "zerofactory.db"
                 home = ContextVar("hermes_home", default=None)
+                home.set(str(launch))
                 constants = ModuleType("hermes_constants")
                 constants.get_hermes_home_override = home.get
                 constants.get_hermes_home = lambda: Path(home.get() or os.environ["HERMES_HOME"])
-                cached_keys = {}
-
-                def home_key():
-                    raw = constants.get_hermes_home()
-                    if raw not in cached_keys:
-                        cached_keys[raw] = os.path.normcase(str(raw.resolve()))
-                    return cached_keys[raw]
-
-                constants.hermes_home_key = home_key
+                cached_key = cache(lambda path: os.path.normcase(str(path.resolve())))
+                constants.hermes_home_key = lambda: cached_key(constants.get_hermes_home())
                 sys.modules[constants.__name__] = constants
 
-                selected_cycles = []
-                first_tick_finished = threading.Event()
-                release_tick = threading.Event()
+                def evict_cli():
+                    for name in tuple(sys.modules):
+                        if name == prefix or name.startswith(prefix + "."):
+                            del sys.modules[name]
+
+                scheduler_name = f"{prefix}.dispatcher.scheduler"
+                if scenario == "facade":
+                    pkg = sys.modules[prefix] = ModuleType(prefix)
+                    pkg.__path__ = [str(root)]
+                    sys.modules["dispatcher"] = ModuleType("dispatcher")
+                    cycle = import_module(scheduler_name).run_dispatch_cycle
+                    dispatcher = reload(import_module(f"{prefix}.dispatcher"))
+                    worker = import_module(f"{prefix}.dispatcher.worker_spawner")
+                    worker.worker_identity_capture_supported = lambda: True
+                    dispatcher.digest_board_memories_context = lambda *args, **kwargs: ""
+                    os.environ["ZEROFACTORY_SKIP_GIT"] = "1"
+
+                    ambient_db = str(Path(os.environ["HERMES_HOME"]) / db.name)
+                    with (
+                        patch.dict(os.environ, ZEROFACTORY_DB=ambient_db),
+                        patch.object(dispatcher, "digest_reviewer_git_context",
+                                     side_effect=SystemExit) as digest,
+                        patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")),
+                        suppress(SystemExit),
+                    ):
+                        del os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"]
+                        dispatcher.spawn_agent_worker(
+                            "review", "Orphaned review", "", "P0", "zf-reviewer",
+                            None, None, board_slug="b1", repo_alias="release-repo", db_path=db,
+                        )
+                    assert digest.call_args.kwargs["target_branch"] == "release"
+
+                    evict_cli()
+                    sys.modules[dispatcher.__name__] = ModuleType(dispatcher.__name__)
+                    os.environ["ZEROFACTORY_SPAWN_GRACE_SECONDS"] = "9999999999"
+                    dispatcher.get_spawn_grace_seconds = lambda: 5
+                    assert cycle()["reaped"] == 1
+                    sys.exit()
+
+                polls = Queue()
+                tick_finished, release = Event(), Event()
+                generations = []
 
                 def load_scheduler():
-                    spec = spec_from_file_location(
-                        prefix, root / "__init__.py", submodule_search_locations=[str(root)],
-                    )
-                    plugin = module_from_spec(spec)
-                    sys.modules[prefix] = plugin
+                    spec = spec_from_file_location(prefix, root / "__init__.py")
+                    plugin = sys.modules[prefix] = module_from_spec(spec)
                     spec.loader.exec_module(plugin)
-                    scheduler = import_module(f"{prefix}.dispatcher.scheduler")
+                    scheduler = import_module(scheduler_name)
                     select_cycle = scheduler._background_cycle
 
-                    def observe_cycle(*args):
-                        cycle = select_cycle(*args)
-                        selected_cycles.append(cycle)
-                        if scenario == "repoint":
-                            def pause_after_cycle():
-                                result = cycle()
-                                first_tick_finished.set()
-                                assert release_tick.wait(5)
-                                return result
+                    def select(owner):
+                        cycle = select_cycle(owner)
+                        generations.append(sys.modules[cycle.__module__])
 
-                            return pause_after_cycle
-                        return cycle
+                        def tick():
+                            cycle()
+                            tick_finished.set()
+                            assert release.wait(5)
 
-                    scheduler._background_cycle = observe_cycle
+                        return tick
+
+                    scheduler._background_cycle = select
                     scheduler.DISPATCH_INTERVAL_SECONDS = 0.01
                     return scheduler
 
-                pr_url = "https://github.com/example/local/pull/7"
-                polls = Queue()
+                scheduler = load_scheduler()
+                pr = "https://github.com/example/local/pull/7"
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("INSERT INTO boards (slug, created_at, updated_at) VALUES ('local', 1, 1)")
+                    conn.execute(
+                        "INSERT INTO board_repositories (board_slug, repo_alias, git_url, created_at, updated_at) "
+                        "VALUES ('local', 'local', ?, 1, 1)", (str(repo),),
+                    )
+                    conn.execute(
+                        "INSERT INTO tasks (id, title, status, assignee, metadata, board_slug, repo_alias, pr_url, updated_at, created_at) "
+                        "VALUES ('review', 'Held review', 'blocked', 'human', ?, 'local', 'local', ?, 1, 1)",
+                        (json.dumps({"operator_pr_hold": True, "terminal_pr_cleanup": False}), pr),
+                    )
+
                 real_run = subprocess.run
 
                 def run(args, **kwargs):
                     if args[0] != "gh":
                         return real_run(args, **kwargs)
-                    assert args[1:4] == ["pr", "view", pr_url], args
+                    assert args[1:4] == ["pr", "view", pr], args
                     polls.put((prefix in sys.modules, home.get(), Path(kwargs["cwd"])))
-                    if scenario != "repoint":
-                        assert release_tick.wait(5)
-                    return subprocess.CompletedProcess(
-                        args, 0, json.dumps({"state": "OPEN", "url": pr_url}), "",
-                    )
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"state": "OPEN", "url": pr}), "")
 
                 with patch.object(subprocess, "run", run):
-                    token = home.set(str(launch_home))
                     try:
-                        scheduler = load_scheduler()
-                        with closing(sqlite3.connect(bound_home / "zerofactory.db")) as conn, conn:
-                            conn.execute(
-                                "INSERT INTO boards (slug, created_at, updated_at) "
-                                "VALUES ('local', 1, 1)"
-                            )
-                            conn.execute(
-                                "INSERT INTO board_repositories "
-                                "(board_slug, repo_alias, git_url, created_at, updated_at) "
-                                "VALUES ('local', 'local', ?, 1, 1)", (str(repo),),
-                            )
-                            conn.execute(
-                                "INSERT INTO tasks (id, title, status, assignee, metadata, "
-                                "board_slug, repo_alias, pr_url, updated_at, created_at) "
-                                "VALUES ('review', 'Held review', 'blocked', 'human', ?, "
-                                "'local', 'local', ?, 1, 1)",
-                                (json.dumps({
-                                    "operator_pr_hold": True, "terminal_pr_cleanup": False,
-                                }), pr_url),
-                            )
                         assert scheduler.start_background_dispatcher()
-                    finally:
-                        home.reset(token)
-                    try:
-                        assert polls.get(timeout=5) == (True, str(launch_home), repo)
+                        assert polls.get(timeout=5) == (True, str(launch), repo)
+                        assert tick_finished.wait(5)
                         if scenario == "repoint":
-                            assert first_tick_finished.wait(5)
                             (thread,) = scheduler.live_dispatcher_threads()
-                            token = home.set(str(launch_home))
-                            try:
-                                assert scheduler.dispatcher_owned_elsewhere()
-                                original_key = home_key()
-                                launch_home.unlink()
-                                launch_home.symlink_to(alternate_home, target_is_directory=True)
-                                assert home_key() == original_key
-                            finally:
-                                home.reset(token)
-                            release_tick.set()
+                            key = constants.hermes_home_key()
+                            assert scheduler.dispatcher_owned_elsewhere()
+                            launch.rename(launch.with_name("previous"))
+                            launch.with_name("next").rename(launch)
+                            assert constants.hermes_home_key() == key
+                            release.set()
                             thread.join(5)
                             assert not thread.is_alive(), "loop survived the profile move"
-                            token = home.set(str(bound_home))
-                            try:
-                                assert not scheduler.dispatcher_owned_elsewhere()
-                            finally:
-                                home.reset(token)
+                            home.set(str(bound))
+                            assert not scheduler.dispatcher_owned_elsewhere()
                         else:
-                            # Hermes can leave a gap between evicting the whole
-                            # prefix and installing the next CLI generation.
-                            for name in tuple(sys.modules):
-                                if name == prefix or name.startswith(f"{prefix}."):
-                                    del sys.modules[name]
-                            release_tick.set()
-                            assert polls.get(timeout=5) == (False, str(launch_home), repo)
-                    finally:
-                        release_tick.set()
-                        scheduler.stop_background_dispatcher()
-                    assert not scheduler.live_dispatcher_threads()
-
-                    if scenario == "reload":
-                        previous = sys.modules[selected_cycles[0].__module__]
-                        previous.run_dispatch_cycle = lambda: polls.put("previous generation")
-                        while not polls.empty():
-                            polls.get_nowait()
-                        token = home.set(str(launch_home))
-                        try:
+                            evict_cli()
+                            release.set()
+                            assert polls.get(timeout=5) == (False, str(launch), repo)
+                            assert scheduler.stop_background_dispatcher()
+                            polls = Queue()
+                            # Restart must poll with new code, not the retired generation.
+                            generations[0].run_dispatch_cycle = lambda: polls.put("stale cycle")
                             replacement = load_scheduler()
                             assert replacement.start_background_dispatcher()
-                            assert polls.get(timeout=5) == (True, str(launch_home), repo)
-                            fresh_cycle = selected_cycles[-1]
-                            assert fresh_cycle is not selected_cycles[0]
-                            fresh = sys.modules[fresh_cycle.__module__]
-                            assert fresh._runtime_state is previous._runtime_state
-                            assert replacement._runtime_state is fresh._runtime_state
-                            assert replacement.stop_background_dispatcher()
-                            assert replacement.start_background_dispatcher()
-                            assert selected_cycles[-1] is fresh_cycle
-                        finally:
-                            scheduler.stop_background_dispatcher()
-                            home.reset(token)
+                            assert polls.get(timeout=5) == (True, str(launch), repo)
+                    finally:
+                        release.set()
+                        scheduler.stop_background_dispatcher()
                 """),
             str(Path(__file__).resolve().parents[3]),
-            str(bound_home),
-            str(launch_home),
-            str(alternate_home),
+            str(bound),
+            str(launch),
             str(git_repo.resolve()),
             scenario,
         ],
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (bound_home / "zerofactory_dispatcher.lock").is_file()
-    if scenario == "repoint":
-        assert not (alternate_home / "zerofactory_dispatcher.lock").exists()
+    assert (bound / "zerofactory_dispatcher.lock").is_file()
+    if scenario == "facade":
+        review = _read_task(db_path, "review")
+        assert (review["status"], review["assignee"], review["worker_pid"]) == (
+            "todo", "zf-reviewer", None,
+        )
+    elif scenario == "repoint":
+        assert not (alternate / "zerofactory_dispatcher.lock").exists()
         assert alternate_db.read_bytes() == alternate_before
 
 

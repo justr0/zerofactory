@@ -493,64 +493,45 @@ def _open_paused_dashboard(page, url, at=None):
     return page.get_by_role("dialog")
 
 
-def test_manual_dispatch_reports_skips_playwright(default_board, playwright_dashboard):
+@pytest.mark.parametrize("action", ["manual", "watchdog"])
+def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, action):
     page, expect, url = playwright_dashboard
-    summary = "Dispatch cycle complete: 0 unblocked, 0 promoted, 0 dispatched, 0 reaped, 0 PRs, 0 scans."
-    responses = iter(
-        (
-            {"ok": True, "skipped": True, "reason": "dispatcher_disabled"},
-            {"ok": True, "skipped": True, "reason": "concurrent_cycle_active"},
-            {"ok": True, "message": summary},
-        )
-    )
-
-    def respond_to_dispatch(route):
-        assert route.request.method == "POST"
-        route.fulfill(json=next(responses))
-
-    page.route("**/api/plugins/zerofactory/dispatch/run", respond_to_dispatch)
-    _open_paused_dashboard(page, url)
-    dispatch = page.get_by_title("Trigger a single Zero Factory Dispatcher Cycle now")
-    toast = page.get_by_role("status")
-    for message in (
-        "Dispatch skipped: use the default-profile dashboard to run the dispatcher.",
-        "Dispatch skipped: another cycle is already running.",
-        summary,
-    ):
-        dispatch.click()
-        expect(toast).to_have_text(message)
-        expect(toast).to_be_visible()
-        expect(dispatch).to_be_enabled()
-
-
-def test_cron_watchdog_reports_dispatch_skips_playwright(
-    default_board, monkeypatch, playwright_dashboard
-):
-    from dispatcher import scheduler
-
-    page, expect, url = playwright_dashboard
-    reasons = iter(("dispatcher_disabled", "concurrent_cycle_active"))
-    monkeypatch.setattr(
-        scheduler,
-        "run_dispatch_cycle",
-        lambda: {"ok": True, "skipped": True, "reason": next(reasons)},
-    )
-
     dialog = _open_paused_dashboard(page, url)
-    page.get_by_title("Configure built-in Cron schedules and periodic automation").click()
-    dialog.get_by_placeholder("Search jobs by name or ID...").fill(
-        "zero-factory-task-queue-check"
-    )
-    run_watchdog = dialog.get_by_title("Run this job immediately")
+    if action == "manual":
+        endpoint = "dispatch/run"
+        trigger = page.get_by_title("Trigger a single Zero Factory Dispatcher Cycle now")
+        summary = "Dispatch cycle complete: 0 unblocked, 0 promoted, 0 dispatched, 0 reaped, 0 PRs, 0 scans."
+        success = summary
+    else:
+        job = "zero-factory-task-queue-check"
+        endpoint = f"cron/{job}/run"
+        page.get_by_title("Configure built-in Cron schedules and periodic automation").click()
+        dialog.get_by_placeholder("Search jobs by name or ID...").fill(job)
+        trigger = dialog.get_by_title("Run this job immediately")
+        summary = "Dispatched cycle: 0 reaped, 0 dispatched"
+        success = "Job completed successfully (running)"
+
+    path = f"/api/plugins/zerofactory/{endpoint}"
     toast = page.get_by_role("status")
-    for message in (
-        "Dispatch skipped: use the default-profile dashboard to run the dispatcher.",
-        "Dispatch skipped: another cycle is already running.",
-    ):
-        run_watchdog.click()
+    for reason, message in {
+        "dispatcher_disabled": "Dispatch skipped: use the default-profile dashboard to run the dispatcher.",
+        "concurrent_cycle_active": "Dispatch skipped: another cycle is already running.",
+        None: success,
+    }.items():
+        if reason:
+            payload = {"ok": True, "skipped": True, "reason": reason}
+            if action == "watchdog":
+                payload["message"] = f"Dispatch skipped: {reason}"
+        else:
+            payload = {"ok": True, "message": summary}
+        page.route(f"**{path}", lambda route: route.fulfill(json=payload), times=1)
+        with _expect_response(page, path, "POST"):
+            trigger.click()
+        expect(trigger).to_be_enabled()
         expect(toast).to_have_text(message)
         expect(toast).to_be_visible()
-        expect(run_watchdog).to_be_enabled()
+        if reason:
+            expect(page.get_by_text(success, exact=True)).not_to_be_visible()
 
 
 def test_task_pr_url_poll_preserves_draft_playwright(

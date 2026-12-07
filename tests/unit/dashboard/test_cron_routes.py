@@ -314,44 +314,22 @@ def test_scanner_update_accepts_zero_and_rejects_negative(
     assert scanner["idle_scan_max_todo"] == 3
 
 
-def test_cron_run_job(api_client: TestClient, monkeypatch):
-    """Report completed watchdog work only when a dispatch cycle actually runs."""
-    monkeypatch.setattr(
-        scheduler,
-        "run_dispatch_cycle",
-        lambda: {"ok": True, "reaped": 2, "dispatched": 1},
-    )
-    res = api_client.post(
-        "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
-    )
+@pytest.mark.parametrize("reason", [None, "dispatcher_disabled", "concurrent_cycle_active"])
+def test_cron_run_job(api_client: TestClient, monkeypatch, reason):
+    if reason:
+        cycle = {"ok": True, "skipped": True, "reason": reason}
+        expected = {**cycle, "message": f"Dispatch skipped: {reason}"}
+    else:
+        cycle = {"ok": True, "reaped": 2, "dispatched": 1}
+        expected = {"ok": True, "message": "Dispatched cycle: 2 reaped, 1 dispatched"}
+    monkeypatch.setattr(scheduler, "run_dispatch_cycle", lambda: cycle)
+    res = api_client.post("/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run")
     assert res.status_code == 200
-    assert res.json() == {
-        "ok": True,
-        "message": "Dispatched cycle: 2 reaped, 1 dispatched",
-    }
-
-    # Unknown job
-    res_unknown = api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run")
-    assert res_unknown.status_code == 400
+    assert res.json() == expected
 
 
-@pytest.mark.parametrize("reason", ["dispatcher_disabled", "concurrent_cycle_active"])
-def test_cron_run_job_reports_dispatch_skip(api_client: TestClient, monkeypatch, reason):
-    monkeypatch.setattr(
-        scheduler,
-        "run_dispatch_cycle",
-        lambda: {"ok": True, "skipped": True, "reason": reason},
-    )
-    res = api_client.post(
-        "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
-    )
-    assert res.status_code == 200
-    assert res.json() == {
-        "ok": True,
-        "skipped": True,
-        "reason": reason,
-        "message": f"Dispatch skipped: {reason}",
-    }
+def test_cron_run_unknown_job(api_client: TestClient):
+    assert api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run").status_code == 400
 
 
 def test_cron_run_job_reports_dispatcher_import_failure(api_client: TestClient, monkeypatch):

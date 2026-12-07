@@ -263,7 +263,10 @@ def init_db(force: bool = False):
         except Exception:
             pass
         with conn:
-            from migrations import run_migrations
+            if __package__ in (None, "", "dashboard"):
+                from migrations import run_migrations
+            else:
+                from ..migrations import run_migrations
 
             run_migrations(conn)
 

@@ -127,6 +127,64 @@ def test_single_task_reap_reports_deferred_worker_stop(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "operator"])
+def test_triage_dispatch_preserves_request_profile(
+    api_client, default_board, tmp_path, monkeypatch, worker
+):
+    import sys
+    from contextvars import Context, ContextVar
+    from threading import Thread
+    from types import SimpleNamespace
+
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks
+
+    for key in ("ZEROFACTORY_SKIP_DISPATCHER", "ZEROFACTORY_DISABLE_DISPATCHER"):
+        monkeypatch.delenv(key, raising=False)
+    home = ContextVar("hermes_home_override", default=None)
+    constants = SimpleNamespace(get_hermes_home_override=home.get)
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    with get_db_conn() as conn:
+        rows = [("parent", "done"), ("child", "blocked"), ("requested", "todo")]
+        conn.executemany(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'zf-builder', 1, 1)",
+            [(tid, default_board, tid, state) for tid, state in rows],
+        )
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, created_at) VALUES ('parent', 'child', 1)"
+        )
+        conn.commit()
+
+    threads = []
+
+    def make_thread(*, target, args, daemon):
+        # Do not inherit the request's context, even on free-threaded Python.
+        thread = Thread(target=Context().run, args=(target, *args), daemon=daemon)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(tasks, "Thread", make_thread)
+    home.set(str(tmp_path / "profiles" / "zf-reviewer") if worker else None)
+    response = api_client.post("/api/plugins/zerofactory/tasks/requested/triage")
+    assert response.status_code == 200, response.text
+    (thread,) = threads
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    with get_db_conn() as conn:
+        if worker:
+            requested = conn.execute(
+                "SELECT status, assignee FROM tasks WHERE id = 'requested'"
+            ).fetchone()
+            assert tuple(requested) == ("triage", "zf-orchestrator")
+            child = conn.execute("SELECT status FROM tasks WHERE id = 'child'").fetchone()
+            assert child[0] == "blocked"
+        unblocked = conn.execute(
+            "SELECT 1 FROM task_activity WHERE task_id = 'child' AND action = 'unblock'"
+        ).fetchone()
+    assert bool(unblocked) is not worker
+
+
 def _seed_running_worker_task(
     board_slug: str, task_id: str, worker_execution_id: str, assignee: str = "zf-builder"
 ) -> None:

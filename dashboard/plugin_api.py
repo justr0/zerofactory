@@ -27,7 +27,7 @@ def _hermes_scope_key() -> str:
 
 
 def _stable_package_name(
-    *, dispatcher_generation: str | None = None, scope: str | None = None,
+    *, dispatcher_generation: str | None = None, scope: str | None = None
 ) -> str:
     """Get the private package for a mount scope or a dispatcher generation."""
     root = Path(__file__).resolve().parent.parent

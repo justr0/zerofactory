@@ -22,6 +22,15 @@ from types import ModuleType
 import pytest
 from dispatcher import fcntl
 
+_DISPATCHER_ROLE_ENV = (
+    "ZEROFACTORY_SKIP_DISPATCHER",
+    "ZEROFACTORY_DISABLE_DISPATCHER",
+    "ZEROFACTORY_IDLE_SCAN",
+    "HERMES_KANBAN_TASK",
+    "ZEROFACTORY_WORKER_EXECUTION_ID",
+    "_HERMES_CRON_EXTERNAL_WORKER",
+)
+
 
 def _hold_lock(path) -> int:
     """Take the lock the way another dispatcher loop (another process) would."""
@@ -57,14 +66,7 @@ def _configure_autostart_environment(
     monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
     # The Windows port auto-starts only in the gateway runtime.
     monkeypatch.setattr(sys, "argv", ["hermes-gateway"])
-    for name in (
-        "ZEROFACTORY_SKIP_DISPATCHER",
-        "ZEROFACTORY_DISABLE_DISPATCHER",
-        "ZEROFACTORY_IDLE_SCAN",
-        "HERMES_KANBAN_TASK",
-        "ZEROFACTORY_WORKER_EXECUTION_ID",
-        "_HERMES_CRON_EXTERNAL_WORKER",
-    ):
+    for name in _DISPATCHER_ROLE_ENV:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -133,131 +135,129 @@ def test_register_under_gatekeeper_does_not_start_or_tick_dispatcher(
 
 @pytest.fixture
 def dispatch_board(tmp_path, monkeypatch):
-    """Create isolated boards with a dependency a real cycle can release."""
+    """Seed a board with a blocked task that a real dispatch cycle can release."""
     from migrations import run_migrations
 
     for key in (
+        *_DISPATCHER_ROLE_ENV,
         "HERMES_PROFILE",
-        "HERMES_KANBAN_TASK",
-        "ZEROFACTORY_WORKER_EXECUTION_ID",
-        "ZEROFACTORY_SKIP_DISPATCHER",
-        "ZEROFACTORY_DISABLE_DISPATCHER",
-        "ZEROFACTORY_IDLE_SCAN",
-        "_HERMES_CRON_EXTERNAL_WORKER",
+        "ZEROFACTORY_DB",
+        "ZEROFACTORY_LOCK_PATH",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("ZEROFACTORY_LOCK_PATH", str(tmp_path / "dispatch.lock"))
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
-    monkeypatch.delenv("ZEROFACTORY_DB", raising=False)
 
     def create(name):
         path = tmp_path / name
-        with closing(sqlite3.connect(path)) as conn, conn:
+        with closing(sqlite3.connect(path)) as conn:
             run_migrations(conn)
-            conn.execute(
-                "INSERT INTO boards (slug, created_at, updated_at) VALUES ('board', 1, 1)"
-            )
-            conn.execute(
-                "INSERT INTO tasks "
-                "(id, board_slug, title, status, assignee, created_at, updated_at) "
-                "VALUES ('parent', 'board', 'Parent', 'done', 'human', 1, 1), "
-                "('child', 'board', 'Child', 'blocked', 'zf-builder', 1, 1)"
-            )
-            conn.execute(
-                "INSERT INTO task_links (parent_id, child_id, created_at) "
-                "VALUES ('parent', 'child', 1)"
-            )
+            conn.executescript("""
+                INSERT INTO boards (slug, created_at, updated_at) VALUES ('board', 1, 1);
+                INSERT INTO tasks
+                    (id, board_slug, title, status, assignee, created_at, updated_at)
+                VALUES ('parent', 'board', 'Parent', 'done', 'human', 1, 1),
+                       ('child', 'board', 'Child', 'blocked', 'zf-builder', 1, 1);
+                INSERT INTO task_links (parent_id, child_id, created_at)
+                VALUES ('parent', 'child', 1);
+            """)
         return path
 
     return create
 
 
-def _child_status(db_path):
-    with closing(sqlite3.connect(db_path)) as conn:
-        return conn.execute("SELECT status FROM tasks WHERE id = 'child'").fetchone()[0]
+def _symlink(link, target, *, directory=False):
+    if directory:
+        target.mkdir(parents=True)
+        link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Cannot create symlink: {exc}")
 
 
-@pytest.mark.parametrize("target", ["implicit", "explicit", "symlink"])
-def test_specialist_cannot_dispatch_shared_board(target, dispatch_board, monkeypatch):
-    from dispatcher.scheduler import run_dispatch_cycle
+def _assert_worker_dispatch_guard(worker, scratch, *protected):
+    if worker.start_background_dispatcher():
+        worker.stop_background_dispatcher()
+        pytest.fail("Worker acquired background dispatcher ownership")
+    assert not worker.get_dispatcher_owner_lock_path().exists()
 
-    shared = dispatch_board("zerofactory.db")
-    scratch = dispatch_board("scratch.db")
-    selected = None if target == "implicit" else shared
-    with monkeypatch.context() as worker:
-        worker.setenv("HERMES_HOME", str(shared.parent / "profiles" / "zf-reviewer"))
-        if target == "symlink":
-            selected = shared.with_name("board-alias.db")
-            try:
-                selected.symlink_to(shared)
-            except (OSError, NotImplementedError) as exc:
-                pytest.skip(f"Cannot create a DB symlink: {exc}")
-            worker.setenv("ZEROFACTORY_DB", str(dispatch_board("custom.db")))
+    cycle_lock = worker.get_dispatcher_lock_path()
+    original = {path: path.read_bytes() for path in protected}
+    skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
+    for target in (None, *protected):
+        assert worker.run_dispatch_cycle(target) == skipped
+    assert not cycle_lock.exists()
 
-        assert run_dispatch_cycle(selected).get("reason") == "dispatcher_disabled"
-        assert _child_status(shared) == "blocked"
-        assert run_dispatch_cycle(scratch)["unblocked"] == 1
-        assert _child_status(shared) == "blocked"
-
-    assert run_dispatch_cycle()["unblocked"] == 1
+    assert worker.run_dispatch_cycle(scratch)["unblocked"] == 1
+    assert cycle_lock.is_file()
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
 
 
-@pytest.mark.parametrize("override_db", [False, True], ids=["default-db", "override-db"])
 @pytest.mark.parametrize(
-    "profile_source",
-    ["profile-env", "home-env", "home-alias", "home-relocated", "profiles-relocated"],
+    ("role", "override_db"),
+    [
+        ("HERMES_KANBAN_TASK", False),
+        ("HERMES_KANBAN_TASK", True),
+        ("ZEROFACTORY_WORKER_EXECUTION_ID", True),
+        ("profile-env", False),
+        ("home-env", True),
+        ("home-alias", True),
+        ("home-relocated", False),
+        ("profiles-relocated", True),
+        ("reviewer-board-alias", True),
+    ],
 )
-def test_auxiliary_profile_cannot_dispatch_shared_board(
-    profile_source, override_db, dispatch_board, monkeypatch
+def test_worker_cannot_own_or_dispatch_shared_board(
+    role, override_db, dispatch_board, monkeypatch
 ):
-    from dispatcher.config import get_db_path
-    from dispatcher.scheduler import run_dispatch_cycle
+    import dispatcher
 
     shared = dispatch_board("zerofactory.db")
-    scratch = dispatch_board("scratch.db")
     configured = dispatch_board("custom.db") if override_db else shared
+    protected = [shared]
     if override_db:
         monkeypatch.setenv("ZEROFACTORY_DB", str(configured))
-    monkeypatch.delenv("ZEROFACTORY_LOCK_PATH")
-    home = shared.parent
-    if profile_source != "profile-env":
-        home = shared.parent / "profiles" / "zf-gatekeeper"
-        link = None
-        if profile_source == "home-alias":
-            link, target = shared.parent / "gatekeeper-alias", home
-            home = link
-        elif profile_source == "home-relocated":
-            link, target = home, shared.parent / "relocated" / "gatekeeper"
-        elif profile_source == "profiles-relocated":
-            link, target = home.parent, shared.parent / "relocated" / "profiles"
-        if link is not None:
-            link.parent.mkdir(parents=True, exist_ok=True)
-            target.mkdir(parents=True)
-            try:
-                link.symlink_to(target, target_is_directory=True)
-            except (OSError, NotImplementedError) as exc:
-                pytest.skip(f"Cannot create a profile home symlink: {exc}")
-        home.mkdir(parents=True, exist_ok=True)
-        monkeypatch.setenv("HERMES_HOME", str(home))
-    else:
-        monkeypatch.setenv("HERMES_PROFILE", "zf-gatekeeper")
+        protected.append(configured)
 
-    assert get_db_path().resolve() == configured.resolve()
+    root = shared.parent
+    with monkeypatch.context() as worker_env:
+        if role in _DISPATCHER_ROLE_ENV:
+            worker_env.setenv(role, "1" * 32)
+        elif role == "profile-env":
+            worker_env.setenv("HERMES_PROFILE", "zf-gatekeeper")
+        else:
+            home = root / "profiles" / "zf-gatekeeper"
+            if role == "home-alias":
+                alias = root / "gatekeeper-alias"
+                _symlink(alias, home, directory=True)
+                home = alias
+            elif role in ("home-relocated", "profiles-relocated"):
+                link = home if role == "home-relocated" else home.parent
+                _symlink(link, root / "relocated", directory=True)
+            elif role == "reviewer-board-alias":
+                home = home.with_name("zf-reviewer")
+                alias = shared.with_name("board-alias.db")
+                _symlink(alias, shared)
+                protected.append(alias)
+            home.mkdir(parents=True, exist_ok=True)
+            worker_env.setenv("HERMES_HOME", str(home))
+            assert dispatcher.get_dispatcher_lock_path().parent == home.resolve()
 
-    protected = {path: path.read_bytes() for path in {shared, configured}}
-    skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
-    assert run_dispatch_cycle() == skipped
-    assert run_dispatch_cycle(shared) == skipped
-    if override_db:
-        assert run_dispatch_cycle(configured) == skipped
-    assert not (home.resolve() / "zerofactory_dispatcher.lock").exists()
+        assert dispatcher.get_db_path().resolve() == configured.resolve()
+        _assert_worker_dispatch_guard(
+            dispatcher, dispatch_board("scratch.db"), *protected
+        )
 
-    assert run_dispatch_cycle(scratch)["unblocked"] == 1
-    assert (home.resolve() / "zerofactory_dispatcher.lock").is_file()
-    for path, contents in protected.items():
-        assert path.read_bytes() == contents
+    assert dispatcher.run_dispatch_cycle()["unblocked"] == 1
+    if role in _DISPATCHER_ROLE_ENV:
+        assert dispatcher.start_background_dispatcher()
+        try:
+            assert dispatcher.get_dispatcher_owner_lock_path().is_file()
+        finally:
+            dispatcher.stop_background_dispatcher()
 
 
 def test_context_bound_specialist_cannot_own_or_dispatch_shared_boards(
@@ -269,25 +269,19 @@ def test_context_bound_specialist_cannot_own_or_dispatch_shared_boards(
     scope = tmp_path / "scoped"
     profile = scope / "profiles" / "zf-reviewer"
     profile.mkdir(parents=True)
-    conventional = dispatch_board("scoped/zerofactory.db")
+    shared = dispatch_board("scoped/zerofactory.db")
     configured = dispatch_board("configured.db")
-    scratch = dispatch_board("scratch.db")
     monkeypatch.setenv("HERMES_PROFILE", "default")
     monkeypatch.setenv("ZEROFACTORY_DB", str(configured))
-    monkeypatch.delenv("ZEROFACTORY_LOCK_PATH")
     ambient_env = dict(os.environ)
 
-    # Model the Hermes loader's context-local home and its registry key,
-    # without depending on a local Hermes installation.
+    # Model Hermes' context-local home and registry key without an installation.
     active_home = ContextVar("hermes_home_override", default=None)
     constants = ModuleType("hermes_constants")
     constants.get_hermes_home_override = active_home.get
-
-    def hermes_home_key():
-        home = active_home.get() or os.environ["HERMES_HOME"]
-        return os.path.normcase(str(Path(home).resolve()))
-
-    constants.hermes_home_key = hermes_home_key
+    constants.hermes_home_key = lambda: os.path.normcase(
+        str(Path(active_home.get() or os.environ["HERMES_HOME"]).resolve())
+    )
     monkeypatch.setitem(sys.modules, "hermes_constants", constants)
     ambient_runtime = _get_runtime_state()
 
@@ -300,88 +294,22 @@ def test_context_bound_specialist_cannot_own_or_dispatch_shared_boards(
         config = import_module(f"{worker.__name__}.config")
         assert config._dispatcher_lock is _get_runtime_state().dispatcher_lock
         assert config._dispatcher_lock is not ambient_runtime.dispatcher_lock
-        assert config.get_db_path() == configured
-        assert config.is_worker_or_child_process()
+        assert worker.get_dispatcher_lock_path().parent == profile.resolve()
+        _assert_worker_dispatch_guard(
+            worker, dispatch_board("scratch.db"), shared, configured
+        )
+        assert dict(os.environ) == ambient_env
 
-        cycle_lock = worker.get_dispatcher_lock_path()
-        owner_lock = worker.get_dispatcher_owner_lock_path()
-        assert cycle_lock == profile.resolve() / "zerofactory_dispatcher.lock"
-        if worker.start_background_dispatcher():
-            worker.stop_background_dispatcher()
-            pytest.fail("The specialist acquired background dispatcher ownership")
-        skipped = {"ok": True, "skipped": True, "reason": "dispatcher_disabled"}
-        protected = {path: path.read_bytes() for path in (conventional, configured)}
-        for target in (None, configured, conventional):
-            assert worker.run_dispatch_cycle(target) == skipped
-        assert not owner_lock.exists()
-        assert not cycle_lock.exists()
-        assert worker.run_dispatch_cycle(scratch)["unblocked"] == 1
-        assert cycle_lock.is_file()
-        for path, contents in protected.items():
-            assert path.read_bytes() == contents
+        active_home.set(str(scope))
+        assert run_dispatch_cycle()["unblocked"] == 1
+        assert run_dispatch_cycle(shared)["unblocked"] == 1
+        assert (scope / "zerofactory_dispatcher.lock").is_file()
         assert dict(os.environ) == ambient_env
     finally:
         active_home.reset(token)
         for name in tuple(sys.modules):
             if name.startswith(f"{package.__name__}."):
                 sys.modules.pop(name)
-
-    token = active_home.set(str(scope))
-    try:
-        assert run_dispatch_cycle()["unblocked"] == 1
-        assert run_dispatch_cycle(conventional)["unblocked"] == 1
-        assert (scope / "zerofactory_dispatcher.lock").is_file()
-        assert dict(os.environ) == ambient_env
-    finally:
-        active_home.reset(token)
-
-
-@pytest.mark.parametrize(
-    ("marker", "db_name"),
-    [
-        ("HERMES_KANBAN_TASK", "zerofactory.db"),
-        ("HERMES_KANBAN_TASK", "custom.db"),
-        ("ZEROFACTORY_WORKER_EXECUTION_ID", "custom.db"),
-    ],
-)
-def test_task_worker_cannot_own_or_dispatch_its_board(
-    marker, db_name, dispatch_board, monkeypatch
-):
-    from dispatcher.scheduler import (
-        get_dispatcher_lock_path,
-        get_dispatcher_owner_lock_path,
-        run_dispatch_cycle,
-        start_background_dispatcher,
-        stop_background_dispatcher,
-    )
-
-    board = dispatch_board(db_name)
-    scratch = dispatch_board("scratch.db")
-    cycle_lock = get_dispatcher_lock_path()
-    owner_lock = get_dispatcher_owner_lock_path()
-    if db_name == "custom.db":
-        monkeypatch.setenv("ZEROFACTORY_DB", str(board))
-
-    with monkeypatch.context() as worker:
-        worker.setenv(marker, "1" * 32)
-        started = start_background_dispatcher()
-        if started:
-            stop_background_dispatcher()
-        assert not started
-        assert not owner_lock.exists()
-        assert run_dispatch_cycle().get("reason") == "dispatcher_disabled"
-        assert run_dispatch_cycle(board).get("reason") == "dispatcher_disabled"
-        assert not cycle_lock.exists()
-        assert _child_status(board) == "blocked"
-        assert run_dispatch_cycle(scratch)["unblocked"] == 1
-        assert _child_status(board) == "blocked"
-
-    assert run_dispatch_cycle(board)["unblocked"] == 1
-    assert start_background_dispatcher() is True
-    try:
-        assert owner_lock.is_file()
-    finally:
-        stop_background_dispatcher()
 
 
 @pytest.fixture
