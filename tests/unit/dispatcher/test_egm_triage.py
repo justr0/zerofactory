@@ -509,35 +509,52 @@ def exercise_revision_interview(task, meta, prior_draft, feedback_id):
     assert get_interview(task.id)["question_id"] is None
 
     execution_id = task.start(ELEPHANT, pid=8002)["worker_execution_id"]
-    question_id = add_comment(
-        task.id,
-        CommentCreate(
-            author=ELEPHANT,
-            body="Which keys should the draft use?\n"
-            "- [ ] **Option A:** Stable keys\n"
-            "- [ ] **Option B:** Generated keys",
-            interview_question=True,
-            worker_execution_id=execution_id,
-        ),
-    )["id"]
-    task.handoff(execution_id)
-    interview = get_interview(task.id)
-    assert interview["question_id"] == question_id
-    assert interview["reply"] is None
-    reply_interview(
-        task.id,
-        InterviewReply(
-            selection="Option A: Stable keys",
-            notes="Detailed rationale. " * 220 + "Persist keys across restarts.",
-            question_id=question_id,
-            advance=False,
-        ),
-    )
+    clarifications = []
+    for pid, topic in enumerate(("keys", "identifiers"), 8003):
+        title = f"Which {topic} should the draft use?"
+        selection = f"Option A: Stable {topic}"
+        question_tail = f"End of {topic} question."
+        reply_tail = f"Persist {topic} across restarts."
+        question_id = add_comment(
+            task.id,
+            CommentCreate(
+                author=ELEPHANT,
+                body=f"{title}\n- [ ] **Option A:** Stable {topic}\n"
+                f"- [ ] **Option B:** Generated {topic}\n\n"
+                + "Question details. " * 240
+                + question_tail,
+                interview_question=True,
+                worker_execution_id=execution_id,
+            ),
+        )["id"]
+        task.handoff(execution_id)
+        interview = get_interview(task.id)
+        assert interview["question_id"] == question_id
+        assert interview["reply"] is None
+        reply_id = reply_interview(
+            task.id,
+            InterviewReply(
+                selection=selection,
+                notes="Detailed rationale. " * 220 + reply_tail,
+                question_id=question_id,
+                advance=False,
+            ),
+        )["comment_id"]
+        interview = get_interview(task.id)
+        for kind, comment_id, marker, tail in (
+            ("question", question_id, title, question_tail),
+            ("reply", reply_id, selection, reply_tail),
+        ):
+            comment = interview[kind]
+            assert comment["id"] == comment_id
+            assert comment["body"].endswith(tail)
+            clarifications.append((comment, marker))
+        next_execution_id = task.start(ELEPHANT, pid=pid)["worker_execution_id"]
+        assert next_execution_id != execution_id
+        execution_id = next_execution_id
 
-    next_execution_id = task.start(ELEPHANT, pid=8003)["worker_execution_id"]
-    assert next_execution_id != execution_id
-    task.save_draft(next_execution_id, prior_draft)
-    task.handoff(next_execution_id)
+    task.save_draft(execution_id, prior_draft)
+    task.handoff(execution_id)
     saved = task.assert_state("triage", ELEPHANT)
     assert_interview_failure(saved, 2, prior_draft)
     assert saved["spec_revision_comment_id"] == feedback_id
@@ -547,7 +564,7 @@ def exercise_revision_interview(task, meta, prior_draft, feedback_id):
         task.id,
         InterviewReply(selection="Option B", question_id=question_id, advance=False),
     )
-    return task.start(ELEPHANT, pid=8004)
+    return task.start(ELEPHANT, pid=8005), clarifications
 
 
 def exercise_invalid_revision_drafts(task, meta, prior_draft):
@@ -586,6 +603,7 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
     gate = None
     draft = "Draft 0"
     accepted = []
+    clarifications = []
     for round_no in range(1, 5):
         feedback = f"Address requirement {round_no}."
         req = TaskRejectRequest(
@@ -610,14 +628,16 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
         if round_no == 2:
             meta = exercise_invalid_revision_drafts(task, meta, draft)
         elif round_no == 3:
-            meta = exercise_revision_interview(task, meta, draft, comment_id)
+            meta, clarifications = exercise_revision_interview(
+                task, meta, draft, comment_id
+            )
         prompt = task.prompt(ELEPHANT, meta)
         assert f"Prior draft to revise:\n{draft}" in prompt
         assert_revision_feedback(prompt, body)
         if round_no == 3:
-            interview = get_interview(task.id)
+            latest = max(comment["created_at"] for comment, _ in clarifications)
             for _ in range(51):
-                task.insert_comment("user", "Note", at=interview["reply"]["created_at"])
+                task.insert_comment("user", "Note", at=latest)
 
         # An identical draft still needs a fresh audit and approval gate.
         draft = f"Draft {round_no}" if round_no < 4 else draft
@@ -627,11 +647,11 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
         assert f"Revision Round {round_no}" in audit_prompt
         assert f"```markdown\n{draft}\n```" in audit_prompt
         assert_revision_feedback(audit_prompt, body)
-        if round_no == 3:
-            for text in (interview["question"]["body"], interview["reply"]["body"]):
-                for rendered in (prompt, audit_prompt):
-                    assert text in rendered
-                    assert rendered.count(text.split("\n", 1)[0]) == 1
+        for rendered in (prompt, audit_prompt):
+            for comment, marker in clarifications:
+                assert rendered.count(marker) == (round_no == 3)
+                if round_no == 3:
+                    assert comment["body"] in rendered
         execution_id = task.start(GOLDFISH, pid=8001)["worker_execution_id"]
         task.audit(
             execution_id,
@@ -657,6 +677,13 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
             (task.id,),
         )
     ] == accepted
+    assert [
+        dict(row)
+        for row in task.conn.execute(
+            "SELECT * FROM task_comments WHERE task_id = ? AND id BETWEEN ? AND ? ORDER BY id",
+            (task.id, clarifications[0][0]["id"], clarifications[-1][0]["id"]),
+        )
+    ] == [comment for comment, _ in clarifications]
     result = approve_task(
         task.id, TaskApproveRequest(expected_spec_approval_gate_id=gate)
     )

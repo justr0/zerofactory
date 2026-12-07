@@ -138,6 +138,9 @@ def _spawn_triage_prompt(
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
         mock_popen.return_value = mock_proc
+        metadata = metadata or dict(
+            egm=True, specification="Draft specification", revision_count=1
+        )
         spawn_agent_worker(
             task_id="task-context",
             title="Context task",
@@ -146,14 +149,7 @@ def _spawn_triage_prompt(
             assignee=role,
             workspace_path=str(tmp_path),
             branch_name="task/context",
-            metadata=json.dumps(
-                metadata
-                or {
-                    "egm": True,
-                    "specification": "Draft specification",
-                    "revision_count": 1,
-                }
-            ),
+            metadata=json.dumps(metadata),
         )
         prompt = _prompt_from_spawn(mock_popen)
     return prompt, debug_log
@@ -227,19 +223,10 @@ def test_non_drafting_orchestrator_preserves_full_discussion(
         ("human", second_answer, 2),
         *HISTORY_ENTRIES,
     ]
+    reply = dict(selection="Retain stable keys", notes="", replied_at=2)
+    metadata = dict(metadata, last_interview_reply=reply)
     prompt, _ = _spawn_triage_prompt(
-        tmp_path,
-        "zf-orchestrator",
-        monkeypatch,
-        comments,
-        metadata={
-            **metadata,
-            "last_interview_reply": {
-                "selection": "Retain stable keys",
-                "notes": "",
-                "replied_at": 2,
-            },
-        },
+        tmp_path, "zf-orchestrator", monkeypatch, comments, metadata=metadata
     )
 
     history = prompt.split("### 💬 Previous Discussion & Human Responses:\n", 1)[1]
@@ -272,22 +259,16 @@ def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feed
         ("user", "Ordinary note at the same time", 90),
         ("user", "Newest ordinary note", 91),
     ]
+    reply = dict(selection="Keep the current API", notes="No migration", replied_at=1)
+    metadata = dict(
+        egm=True,
+        specification="Draft",
+        revision_count=1,
+        spec_revision_comment_id=1,
+        last_interview_reply=reply,
+    )
     prompt, _ = _spawn_triage_prompt(
-        tmp_path,
-        role,
-        monkeypatch,
-        comments,
-        metadata={
-            "egm": True,
-            "specification": "Draft",
-            "revision_count": 1,
-            "spec_revision_comment_id": 1,
-            "last_interview_reply": {
-                "selection": "Keep the current API",
-                "notes": "No migration",
-                "replied_at": 1,
-            },
-        },
+        tmp_path, role, monkeypatch, comments, metadata=metadata
     )
 
     discussion = prompt.split(f"{heading}\n", 1)[1]
@@ -305,10 +286,9 @@ def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feed
     )
     assert "History entry 000" not in discussion
     assert "hidden end" not in discussion
-    discussion, omitted_marker, remainder = discussion.partition(
-        "[Some discussion was omitted or truncated.]"
+    discussion, remainder = discussion.split(
+        "[Some discussion was omitted or truncated.]", 1
     )
-    assert omitted_marker
     assert len(discussion) - len(feedback) < 16_500
     assert (
         "Latest recorded human interview response:\nKeep the current API" in remainder
@@ -326,12 +306,10 @@ def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feed
 def test_triage_prompts_do_not_pin_feedback_from_another_task(
     tmp_path, monkeypatch, role, _heading
 ):
+    comments = [("human", "Same-task comment", 1)]
+    metadata = dict(egm=True, spec_revision_comment_id=2)
     prompt, _ = _spawn_triage_prompt(
-        tmp_path,
-        role,
-        monkeypatch,
-        [("human", "Same-task comment", 1)],
-        metadata={"egm": True, "spec_revision_comment_id": 2},
+        tmp_path, role, monkeypatch, comments, metadata=metadata
     )
     assert "Same-task comment" in prompt
     assert "Latest accepted human revision feedback" not in prompt

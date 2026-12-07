@@ -226,6 +226,7 @@ _TASK_INTENT_METADATA = frozenset(
         "egm_question_saved",
         "egm_interview_question_id",
         "egm_interview_reply",
+        "egm_revision_clarification_ids",
         "revision_count",
         "spec_approval_gate_id",
         "spec_revision_comment_id",
@@ -3814,6 +3815,7 @@ def triage_task(
         if effective_mode == "egm":
             meta["egm"] = True
             meta["triage_phase"] = "elephant_drafting"
+            meta["egm_revision_clarification_ids"] = []
             meta.pop("awaiting_interview", None)
             meta.pop("specification", None)
             activity_desc = (
@@ -3827,6 +3829,7 @@ def triage_task(
             meta.pop("egm_question_saved", None)
             meta.pop("egm_interview_question_id", None)
             meta.pop("egm_interview_reply", None)
+            meta.pop("egm_revision_clarification_ids", None)
             activity_desc = (
                 "Dispatched task to zf-orchestrator for Grill-with-Docs triage"
             )
@@ -3979,6 +3982,7 @@ def _split_task(
                 "decomposed_into",
                 "spec_approval_gate_id",
                 "spec_revision_comment_id",
+                "egm_revision_clarification_ids",
             ):
                 child_meta.pop(k, None)
             child_meta["decomposed_from"] = task_id
@@ -4140,7 +4144,9 @@ def reply_interview(task_id: str, req: InterviewReply):
         )
         comment_id = cursor.lastrowid
         if bound:
-            meta["egm_interview_reply"] = [req.question_id, comment_id]
+            reply_ids = [req.question_id, comment_id]
+            meta["egm_interview_reply"] = reply_ids
+            meta.setdefault("egm_revision_clarification_ids", []).extend(reply_ids)
         meta["last_interview_reply"] = {
             "selection": selection,
             "notes": (req.notes or "").strip(),
@@ -4962,6 +4968,7 @@ def reject_task(task_id: str, req: TaskRejectRequest):
         )
 
         meta["spec_revision_comment_id"] = cursor.lastrowid
+        meta["egm_revision_clarification_ids"] = []
         # Capture human rejection feedback as a reusable rejected_path anti-pattern memory
         try:
             record_rejection_memory(

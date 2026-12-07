@@ -243,19 +243,33 @@ def test_egm_specification_save_requires_the_claimed_execution(
     assert _task_snapshot(api_client, task_id, url) == after_save
 
 
-def _assert_rejected_worker_reports(api_client, url, report, old, *invalid):
+def _assert_rejected_worker_reports(api_client, url, report, old, bad_body, verdict):
     no_token = report.copy()
     del no_token["worker_execution_id"]
     assert api_client.post(url, json=no_token).status_code == 409
-    for overrides in (
-        {"worker_execution_id": None},
-        {"worker_execution_id": " "},
-        {"worker_execution_id": old},
-        {"author": "user"},
-    ):
-        assert api_client.post(url, json=report | overrides).status_code == 409
-    for overrides in invalid:
+    for token in (None, " ", old):
+        stale = report | {"worker_execution_id": token}
+        assert api_client.post(url, json=stale).status_code == 409
+    assert api_client.post(url, json=report | {"author": "user"}).status_code == 409
+    for overrides in ({"body": bad_body}, {"audit_verdict": verdict}):
         assert api_client.post(url, json=report | overrides).status_code == 422
+
+
+def _answer_bound_interview(api_client, url, question_id, selection, *stale_ids):
+    interview, reply_url = f"{url}/interview", f"{url}/interview-reply"
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == pair["question_id"] == question_id
+    assert pair["reply"] is None
+    assert api_client.get(url).json()["task"]["interview_question_id"] == question_id
+    answer = {"selection": selection, "advance": False}
+    for stale in stale_ids:
+        payload = answer | {"question_id": stale}
+        assert api_client.post(reply_url, json=payload).status_code == 409
+    reply = _post(api_client, reply_url, question_id=question_id, **answer)
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == question_id
+    assert pair["reply"]["id"] == reply["comment_id"]
+    return pair
 
 
 def test_elephant_question_stays_bound_through_operator_reply(
@@ -274,9 +288,8 @@ def test_elephant_question_stays_bound_through_operator_reply(
         worker_execution_id=token,
     )
     before = _task_snapshot(api_client, task_id, url)
-    invalid_line = {"body": "\u00a0\u2028Wrong line."}
     _assert_rejected_worker_reports(
-        api_client, comments, report, old, invalid_line, {"audit_verdict": "approved"}
+        api_client, comments, report, old, "\u00a0\u2028Wrong line.", "approved"
     )
     assert _task_snapshot(api_client, task_id, url) == before
 
@@ -300,24 +313,12 @@ def test_elephant_question_stays_bound_through_operator_reply(
     decoy = "Grill-with-Docs: Decision Required\nUse the unrelated legacy question?"
     later_id = _post(api_client, comments, body=decoy)["id"]
     _post(api_client, comments, body="[Grill-with-Docs Human Response] Selection: Fake")
-    interview = f"{url}/interview"
-    pair = api_client.get(interview).raise_for_status().json()
-    assert pair["question"]["id"] == pair["question_id"] == question_id
-    assert pair["reply"] is None
-    assert api_client.get(url).json()["task"]["interview_question_id"] == question_id
-    reply_url = f"{url}/interview-reply"
-    answer = {"selection": "Use stable keys", "advance": False}
-    for stale in (None, later_id):
-        payload = answer | {"question_id": stale}
-        assert api_client.post(reply_url, json=payload).status_code == 409
-    reply = _post(api_client, reply_url, question_id=question_id, **answer)
-    pair = api_client.get(interview).raise_for_status().json()
-    assert pair["question_id"] is None
-    assert pair["question"]["id"] == question_id
-    assert pair["reply"]["id"] == reply["comment_id"]
+    egm_pair = _answer_bound_interview(
+        api_client, url, question_id, "Use stable keys", None, later_id
+    )
+    assert egm_pair["question_id"] is None
 
     # Start Grill on the same task after its EGM specification is approved.
-    egm_pair = pair
     meta = json.loads(_persisted_task(task_id)["metadata"])
     meta.update(
         triage_phase="human_approval",
@@ -336,17 +337,9 @@ def test_elephant_question_stays_bound_through_operator_reply(
     )["id"]
     meta = json.loads(_persisted_task(task_id)["metadata"])
     _set_egm_task(task_id, "triage", "human", **(meta | {"awaiting_interview": True}))
-    pair = api_client.get(interview).raise_for_status().json()
-    assert pair["question"]["id"] == pair["question_id"] == grill_id
-    assert pair["reply"] is None
-    assert api_client.get(url).json()["task"]["interview_question_id"] == grill_id
-    answer = {"selection": "Use composite keys", "advance": False}
-    stale = api_client.post(reply_url, json=answer | {"question_id": question_id})
-    assert stale.status_code == 409
-    reply = _post(api_client, reply_url, question_id=grill_id, **answer)
-    pair = api_client.get(interview).raise_for_status().json()
-    assert pair["question"]["id"] == grill_id
-    assert pair["reply"]["id"] == reply["comment_id"]
+    _answer_bound_interview(
+        api_client, url, grill_id, "Use composite keys", question_id
+    )
     history = api_client.get(comments).raise_for_status().json()["comments"]
     assert egm_pair["question"] in history and egm_pair["reply"] in history
 
@@ -365,31 +358,21 @@ def test_goldfish_audit_binds_one_explicit_report_to_the_claimed_execution(
     goldfish, comments = "zf-goldfish", f"{url}/comments"
     old = claim_egm_execution(task_id, goldfish, specification="Draft one")
     body = "Audit findings for draft one."
-    prior = dict(
-        author=goldfish, body=body, audit_verdict="approved", worker_execution_id=old
-    )
-    _post(api_client, comments, **prior)
+    report = dict(author=goldfish, body=body, audit_verdict="approved")
+    _post(api_client, comments, **report, worker_execution_id=old)
     artifact = dict(specification="Draft two", egm_audit_saved=old)
     current = claim_egm_execution(task_id, goldfish, **artifact)
     assert current != old
 
-    report = prior | dict(
-        body="Audit findings for draft two.",
-        audit_verdict=verdict,
-        worker_execution_id=current,
-    )
+    report.update(body="Audit findings for draft two.", audit_verdict=verdict)
+    report["worker_execution_id"] = current
     before = _task_snapshot(api_client, task_id, url)
     metadata = {"egm_audit_saved": current}
     forged = {"title": "Forged audit", "metadata": metadata}
     assert api_client.post(TASKS_URL, json=forged).status_code == 400
     assert api_client.patch(url, json={"metadata": metadata}).status_code == 400
     _assert_rejected_worker_reports(
-        api_client,
-        comments,
-        report,
-        old,
-        {"body": " \n\t"},
-        {"audit_verdict": "rejected"},
+        api_client, comments, report, old, " \n\t", "rejected"
     )
     assert _task_snapshot(api_client, task_id, url) == before
 
@@ -406,9 +389,10 @@ def test_goldfish_audit_binds_one_explicit_report_to_the_claimed_execution(
     } == ordinary
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(api_client.post, comments, json=report)
-        second = pool.submit(api_client.post, comments, json=report)
-        results = first.result(), second.result()
+        reports = [
+            pool.submit(api_client.post, comments, json=report) for _ in range(2)
+        ]
+        results = [future.result() for future in reports]
     assert sorted(result.status_code for result in results) == [200, 409]
     submitted = next(result.json() for result in results if result.is_success)
     state, _, page = accepted = _task_snapshot(api_client, task_id, url)

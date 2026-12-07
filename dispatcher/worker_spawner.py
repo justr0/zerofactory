@@ -99,45 +99,39 @@ def _task_comments_context(
                 return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
             conn.execute("BEGIN")
             revision_id = task_meta.get("spec_revision_comment_id")
-            match task_meta.get("egm_interview_reply"):
-                case [int(q), int(r)] if (
-                    q == task_meta.get("egm_interview_question_id") and q != r
-                ):
-                    question_id, reply_id = q, r
-                case _:
-                    question_id = reply_id = None
+            pinned_ids = dict.fromkeys(
+                (revision_id, *task_meta.get("egm_revision_clarification_ids", ()))
+            )
+            pinned_ids.pop(None, None)
             exact = {}
-            if revision_id is not None or question_id is not None:
+            if pinned_ids:
                 exact = {
                     row["id"]: row
                     for row in conn.execute(
                         "SELECT id, author, body FROM task_comments "
-                        "WHERE task_id = ? AND id IN (?, ?, ?)",
-                        (task_id, revision_id, question_id, reply_id),
+                        "WHERE task_id = ? AND id IN (SELECT value FROM json_each(?))",
+                        (task_id, json.dumps(list(pinned_ids))),
                     )
                 }
-            if question_id not in exact or reply_id not in exact:
-                question_id = reply_id = None
 
             # The task/created_at index (with implicit id) supports a reverse
             # index walk. Bound individual projections as well as the row count.
             rows = conn.execute(
                 "SELECT substr(author, 1, ?) AS author, substr(body, 1, ?) AS body "
                 "FROM task_comments WHERE task_id = ? "
-                "AND id IS NOT ? AND id IS NOT ? AND id IS NOT ? "
+                "AND id NOT IN (SELECT value FROM json_each(?)) "
                 "ORDER BY created_at DESC, id DESC LIMIT ?",
                 (
                     _TRIAGE_AUTHOR_MAX_CHARS + 1,
                     _TRIAGE_COMMENT_MAX_CHARS + 1,
                     task_id,
-                    revision_id,
-                    question_id,
-                    reply_id,
+                    json.dumps(list(exact)),
                     _TRIAGE_DISCUSSION_MAX_COMMENTS + 1,
                 ),
             )
             recent = []
             remaining = _TRIAGE_DISCUSSION_MAX_CHARS
+            max_number = len(exact) + _TRIAGE_DISCUSSION_MAX_COMMENTS
             incomplete = False
             for idx, row in enumerate(rows):
                 author, body = row["author"], row["body"]
@@ -148,15 +142,16 @@ def _task_comments_context(
                     incomplete = True
                     author = author[:_TRIAGE_AUTHOR_MAX_CHARS]
                     body = body[:_TRIAGE_COMMENT_MAX_CHARS]
-                # Reserve room for the two-digit comment number and separator.
-                remaining -= len(f"### Comment #00 (by @{author}):\n") + len(body) + 2
+                remaining -= (
+                    len(f"### Comment #{max_number} (by @{author}):\n") + len(body) + 2
+                )
                 if idx == _TRIAGE_DISCUSSION_MAX_COMMENTS or remaining < 0:
                     incomplete = True
                     break
                 recent.append((author, body))
 
         comment_blocks = []
-        for comment_id in dict.fromkeys((revision_id, question_id, reply_id)):
+        for comment_id in pinned_ids:
             if (row := exact.get(comment_id)) is None:
                 continue
             label = (
@@ -177,7 +172,9 @@ def _task_comments_context(
             comment_blocks.append("[Some discussion was omitted or truncated.]")
             # Preserve decisions recorded before EGM question bindings existed.
             interview_reply = task_meta.get("last_interview_reply")
-            if question_id is None and isinstance(interview_reply, dict):
+            if "egm_revision_clarification_ids" not in task_meta and isinstance(
+                interview_reply, dict
+            ):
                 selection = interview_reply.get("selection")
                 notes = interview_reply.get("notes")
                 if isinstance(selection, str) and selection:
