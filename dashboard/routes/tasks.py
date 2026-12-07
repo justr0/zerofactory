@@ -314,14 +314,26 @@ def _clear_spec_gate(meta: dict) -> None:
         meta.pop("triage_phase")
 
 
-def _guard_pending_spec_move(task: sqlite3.Row, status: str, assignee: str) -> None:
-    if assignee == "human" and status in ("triage", "blocked"):
+def _guard_pending_spec_move(
+    task: sqlite3.Row,
+    status: str,
+    assignee: str,
+    *,
+    human_lane_move: bool,
+    interview_handoff: bool,
+) -> None:
+    same_assignment = (status, assignee) == (task["status"], task["assignee"])
+    if assignee == "human":
+        if status == "blocked" and (same_assignment or not human_lane_move):
+            return
+        if status == "triage" and (same_assignment or interview_handoff):
+            return
+    if status == "running" and same_assignment:
         return
-    if (status, assignee) != (task["status"], task["assignee"]) or status != "running":
-        raise HTTPException(
-            409,
-            "Use EGM triage or Recover to resume drafting/auditing, or approve the audited spec to release it.",
-        )
+    raise HTTPException(
+        409,
+        "Use Stop to block this EGM task, Recover to resume it, or approve the audited spec.",
+    )
 
 
 def _clear_spawn_failure_state(meta: dict) -> None:
@@ -2175,7 +2187,8 @@ def move_task(
         "system",
         "dispatcher",
     )
-    operator_human_move = operator_move and req.status == "human"
+    human_lane_move = req.status == "human"
+    operator_human_move = operator_move and human_lane_move
 
     now = int(time.time())
     try:
@@ -2383,7 +2396,7 @@ def move_task(
             resolved_worker_execution_id = None
 
         meta_updated = False
-        if req.status == "human":
+        if human_lane_move:
             req.status = (
                 "triage"
                 if (
@@ -2396,7 +2409,7 @@ def move_task(
                 else "blocked"
             )
             req.assignee = "human"
-            if meta.get("triage_phase") in (
+            if not pending_spec and meta.get("triage_phase") in (
                 "elephant_drafting",
                 "goldfish_auditing",
                 "recovery",
@@ -2749,7 +2762,13 @@ def move_task(
             if cancel_spec:
                 should_stop_worker = True
             else:
-                _guard_pending_spec_move(curr, new_status, resolved_assignee)
+                _guard_pending_spec_move(
+                    curr,
+                    new_status,
+                    resolved_assignee,
+                    human_lane_move=human_lane_move,
+                    interview_handoff=orchestrator_triage_request,
+                )
             if cancel_spec or (
                 resolved_assignee == "human"
                 and (new_status, resolved_assignee) != (prev_status, curr["assignee"])

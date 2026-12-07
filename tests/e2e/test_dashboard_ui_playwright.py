@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 import pytest
 from fastapi import FastAPI
@@ -324,8 +324,9 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
     path = f"{task_path}/reject"
     interview_path = f"{task_path}/interview"
     page.goto(url)
+    card = f'[role="button"][aria-label$="{title}"]'
     with _expect_response(page, interview_path):
-        page.locator(f'[role="button"][aria-label$="{title}"]').click()
+        page.locator(card).click()
     revision = page.get_by_role("button", name="Request Revision")
     expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Split into Todo")).to_have_count(0)
@@ -372,6 +373,21 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
     dialog = page.get_by_role("dialog")
     for action in ("Grill Me", "Run EGM Spec"):
         expect(dialog.get_by_role("button", name=action)).to_have_count(0)
+
+    dialog.get_by_role("button", name="Close dialog").click()
+    todo = page.get_by_role("heading", name="Todo", exact=True)
+    todo_card = todo.locator("xpath=../../..").locator(card)
+    human = page.get_by_role("heading", name="Human", exact=True)
+    with _expect_response(page, f"{task_path}/move", "POST") as moved:
+        todo_card.drag_to(human)
+    assert moved.value.status == 409
+    expect(page.get_by_text("Failed to move task:", exact=False)).to_be_visible()
+    expect(todo_card).to_be_visible()
+    task = page.request.get(urljoin(page.url, task_path)).json()["task"]
+    assert task["metadata"] == accepted.value.json()["metadata"]
+    feedback_id = task["metadata"]["spec_revision_comment_id"]
+    comments = {row["id"]: row["body"] for row in task["comments"]}
+    assert comments[feedback_id].endswith("Clarify the updated input.")
 
 
 def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):

@@ -393,7 +393,10 @@ def test_stop_cannot_release_or_revive_pending_spec(api_client, spec_gate, runni
     meta = json.loads(row["metadata"])
     assert meta["egm"] is True
     assert meta.get("worker_failure_retries", 0) == int(running)
-    _post(api_client, f"{url}/move", status="triage", assignee="human")
+    response = api_client.post(
+        f"{url}/move", json={"status": "triage", "assignee": "human"}
+    )
+    assert response.status_code == 409, response.text
     assert api_client.post(f"{url}/approve").status_code == 409
 
 
