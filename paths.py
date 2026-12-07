@@ -230,6 +230,9 @@ def resolve_status_assignee(
     return cand if cand != UNASSIGNED else "zf-builder"
 
 
+INTERVIEW_QUESTION_PREFIX = "### 🎯 Grill-with-Docs: Decision Required\n**Question:** "
+
+
 def is_egm_spec(meta: dict[str, Any]) -> bool:
     return bool(
         meta.get("egm") is True

@@ -182,6 +182,19 @@ def test_triage_prompts_include_ordered_task_comments(
     assert "Unrelated task comment" not in prompt
 
 
+def test_egm_prompt_requires_an_explicit_interview_question(tmp_path, monkeypatch):
+    prompt, _ = _spawn_triage_prompt(tmp_path, "zf-orchestrator", monkeypatch)
+    assert (
+        'hermes zerofactory comment task-context "<question and optional choices>" '
+        "--interview-question --author zf-orchestrator"
+    ) in prompt
+
+
+HISTORY_ENTRIES = tuple(
+    ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2) for i in range(80)
+)
+
+
 @pytest.mark.parametrize(
     ("metadata", "protocol"),
     [
@@ -212,10 +225,7 @@ def test_non_drafting_orchestrator_preserves_full_discussion(
         ("human", first_answer, 1),
         ("zf-orchestrator", "Earlier question", 0),
         ("human", second_answer, 2),
-        *[
-            ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2)
-            for i in range(80)
-        ],
+        *HISTORY_ENTRIES,
     ]
     prompt, _ = _spawn_triage_prompt(
         tmp_path,
@@ -257,10 +267,7 @@ def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feed
     comments = [
         ("human", feedback, 0),
         ("human", interview, 1),
-        *[
-            ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2)
-            for i in range(80)
-        ],
+        *HISTORY_ENTRIES,
         ("user", oversized, 90),
         ("user", "Ordinary note at the same time", 90),
         ("user", "Newest ordinary note", 91),

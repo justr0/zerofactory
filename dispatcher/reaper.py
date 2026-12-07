@@ -797,6 +797,100 @@ def _transition_after_worker_loss(
     return True
 
 
+def _apply_exit_failure(
+    conn: sqlite3.Connection,
+    task_id: str,
+    meta: dict[str, Any],
+    now: int,
+    retcode: int,
+    snapshot: dict[str, Any],
+    missing_output: str | None = None,
+) -> bool:
+    meta = _d()._mark_task_session_ended(meta, now, "failed")
+    meta["worker_process_identity"] = None
+    attempts = int(meta.get("worker_failure_retries", 0)) + 1
+    meta["worker_failure_retries"] = attempts
+    meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
+    if missing_output:
+        meta["last_worker_failure"]["reason"] = missing_output
+    limit = _d().get_max_worker_retries()
+    failure = missing_output or f"Worker process exited with code {retcode}"
+    assignee = snapshot["assignee"]
+    target_assignee = None
+    if attempts >= limit:
+        reason = f"Worker process failed {attempts} times (limit {limit})"
+        if missing_output:
+            reason += f": {failure}"
+        if (
+            assignee != "zf-orchestrator"
+            and int(meta.get("orchestrator_recovery_count", 0)) < 1
+        ):
+            meta["awaiting_pr"] = None
+            meta["triage_phase"] = "recovery"
+            target_status, target_assignee, comment = "todo", "zf-orchestrator", None
+        else:
+            meta["permanently_blocked"] = True
+            meta["blocked_reason_type"] = "stuck"
+            target_status, target_assignee = "blocked", "human"
+            comment = f"Blocked: {reason}"
+        action = "worker_failed_permanently"
+        detail = missing_output or f"Worker process failed with exit code {retcode}"
+        details = (
+            f"{detail} ({attempts}/{limit} retries exceeded); task permanently blocked"
+        )
+    else:
+        reason = f"{failure} (attempt {attempts}/{limit})"
+        if snapshot["status"] == "running":
+            target_status = (
+                "triage"
+                if assignee == "zf-orchestrator"
+                and meta.get("triage_phase") != "recovery"
+                else "todo"
+            )
+        else:
+            target_status = "blocked"
+        comment = f"Retrying: {reason}"
+        action = "worker_failed"
+        details = f"{reason}; queued for retry"
+    meta["blocked_reason"] = reason
+    if not _transition_after_worker_loss(
+        conn,
+        task_id,
+        target_status,
+        target_assignee=target_assignee,
+        blocked_reason=reason,
+        metadata_patch=meta,
+        actor="dispatcher",
+        worker_teardown_done=True,
+        worker_teardown_snapshot=snapshot,
+        worker_execution_id=_worker_execution_id(meta),
+        comment=comment,
+    ):
+        return False
+    _record_reaper_activity(conn, task_id, action, details, now)
+    return True
+
+
+def _saved_interview_question_id(
+    conn: sqlite3.Connection, task_id: str, meta: dict[str, Any], execution_id: str
+) -> int | None:
+    marker = meta.get("egm_question_saved")
+    if not isinstance(marker, list) or len(marker) != 2 or marker[0] != execution_id:
+        return None
+    question_id = marker[1]
+    if type(question_id) is not int or not 0 < question_id < 2**63:
+        return None
+    row = conn.execute(
+        "SELECT body FROM task_comments WHERE id = ? AND task_id = ? AND author = 'zf-orchestrator'",
+        (question_id, task_id),
+    ).fetchone()
+    prefix = _paths.INTERVIEW_QUESTION_PREFIX
+    if row is None or not isinstance(row[0], str) or not row[0].startswith(prefix):
+        return None
+    payload = row[0][len(prefix) :]
+    return question_id if payload and payload.splitlines()[0].strip() else None
+
+
 def _terminate_exited_worker_group(
     task_id: str,
     proc: Any,
@@ -912,6 +1006,9 @@ def _apply_pending_worker_transition(
     task_id: str,
     meta: dict[str, Any],
     worker_teardown_snapshot: dict[str, Any] | None = None,
+    *,
+    now: int | None = None,
+    retcode: int = -1,
 ) -> bool:
     """Apply a worker-requested transition only after its process has exited."""
     try:
@@ -990,8 +1087,25 @@ def _apply_pending_worker_transition(
             last_reviewer_handoff_error=None,
             reviewer_handoff_worker_stop_unconfirmed=None,
         )
-    elif _paths.is_egm_spec(meta) and not meta.get("approved_at"):
-        verdict_patch = {"awaiting_interview": True}
+    elif _paths.is_egm_spec(current_meta) and not current_meta.get("approved_at"):
+        question_id = _saved_interview_question_id(
+            conn, task_id, current_meta, execution_id
+        )
+        if question_id is None:
+            current_meta.update(awaiting_interview=None, egm_question_saved=None)
+            return _apply_exit_failure(
+                conn,
+                task_id,
+                current_meta,
+                now if now is not None else int(time.time()),
+                retcode,
+                worker_teardown_snapshot,
+                "Worker requested an interview without saving a valid question for this run",
+            )
+        verdict_patch = {
+            "awaiting_interview": True,
+            "egm_interview_question_id": question_id,
+        }
     else:
         verdict_patch = patch
     try:
@@ -1422,7 +1536,7 @@ def reap_active_workers(
                 continue
             if apply_worker_transition:
                 if not _apply_pending_worker_transition(
-                    conn, task_id, meta, teardown_snapshot
+                    conn, task_id, meta, teardown_snapshot, now=now, retcode=retcode
                 ):
                     continue
                 _defer_reaped_worker_cleanup(
@@ -1488,7 +1602,10 @@ def reap_active_workers(
                 reaped += 1
                 continue
             missing_output = None
-            if retcode == 0 and not meta.get("awaiting_interview"):
+            egm_spec_pending = _paths.is_egm_spec(meta) and not meta.get("approved_at")
+            if retcode == 0 and (
+                egm_spec_pending or not meta.get("awaiting_interview")
+            ):
                 if curr_asgn == "zf-goldfish":
                     spec = meta.get("specification")
                     if not isinstance(spec, str) or not spec.strip():
@@ -1529,6 +1646,8 @@ def reap_active_workers(
 
                 meta = _d()._mark_task_session_ended(meta, now, "finished")
                 meta["worker_process_identity"] = None
+                if egm_spec_pending:
+                    meta["awaiting_interview"] = None
                 # Set to None so transition_task deletes these keys from stored
                 # metadata (transition_task re-reads the row and merges the patch;
                 # a popped key would survive the merge).
@@ -1575,12 +1694,16 @@ def reap_active_workers(
                     else:
                         target_status = curr_stat
                         target_asgn = curr_asgn
-                elif is_triage_task and (
-                    "grill" in blocked_reason
-                    or "interview" in blocked_reason
-                    or "human" in blocked_reason
-                    or curr_asgn == "human"
-                    or meta.get("awaiting_interview")
+                elif (
+                    is_triage_task
+                    and not egm_spec_pending
+                    and (
+                        "grill" in blocked_reason
+                        or "interview" in blocked_reason
+                        or "human" in blocked_reason
+                        or curr_asgn == "human"
+                        or meta.get("awaiting_interview")
+                    )
                 ):
                     target_status = "triage"
                     target_asgn = "human"
@@ -1690,9 +1813,9 @@ def reap_active_workers(
                     reaped += 1
                     continue
 
-                meta = _d()._mark_task_session_ended(meta, now, "failed")
-                meta["worker_process_identity"] = None
                 if not missing_output and _is_unattended_approval_failure(task_id):
+                    meta = _d()._mark_task_session_ended(meta, now, "failed")
+                    meta["worker_process_identity"] = None
                     reason = (
                         "Worker stopped on an approval prompt while unattended approvals are disabled. "
                         "Configure command allowlists in zf-*/config.yaml or enable allow_unattended_approvals."
@@ -1733,124 +1856,19 @@ def reap_active_workers(
                     reaped += 1
                     continue
 
-                fail_retries = int(meta.get("worker_failure_retries", 0)) + 1
-                meta["worker_failure_retries"] = fail_retries
-                meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
-                failure = missing_output or f"Worker process exited with code {retcode}"
-                if missing_output:
-                    meta["last_worker_failure"]["reason"] = missing_output
-                max_worker_retries = _d().get_max_worker_retries()
-                if fail_retries >= max_worker_retries:
-                    reason = f"Worker process failed {fail_retries} times (limit {max_worker_retries})"
-                    if missing_output:
-                        reason += f": {failure}"
-                    meta["blocked_reason"] = reason
-                    if (
-                        curr_asgn != "zf-orchestrator"
-                        and int(meta.get("orchestrator_recovery_count", 0)) < 1
-                    ):
-                        meta["awaiting_pr"] = None
-                        meta["triage_phase"] = "recovery"
-                        if not _transition_after_worker_loss(
-                            conn,
-                            task_id,
-                            "todo",
-                            target_assignee="zf-orchestrator",
-                            blocked_reason=reason,
-                            metadata_patch=meta,
-                            actor="dispatcher",
-                            worker_teardown_done=True,
-                            worker_teardown_snapshot=teardown_snapshot,
-                            worker_execution_id=worker_execution_id,
-                        ):
-                            continue
-                    else:
-                        meta["permanently_blocked"] = True
-                        meta["blocked_reason_type"] = "stuck"
-                        if not _transition_after_worker_loss(
-                            conn,
-                            task_id,
-                            "blocked",
-                            target_assignee="human",
-                            blocked_reason=reason,
-                            metadata_patch=meta,
-                            actor="dispatcher",
-                            worker_teardown_done=True,
-                            worker_teardown_snapshot=teardown_snapshot,
-                            worker_execution_id=worker_execution_id,
-                            comment=f"Blocked: {reason}",
-                        ):
-                            continue
-                    _defer_reaped_worker_cleanup(
-                        conn,
-                        post_commit_callbacks,
-                        task_id,
-                        pid,
-                        worker_identity,
-                        marker_db_path,
-                        execution_id=worker_execution_id,
-                    )
-                    cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed_permanently', ?, ?)",
-                        (
-                            task_id,
-                            f"Worker process failed with exit code {retcode} ({fail_retries}/{max_worker_retries} retries exceeded); task permanently blocked",
-                            now,
-                        ),
-                    )
-                    _log.warning(
-                        "Worker for task %s permanently blocked after %d failures (code %d)",
-                        task_id,
-                        fail_retries,
-                        retcode,
-                    )
-                else:
-                    reason = f"{failure} (attempt {fail_retries}/{max_worker_retries})"
-                    meta["blocked_reason"] = reason
-                    retry_status = (
-                        "triage"
-                        if (
-                            row_status == "running"
-                            and curr_asgn == "zf-orchestrator"
-                            and meta.get("triage_phase") != "recovery"
-                        )
-                        else ("todo" if row_status == "running" else "blocked")
-                    )
-                    if not _transition_after_worker_loss(
-                        conn,
-                        task_id,
-                        retry_status,
-                        blocked_reason=reason,
-                        metadata_patch=meta,
-                        actor="dispatcher",
-                        worker_teardown_done=True,
-                        worker_teardown_snapshot=teardown_snapshot,
-                        worker_execution_id=worker_execution_id,
-                        comment=f"Retrying: {reason}",
-                    ):
-                        continue
-                    _defer_reaped_worker_cleanup(
-                        conn,
-                        post_commit_callbacks,
-                        task_id,
-                        pid,
-                        worker_identity,
-                        marker_db_path,
-                        execution_id=worker_execution_id,
-                    )
-                    cursor.execute(
-                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed', ?, ?)",
-                        (
-                            task_id,
-                            f"Worker process exited with code {retcode} (attempt {fail_retries}/{max_worker_retries}); queued for retry",
-                            now,
-                        ),
-                    )
-                    _log.warning(
-                        "Worker for task %s failed with exit code %d; queued for retry",
-                        task_id,
-                        retcode,
-                    )
+                if not _apply_exit_failure(
+                    conn, task_id, meta, now, retcode, teardown_snapshot, missing_output
+                ):
+                    continue
+                _defer_reaped_worker_cleanup(
+                    conn,
+                    post_commit_callbacks,
+                    task_id,
+                    pid,
+                    worker_identity,
+                    marker_db_path,
+                    execution_id=worker_execution_id,
+                )
             reaped += 1
             continue
         elif proc is None and pid:
@@ -1878,7 +1896,7 @@ def reap_active_workers(
                     continue
                 if apply_worker_transition:
                     if not _apply_pending_worker_transition(
-                        conn, task_id, meta, teardown_snapshot
+                        conn, task_id, meta, teardown_snapshot, now=now
                     ):
                         continue
                     _defer_reaped_worker_cleanup(
@@ -2251,7 +2269,7 @@ def reap_active_workers(
                 continue
             if apply_worker_transition:
                 if not _apply_pending_worker_transition(
-                    conn, task_id, meta, teardown_snapshot
+                    conn, task_id, meta, teardown_snapshot, now=now
                 ):
                     continue
                 _defer_reaped_worker_cleanup(

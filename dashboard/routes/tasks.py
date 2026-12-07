@@ -36,6 +36,7 @@ except ImportError:
 try:
     from ...paths import (
         AGENT_ROLES,
+        INTERVIEW_QUESTION_PREFIX,
         get_active_profile,
         is_egm_spec,
         normalize_assignee,
@@ -46,6 +47,7 @@ try:
 except (ImportError, ValueError):
     from paths import (  # type: ignore
         AGENT_ROLES,
+        INTERVIEW_QUESTION_PREFIX,
         get_active_profile,
         is_egm_spec,
         normalize_assignee,
@@ -218,6 +220,9 @@ _TASK_INTENT_METADATA = frozenset(
         "approved_by",
         "egm_audit_saved",
         "egm_draft_saved",
+        "egm_question_saved",
+        "egm_interview_question_id",
+        "egm_interview_reply",
         "revision_count",
         "spec_approval_gate_id",
         "spec_revision_comment_id",
@@ -1039,6 +1044,22 @@ def _read_task_links(cursor: sqlite3.Cursor, task: dict[str, Any]) -> None:
     task["children"] = [dict(row) for row in cursor.fetchall()]
 
 
+def _read_task(cursor: sqlite3.Cursor, task_id: str) -> dict[str, Any]:
+    cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    row = cursor.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+    return row_to_dict(row)
+
+
+def _editable_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
+    raw_meta = task.get("metadata") or "{}"
+    try:
+        return json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
+    except Exception:
+        return {}
+
+
 @router.get("/tasks/{task_id}")
 def get_task(
     task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
@@ -1048,12 +1069,7 @@ def get_task(
     with get_db_conn() as conn:
         conn.execute("BEGIN")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-
-        task = row_to_dict(task_row)
+        task = _read_task(cursor, task_id)
         task["interview_question_id"] = _pending_interview_question_id(conn, task)
 
         _read_task_links(cursor, task)
@@ -1091,11 +1107,7 @@ def _get_task_sessions(task_id: str):
     with get_db_conn() as conn:
         conn.execute("BEGIN")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
+        task = _read_task(cursor, task_id)
         task["interview_question_id"] = _pending_interview_question_id(conn, task)
         _read_task_links(cursor, task)
         db_path = database_path_for_connection(conn)
@@ -3415,22 +3427,28 @@ _INTERVIEW_MARKED_REPLY_SQL = f"interview_has_selection({_INTERVIEW_REPLY_PAYLOA
 _INTERVIEW_QUESTION_START_SQL = "ltrim(body, ' #*🎯')"
 # Skip Unicode whitespace except for str.splitlines() boundaries. A selection
 # needs non-whitespace on the first logical line, without splitting the notes.
-_INTERVIEW_FIRST_LINE_SELECTION = re.compile(
-    r"[^\S\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*\S"
-)
+_INTERVIEW_LINE_BREAKS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
+_INTERVIEW_FIRST_LINE_SELECTION = re.compile(rf"[^\S{_INTERVIEW_LINE_BREAKS}]*\S")
 
 
 def _interview_has_selection(payload: str) -> bool:
     return _INTERVIEW_FIRST_LINE_SELECTION.match(payload) is not None
 
 
-def _latest_interview_question(
-    conn: sqlite3.Connection, task_id: str, *, id_only: bool = False
+def _interview_question(
+    conn: sqlite3.Connection, task: dict[str, Any], *, id_only: bool = False
 ) -> sqlite3.Row | None:
+    columns = "id" if id_only else "*"
+    meta = task.get("metadata")
+    if isinstance(meta, dict) and "egm_interview_question_id" in meta:
+        return conn.execute(
+            f"SELECT {columns} FROM task_comments WHERE task_id = ? AND id = ?",
+            (task["id"], meta["egm_interview_question_id"]),
+        ).fetchone()
     conn.create_function(
         "interview_has_selection", 1, _interview_has_selection, deterministic=True
     )
-    columns = "id" if id_only else "*"
+    task_id = task["id"]
     return conn.execute(
         f"""SELECT {columns} FROM task_comments WHERE task_id = ?
             AND NOT {_INTERVIEW_MARKED_REPLY_SQL}
@@ -3450,7 +3468,7 @@ def _interview_binding(
     if question is not None:
         return question["id"] if pending else None, None
     meta = task.get("metadata")
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or "egm_interview_question_id" in meta:
         return None, None
     active, reply = meta.get("active_interview"), meta.get("last_interview_reply")
     # The legacy JavaScript parser treats even empty objects and arrays as truthy.
@@ -3467,28 +3485,45 @@ def _pending_interview_question_id(
 ) -> int | str | None:
     if task["stage"] != "interview":
         return None
-    question = _latest_interview_question(conn, task["id"], id_only=True)
+    question = _interview_question(conn, task, id_only=True)
     return _interview_binding(task, question)[0]
 
 
 @router.get("/tasks/{task_id}/interview")
 def get_interview(task_id: str):
-    """Read the latest Grill-with-Docs question or metadata fallback and its reply."""
+    """Read the bound interview or the latest legacy question and its reply."""
     init_db()
     with get_db_conn() as conn:
         conn.execute("BEGIN")
         row = conn.execute(
-            "SELECT status, assignee, pr_url, metadata FROM tasks WHERE id = ?",
+            "SELECT id, status, assignee, pr_url, metadata FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
         task = row_to_dict(row)
 
-        question = _latest_interview_question(conn, task_id)
+        question = _interview_question(conn, task)
         question_id, active_interview = _interview_binding(task, question)
         reply = None
-        if question is not None:
+        meta = task.get("metadata")
+        if (
+            question is not None
+            and isinstance(meta, dict)
+            and "egm_interview_question_id" in meta
+        ):
+            binding = meta.get("egm_interview_reply")
+            if (
+                task["stage"] != "interview"
+                and isinstance(binding, list)
+                and len(binding) == 2
+                and binding[0] == question["id"]
+            ):
+                reply = conn.execute(
+                    "SELECT * FROM task_comments WHERE task_id = ? AND id = ?",
+                    (task_id, binding[1]),
+                ).fetchone()
+        elif question is not None:
             params = (task_id, question["created_at"], question["id"])
             after_question = (
                 "SELECT * FROM task_comments WHERE task_id = ? "
@@ -3527,12 +3562,24 @@ _SPEC_AUDIT_HEADINGS = {
 def add_comment(task_id: str, req: CommentCreate):
     now = int(time.time())
     author_val = req.author or get_active_profile() or "user"
-    body_str = req.body.strip()
     verdict = req.audit_verdict
-    if verdict is not None and not body_str:
-        raise HTTPException(422, "A spec audit requires a nonblank report.")
-    with get_db_conn() as conn:
+    question = req.interview_question
+    worker_report = question or verdict is not None
+    if question:
         if verdict is not None:
+            raise HTTPException(422, "An interview question cannot also be an audit.")
+        first, *rest = re.split(rf"[{_INTERVIEW_LINE_BREAKS}]", req.body, maxsplit=1)
+        if not (first := first.strip()):
+            raise HTTPException(422, "An interview requires a nonblank first line.")
+        body_str = f"{INTERVIEW_QUESTION_PREFIX}{first}"
+        if rest and (details := rest[0].strip()):
+            body_str += f"\n{details}"
+    else:
+        body_str = req.body.strip()
+        if verdict is not None and not body_str:
+            raise HTTPException(422, "A spec audit requires a nonblank report.")
+    with get_db_conn() as conn:
+        if worker_report:
             conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute(
@@ -3543,39 +3590,59 @@ def add_comment(task_id: str, req: CommentCreate):
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
-        if verdict is not None:
+        if worker_report:
+            author = "zf-orchestrator" if question else "zf-goldfish"
+            phase = "elephant_drafting" if question else "goldfish_auditing"
             try:
                 meta = json.loads(task_row["metadata"] or "{}")
             except (TypeError, ValueError):
                 meta = None
             if (
-                author_val != "zf-goldfish"
+                author_val != author
                 or not isinstance(meta, dict)
-                or meta.get("triage_phase") != "goldfish_auditing"
+                or meta.get("triage_phase") != phase
                 or meta.get("approved_at")
                 or not _matches_current_worker(
                     task_row, meta, author_val, req.worker_execution_id
                 )
             ):
                 raise HTTPException(
-                    409, "Only the current Goldfish execution can submit a spec audit."
+                    409,
+                    "Only the current Elephant execution can post an interview question."
+                    if question
+                    else "Only the current Goldfish execution can submit a spec audit.",
                 )
-            if meta.get("egm_audit_saved") == req.worker_execution_id:
-                raise HTTPException(
-                    409, "This Goldfish execution already submitted its audit."
-                )
-            meta["egm_audit_saved"] = req.worker_execution_id
-            cursor.execute(
-                "UPDATE tasks SET metadata = ? WHERE id = ?",
-                (json.dumps(meta), task_id),
-            )
-            body_str = f"{_SPEC_AUDIT_HEADINGS[verdict]}\n\n{body_str}"
+            if question:
+                saved = meta.get("egm_question_saved")
+                if (
+                    isinstance(saved, list)
+                    and saved
+                    and saved[0] == req.worker_execution_id
+                ):
+                    raise HTTPException(
+                        409, "This Elephant execution already submitted its question."
+                    )
+            else:
+                if meta.get("egm_audit_saved") == req.worker_execution_id:
+                    raise HTTPException(
+                        409, "This Goldfish execution already submitted its audit."
+                    )
+                body_str = f"{_SPEC_AUDIT_HEADINGS[verdict]}\n\n{body_str}"
 
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
             (task_id, author_val, body_str, now),
         )
         comment_id = cursor.lastrowid
+        if worker_report:
+            if question:
+                meta["egm_question_saved"] = [req.worker_execution_id, comment_id]
+            else:
+                meta["egm_audit_saved"] = req.worker_execution_id
+            cursor.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(meta), task_id),
+            )
         first_line = body_str.split("\n")[0][:60]
         details_str = (
             f"Added comment #{comment_id}: {first_line}"
@@ -3685,17 +3752,8 @@ def triage_task(
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
-
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
+        task = _read_task(cursor, task_id)
+        meta = _editable_task_metadata(task)
 
         _require_checkout_provisioned(meta, "sending this task to triage")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
@@ -3802,11 +3860,7 @@ def _split_task(
 ):
     with conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        row = cursor.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(row)
+        task = _read_task(cursor, task_id)
         board_slug = task.get("board_slug") or ""
         meta = task.get("metadata") or {}
         if isinstance(meta, str):
@@ -4020,25 +4074,17 @@ def reply_interview(task_id: str, req: InterviewReply):
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
-        if (
-            req.question_id is not None
-            and req.question_id != _pending_interview_question_id(conn, task)
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="The interview question changed. Refresh the task and review the current question before answering.",
-            )
-
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
+        task = _read_task(cursor, task_id)
+        raw_meta = task.get("metadata")
+        bound = isinstance(raw_meta, dict) and "egm_interview_question_id" in raw_meta
+        if bound or req.question_id is not None:
+            expected = _pending_interview_question_id(conn, task)
+            if expected is None or req.question_id != expected:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The interview question changed. Refresh the task and review the current question before answering.",
+                )
+        meta = _editable_task_metadata(task)
         if task.get("status") != "triage" or not meta.get("awaiting_interview"):
             raise HTTPException(
                 status_code=400,
@@ -4073,6 +4119,8 @@ def reply_interview(task_id: str, req: InterviewReply):
             (task_id, author_val, comment_body, now),
         )
         comment_id = cursor.lastrowid
+        if bound:
+            meta["egm_interview_reply"] = [req.question_id, comment_id]
         meta["last_interview_reply"] = {
             "selection": selection,
             "notes": (req.notes or "").strip(),
@@ -4132,17 +4180,8 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         # Serialize the ownership check with dispatch reservation, worker
         # verdict recording, and the recovery update below.
         conn.execute("BEGIN IMMEDIATE")
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
-
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
+        task = _read_task(cursor, task_id)
+        meta = _editable_task_metadata(task)
 
         _require_checkout_provisioned(meta, "recovering this task")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
@@ -4394,7 +4433,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         )
 
         blocked_reason = resolve_block_reason(
-            task_row["status"], task_row["blocked_reason"], target_status
+            task["status"], task["blocked_reason"], target_status
         )
         cursor.execute(
             "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = ?, "
@@ -4798,17 +4837,8 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
-
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
+        task = _read_task(cursor, task_id)
+        meta = _editable_task_metadata(task)
 
         _require_checkout_provisioned(meta, "approving this task")
 
@@ -4892,17 +4922,8 @@ def reject_task(task_id: str, req: TaskRejectRequest):
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        task_row = cursor.fetchone()
-        if not task_row:
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        task = row_to_dict(task_row)
-
-        raw_meta = task.get("metadata") or "{}"
-        try:
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta)
-        except Exception:
-            meta = {}
+        task = _read_task(cursor, task_id)
+        meta = _editable_task_metadata(task)
 
         _require_checkout_provisioned(meta, "requesting a revision of this task")
 

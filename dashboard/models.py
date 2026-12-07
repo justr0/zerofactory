@@ -391,6 +391,7 @@ class CommentCreate(BaseModel):
     body: str = Field(..., min_length=1)
     worker_execution_id: str | None = None
     audit_verdict: AuditVerdict | None = None
+    interview_question: bool = False
 
 
 class InterviewReply(BaseModel):

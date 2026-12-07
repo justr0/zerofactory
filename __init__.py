@@ -556,10 +556,16 @@ def register(ctx: Any):
             default=None,
             help="Author name (defaults to HERMES_PROFILE or 'user')",
         )
-        p_comment.add_argument(
+        comment_kind = p_comment.add_mutually_exclusive_group()
+        comment_kind.add_argument(
             "--audit-verdict",
             choices=get_args(AuditVerdict),
             help="Record this comment as the current Goldfish execution's audit",
+        )
+        comment_kind.add_argument(
+            "--interview-question",
+            action="store_true",
+            help="Post the current Elephant execution's interview question (first line)",
         )
         p_comment.add_argument("--execution-id", default=None, help=handoff_token_help)
 
@@ -1423,17 +1429,19 @@ def register(ctx: Any):
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
             audit_verdict = getattr(args, "audit_verdict", None)
+            interview_question = getattr(args, "interview_question", False)
             _add_comment(
                 args.task_id,
                 CommentCreate(
                     author=author,
                     body=args.body,
                     audit_verdict=audit_verdict,
+                    interview_question=interview_question,
                     worker_execution_id=(
                         resolve_worker_execution_id(
                             getattr(args, "execution_id", None), actor=author
                         )
-                        if audit_verdict is not None
+                        if audit_verdict is not None or interview_question
                         else None
                     ),
                 ),
