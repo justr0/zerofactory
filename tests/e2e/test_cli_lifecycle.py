@@ -470,6 +470,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             assert stale_update.exception.status_code == 409
             os.environ["HERMES_SESSION_ID"] = "current"
             assert f"Updated task {draft_id}" in self._run_cli(draft_args)
+            assert f"Updated task {draft_id}" in self._run_cli(
+                ["update", draft_id, "--title", "Renamed without resubmitting a draft"]
+            )
 
         meta = self._egm_metadata(draft_id)
         self.assertEqual(meta["specification"], "Fresh draft")

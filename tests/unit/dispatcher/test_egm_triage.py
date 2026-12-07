@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 import dispatcher
 from dashboard.db import init_db
@@ -30,6 +31,7 @@ from dashboard.routes.tasks import (
     recover_task,
     reject_task,
     reply_interview,
+    router,
     triage_task,
     update_task,
 )
@@ -541,6 +543,36 @@ def exercise_revision_interview(task, meta, prior_draft, feedback_id):
     return task.start(ELEPHANT, pid=8004)
 
 
+def exercise_invalid_revision_drafts(task, meta, prior_draft):
+    execution_id = meta["worker_execution_id"]
+    with TestClient(FastAPI(routes=router.routes)) as client:
+        for invalid in (
+            {"specification": ""},
+            {"specification": "\u00a0\t\n"},
+            {"specification": None},
+            {"metadata": {"specification": None}},
+            {"metadata": {"specification": " \t\n"}},
+        ):
+            response = client.patch(
+                f"/tasks/{task.id}",
+                json={**invalid, "worker_execution_id": execution_id},
+            )
+            assert response.status_code == 400, (invalid, response.text)
+            # Rejected PATCHes must preserve both the audited draft and the receipt.
+            assert task.assert_state("running", ELEPHANT) == meta
+
+    task.reap()
+    saved = task.assert_state("triage", ELEPHANT)
+    assert saved["worker_failure_retries"] == 1
+    assert "without saving a draft" in saved["last_worker_failure"]["reason"]
+    assert saved["specification"] == prior_draft
+    assert saved["spec_revision_comment_id"] == meta["spec_revision_comment_id"]
+
+    retry = task.start(ELEPHANT, pid=8002)
+    assert retry["worker_execution_id"] != execution_id
+    return retry
+
+
 def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
     task = egm_task
     task.insert("triage", "human", awaiting_approval=True, specification="Draft 0")
@@ -568,7 +600,9 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
         task.insert_comment("user", "Ordinary note", at=created_at)
 
         meta = task.start(ELEPHANT)
-        if round_no == 3:
+        if round_no == 2:
+            meta = exercise_invalid_revision_drafts(task, meta, draft)
+        elif round_no == 3:
             meta = exercise_revision_interview(task, meta, draft, comment_id)
         prompt = task.prompt(ELEPHANT, meta)
         assert f"Prior draft to revise:\n{draft}" in prompt

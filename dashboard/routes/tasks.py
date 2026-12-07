@@ -1910,8 +1910,9 @@ def update_task(task_id: str, req: TaskUpdate):
             changes.append(f"repo_alias set to {req.repo_alias}")
 
         proposed = cleaned_metadata or {}
-        spec = proposed.get("specification", req.specification)
-        if egm_spec and ("specification" in proposed or req.specification is not None):
+        top_level_spec = "specification" in req.model_fields_set
+        metadata_spec = "specification" in proposed
+        if egm_spec and (top_level_spec or metadata_spec):
             if (
                 not pending_spec
                 or existing_meta.get("triage_phase") != "elephant_drafting"
@@ -1923,11 +1924,14 @@ def update_task(task_id: str, req: TaskUpdate):
                     409,
                     "Only the current EGM drafting execution can save a specification.",
                 )
-            if spec is not None and not isinstance(spec, str):
-                raise HTTPException(400, "The EGM specification must be text.")
-            existing_meta["egm_draft_saved"] = (
-                req.worker_execution_id if spec and spec.strip() else None
-            )
+            spec = proposed.get("specification")
+            if (top_level_spec and not (req.specification or "").strip()) or (
+                metadata_spec and (not isinstance(spec, str) or not spec.strip())
+            ):
+                raise HTTPException(
+                    400, "The EGM specification must be non-empty text."
+                )
+            existing_meta["egm_draft_saved"] = req.worker_execution_id
         if (
             pending_spec
             and (

@@ -1358,7 +1358,6 @@ def register(ctx: Any):
             req = TaskUpdate(
                 title=getattr(args, "title", None),
                 description=getattr(args, "description", None),
-                specification=specification,
                 assignee=getattr(args, "assignee", None),
                 priority=getattr(args, "priority", None),
                 metadata=meta_val,
@@ -1370,6 +1369,8 @@ def register(ctx: Any):
                     else None
                 ),
             )
+            if specification is not None:
+                req.specification = specification
             res = _update_task(args.task_id, req)
             if status_val:
                 # Status is a lifecycle transition — always via move_task so the
