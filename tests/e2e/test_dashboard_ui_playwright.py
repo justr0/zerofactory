@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 import pytest
 from fastapi import FastAPI
@@ -287,6 +287,107 @@ def test_board_creation_git_slug_fallbacks_playwright(tmp_path, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def test_spec_revision_dialog_rejects_superseded_gate_playwright(
+    make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    title = "Spec with an open revision dialog"
+    task_id = make_dashboard_task(title, status="triage", assignee="human")
+    metadata = {
+        "triage_phase": "human_approval",
+        "specification": "Audited draft",
+        "revision_count": 2,
+    }
+
+    def open_gate(gate_id):
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            **metadata,
+                            "spec_approval_gate_id": gate_id,
+                            "specification": f"Draft for {gate_id}",
+                        }
+                    ),
+                    task_id,
+                ),
+            )
+
+    open_gate("first-audit")
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    path = f"{task_path}/reject"
+    interview_path = f"{task_path}/interview"
+    page.goto(url)
+    card = f'[role="button"][aria-label$="{title}"]'
+    with _expect_response(page, interview_path):
+        page.locator(card).click()
+    revision = page.get_by_role("button", name="Request Revision")
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Split into Todo")).to_have_count(0)
+    revision.click()
+    open_gate("second-audit")  # A rerun replaces the gate without incrementing history.
+    feedback = page.get_by_placeholder(
+        "Describe what needs to change in the specification..."
+    )
+    send = page.get_by_role("button", name="Send Revision Feedback")
+    feedback.fill("Clarify the accepted input.")
+    with (
+        _expect_response(page, path, "POST") as stale,
+        _expect_response(page, interview_path),
+    ):
+        send.click()
+    assert stale.value.status == 409
+    assert (
+        stale.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "first-audit"
+    )
+    expect(page.get_by_text("Revision request failed:", exact=False)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    revision.click()
+    feedback.fill("Clarify the updated input.")
+    with (
+        _expect_response(page, path, "POST") as accepted,
+        _expect_response(page, interview_path) as interview,
+    ):
+        send.click()
+    assert accepted.value.status == 200
+    assert (
+        accepted.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "second-audit"
+    )
+    expect(page.get_by_text("Human revisions: 3", exact=True)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    # Give the interview panel a render after its refreshed read finishes.
+    interview.value.finished()
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame("
+        "() => requestAnimationFrame(resolve)))"
+    )
+    dialog = page.get_by_role("dialog")
+    for action in ("Grill Me", "Run EGM Spec"):
+        expect(dialog.get_by_role("button", name=action)).to_have_count(0)
+
+    dialog.get_by_role("button", name="Close dialog").click()
+    todo = page.get_by_role("heading", name="Todo", exact=True)
+    todo_card = todo.locator("xpath=../../..").locator(card)
+    human = page.get_by_role("heading", name="Human", exact=True)
+    with _expect_response(page, f"{task_path}/move", "POST") as moved:
+        todo_card.drag_to(human)
+    assert moved.value.status == 409
+    expect(page.get_by_text("Failed to move task:", exact=False)).to_be_visible()
+    expect(todo_card).to_be_visible()
+    task = page.request.get(urljoin(page.url, task_path)).json()["task"]
+    assert task["metadata"] == accepted.value.json()["metadata"]
+    feedback_id = task["metadata"]["spec_revision_comment_id"]
+    comments = {row["id"]: row["body"] for row in task["comments"]}
+    assert comments[feedback_id].endswith("Clarify the updated input.")
 
 
 def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):
@@ -895,6 +996,71 @@ def test_pipeline_status_on_cards_and_details(
     expect_pr(3, third_pr)
 
 
+def test_recover_pending_egm_only_when_parked_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    running = make_dashboard_task("Running EGM specification")
+    parked = make_dashboard_task("Parked EGM specification")
+    non_egm = make_dashboard_task("Running interview preparation")
+    draft = json.dumps({"egm": True, "triage_phase": "elephant_drafting"})
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            "UPDATE tasks SET status = ?, assignee = ?, metadata = ? WHERE id = ?",
+            [
+                ("running", "zf-orchestrator", draft, running),
+                ("blocked", "human", draft, parked),
+                ("running", "zf-orchestrator", "{}", non_egm),
+            ],
+        )
+
+    base = "/api/plugins/zerofactory/tasks"
+    dialog = _open_paused_dashboard(page, url)
+    recover = dialog.get_by_role("button", name="Recover Task")
+    close = dialog.get_by_role("button", name="Close dialog")
+
+    def open_task(task_id, title, *, status, spec_required):
+        with _expect_response(page, f"{base}/{task_id}", status=200) as loaded:
+            page.get_by_role("button", name=f"Open task {task_id}:").click()
+        task = loaded.value.json()["task"]
+        assert task["status"] == status
+        assert task["spec_approval_required"] is spec_required
+        expect(dialog.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+    open_task(
+        running, "Running EGM specification", status="running", spec_required=True
+    )
+    expect(recover).to_have_count(0)
+    close.click()
+
+    open_task(
+        non_egm, "Running interview preparation", status="running", spec_required=False
+    )
+    expect(recover).to_be_enabled()
+    close.click()
+
+    open_task(parked, "Parked EGM specification", status="blocked", spec_required=True)
+    expect(recover).to_be_visible()
+    parked_path = f"{base}/{parked}"
+    with _expect_response(page, f"{parked_path}/recover", "POST") as recovered:
+        recover.click()
+    assert recovered.value.ok, recovered.value.text()
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Spec drafting queued"
+    )
+
+    task = api_client.get(parked_path).raise_for_status().json()["task"]
+    assert (task["status"], task["assignee"], task["stage"]) == (
+        "triage",
+        "zf-orchestrator",
+        "spec_draft",
+    )
+    assert task["spec_approval_required"] is True
+    assert task["metadata"]["triage_phase"] == "elephant_drafting"
+
+
 def test_interview_read_failure_retries_without_dispatching_playwright(
     api_client, make_dashboard_task, playwright_dashboard
 ):
@@ -913,11 +1079,22 @@ def test_interview_read_failure_retries_without_dispatching_playwright(
 
     task_path = create(pending_title, awaiting_interview=True)
     create(empty_title)
-    approval_path = create(
-        approval_title,
-        triage_phase="human_approval",
-        specification="Use stable keys in the public API.",
-    )
+    from dashboard.db import get_db_conn
+
+    approval_path = create(approval_title)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (
+                json.dumps(
+                    {
+                        "triage_phase": "human_approval",
+                        "specification": "Use stable keys in the public API.",
+                    }
+                ),
+                approval_path.rsplit("/", 1)[1],
+            ),
+        )
     interview_path = f"{task_path}/interview"
     question = "Which key format should we use?"
     body = (

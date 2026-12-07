@@ -62,27 +62,128 @@ def _stop_owned_spawned_process(
     return terminate_unidentified_spawned_process(proc, token=token, db_path=db_path)
 
 
+_TRIAGE_DISCUSSION_MAX_COMMENTS = 50
+_TRIAGE_DISCUSSION_MAX_CHARS = 16_000
+_TRIAGE_COMMENT_MAX_CHARS = 4_000
+_TRIAGE_AUTHOR_MAX_CHARS = 256
+
+
 def _task_comments_context(
-    task_id: str, role: str, heading: str, db_path: str | Path | None = None
+    task_id: str,
+    role: str,
+    heading: str,
+    db_path: str | Path | None = None,
+    *,
+    bounded: bool,
+    task_meta: dict,
 ) -> str:
-    """Format prior task discussion for triage prompt context."""
+    """Format full triage history or a bounded EGM excerpt with exact context."""
     try:
         db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
             conn.row_factory = sqlite3.Row
+            if not bounded:
+                rows = conn.execute(
+                    "SELECT author, body, created_at FROM task_comments "
+                    "WHERE task_id = ? ORDER BY created_at ASC",
+                    (task_id,),
+                )
+                comment_blocks = [
+                    f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
+                    for idx, row in enumerate(rows, 1)
+                ]
+                if not comment_blocks:
+                    return ""
+                return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
+            conn.execute("BEGIN")
+            revision_id = task_meta.get("spec_revision_comment_id")
+            pinned_ids = dict.fromkeys(
+                (revision_id, *task_meta.get("egm_revision_clarification_ids", ()))
+            )
+            pinned_ids.pop(None, None)
+            exact = {}
+            if pinned_ids:
+                exact = {
+                    row["id"]: row
+                    for row in conn.execute(
+                        "SELECT id, author, body FROM task_comments "
+                        "WHERE task_id = ? AND id IN (SELECT value FROM json_each(?))",
+                        (task_id, json.dumps(list(pinned_ids))),
+                    )
+                }
+
+            # The task/created_at index (with implicit id) supports a reverse
+            # index walk. Bound individual projections as well as the row count.
             rows = conn.execute(
-                "SELECT author, body, created_at FROM task_comments "
-                "WHERE task_id = ? ORDER BY created_at ASC",
-                (task_id,),
-            ).fetchall()
-        if not rows:
+                "SELECT substr(author, 1, ?) AS author, substr(body, 1, ?) AS body "
+                "FROM task_comments WHERE task_id = ? "
+                "AND id NOT IN (SELECT value FROM json_each(?)) "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (
+                    _TRIAGE_AUTHOR_MAX_CHARS + 1,
+                    _TRIAGE_COMMENT_MAX_CHARS + 1,
+                    task_id,
+                    json.dumps(list(exact)),
+                    _TRIAGE_DISCUSSION_MAX_COMMENTS + 1,
+                ),
+            )
+            recent = []
+            remaining = _TRIAGE_DISCUSSION_MAX_CHARS
+            max_number = len(exact) + _TRIAGE_DISCUSSION_MAX_COMMENTS
+            incomplete = False
+            for idx, row in enumerate(rows):
+                author, body = row["author"], row["body"]
+                if (
+                    len(author) > _TRIAGE_AUTHOR_MAX_CHARS
+                    or len(body) > _TRIAGE_COMMENT_MAX_CHARS
+                ):
+                    incomplete = True
+                    author = author[:_TRIAGE_AUTHOR_MAX_CHARS]
+                    body = body[:_TRIAGE_COMMENT_MAX_CHARS]
+                remaining -= (
+                    len(f"### Comment #{max_number} (by @{author}):\n") + len(body) + 2
+                )
+                if idx == _TRIAGE_DISCUSSION_MAX_COMMENTS or remaining < 0:
+                    incomplete = True
+                    break
+                recent.append((author, body))
+
+        comment_blocks = []
+        for comment_id in pinned_ids:
+            if (row := exact.get(comment_id)) is None:
+                continue
+            label = (
+                " — Latest accepted human revision feedback"
+                if comment_id == revision_id
+                else ""
+            )
+            comment_blocks.append(
+                f"### Comment #{len(comment_blocks) + 1} (by @{row['author']}){label}:\n{row['body']}"
+            )
+        comment_blocks.extend(
+            f"### Comment #{idx} (by @{author}):\n{body}"
+            for idx, (author, body) in enumerate(
+                reversed(recent), len(comment_blocks) + 1
+            )
+        )
+        if incomplete:
+            comment_blocks.append("[Some discussion was omitted or truncated.]")
+            # Preserve decisions recorded before EGM question bindings existed.
+            interview_reply = task_meta.get("last_interview_reply")
+            if "egm_revision_clarification_ids" not in task_meta and isinstance(
+                interview_reply, dict
+            ):
+                selection = interview_reply.get("selection")
+                notes = interview_reply.get("notes")
+                if isinstance(selection, str) and selection:
+                    reply = f"### Latest recorded human interview response:\n{selection[:2_000]}"
+                    if isinstance(notes, str) and notes:
+                        reply += f"\n\nAdditional notes:\n{notes[:2_000]}"
+                    comment_blocks.append(reply)
+        if not comment_blocks:
             return ""
-        comment_blocks = [
-            f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
-            for idx, row in enumerate(rows, 1)
-        ]
         return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
     except Exception as exc:
         _log.debug(f"Could not inspect task_comments for {role} prompt: %s", exc)
@@ -519,13 +620,6 @@ def spawn_agent_worker(
             f"7. Provide a clear review summary.\n"
         )
     elif assignee == "zf-orchestrator":
-        task_comments_context = _task_comments_context(
-            task_id,
-            "orchestrator",
-            "### 💬 Previous Discussion & Human Responses:",
-            db_path=effective_db_path,
-        )
-
         openwiki_info = ""
         wiki_dir = Path(workdir) / "openwiki"
         if wiki_dir.exists() and wiki_dir.is_dir():
@@ -533,13 +627,15 @@ def spawn_agent_worker(
             if wiki_files:
                 openwiki_info = f"Documentation substrate available in openwiki/: {', '.join(sorted(wiki_files))}\n\n"
 
-        target_repos_val = task_meta.get("target_repos") or []
         is_recovery = task_meta.get("triage_phase") == "recovery"
-        is_egm = bool(
-            task_meta.get("egm")
-            or task_meta.get("triage_phase") == "elephant_drafting"
-            or (isinstance(target_repos_val, list) and len(target_repos_val) > 1)
-            or task_meta.get("category") == "epic"
+        is_egm_drafting = not is_recovery and _paths.should_draft_egm(task_meta)
+        task_comments_context = _task_comments_context(
+            task_id,
+            "orchestrator",
+            "### 💬 Previous Discussion & Human Responses:",
+            db_path=effective_db_path,
+            bounded=is_egm_drafting,
+            task_meta=task_meta,
         )
 
         if is_recovery:
@@ -557,20 +653,32 @@ def spawn_agent_worker(
                 f"- Last Worker Failure: {failure_info}\n"
                 f"- Last Precommit Error:\n{precommit_err}\n\n"
                 f"Diagnose the root cause and execute EXACTLY ONE of the following CLI actions before exiting:\n"
-                f"1. RECOVERABLE PROJECT CODE / TEST FAILURE:\n"
-                f"   If zf-builder can fix this with concrete diagnostic guidance:\n"
-                f'   hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
-                f"2. ZERO FACTORY INTERNAL PLATFORM BUG:\n"
+                + (
+                    "This task has a pending EGM specification. Do not run Recover; only a human can resume drafting or auditing.\n"
+                    if task_meta.get("egm") and not task_meta.get("approved_at")
+                    else f'For a recoverable project failure: hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
+                )
+                + f"ZERO FACTORY INTERNAL PLATFORM BUG:\n"
                 f"   If the failure was caused by a defect in Zero Factory itself (dispatcher, worktree, CLI, state machine):\n"
                 f'   hermes zerofactory report-bug --task {task_id} --title "<bug summary>" --root-cause "<diagnosis>"\n'
-                f"3. EXTERNAL / INFRASTRUCTURE BLOCKER REQUIRING HUMAN:\n"
+                f"OTHER FAILURE REQUIRING HUMAN (include your findings):\n"
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
                 f'   hermes zerofactory block {task_id} --reason "<clear explanation for the human operator>"\n'
             )
-        elif is_egm:
+        elif is_egm_drafting:
+            prior_draft = (
+                task_meta.get("specification")
+                if task_meta.get("revision_count")
+                else None
+            )
             goal_instructions = (
-                f"Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
-                f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
+                "Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
+                + (
+                    f"### Prior draft to revise:\n{prior_draft}\n\n"
+                    if prior_draft
+                    else ""
+                )
+                + f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
                 f"Your job is to deeply investigate the codebase, resolve ambiguities, and draft an airtight, minimal technical specification.\n"
                 f"Zero Factory adheres to 'stateless workers, stateful substrate': all decisions must be recorded in durable documentation (openwiki/, memory, and task metadata) so downstream workers operate without ambiguity.\n\n"
                 f"1. GROUND IN DOCUMENTATION & REPOSITORY PATTERNS:\n"
@@ -579,18 +687,11 @@ def spawn_agent_worker(
                 f"2. EVALUATE HUMAN INPUT & AMBIGUITY (GRILL-WITH-DOCS GATE):\n"
                 f"   - Check the discussion comments above for any prior questions and human responses.\n"
                 f"   - If there are unresolved architectural choices, design trade-offs, scope ambiguities, or missing acceptance criteria:\n"
-                f"     * Formulate a structured interview question with clear, mutually exclusive options (Option A, Option B, etc.).\n"
-                f"     * Format your comment EXACTLY with this structure so the UI renders interactive selection buttons for the human:\n"
-                f"       ### 🎯 Grill-with-Docs: Decision Required\n"
-                f"       **Question:** <Clear, targeted question>\n"
-                f"       - [ ] **Option A:** <Details, trade-offs, pros/cons>\n"
-                f"       - [ ] **Option B:** <Details, trade-offs, pros/cons>\n"
-                f"       - [ ] **Option C:** <Details, trade-offs, pros/cons>\n"
-                f"       **Documentation Context:** <Citations to openwiki/ or codebase patterns>\n\n"
-                f"     * Post the question to the task discussion:\n"
-                f'       hermes zerofactory comment {task_id} "<formatted interview question>"\n'
-                f"     * Keep the task in Triage awaiting human reply (assign to human so the dashboard displays the interview options and the dispatcher pauses re-dispatch until answered):\n"
-                f"       hermes zerofactory move {task_id} triage --assignee human\n"
+                f'     * Run hermes zerofactory comment {task_id} "<question and optional choices>" --interview-question --author zf-orchestrator\n'
+                f"       Pass the dispatch token as `--execution-id` to this comment, too.\n"
+                f"       Put a clear, targeted question alone on the first line (no heading or label). On later lines, optionally add clear, mutually exclusive choices as `- [ ] **Option A:** Details`, etc., and `**Documentation Context:**` with relevant citations.\n"
+                f"     * Only after the comment succeeds, request the human interview:\n"
+                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator\n"
                 f"     * Finish your turn cleanly (DO NOT proceed with spec drafting until answered).\n\n"
                 f"3. DRAFT TECHNICAL SPECIFICATION & COMMIT TO SUBSTRATE:\n"
                 f"   - If all requirements are clear, draft a comprehensive technical specification including:\n"
@@ -600,7 +701,7 @@ def spawn_agent_worker(
                 f"     * Step-by-step implementation plan\n"
                 f"     * Concrete, testable acceptance criteria\n"
                 f"     * YAGNI & Ponytail justification\n"
-                f"   - Record the finalized specification:\n"
+                f"   - Save the finalized specification on this run, even if it matches the prior draft:\n"
                 f'     hermes zerofactory update {task_id} --specification "<full specification markdown>"\n'
                 f"   - Record any new conventions or architectural decisions into board memory:\n"
                 f'     hermes zerofactory memory add --board {board_slug or "default"} "<rule or decision>" --category decision\n'
@@ -678,6 +779,8 @@ def spawn_agent_worker(
             "goldfish",
             "### 💬 Previous Discussion & Revision History:",
             db_path=effective_db_path,
+            bounded=True,
+            task_meta=task_meta,
         )
 
         goal_instructions = (
@@ -698,12 +801,12 @@ def spawn_agent_worker(
             f"   - 🔴 **Blocker**: Critical flaws, missing contracts, or severe over-engineering that must be revised.\n"
             f"   - 🟡 **Major**: Notable design concerns or testing gaps that should be addressed.\n"
             f"   - 🟢 **Nit**: Minor suggestions or style preferences.\n"
-            f"2. Conclude with an unambiguous recommendation:\n"
-            f"   - `### SPEC AUDIT: APPROVED` (if no Blockers exist)\n"
-            f"   - `### SPEC AUDIT: REVISION REQUESTED` (if one or more Blockers exist)\n"
-            f"3. Post your audit report directly to the task discussion:\n"
-            f'   hermes zerofactory comment {task_id} "<audit report markdown>"\n'
-            f"4. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
+            f"2. Post one audit report with an explicit recommendation. Put your findings in the comment body; no verdict heading is required.\n"
+            f"   If no Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict approved\n'
+            f"   If one or more Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict revision-requested\n'
+            f"3. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
         )
 
         prompt = (

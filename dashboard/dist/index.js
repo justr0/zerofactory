@@ -908,7 +908,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				})(), React.createElement("div", { className: "flex items-center justify-between pt-1 border-t border-slate-700/40 text-[0.6875rem] text-slate-400" }, React.createElement("span", { className: "text-[0.6875rem] text-slate-500" }, timeAgo(t.updated_at || t.created_at)), React.createElement("div", { className: "flex items-center gap-1.5" }, t.comment_count > 0 && React.createElement("span", {
 					className: "inline-flex items-center px-1.5 py-0.5 rounded text-[0.6875rem] bg-slate-700/50 text-slate-300 hover:text-white cursor-pointer",
 					title: t.comment_count + " comments"
-				}, "💬 " + t.comment_count), t.status !== "done" && React.createElement("button", {
+				}, "💬 " + t.comment_count), t.status !== "done" && !t.spec_approval_required && React.createElement("button", {
 					type: "button",
 					"aria-label": `Advance task ${t.id} to next column`,
 					className: "inline-flex items-center justify-center w-7 h-7 rounded-md bg-slate-700/60 hover:bg-indigo-600 text-slate-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 transition-colors cursor-pointer text-xs leading-none font-bold",
@@ -2136,7 +2136,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					title: "Human Release Gate",
 					badge: "Human ➔ Todo",
 					bcolor: "text-sky-100 bg-sky-900/90 border-sky-500/70",
-					desc: "Operator approves in Human (spec_approval) via UI or CLI (approve [--split]), promoting single-repo tasks to Todo (building) or splitting multi-repo epics."
+					desc: "At spec_approval, approve to release work (approve --split for multi-repo specs), or request another revision with feedback. Human requests have no fixed cap. Each revision is redrafted by zf-orchestrator and audited again by zf-goldfish before the next decision. Worker retry and PR review limits are unchanged. Recover on a parked, unapproved EGM task resumes drafting or auditing, not implementation."
 				},
 				{
 					num: "4",
@@ -3109,6 +3109,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			}
 		})() : selectedTask.metadata || {};
 		const prUrl = selectedTask.pr_url || "";
+		const runningPendingSpec = selectedTask.status === "running" && selectedTask.spec_approval_required;
 		return React.createElement(Modal, {
 			isOpen: Boolean(selectedTask),
 			onClose: closeTaskDetails,
@@ -3131,7 +3132,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-medium text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-colors cursor-pointer shrink-0",
 				onClick: () => handleDeleteTask(selectedTask.id)
-			}, "Delete Task"), React.createElement("div", { className: "flex flex-wrap items-center justify-end gap-2" }, selectedTask.status === "triage" && Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) && React.createElement("button", {
+			}, "Delete Task"), React.createElement("div", { className: "flex flex-wrap items-center justify-end gap-2" }, selectedTask.spec_approval_open && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-emerald-300 hover:text-white bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				onClick: async () => {
@@ -3139,19 +3140,25 @@ var ZeroFactoryDashboard = (function(exports) {
 						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/approve", {
 							method: "POST",
 							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({ actor: "user" })
+							body: JSON.stringify({
+								actor: "user",
+								expected_spec_approval_gate_id: taskMeta.spec_approval_gate_id ?? null
+							})
 						});
 						showToast("✅ Specification approved! Promoted to Todo", "success");
 						loadTaskDetails(selectedTask.id);
 						loadTasksAndStats();
 					} catch (err) {
 						showToast("Approve failed: " + err.message, "error");
+						loadTaskDetails(selectedTask.id);
+						loadTasksAndStats();
 					}
 				}
-			}, "✅ Approve Spec"), selectedTask.status === "triage" && Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) && React.createElement("button", {
+			}, "✅ Approve Spec"), selectedTask.spec_approval_open && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-rose-300 hover:text-white bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				onClick: async () => {
+					const expectedGate = taskMeta.spec_approval_gate_id ?? null;
 					const feedback = props.promptAction ? await props.promptAction({
 						title: "Request Specification Revision",
 						message: "Provide revision feedback for zf-orchestrator to address in the next drafting round.",
@@ -3165,7 +3172,8 @@ var ZeroFactoryDashboard = (function(exports) {
 							headers: { "Content-Type": "application/json" },
 							body: JSON.stringify({
 								feedback: feedback.trim(),
-								actor: "user"
+								actor: "user",
+								expected_spec_approval_gate_id: expectedGate
 							})
 						});
 						showToast("🔄 Revision requested. Returned to Elephant drafting", "success");
@@ -3173,9 +3181,11 @@ var ZeroFactoryDashboard = (function(exports) {
 						loadTasksAndStats();
 					} catch (err) {
 						showToast("Revision request failed: " + err.message, "error");
+						loadTaskDetails(selectedTask.id);
+						loadTasksAndStats();
 					}
 				}
-			}, "🔄 Request Revision"), selectedTask.status === "triage" && React.createElement("button", {
+			}, "🔄 Request Revision"), selectedTask.status === "triage" && !selectedTask.spec_approval_required && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-teal-300 hover:text-white bg-teal-950/70 hover:bg-teal-900 border border-teal-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				onClick: async () => {
@@ -3189,25 +3199,25 @@ var ZeroFactoryDashboard = (function(exports) {
 						showToast("Split failed: " + err.message, "error");
 					}
 				}
-			}, "🔀 Split into Todo"), (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
+			}, "🔀 Split into Todo"), !runningPendingSpec && (selectedTask.status === "blocked" || selectedTask.status === "running") && React.createElement("button", {
 				type: "button",
 				className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-amber-300 hover:text-white bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
 				title: "Reset failure counters and retry task in Todo",
 				onClick: async () => {
 					try {
-						await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/recover", {
+						const res = await fetchJSON("/api/plugins/zerofactory/tasks/" + selectedTask.id + "/recover", {
 							method: "POST",
 							headers: { "Content-Type": "application/json" },
 							body: JSON.stringify({ actor: "user" })
 						});
-						showToast("🔄 Task recovered back to Todo", "success");
+						showToast(`🔄 Task recovered for ${res.assignee}`, "success");
 						loadTaskDetails(selectedTask.id);
 						loadTasksAndStats();
 					} catch (err) {
 						showToast("Recovery failed: " + err.message, "error");
 					}
 				}
-			}, "⚡ Recover Task"), React.createElement("button", {
+			}, "⚡ Recover Task"), !selectedTask.spec_approval_required && React.createElement("button", {
 				type: "button",
 				className: "px-4 py-1.5 rounded-lg text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition-colors cursor-pointer shadow-xs shadow-indigo-600/30",
 				onClick: () => handleAdvanceTask(selectedTask)
@@ -3266,7 +3276,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			task: selectedTask,
 			onStop: handleStopProjectedWorker,
 			stopping: stoppingSessionId === selectedTask.id
-		}))), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-4" }, React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Priority"), React.createElement("select", {
+		}), runningPendingSpec && pipeline.activity === "worker" && pipeline.worker_execution_id && stoppingSessionId !== selectedTask.id && React.createElement("p", { className: "text-xs text-slate-400" }, "Stop the current task worker before recovering this task."))), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-4" }, React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Priority"), React.createElement("select", {
 			className: "w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors cursor-pointer",
 			value: selectedTask.priority || "P2",
 			onChange: async (e) => {
@@ -3330,11 +3340,11 @@ var ZeroFactoryDashboard = (function(exports) {
 			onKeyDown: (e) => {
 				if (e.key === "Enter") e.target.blur();
 			}
-		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
+		}))), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Description / Acceptance Criteria"), React.createElement("div", { className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap" }, selectedTask.description || "(No description provided)")), Boolean(taskMeta && taskMeta.specification) && React.createElement("div", { className: "space-y-1.5" }, React.createElement("div", { className: "flex items-center justify-between" }, React.createElement("label", { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" }, "📋 Technical Specification (Sequential EGM)"), React.createElement("span", { className: "text-xs text-slate-300" }, `Human revisions: ${taskMeta.revision_count ?? 0}`), taskMeta.triage_phase && React.createElement("span", { className: "text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950/80 text-purple-300 border border-purple-800/60 uppercase" }, taskMeta.triage_phase)), React.createElement("div", { className: "bg-purple-950/20 border border-purple-800/50 rounded-lg p-3.5 text-xs leading-relaxed text-purple-200 whitespace-pre-wrap font-mono select-text" }, taskMeta.specification)), React.createElement(GrillInterviewPanel, {
 			detailVersion,
 			task: selectedTask,
 			lastInterviewReply: taskMeta?.last_interview_reply,
-			canStartTriage: selectedTask.status === "triage" && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
+			canStartTriage: selectedTask.status === "triage" && !selectedTask.spec_approval_required && !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval && taskMeta?.triage_phase !== "human_approval",
 			loadTaskDetails,
 			loadTasksAndStats,
 			showToast
@@ -6083,7 +6093,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
 				}
 				if (!task || detailRequestRef.current !== request) return false;
-				const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, session_progress } = task;
+				const { status, stage, ui_column, pr_url, metadata, assignee, parents, children, interview_question_id, pipeline_status, session_progress, spec_approval_open, spec_approval_required } = task;
 				setSelectedTask((prev) => prev?.id === taskId ? {
 					...prev,
 					...stage ? {
@@ -6098,6 +6108,8 @@ var ZeroFactoryDashboard = (function(exports) {
 						interview_question_id,
 						pipeline_status,
 						pipelineStatusRequestedAt,
+						spec_approval_open,
+						spec_approval_required,
 						sessionVersion: (prev.sessionVersion ?? 0) + 1
 					} : {},
 					session_progress: session_progress || prev.session_progress

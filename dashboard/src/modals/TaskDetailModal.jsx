@@ -90,6 +90,7 @@ export function TaskDetailModal(props) {
 
   const taskMeta = typeof selectedTask.metadata === "string" ? (() => { try { return JSON.parse(selectedTask.metadata); } catch(e) { return {}; } })() : (selectedTask.metadata || {});
   const prUrl = selectedTask.pr_url || "";
+  const runningPendingSpec = selectedTask.status === "running" && selectedTask.spec_approval_required;
 
   return React.createElement(
     Modal,
@@ -134,8 +135,7 @@ export function TaskDetailModal(props) {
         React.createElement(
           "div",
           { className: "flex flex-wrap items-center justify-end gap-2" },
-          selectedTask.status === "triage" &&
-            Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
+          selectedTask.spec_approval_open &&
             React.createElement(
               "button",
               {
@@ -146,26 +146,28 @@ export function TaskDetailModal(props) {
                     await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/approve", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ actor: "user" })
+                      body: JSON.stringify({ actor: "user", expected_spec_approval_gate_id: taskMeta.spec_approval_gate_id ?? null })
                     });
                     showToast("✅ Specification approved! Promoted to Todo", "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
                     showToast("Approve failed: " + err.message, "error");
+                    loadTaskDetails(selectedTask.id);
+                    loadTasksAndStats();
                   }
                 }
               },
               "✅ Approve Spec"
             ),
-          selectedTask.status === "triage" &&
-            Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
+          selectedTask.spec_approval_open &&
             React.createElement(
               "button",
               {
                 type: "button",
                 className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-rose-300 hover:text-white bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
                 onClick: async () => {
+                  const expectedGate = taskMeta.spec_approval_gate_id ?? null;
                   const feedback = props.promptAction
                     ? await props.promptAction({
                         title: "Request Specification Revision",
@@ -179,19 +181,21 @@ export function TaskDetailModal(props) {
                     await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/reject", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ feedback: feedback.trim(), actor: "user" })
+                      body: JSON.stringify({ feedback: feedback.trim(), actor: "user", expected_spec_approval_gate_id: expectedGate })
                     });
                     showToast("🔄 Revision requested. Returned to Elephant drafting", "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
                     showToast("Revision request failed: " + err.message, "error");
+                    loadTaskDetails(selectedTask.id);
+                    loadTasksAndStats();
                   }
                 }
               },
               "🔄 Request Revision"
             ),
-          selectedTask.status === "triage" &&
+          selectedTask.status === "triage" && !selectedTask.spec_approval_required &&
             React.createElement(
               "button",
               {
@@ -211,7 +215,7 @@ export function TaskDetailModal(props) {
               },
               "🔀 Split into Todo"
             ),
-          (selectedTask.status === "blocked" || selectedTask.status === "running") &&
+          !runningPendingSpec && (selectedTask.status === "blocked" || selectedTask.status === "running") &&
             React.createElement(
               "button",
               {
@@ -220,12 +224,12 @@ export function TaskDetailModal(props) {
                 title: "Reset failure counters and retry task in Todo",
                 onClick: async () => {
                   try {
-                    await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/recover", {
+                    const res = await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/recover", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ actor: "user" })
                     });
-                    showToast("🔄 Task recovered back to Todo", "success");
+                    showToast(`🔄 Task recovered for ${res.assignee}`, "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
@@ -235,7 +239,7 @@ export function TaskDetailModal(props) {
               },
               "⚡ Recover Task"
             ),
-          React.createElement(
+          !selectedTask.spec_approval_required && React.createElement(
             "button",
             {
               type: "button",
@@ -373,7 +377,12 @@ export function TaskDetailModal(props) {
                     React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Pipeline status"),
                     React.createElement(PipelineStatus, {
                       task: selectedTask, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === selectedTask.id,
-                    })
+                    }),
+                    runningPendingSpec && pipeline.activity === "worker" && pipeline.worker_execution_id &&
+                      stoppingSessionId !== selectedTask.id && React.createElement(
+                        "p", { className: "text-xs text-slate-400" },
+                        "Stop the current task worker before recovering this task."
+                      )
                   )
                 ),
 
@@ -530,6 +539,7 @@ export function TaskDetailModal(props) {
                       { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" },
                       "📋 Technical Specification (Sequential EGM)"
                     ),
+                    React.createElement("span", { className: "text-xs text-slate-300" }, `Human revisions: ${taskMeta.revision_count ?? 0}`),
                     taskMeta.triage_phase &&
                       React.createElement(
                         "span",
@@ -552,6 +562,7 @@ export function TaskDetailModal(props) {
                   task: selectedTask,
                   lastInterviewReply: taskMeta?.last_interview_reply,
                   canStartTriage: selectedTask.status === "triage" &&
+                    !selectedTask.spec_approval_required &&
                     !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval &&
                     taskMeta?.triage_phase !== "human_approval",
                   loadTaskDetails,

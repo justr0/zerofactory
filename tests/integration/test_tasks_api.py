@@ -3,6 +3,8 @@
 import json
 import subprocess
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +12,422 @@ from fastapi.testclient import TestClient
 import pytest
 
 from dashboard.db import get_db_conn
+
+
+@pytest.fixture
+def spec_gate(create_task):
+    task_id, url = create_task("Audited spec", status="triage", assignee="human")
+    meta = {
+        "triage_phase": "human_approval",
+        "spec_approval_gate_id": "audit-a",
+        "specification": "An audited draft",
+        "revision_count": 2,
+    }
+    _set_block_reason(task_id, None, meta)
+    return task_id, url
+
+
+def test_spec_gate_rejects_invalid_requests_without_side_effects(
+    api_client, spec_gate, monkeypatch
+):
+    task_id, url = spec_gate
+    initial = _task_snapshot(api_client, task_id, url)
+    for path, body, status in (
+        ("reject", {"feedback": " "}, 422),
+        ("reject", {"feedback": "Revise", "actor": " ZF-Goldfish "}, 403),
+        ("reject", {"feedback": "Revise", "expected_spec_approval_gate_id": None}, 409),
+        ("split", {}, 409),
+        ("move", {"status": "todo"}, 409),
+        ("move", {"status": "todo", "assignee": "zf-goldfish"}, 409),
+        ("approve", {"split": True}, 400),
+    ):
+        assert api_client.post(f"{url}/{path}", json=body).status_code == status
+    for key in (
+        "revision_count",
+        "spec_revision_comment_id",
+        "spec_approval_gate_id",
+        "triage_phase",
+        "triage_mode",
+        "egm_audit_saved",
+        "egm_draft_saved",
+        "worker_execution_id",
+        "worker_failure_retries",
+        "spawn_failure_retries",
+        "orchestrator_recovery_count",
+    ):
+        assert api_client.patch(url, json={"metadata": {key: None}}).status_code == 400
+    for body in ({"specification": "Different text"}, {"target_repos": []}):
+        assert api_client.patch(url, json=body).status_code == 409
+    with monkeypatch.context() as worker:
+        worker.setenv("HERMES_PROFILE", "zf-orchestrator")
+        for path, body in (
+            ("triage", {"mode": "egm"}),
+            ("reject", {"feedback": "Revise"}),
+            ("approve", {}),
+        ):
+            response = api_client.post(f"{url}/{path}", json=body | {"actor": "user"})
+            assert response.status_code == 403, response.text
+    assert _task_snapshot(api_client, task_id, url) == initial
+
+
+@pytest.mark.parametrize("queued_audit", [False, True], ids=["revision", "audit"])
+def test_triage_start_cannot_replace_queued_egm_work(
+    api_client, spec_gate, queued_audit
+):
+    task_id, url = spec_gate
+    feedback = "Preserve the transaction's original deadline."
+    if queued_audit:
+        meta = {"triage_phase": "goldfish_auditing", "specification": "Draft"}
+        _set_egm_task(task_id, "todo", "zf-goldfish", **meta)
+    else:
+        decision = dict(
+            actor="user", feedback=feedback, expected_spec_approval_gate_id="audit-a"
+        )
+        _post(api_client, f"{url}/reject", **decision)
+    before = _task_snapshot(api_client, task_id, url)
+    if not queued_audit:
+        row, _, comments = before
+        meta = json.loads(row["metadata"])
+        assert row["status"] == "triage" and row["assignee"] == "zf-orchestrator"
+        assert meta["triage_phase"] == "elephant_drafting"
+        assert (meta["specification"], meta["revision_count"]) == (
+            "An audited draft",
+            3,
+        )
+        (comment,) = comments["comments"]
+        assert comment["id"] == meta["spec_revision_comment_id"]
+        assert comment["author"] == "user"
+        assert comment["body"].endswith(f"\n\n{feedback}")
+    modes = ("egm",) if queued_audit else ("grill", "egm")
+    for mode in modes:
+        body = {"mode": mode, "actor": "user"}
+        response = api_client.post(f"{url}/triage", json=body)
+        assert response.status_code == 409, response.text
+        assert _task_snapshot(api_client, task_id, url) == before
+
+
+def test_one_decision_wins_concurrent_spec_gate(api_client, spec_gate):
+    _, url = spec_gate
+    body = {"expected_spec_approval_gate_id": "audit-a"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approve = pool.submit(api_client.post, f"{url}/approve", json=body)
+        reject = pool.submit(
+            api_client.post, f"{url}/reject", json={**body, "feedback": "Revise"}
+        )
+        assert sorted((approve.result().status_code, reject.result().status_code)) == [
+            200,
+            409,
+        ]
+    detail = api_client.get(url).json()
+    assert len(detail["task"]["comments"]) == 1
+
+
+def test_approved_spec_keeps_egm_membership(api_client, spec_gate):
+    task_id, url = spec_gate
+    _post(api_client, f"{url}/approve")
+    approved = _persisted_task(task_id)
+    assert json.loads(approved["metadata"])["egm"] is True
+    assert api_client.patch(url, json={"metadata": {"egm": False}}).status_code == 400
+    assert api_client.post(f"{url}/approve").status_code == 409
+    assert api_client.post(f"{url}/split").status_code == 409
+    assert _persisted_task(task_id) == approved
+
+
+@contextmanager
+def _worker_execution(monkeypatch):
+    from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+    with monkeypatch.context() as worker:
+        worker.delenv("HERMES_PROFILE", raising=False)
+        worker.delenv("HERMES_HOME", raising=False)
+        worker.setenv(EXECUTION_ID_ENV, "b" * 32)
+        yield
+
+
+def test_execution_context_preserves_ordinary_approval_attribution(
+    api_client, create_task, monkeypatch
+):
+    task_id, url = create_task("Ordinary triage", status="triage", assignee="human")
+    with _worker_execution(monkeypatch):
+        _post(api_client, f"{url}/approve", actor="user")
+    approved = _persisted_task(task_id)
+    assert (approved["status"], approved["assignee"]) == ("todo", "zf-builder")
+    assert json.loads(approved["metadata"])["approved_by"] == "user"
+
+
+def test_generic_reassignment_cannot_start_spec_audit(api_client, create_task):
+    task_id, url = create_task("Ordinary task", status="todo", assignee="zf-builder")
+    initial = _persisted_task(task_id)
+    assignment = {"assignee": "zf-goldfish"}
+    assert api_client.patch(url, json=assignment).status_code == 409
+    move = assignment | {"status": "todo"}
+    assert api_client.post(f"{url}/move", json=move).status_code == 409
+    assert _persisted_task(task_id) == initial
+
+
+def _set_egm_task(task_id, status, assignee, *, workspace=None, **metadata):
+    fields = status, assignee, json.dumps(metadata), workspace, task_id
+    sql = (
+        "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, "
+        "workspace_path = COALESCE(?, workspace_path), worker_pid = NULL, "
+        "started_at = NULL WHERE id = ?"
+    )
+    with get_db_conn() as conn, conn:
+        conn.execute(sql, fields)
+
+
+@pytest.fixture
+def claim_egm_execution(initialized_db, monkeypatch):
+    import dispatcher
+
+    # The queue, claim, and attachment are real; only launching a process is faked.
+    monkeypatch.setattr(
+        dispatcher, "spawn_agent_worker", Mock(return_value=(8000, "egm-session"))
+    )
+    monkeypatch.setattr(dispatcher, "reap_active_workers", Mock(return_value=0))
+
+    def claim(task_id, assignee, **metadata):
+        queued = "triage" if assignee == "zf-orchestrator" else "todo"
+        workspace = str(initialized_db.parent)
+        _set_egm_task(
+            task_id, queued, assignee, workspace=workspace, egm=True, **metadata
+        )
+        result = dispatcher.run_dispatch_cycle(initialized_db)
+        assert result["ok"] and not result.get("skipped"), result
+        row = _persisted_task(task_id)
+        assert row["status"] == "running" and row["assignee"] == assignee
+        assert row["worker_pid"] == 8000
+        return json.loads(row["metadata"])["worker_execution_id"]
+
+    return claim
+
+
+def test_egm_specification_save_requires_the_claimed_execution(
+    api_client, create_task, claim_egm_execution
+):
+    task_id, url = create_task("Draft the specification")
+    elephant = "zf-orchestrator"
+    old = claim_egm_execution(task_id, elephant)
+    api_client.patch(
+        url, json={"specification": "Prior draft", "worker_execution_id": old}
+    ).raise_for_status()
+    prior = json.loads(_persisted_task(task_id)["metadata"])
+    assert prior["egm_draft_saved"] == old
+    artifact = {key: prior[key] for key in ("specification", "egm_draft_saved")}
+    current = claim_egm_execution(task_id, elephant, **artifact)
+    assert current != old
+    before = _task_snapshot(api_client, task_id, url)
+    retained = json.loads(before[0]["metadata"])
+    assert retained["specification"] == "Prior draft"
+    assert "egm_draft_saved" not in retained
+    for payload in (
+        {"specification": "No token"},
+        {"specification": "Stale draft", "worker_execution_id": old},
+        {
+            "metadata": {"specification": "Stale metadata draft"},
+            "worker_execution_id": old,
+        },
+    ):
+        assert api_client.patch(url, json=payload).status_code == 409
+        assert _task_snapshot(api_client, task_id, url) == before
+
+    api_client.patch(
+        url, json={"specification": "Fresh draft", "worker_execution_id": current}
+    ).raise_for_status()
+    saved = json.loads(_persisted_task(task_id)["metadata"])
+    assert saved["specification"] == "Fresh draft"
+    assert saved["egm_draft_saved"] == current
+    after_save = _task_snapshot(api_client, task_id, url)
+    stale = {"specification": "Late stale draft", "worker_execution_id": old}
+    assert api_client.patch(url, json=stale).status_code == 409
+    assert _task_snapshot(api_client, task_id, url) == after_save
+
+
+def _assert_rejected_worker_reports(api_client, url, report, old, bad_body, verdict):
+    no_token = report.copy()
+    del no_token["worker_execution_id"]
+    assert api_client.post(url, json=no_token).status_code == 409
+    for token in (None, " ", old):
+        stale = report | {"worker_execution_id": token}
+        assert api_client.post(url, json=stale).status_code == 409
+    assert api_client.post(url, json=report | {"author": "user"}).status_code == 409
+    for overrides in ({"body": bad_body}, {"audit_verdict": verdict}):
+        assert api_client.post(url, json=report | overrides).status_code == 422
+
+
+def _answer_bound_interview(api_client, url, question_id, selection, *stale_ids):
+    interview, reply_url = f"{url}/interview", f"{url}/interview-reply"
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == pair["question_id"] == question_id
+    assert pair["reply"] is None
+    assert api_client.get(url).json()["task"]["interview_question_id"] == question_id
+    answer = {"selection": selection, "advance": False}
+    for stale in stale_ids:
+        payload = answer | {"question_id": stale}
+        assert api_client.post(reply_url, json=payload).status_code == 409
+    reply = _post(api_client, reply_url, question_id=question_id, **answer)
+    pair = api_client.get(interview).raise_for_status().json()
+    assert pair["question"]["id"] == question_id
+    assert pair["reply"]["id"] == reply["comment_id"]
+    return pair
+
+
+def test_elephant_question_stays_bound_through_operator_reply(
+    api_client, create_task, claim_egm_execution
+):
+    task_id, url = create_task("Draft the specification")
+    elephant, comments = "zf-orchestrator", f"{url}/comments"
+    old = claim_egm_execution(task_id, elephant)
+    token = claim_egm_execution(task_id, elephant)
+    assert token != old
+    question = "Which ID?\r\n- [ ] **Option A:** Stable"
+    report = dict(
+        author=elephant,
+        body=question,
+        interview_question=True,
+        worker_execution_id=token,
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    _assert_rejected_worker_reports(
+        api_client, comments, report, old, "\u00a0\u2028Wrong line.", "approved"
+    )
+    assert _task_snapshot(api_client, task_id, url) == before
+
+    question_id = _post(api_client, comments, **report)["id"]
+    saved = _task_snapshot(api_client, task_id, url)
+    assert json.loads(saved[0]["metadata"])["egm_question_saved"] == [
+        token,
+        question_id,
+    ]
+    assert saved[2]["comments"][0]["body"] == (
+        "### 🎯 Grill-with-Docs: Decision Required\n"
+        "**Question:** Which ID?\n- [ ] **Option A:** Stable"
+    )
+    assert api_client.post(comments, json=report).status_code == 409
+    assert _task_snapshot(api_client, task_id, url) == saved
+
+    # Seed the pending state that the reaper produces after the worker exits.
+    pending = dict(egm=True, awaiting_interview=True)
+    pending["egm_interview_question_id"] = question_id
+    _set_egm_task(task_id, "triage", "human", **pending)
+    decoy = "Grill-with-Docs: Decision Required\nUse the unrelated legacy question?"
+    later_id = _post(api_client, comments, body=decoy)["id"]
+    _post(api_client, comments, body="[Grill-with-Docs Human Response] Selection: Fake")
+    egm_pair = _answer_bound_interview(
+        api_client, url, question_id, "Use stable keys", None, later_id
+    )
+    assert egm_pair["question_id"] is None
+
+    # Start Grill on the same task after its EGM specification is approved.
+    meta = json.loads(_persisted_task(task_id)["metadata"])
+    meta.update(
+        triage_phase="human_approval",
+        spec_approval_gate_id="audit-a",
+        specification="Use stable keys.",
+    )
+    _set_egm_task(task_id, "triage", "human", **meta)
+    _post(api_client, f"{url}/approve", expected_spec_approval_gate_id="audit-a")
+    _post(api_client, f"{url}/triage", mode="grill", actor="user")
+
+    grill_id = _post(
+        api_client,
+        comments,
+        author=elephant,
+        body="Grill-with-Docs: Decision Required\nUse composite keys instead?",
+    )["id"]
+    meta = json.loads(_persisted_task(task_id)["metadata"])
+    _set_egm_task(task_id, "triage", "human", **(meta | {"awaiting_interview": True}))
+    _answer_bound_interview(
+        api_client, url, grill_id, "Use composite keys", question_id
+    )
+    history = api_client.get(comments).raise_for_status().json()["comments"]
+    assert egm_pair["question"] in history and egm_pair["reply"] in history
+
+
+@pytest.mark.parametrize(
+    ("verdict", "heading"),
+    [
+        ("approved", "### SPEC AUDIT: APPROVED"),
+        ("revision-requested", "### SPEC AUDIT: REVISION REQUESTED"),
+    ],
+)
+def test_goldfish_audit_binds_one_explicit_report_to_the_claimed_execution(
+    api_client, create_task, claim_egm_execution, verdict, heading
+):
+    task_id, url = create_task("Audit the specification")
+    goldfish, comments = "zf-goldfish", f"{url}/comments"
+    old = claim_egm_execution(task_id, goldfish, specification="Draft one")
+    body = "Audit findings for draft one."
+    report = dict(author=goldfish, body=body, audit_verdict="approved")
+    _post(api_client, comments, **report, worker_execution_id=old)
+    artifact = dict(specification="Draft two", egm_audit_saved=old)
+    current = claim_egm_execution(task_id, goldfish, **artifact)
+    assert current != old
+
+    report.update(body="Audit findings for draft two.", audit_verdict=verdict)
+    report["worker_execution_id"] = current
+    before = _task_snapshot(api_client, task_id, url)
+    metadata = {"egm_audit_saved": current}
+    forged = {"title": "Forged audit", "metadata": metadata}
+    assert api_client.post(TASKS_URL, json=forged).status_code == 400
+    assert api_client.patch(url, json={"metadata": metadata}).status_code == 400
+    _assert_rejected_worker_reports(
+        api_client, comments, report, old, " \n\t", "rejected"
+    )
+    assert _task_snapshot(api_client, task_id, url) == before
+
+    ordinary = {}
+    for author in (goldfish, "user"):
+        note = dict(author=author, body=heading, worker_execution_id=current)
+        ordinary[_post(api_client, comments, **note)["id"]] = (author, heading)
+    state, _, comments_before = _task_snapshot(api_client, task_id, url)
+    assert state == before[0]
+    assert {
+        row["id"]: (row["author"], row["body"])
+        for row in comments_before["comments"]
+        if row["id"] in ordinary
+    } == ordinary
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reports = [
+            pool.submit(api_client.post, comments, json=report) for _ in range(2)
+        ]
+        results = [future.result() for future in reports]
+    assert sorted(result.status_code for result in results) == [200, 409]
+    submitted = next(result.json() for result in results if result.is_success)
+    state, _, page = accepted = _task_snapshot(api_client, task_id, url)
+    meta = json.loads(state["metadata"])
+    assert meta["egm_audit_saved"] == current
+    assert not meta.get("awaiting_approval")
+    assert page["comment_count"] == comments_before["comment_count"] + 1
+    comment = next(row for row in page["comments"] if row["id"] == submitted["id"])
+    assert (comment["author"], comment["body"]) == (
+        report["author"],
+        f"{heading}\n\n{report['body']}",
+    )
+
+    assert api_client.post(comments, json=report).status_code == 409
+    assert _task_snapshot(api_client, task_id, url) == accepted
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_stop_cannot_release_or_revive_pending_spec(api_client, spec_gate, running):
+    task_id, url = spec_gate
+    if running:
+        meta = dict(triage_phase="elephant_drafting", worker_failure_retries=1)
+        _set_egm_task(task_id, "running", "zf-orchestrator", **meta)
+    response = api_client.post(f"{url}/stop", params={"to_status": "todo"})
+    assert response.status_code == 200, response.text
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"]) == ("blocked", "human")
+    meta = json.loads(row["metadata"])
+    assert meta["egm"] is True
+    assert meta.get("worker_failure_retries", 0) == int(running)
+    response = api_client.post(
+        f"{url}/move", json={"status": "triage", "assignee": "human"}
+    )
+    assert response.status_code == 409, response.text
+    assert api_client.post(f"{url}/approve").status_code == 409
 
 
 def test_task_lifecycle_crud(api_client, create_task):
@@ -399,7 +817,6 @@ def test_recover_retires_legacy_review_cap_checkout_and_terminal_authority(
         ("duplicate", (None, None)),
         ("failed", (None, None)),
         ("created", ("zf_bug_reported", None)),
-        ("reject", ("reject_spec", "reject_spec")),
     ],
 )
 def test_dashboard_park_history_survives_recovery(
@@ -411,40 +828,29 @@ def test_dashboard_park_history_survives_recovery(
     now = 1_800_000_000
     monkeypatch.setattr(tasks_routes, "time", SimpleNamespace(time=lambda: now))
     title = "Worker queue stalls\non an empty board"
-    rejecting, linked_issue = path == "reject", path in ("created", "duplicate")
-    if rejecting:
-        endpoint, payload = "reject", {"feedback": "Revise."}
-        reason = (
-            "Maximum spec revision rounds reached (2/2). Human intervention required."
-        )
-    else:
-        _stub_bug_issues(monkeypatch, path, f"[Bug]: {title}")
-        endpoint, payload = (
-            "report-bug",
-            {"title": title, "create_issue": path != "local"},
-        )
-        reason = (
-            f"Waiting on Zero Factory bug fix: {ISSUE_URL}"
-            if linked_issue
-            else f"Internal Zero Factory defect: {title}"
-        )
-    task_id, url = create_task(title, status="triage" if rejecting else "blocked")
-    _set_block_reason(
-        task_id,
-        None if rejecting else "Different active reason",
-        {"revision_count": 1, "blocked_reason": reason},
+    linked_issue = path in ("created", "duplicate")
+    _stub_bug_issues(monkeypatch, path, f"[Bug]: {title}")
+    reason = (
+        f"Waiting on Zero Factory bug fix: {ISSUE_URL}"
+        if linked_issue
+        else f"Internal Zero Factory defect: {title}"
     )
+    task_id, url = create_task(title, status="blocked")
+    _set_block_reason(task_id, "Different active reason", {"blocked_reason": reason})
     setup = _persisted_activity(task_id)
     expected_actions, expected_history = [], []
     for actor, action in zip(("reporter", "repeat-reporter"), actions, strict=True):
-        result = _post(api_client, f"{url}/{endpoint}", actor=actor, **payload)
-        if not rejecting:
-            created_issue = action == "zf_bug_reported"
-            assert result["issue_created"] == created_issue
-            assert result.get("duplicate", False) == (
-                linked_issue and not created_issue
-            )
-            assert result["issue_url"] == (ISSUE_URL if linked_issue else None)
+        result = _post(
+            api_client,
+            f"{url}/report-bug",
+            actor=actor,
+            title=title,
+            create_issue=path != "local",
+        )
+        created_issue = action == "zf_bug_reported"
+        assert result["issue_created"] == created_issue
+        assert result.get("duplicate", False) == (linked_issue and not created_issue)
+        assert result["issue_url"] == (ISSUE_URL if linked_issue else None)
         row = _persisted_task(task_id)
         assert (row["status"], row["assignee"]) == ("blocked", "human")
         assert (row["blocked_reason"], row["updated_at"]) == (reason, now)
@@ -1708,6 +2114,31 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
     assert "Option A" in text and "consistent hashing" in text
     assert "awaiting_interview" not in task_after["metadata"]
     _assert_no_block_reason(task_after)
+
+
+@pytest.mark.parametrize("egm", [False, True], ids=["grill", "egm"])
+def test_execution_context_cannot_answer_egm_interview(
+    api_client, create_task, monkeypatch, egm
+):
+    task_id, url = create_task("Pending interview", status="triage", assignee="human")
+    reply_url = f"{url}/interview-reply"
+    _set_block_reason(task_id, None, {"egm": egm, "awaiting_interview": True})
+    before = _task_snapshot(api_client, task_id, url)
+    payload = {"selection": "Use stable keys", "advance": False}
+    with _worker_execution(monkeypatch):
+        result = api_client.post(reply_url, json=payload)
+        if egm:
+            assert result.status_code == 403
+            denial = result.json()["detail"]
+            assert denial == "Only an operator may answer an EGM interview."
+            assert _task_snapshot(api_client, task_id, url) == before
+        else:
+            result.raise_for_status()
+    if egm:
+        _post(api_client, reply_url, **payload)
+    updated = _persisted_task(task_id)
+    assert updated["assignee"] == "zf-orchestrator"
+    assert not json.loads(updated["metadata"]).get("awaiting_interview")
 
 
 @pytest.mark.parametrize("takeover", [False, True], ids=["metadata", "comment"])

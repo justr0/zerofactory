@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import tempfile
@@ -125,6 +126,84 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 uri = f"{db.as_uri()}?mode=ro"
                 with closing(sqlite3.connect(uri, uri=True)) as conn:
                     self.assertIsNone(conn.execute("SELECT 1 FROM tasks").fetchone())
+
+    def test_spec_cli_actor_override_does_not_grant_operator_authority(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        def snapshot():
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                return tuple(
+                    conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                    for table in ("tasks", "task_comments", "task_activity")
+                )
+
+        gate = {
+            "awaiting_approval": True,
+            "specification": "Draft",
+            "revision_count": 3,
+        }
+        parked = {
+            "egm": True,
+            "triage_phase": "goldfish_auditing",
+            "specification": "Draft",
+            "permanently_blocked": True,
+            "worker_failure_retries": 3,
+            "orchestrator_recovery_count": 1,
+        }
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'human', 'P2', ?, 1, 1)",
+                (
+                    ("gate", "Audited draft", "triage", json.dumps(gate)),
+                    ("parked", "Failed audit", "blocked", json.dumps(parked)),
+                ),
+            )
+        initial = snapshot()
+        with patch.dict(os.environ):
+            for key in ("HERMES_HOME", "HERMES_PROFILE", EXECUTION_ID_ENV):
+                os.environ.pop(key, None)
+            for identity in (
+                {"HERMES_PROFILE": "zf-orchestrator"},
+                {EXECUTION_ID_ENV: "a" * 32},
+            ):
+                with (
+                    self.subTest(identity=next(iter(identity))),
+                    patch.dict(os.environ, identity),
+                ):
+                    for args, status in (
+                        (["triage", "gate", "--mode", "egm"], 403),
+                        (["reject", "gate", "--feedback", "Revise"], 403),
+                        (["approve", "gate"], 403),
+                        (["move", "gate", "done"], 409),
+                    ):
+                        with self.assertRaises(HTTPException) as refused:
+                            self._run_cli([*args, "--actor", "user"])
+                        self.assertEqual(refused.exception.status_code, status)
+                        self.assertEqual(snapshot(), initial)
+                    with self.assertRaises(SystemExit) as refused:
+                        self._run_cli(["recover", "parked", "--actor", "user"])
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertEqual(snapshot(), initial)
+
+            out = self._run_cli(["reject", "gate", "--feedback", "Human revision four"])
+            self.assertIn("Revision requested", out)
+            out = self._run_cli(["recover", "parked"])
+            self.assertIn("back to todo for zf-goldfish", out)
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            gate, recovered = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks "
+                "WHERE id IN ('gate', 'parked') ORDER BY id"
+            ).fetchall()
+        self.assertEqual(gate[1], "zf-orchestrator")
+        self.assertEqual(json.loads(gate[2])["revision_count"], 4)
+        self.assertEqual(recovered[:2], ("todo", "zf-goldfish"))
+        recovered_metadata = json.loads(recovered[2])
+        self.assertEqual(recovered_metadata["recovered_by"], "user")
+        self.assertEqual(recovered_metadata["orchestrator_recovery_count"], 1)
 
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.
@@ -333,6 +412,177 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert status == "running" and meta["worker_execution_id"] == newest
         assert not meta.get("awaiting_pr")
         assert report("sess-newest") == f"Moved task {task_id} to done"
+
+    def _seed_running_egm(self, task_id, role, phase, token, **extra):
+        metadata = dict(
+            egm=True, triage_phase=phase, worker_execution_id=token, **extra
+        )
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, 'Triage task', 'running', ?, ?, 1, 1)",
+                (task_id, role, json.dumps(metadata)),
+            )
+        return metadata
+
+    def _egm_metadata(self, task_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            raw = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()[0]
+        return json.loads(raw)
+
+    def test_cli_egm_draft_uses_dispatch_handoff_context(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import with_execution_token
+
+        draft_id = "zf-draft"
+        draft_token, stale = "a" * 32, "c" * 32
+        profile_db = (
+            self.fake_home / ".hermes" / "profiles" / "zf-orchestrator" / "state.db"
+        )
+        profile_db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(profile_db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO messages VALUES (?, 'user', ?)",
+                [
+                    ("old", with_execution_token("Draft this spec", stale)),
+                    ("current", with_execution_token("Draft this spec", draft_token)),
+                ],
+            )
+
+        self._seed_running_egm(
+            draft_id, "zf-orchestrator", "elephant_drafting", draft_token
+        )
+        draft_args = ["update", draft_id, "--specification", "Fresh draft"]
+        with patch.dict(
+            os.environ,
+            HERMES_PROFILE="zf-orchestrator",
+            HERMES_SESSION_ID="old",
+            ZEROFACTORY_WORKER_EXECUTION_ID="",
+        ):
+            with self.assertRaises(HTTPException) as stale_update:
+                self._run_cli(draft_args)
+            assert stale_update.exception.status_code == 409
+            os.environ["HERMES_SESSION_ID"] = "current"
+            assert f"Updated task {draft_id}" in self._run_cli(draft_args)
+            assert f"Updated task {draft_id}" in self._run_cli(
+                ["update", draft_id, "--title", "Renamed without resubmitting a draft"]
+            )
+
+        meta = self._egm_metadata(draft_id)
+        self.assertEqual(meta["specification"], "Fresh draft")
+        self.assertEqual(meta["egm_draft_saved"], draft_token)
+
+    def _capture_egm_adapter_launch(self, task_id, role, metadata):
+        from dispatcher import worker_spawner
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
+
+        launches = []
+
+        def launch(_argv, *, stdin, env, **_kwargs):
+            launches.append((stdin.read().decode(), env))
+            return SimpleNamespace(pid=424242, poll=Mock(return_value=None))
+
+        with (
+            patch.dict(
+                os.environ,
+                HERMES_HOME=str(self.fake_home / ".hermes"),
+                ZEROFACTORY_WORKER_COMMAND="test-adapter",
+                ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]',
+            ),
+            patch.dict(worker_spawner._active_workers, clear=True),
+            patch.multiple(
+                worker_spawner,
+                worker_identity_capture_supported=lambda: True,
+                _worker_identity_for_process=lambda proc, db, token: (
+                    mock_worker_identity(proc.pid, db, token)
+                ),
+                _wait_for_worker_launch=Mock(),
+                _spawn_windows_job_process=launch,
+                subprocess=SimpleNamespace(Popen=launch, STDOUT=subprocess.STDOUT),
+            ),
+        ):
+            os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+            worker_spawner.spawn_agent_worker(
+                task_id,
+                "Triage task",
+                "Review this draft",
+                "P1",
+                role,
+                self.td,
+                None,
+                metadata=json.dumps(metadata),
+                db_path=self.db_path,
+            )
+        (launched,) = launches
+        return launched
+
+    def test_cli_goldfish_runs_prompted_audit_without_specialist_profile(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        def persisted(task_id):
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                comments = conn.execute(
+                    "SELECT author, body FROM task_comments WHERE task_id = ?",
+                    (task_id,),
+                ).fetchall()
+            return self._egm_metadata(task_id), comments
+
+        for verdict, heading, token in (
+            ("approved", "### SPEC AUDIT: APPROVED", "a" * 32),
+            ("revision-requested", "### SPEC AUDIT: REVISION REQUESTED", "b" * 32),
+        ):
+            with self.subTest(verdict=verdict):
+                task_id = f"zf-audit-{verdict}"
+                role = "zf-goldfish"
+                metadata = self._seed_running_egm(
+                    task_id, role, "goldfish_auditing", token, specification="Draft"
+                )
+                prompt, env = self._capture_egm_adapter_launch(task_id, role, metadata)
+                command = (
+                    f'hermes zerofactory comment {task_id} "<audit report markdown>" '
+                    f"--author {role} --audit-verdict {verdict}"
+                )
+                assert any(line.strip() == command for line in prompt.splitlines())
+                report = "Findings from the current draft."
+                args = shlex.split(command)[2:]
+                args[2] = report
+                self.assertNotIn("HERMES_PROFILE", env)
+                self.assertEqual(env[EXECUTION_ID_ENV], token)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertIsNone(zf_cli.get_active_profile())
+                    with (
+                        redirect_stderr(io.StringIO()),
+                        self.assertRaises(SystemExit) as invalid,
+                    ):
+                        self._run_cli([*args[:-1], "rejected"])
+                    assert invalid.exception.code == 2
+                    del os.environ[EXECUTION_ID_ENV]
+                    for supplied in (None, "c" * 32):
+                        if supplied is not None:
+                            os.environ[EXECUTION_ID_ENV] = supplied
+                        with self.assertRaises(HTTPException) as refused:
+                            self._run_cli(args)
+                        assert refused.exception.status_code == 409
+                    self.assertEqual(persisted(task_id), (metadata, []))
+                    os.environ[EXECUTION_ID_ENV] = token
+                    self.assertIn(
+                        f"Added comment to task {task_id}", self._run_cli(args)
+                    )
+                self.assertEqual(
+                    persisted(task_id),
+                    (
+                        {**metadata, "egm_audit_saved": token},
+                        [("zf-goldfish", f"{heading}\n\n{report}")],
+                    ),
+                )
 
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""

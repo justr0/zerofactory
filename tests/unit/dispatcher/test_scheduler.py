@@ -1727,7 +1727,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
         "initial_assignee",
         "initial_metadata",
         "initial_pr_url",
-        "reassignment_method",
         "recovered_status",
         "recovered_assignee",
         "recovered_stage",
@@ -1735,20 +1734,9 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
     [
         (
             "todo",
-            "zf-builder",
-            "{}",
-            "",
-            "patch",
-            "todo",
             "zf-goldfish",
-            "spec_audit",
-        ),
-        (
-            "todo",
-            "zf-builder",
-            "{}",
+            '{"egm": true, "triage_phase": "goldfish_auditing", "specification": "Draft"}',
             "",
-            "move",
             "todo",
             "zf-goldfish",
             "spec_audit",
@@ -1758,7 +1746,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-orchestrator",
             '{"egm": true}',
             "",
-            None,
             "triage",
             "zf-orchestrator",
             "spec_draft",
@@ -1768,7 +1755,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-reviewer",
             '{"review_round": 1, "commit_review_count": 1}',
             "https://github.com/org/repo/pull/1",
-            None,
             "todo",
             "zf-reviewer",
             "review",
@@ -1778,7 +1764,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-orchestrator",
             '{"triage_phase": "recovery", "orchestrator_recovery_count": 0, "last_worker_failure": {"error": "traceback"}, "last_precommit_error": "precommit"}',
             "",
-            None,
             "todo",
             "zf-orchestrator",
             "recovery",
@@ -1788,7 +1773,6 @@ def test_packaging_does_not_consume_idle_scanner_llm_capacity(
             "zf-orchestrator",
             '{"triage_phase": "recovery", "orchestrator_recovery_count": 0, "blocked_reason": "Merge conflict resolution exceeded 3 attempts in: src/conflict.py", "conflict_retries": 4}',
             "",
-            None,
             "todo",
             "zf-orchestrator",
             "recovery",
@@ -1801,7 +1785,6 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
     initial_assignee: str,
     initial_metadata: str,
     initial_pr_url: str,
-    reassignment_method: str | None,
     recovered_status: str,
     recovered_assignee: str,
     recovered_stage: str,
@@ -1821,24 +1804,12 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
         created_at=now,
     )
 
-    from dashboard.models import TaskMove, TaskRecoverRequest, TaskUpdate
-    from dashboard.routes.tasks import move_task, recover_task, update_task
+    from dashboard.models import TaskRecoverRequest
+    from dashboard.routes.tasks import recover_task
 
     spawn = MagicMock(side_effect=OSError(7, "deterministic spawn failure"))
-    reroute = reassignment_method is not None
     with _dispatch_context(db_path, tmp_path, spawn):
-        _run_dispatch_cycles(db_path, 1 if reroute else 3)
-        if reroute:
-            if reassignment_method == "move":
-                move_task(
-                    "t-spawn-e2big",
-                    TaskMove(status="todo", assignee="zf-goldfish"),
-                )
-            else:
-                update_task("t-spawn-e2big", TaskUpdate(assignee="zf-goldfish"))
-            meta = json.loads(_read_task(db_path, "t-spawn-e2big")["metadata"])
-            assert not _SPAWN_FAILURE_KEYS & meta.keys()
-            _run_dispatch_cycles(db_path, 3)
+        _run_dispatch_cycles(db_path, 3)
 
         row = _read_task(db_path, "t-spawn-e2big")
         assert (row["status"], row["assignee"]) == ("blocked", "human")
@@ -1851,7 +1822,7 @@ def test_deterministic_worker_spawn_failures_block_until_recovered(
             assert parked_meta["failure_summary"] != parked_meta["blocked_reason"]
 
         assert run_dispatch_cycle(db_path)["ok"] is True
-        assert spawn.call_count == 3 + int(reroute)
+        assert spawn.call_count == 3
 
         recovered = recover_task("t-spawn-e2big", TaskRecoverRequest(actor="human"))
         assert (recovered["status"], recovered["assignee"]) == (

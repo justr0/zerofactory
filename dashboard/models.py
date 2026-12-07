@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 # Ensure zerofactory plugin root is in sys.path for direct module imports
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -298,6 +298,7 @@ class TaskUpdate(BaseModel):
     tenant: str | None = None
     tags: list[str] | None = None
     metadata: dict[str, Any] | None = None
+    worker_execution_id: str | None = None
 
     @field_validator("repo_alias")
     @classmethod
@@ -324,8 +325,8 @@ class TaskMove(BaseModel):
 
 class TaskTriageRequest(BaseModel):
     mode: str | None = Field(
-        default="grill",
-        description="Triage mode: 'grill' (Grill-with-Docs) or 'egm' (Sequential Elephant-Goldfish Model)",
+        default=None,
+        description="Triage mode: 'grill', 'egm', or omitted to infer the mode",
     )
     actor: str | None = Field(default="user", description="Actor triggering triage")
 
@@ -337,6 +338,7 @@ class TaskSplitRequest(BaseModel):
 
 
 class TaskApproveRequest(BaseModel):
+    expected_spec_approval_gate_id: str | None = None
     split: bool | None = Field(
         default=False,
         description="Whether to split into sub-tasks (if multi-repo or explicitly requested)",
@@ -347,6 +349,7 @@ class TaskApproveRequest(BaseModel):
 
 
 class TaskRejectRequest(BaseModel):
+    expected_spec_approval_gate_id: str | None = None
     feedback: str = Field(
         ...,
         min_length=1,
@@ -380,9 +383,15 @@ class TaskReportBugRequest(BaseModel):
     )
 
 
+AuditVerdict = Literal["approved", "revision-requested"]
+
+
 class CommentCreate(BaseModel):
     author: str | None = Field(default=None, max_length=64)
     body: str = Field(..., min_length=1)
+    worker_execution_id: str | None = None
+    audit_verdict: AuditVerdict | None = None
+    interview_question: bool = False
 
 
 class InterviewReply(BaseModel):

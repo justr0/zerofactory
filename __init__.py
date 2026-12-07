@@ -9,12 +9,14 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
 if __package__:
     from .dashboard import plugin_api as _api
+    from .dashboard.models import AuditVerdict
 else:
     from dashboard import plugin_api as _api
+    from dashboard.models import AuditVerdict
 
 ACTIVITY_ACTORS = _api.ACTIVITY_ACTORS
 BoardCreate = _api.BoardCreate
@@ -490,6 +492,11 @@ def register(ctx: Any):
             default=None,
             help="Optional reason; recorded as a comment when moving to 'blocked' (mirrors the 'block' command)",
         )
+        handoff_token_help = (
+            "Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
+            "in the worker prompt); defaults to the env variable, then to the token of "
+            "this session's latest dispatch"
+        )
         p_move.add_argument(
             "--assignee",
             default=None,
@@ -503,9 +510,7 @@ def register(ctx: Any):
         p_move.add_argument(
             "--execution-id",
             default=None,
-            help="Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
-            "in the worker prompt); defaults to the env variable, then to the token of "
-            "this session's latest dispatch",
+            help=handoff_token_help,
         )
 
         # update
@@ -514,6 +519,7 @@ def register(ctx: Any):
         p_update.add_argument("--title", default=None, help="New title")
         p_update.add_argument("--description", default=None, help="New description")
         p_update.add_argument("--specification", default=None, help="New specification")
+        p_update.add_argument("--execution-id", default=None, help=handoff_token_help)
         p_update.add_argument(
             "--metadata", default=None, help="JSON string of metadata updates"
         )
@@ -550,6 +556,18 @@ def register(ctx: Any):
             default=None,
             help="Author name (defaults to HERMES_PROFILE or 'user')",
         )
+        comment_kind = p_comment.add_mutually_exclusive_group()
+        comment_kind.add_argument(
+            "--audit-verdict",
+            choices=get_args(AuditVerdict),
+            help="Record this comment as the current Goldfish execution's audit",
+        )
+        comment_kind.add_argument(
+            "--interview-question",
+            action="store_true",
+            help="Post the current Elephant execution's interview question (first line)",
+        )
+        p_comment.add_argument("--execution-id", default=None, help=handoff_token_help)
 
         # stats
         subparsers.add_parser("stats", help="Show Kanban board statistics")
@@ -617,8 +635,7 @@ def register(ctx: Any):
         p_triage.add_argument(
             "--mode",
             choices=["grill", "egm"],
-            default="grill",
-            help="Triage mode: 'grill' (Grill-with-Docs) or 'egm' (Sequential EGM)",
+            help="Triage mode: 'grill' or 'egm' (omit to infer the mode)",
         )
         p_triage.add_argument(
             "--actor",
@@ -1320,7 +1337,7 @@ def register(ctx: Any):
 
         elif action == "triage":
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
-            mode = getattr(args, "mode", "grill")
+            mode = getattr(args, "mode", None)
             res = _triage_task(args.task_id, _TaskTriageRequest(mode=mode, actor=actor))
             print(f"\n✓ {res.get('message', 'Task dispatched for triage')}\n")
 
@@ -1333,14 +1350,26 @@ def register(ctx: Any):
                 except Exception as e:
                     print(f"Error parsing --metadata JSON: {e}", file=sys.stderr)
                     sys.exit(1)
+            specification = getattr(args, "specification", None)
+            draft_update = specification is not None or (
+                isinstance(meta_val, dict) and "specification" in meta_val
+            )
             req = TaskUpdate(
                 title=getattr(args, "title", None),
                 description=getattr(args, "description", None),
-                specification=getattr(args, "specification", None),
                 assignee=getattr(args, "assignee", None),
                 priority=getattr(args, "priority", None),
                 metadata=meta_val,
+                worker_execution_id=(
+                    resolve_worker_execution_id(
+                        getattr(args, "execution_id", None), actor=get_active_profile()
+                    )
+                    if draft_update
+                    else None
+                ),
             )
+            if specification is not None:
+                req.specification = specification
             res = _update_task(args.task_id, req)
             if status_val:
                 # Status is a lifecycle transition — always via move_task so the
@@ -1399,7 +1428,24 @@ def register(ctx: Any):
                 sys.exit(1)
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
-            _add_comment(args.task_id, CommentCreate(author=author, body=args.body))
+            audit_verdict = getattr(args, "audit_verdict", None)
+            interview_question = getattr(args, "interview_question", False)
+            _add_comment(
+                args.task_id,
+                CommentCreate(
+                    author=author,
+                    body=args.body,
+                    audit_verdict=audit_verdict,
+                    interview_question=interview_question,
+                    worker_execution_id=(
+                        resolve_worker_execution_id(
+                            getattr(args, "execution_id", None), actor=author
+                        )
+                        if audit_verdict is not None or interview_question
+                        else None
+                    ),
+                ),
+            )
             print(f"Added comment to task {args.task_id}")
 
         elif action == "stats":
@@ -1495,7 +1541,9 @@ def register(ctx: Any):
                     task_id=task_id,
                     req=TaskRecoverRequest(guidance=guidance, actor=actor),
                 )
-                print(f"✓ Recovered task '{task_id}' back to todo for zf-builder.")
+                print(
+                    f"✓ Recovered task '{task_id}' back to {res['status']} for {res['assignee']}."
+                )
                 if guidance:
                     print(f"  Guidance: {guidance}")
                 rec_cnt = res.get("orchestrator_recovery_count", 0)

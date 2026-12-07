@@ -97,14 +97,14 @@ def _spawn_triage_prompt(
         if create_comments_table:
             conn.execute(
                 "CREATE TABLE task_comments "
-                "(task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
+                "(id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
             )
             conn.executemany(
-                "INSERT INTO task_comments VALUES ('task-context', ?, ?, ?)",
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('task-context', ?, ?, ?)",
                 comments or [],
             )
             conn.execute(
-                "INSERT INTO task_comments VALUES ('other-task', 'human', ?, 5)",
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('other-task', 'human', ?, 5)",
                 ("Unrelated task comment",),
             )
 
@@ -138,6 +138,9 @@ def _spawn_triage_prompt(
         mock_proc.pid = 12345
         mock_proc.poll.return_value = None
         mock_popen.return_value = mock_proc
+        metadata = metadata or dict(
+            egm=True, specification="Draft specification", revision_count=1
+        )
         spawn_agent_worker(
             task_id="task-context",
             title="Context task",
@@ -146,10 +149,7 @@ def _spawn_triage_prompt(
             assignee=role,
             workspace_path=str(tmp_path),
             branch_name="task/context",
-            metadata=json.dumps(
-                metadata
-                or {"specification": "Draft specification", "revision_count": 1}
-            ),
+            metadata=json.dumps(metadata),
         )
         prompt = _prompt_from_spawn(mock_popen)
     return prompt, debug_log
@@ -175,6 +175,144 @@ def test_triage_prompts_include_ordered_task_comments(
         "### Comment #2 (by @human):\nLater response\n\n"
     )
     assert expected in prompt
+    assert "Unrelated task comment" not in prompt
+
+
+def test_egm_prompt_requires_an_explicit_interview_question(tmp_path, monkeypatch):
+    prompt, _ = _spawn_triage_prompt(tmp_path, "zf-orchestrator", monkeypatch)
+    assert (
+        'hermes zerofactory comment task-context "<question and optional choices>" '
+        "--interview-question --author zf-orchestrator"
+    ) in prompt
+
+
+HISTORY_ENTRIES = tuple(
+    ("user", f"History entry {i:03d}\n" + "history " * 90, i + 2) for i in range(80)
+)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "protocol"),
+    [
+        ({}, "Grill-with-Docs Triage Protocol"),
+        (
+            {
+                "triage_phase": "recovery",
+                "egm": True,
+                "approved_at": 1,
+                "spec_revision_comment_id": 2,
+            },
+            "Autonomous Stuck-Task Recovery & Bug Reporting Protocol",
+        ),
+    ],
+)
+def test_non_drafting_orchestrator_preserves_full_discussion(
+    tmp_path, monkeypatch, metadata, protocol
+):
+    first_answer = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Keep the public API"
+        "\n\n**Additional Notes / Constraints:**\n" + "π" * 6_000 + "  "
+    )
+    second_answer = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Retain stable keys"
+    )
+    comments = [
+        ("user", "Newest ordinary note", 100),
+        ("human", first_answer, 1),
+        ("zf-orchestrator", "Earlier question", 0),
+        ("human", second_answer, 2),
+        *HISTORY_ENTRIES,
+    ]
+    reply = dict(selection="Retain stable keys", notes="", replied_at=2)
+    metadata = dict(metadata, last_interview_reply=reply)
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path, "zf-orchestrator", monkeypatch, comments, metadata=metadata
+    )
+
+    history = prompt.split("### 💬 Previous Discussion & Human Responses:\n", 1)[1]
+    history = history.split(f"Your goal as Orchestrator ({protocol}):\n", 1)[0]
+    expected = "".join(
+        f"### Comment #{idx} (by @{author}):\n{body}\n\n"
+        for idx, (author, body, _) in enumerate(
+            sorted(comments, key=lambda comment: comment[2]), 1
+        )
+    )
+    assert history == expected
+
+
+@pytest.mark.parametrize(("role", "heading"), TRIAGE_COMMENT_HEADINGS)
+def test_triage_prompts_limit_recent_discussion_without_displacing_accepted_feedback(
+    tmp_path, monkeypatch, role, heading
+):
+    feedback = (
+        "  Accepted revision feedback:\n" + "π" * 20_000 + "\n  Final requirement.  "
+    )
+    interview = (
+        "🎯 **[Grill-with-Docs Human Response]**\n**Selection:** Keep the current API"
+    )
+    oversized = "Oversized recent note: " + "λ" * 100_000 + " hidden end"
+    comments = [
+        ("human", feedback, 0),
+        ("human", interview, 1),
+        *HISTORY_ENTRIES,
+        ("user", oversized, 90),
+        ("user", "Ordinary note at the same time", 90),
+        ("user", "Newest ordinary note", 91),
+    ]
+    reply = dict(selection="Keep the current API", notes="No migration", replied_at=1)
+    metadata = dict(
+        egm=True,
+        specification="Draft",
+        revision_count=1,
+        spec_revision_comment_id=1,
+        last_interview_reply=reply,
+    )
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path, role, monkeypatch, comments, metadata=metadata
+    )
+
+    discussion = prompt.split(f"{heading}\n", 1)[1]
+    timestamp_tie = discussion.index("Ordinary note at the same time")
+    assert discussion.startswith(
+        "### Comment #1 (by @human) — Latest accepted human revision feedback:\n"
+        f"{feedback}\n\n"
+    )
+    assert prompt.count(feedback) == 1
+    assert (
+        discussion.index("History entry 079")
+        < discussion.index("Oversized recent note:")
+        < timestamp_tie
+        < discussion.index("Newest ordinary note")
+    )
+    assert "History entry 000" not in discussion
+    assert "hidden end" not in discussion
+    discussion, remainder = discussion.split(
+        "[Some discussion was omitted or truncated.]", 1
+    )
+    assert len(discussion) - len(feedback) < 16_500
+    assert (
+        "Latest recorded human interview response:\nKeep the current API" in remainder
+    )
+    assert "Additional notes:\nNo migration" in remainder
+    with sqlite3.connect(tmp_path / f"{role}.db") as conn:
+        stored_comments = conn.execute(
+            "SELECT author, body, created_at FROM task_comments "
+            "WHERE task_id = 'task-context' ORDER BY id"
+        ).fetchall()
+    assert stored_comments == comments
+
+
+@pytest.mark.parametrize(("role", "_heading"), TRIAGE_COMMENT_HEADINGS)
+def test_triage_prompts_do_not_pin_feedback_from_another_task(
+    tmp_path, monkeypatch, role, _heading
+):
+    comments = [("human", "Same-task comment", 1)]
+    metadata = dict(egm=True, spec_revision_comment_id=2)
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path, role, monkeypatch, comments, metadata=metadata
+    )
+    assert "Same-task comment" in prompt
+    assert "Latest accepted human revision feedback" not in prompt
     assert "Unrelated task comment" not in prompt
 
 

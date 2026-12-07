@@ -1187,6 +1187,13 @@ def test_record_rejection_memory_and_reject_task_loop(initialized_db: Path):
             "VALUES (?, 'slop-board', 'Add caching layer', 'triage', 'human', 'P1', ?, ?)",
             (task_id, now, now),
         )
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (
+                '{"awaiting_approval": true, "specification": "Add a caching layer."}',
+                task_id,
+            ),
+        )
         conn.commit()
 
     # Plain natural-language rejection feedback should auto-record as rejected_path

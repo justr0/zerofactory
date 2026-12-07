@@ -177,14 +177,13 @@ def _seed_running_worker_task(
     task_id: str,
     worker_execution_id: str,
     assignee: str = "zf-builder",
+    **extra_metadata,
 ) -> None:
     import json
 
     from dashboard.db import get_db_conn
 
-    metadata = json.dumps(
-        {"worker_pid": 4242, "worker_execution_id": worker_execution_id}
-    )
+    metadata = {"worker_pid": 4242, "worker_execution_id": worker_execution_id}
     with get_db_conn() as conn:
         conn.execute(
             """
@@ -193,7 +192,7 @@ def _seed_running_worker_task(
                 created_at, updated_at
             ) VALUES (?, ?, 'Worker report', 'running', ?, ?, 1, 1)
             """,
-            (task_id, board_slug, assignee, metadata),
+            (task_id, board_slug, assignee, json.dumps(metadata | extra_metadata)),
         )
         conn.commit()
 
@@ -954,12 +953,22 @@ def test_orchestrator_triage_route_persists_execution_bound_pending_transition(
     task_id = f"task-orchestrator-triage-{uuid.uuid4().hex}"
     execution_id = uuid.uuid4().hex
     _seed_running_worker_task(
-        default_board, task_id, execution_id, assignee="zf-orchestrator"
+        default_board,
+        task_id,
+        execution_id,
+        assignee="zf-orchestrator",
+        triage_phase="elephant_drafting",
     )
     monkeypatch.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     terminate = MagicMock()
     monkeypatch.setattr(state_machine, "terminate_task_worker", terminate)
+
+    rejected = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={"status": "triage", "actor": "user", "assignee": "human"},
+    )
+    assert rejected.status_code == 409, rejected.text
 
     response = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
@@ -987,6 +996,8 @@ def test_orchestrator_triage_route_persists_execution_bound_pending_transition(
     assert row["assignee"] == "zf-orchestrator"
     assert metadata["worker_pid"] == 4242
     assert metadata["worker_execution_id"] == execution_id
+    assert metadata["triage_phase"] == "elephant_drafting"
+    assert "awaiting_interview" not in metadata
     assert metadata["pending_worker_transition"] == {
         "status": "triage",
         "blocked_reason": None,
@@ -1198,7 +1209,6 @@ def test_recover_serializes_with_current_worker_ownership(
         ("move", {"status": "blocked", "reason": "Different human gate"}, "blocked"),
         ("triage", {"actor": "user"}, "triage"),
         ("approve", {"actor": "user"}, "todo"),
-        ("reject", {"feedback": "Revise", "actor": "user"}, "triage"),
     ],
 )
 def test_review_park_departure_retires_checkout_intent(
@@ -1288,6 +1298,14 @@ def test_review_park_departure_retires_checkout_intent(
     )
     assert response.status_code == 200, response.text
     assert read_task()[3] == metadata
+    assert retirement_events() == []
+
+    # A spec revision is not a way to leave a PR review park.
+    rejected = api_client.post(
+        f"{task_url}/reject", json={"feedback": "Revise", "actor": "user"}
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert read_task() == ("blocked", pr_url, str(checkout), metadata)
     assert retirement_events() == []
 
     response = api_client.post(f"{task_url}/{departure}", json=payload)
