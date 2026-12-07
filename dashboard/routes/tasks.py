@@ -216,6 +216,7 @@ _TASK_INTENT_METADATA = frozenset(
         "awaiting_approval",
         "approved_at",
         "approved_by",
+        "egm_audit_saved",
         "egm_draft_saved",
         "revision_count",
         "spec_approval_gate_id",
@@ -265,6 +266,21 @@ def _spec_actor(requested: str | None) -> str:
         active
         if active and _automation_actor(active)
         else requested or active or "user"
+    )
+
+
+def _matches_current_worker(
+    row: sqlite3.Row,
+    meta: dict[str, Any],
+    actor: str | None,
+    execution_id: str | None,
+) -> bool:
+    # Call with the task snapshot read in the same write transaction as the report.
+    return (
+        bool(execution_id)
+        and execution_id == meta.get("worker_execution_id")
+        and row["status"] == "running"
+        and row["assignee"] == actor
     )
 
 
@@ -1841,9 +1857,8 @@ def update_task(task_id: str, req: TaskUpdate):
                 cursor, effective_board, req.target_repos
             )
         cleaned_metadata = dict(req.metadata) if req.metadata is not None else None
-        pending_spec = is_egm_spec(existing_meta) and not existing_meta.get(
-            "approved_at"
-        )
+        egm_spec = is_egm_spec(existing_meta)
+        pending_spec = egm_spec and not existing_meta.get("approved_at")
         if pending_spec and set(cleaned_metadata or {}).intersection(
             {
                 "triage_phase",
@@ -1887,26 +1902,22 @@ def update_task(task_id: str, req: TaskUpdate):
 
         proposed = cleaned_metadata or {}
         spec = proposed.get("specification", req.specification)
-        if pending_spec and (
-            "specification" in proposed or req.specification is not None
-        ):
-            drafting = (
-                m_row["status"],
-                m_row["assignee"],
-                existing_meta.get("triage_phase"),
-            ) == (
-                "running",
-                "zf-orchestrator",
-                "elephant_drafting",
-            )
-            if not drafting:
-                raise HTTPException(
-                    409, "Start a new EGM drafting run to change the specification."
+        if egm_spec and ("specification" in proposed or req.specification is not None):
+            if (
+                not pending_spec
+                or existing_meta.get("triage_phase") != "elephant_drafting"
+                or not _matches_current_worker(
+                    m_row, existing_meta, "zf-orchestrator", req.worker_execution_id
                 )
+            ):
+                raise HTTPException(
+                    409,
+                    "Only the current EGM drafting execution can save a specification.",
+                )
+            if spec is not None and not isinstance(spec, str):
+                raise HTTPException(400, "The EGM specification must be text.")
             existing_meta["egm_draft_saved"] = (
-                existing_meta.get("worker_execution_id")
-                if str(spec or "").strip()
-                else None
+                req.worker_execution_id if spec and spec.strip() else None
             )
         if (
             pending_spec
@@ -2440,11 +2451,8 @@ def move_task(
                 "reason": f"Report ignored: {stale_reason}",
             }
 
-        current_worker_report = (
-            resolved_worker_execution_id is not None
-            and resolved_worker_execution_id == meta.get("worker_execution_id")
-            and prev_status == "running"
-            and (curr["assignee"] or "") == (req.actor or "")
+        current_worker_report = _matches_current_worker(
+            curr, meta, req.actor, resolved_worker_execution_id
         )
         orchestrator_triage_request = is_orchestrator_actor and req.status == "triage"
         if orchestrator_triage_request and (
@@ -3501,23 +3509,91 @@ def get_interview(task_id: str):
         }
 
 
+_SPEC_AUDIT_VERDICTS = {
+    "### SPEC AUDIT: APPROVED",
+    "### SPEC AUDIT: REVISION REQUESTED",
+}
+_MARKDOWN_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
+
+
+def _has_spec_audit_verdict(body: str) -> bool:
+    """Recognize one standalone verdict, not quoted or fenced examples."""
+    verdict = False
+    fence = ""
+    html_comment = False
+    for match_line in re.finditer(r"[^\r\n]+", body):
+        raw_line = match_line.group()
+        if html_comment:
+            html_comment = "-->" not in raw_line
+            continue
+        line = raw_line.lstrip(" ")
+        if len(raw_line) - len(line) > 3:
+            continue
+        if not fence and line.startswith("<!--"):
+            html_comment = "-->" not in line
+            continue
+        match = _MARKDOWN_FENCE.fullmatch(line)
+        if fence:
+            if match:
+                delimiter, suffix = match.groups()
+                if delimiter.startswith(fence) and not suffix.strip(" \t"):
+                    fence = ""
+            continue
+        if match:
+            delimiter, suffix = match.groups()
+            if delimiter[0] == "~" or "`" not in suffix:
+                fence = delimiter
+                continue
+        if line.startswith("### SPEC AUDIT:"):
+            if verdict or line.rstrip(" \t") not in _SPEC_AUDIT_VERDICTS:
+                return False
+            verdict = True
+    return verdict
+
+
 @router.post("/tasks/{task_id}/comments")
 def add_comment(task_id: str, req: CommentCreate):
     now = int(time.time())
+    author_val = req.author or get_active_profile() or "user"
+    body_str = req.body.strip()
+    audit_report = author_val == "zf-goldfish" and _has_spec_audit_verdict(req.body)
     with get_db_conn() as conn:
+        if audit_report:
+            conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT id, board_slug FROM tasks WHERE id = ?", (task_id,))
+        cursor.execute(
+            "SELECT board_slug, status, assignee, metadata FROM tasks WHERE id = ?",
+            (task_id,),
+        )
         task_row = cursor.fetchone()
         if not task_row:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
-        body_str = req.body.strip()
-        if req.author:
-            author_val = req.author
-        elif get_active_profile():
-            author_val = get_active_profile()
-        else:
-            author_val = "user"
+        if audit_report:
+            try:
+                meta = json.loads(task_row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                meta = None
+            if (
+                not isinstance(meta, dict)
+                or meta.get("triage_phase") != "goldfish_auditing"
+                or meta.get("approved_at")
+                or not _matches_current_worker(
+                    task_row, meta, author_val, req.worker_execution_id
+                )
+            ):
+                raise HTTPException(
+                    409, "Only the current Goldfish execution can submit a spec audit."
+                )
+            if meta.get("egm_audit_saved") == req.worker_execution_id:
+                raise HTTPException(
+                    409, "This Goldfish execution already submitted its audit."
+                )
+            meta["egm_audit_saved"] = req.worker_execution_id
+            cursor.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(meta), task_id),
+            )
 
         cursor.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
@@ -3532,7 +3608,7 @@ def add_comment(task_id: str, req: CommentCreate):
         )
         log_activity(conn, task_id, author_val, "comment", details_str)
 
-        b_slug = task_row["board_slug"] if "board_slug" in task_row.keys() else ""
+        b_slug = task_row["board_slug"]
         if b_slug:
             try:
                 extract_and_record_memory(

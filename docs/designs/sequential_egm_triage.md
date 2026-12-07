@@ -56,10 +56,10 @@ A solution is needed that enforces adversarial specification stress-testing upst
 *   **When**: An operator submits a high-level goal: `hermes zerofactory create "Add Webhook Delivery" --target-repos backend,frontend`.
 *   **Then**:
     1. The dispatcher marks `triage_phase = 'elephant_drafting'` and spawns `zf-orchestrator`.
-    2. `zf-orchestrator` saves a nonblank `metadata.specification` during the current dispatch and exits code 0.
+    2. `zf-orchestrator` saves a nonblank `metadata.specification` with the current dispatch's execution identity and exits code 0. A delayed save from an earlier dispatch is rejected.
     3. The reaper verifies the save and queues `goldfish_auditing`. A clean exit without a save follows the existing worker retry budget.
-    4. `zf-goldfish` audits the specification for YAGNI bloat and testability, posts findings to `task_comments`, and exits code 0.
-    5. The reaper marks `triage_phase = 'human_approval'`, sets `assignee = 'human'`, and flags the card on the dashboard with `📋 Spec & Audit Ready`.
+    4. `zf-goldfish` posts an audit with either recommendation, bound to the current dispatch, and exits code 0. No current audit means the worker retry budget applies, even if an older audit is still in the discussion.
+    5. With a verified audit, the reaper moves the task to human approval. Only the operator decides whether to approve the specification or request another revision.
     6. The operator reviews the spec and audit, runs `hermes zerofactory approve <task_id> --split`, and the task decomposes into linked `Todo` tasks for each repository.
 
 ### CUJ 2: Parked GitHub Issue Ingestion (Abuse Protection)
@@ -172,7 +172,7 @@ or Split across repos        triage_phase = 'elephant_drafting'
      - Set `metadata["triage_phase"] = "goldfish_auditing"`.
      - Set `assignee = "zf-goldfish"`.
      - Retain `status = "triage"`.
-   * When `assignee == 'zf-goldfish'` exits 0 and `metadata["triage_phase"] == "goldfish_auditing"`:
+   * When `assignee == 'zf-goldfish'` exits 0 with a nonblank draft and a verified audit submitted by the current execution during `goldfish_auditing`:
      - Set `metadata["triage_phase"] = "human_approval"`.
      - Set `metadata["awaiting_approval"] = True`.
      - Set `assignee = "human"`.
@@ -294,12 +294,12 @@ All changes are organized into a single sequential implementation plan across 6 
             *   Transition `metadata["triage_phase"] = "goldfish_auditing"`.
             *   Update task: `UPDATE tasks SET status = 'triage', assignee = 'zf-goldfish', metadata = ? WHERE id = ?`.
             *   Append activity log: `"Elephant specification complete; queued for Goldfish YAGNI audit"`.
-        *   If `curr_asgn == 'zf-goldfish'` and `metadata.get("triage_phase") == "goldfish_auditing"`:
+        *   If `curr_asgn == 'zf-goldfish'` is in `goldfish_auditing` and that execution submitted a valid audit:
             *   Transition `metadata["triage_phase"] = "human_approval"`.
             *   Set `metadata["awaiting_approval"] = True`.
             *   Update task: `UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?`.
             *   Append activity log: `"Goldfish audit complete; parked in Triage for human approval"`.
-    *   *Rationale*: Ensure worker failure retries (`worker_failure_retries <= 3`) apply to `zf-goldfish`, moving to `blocked` if the audit worker times out or crashes repeatedly.
+    *   A clean exit without an audit from the current execution follows the same retry budget as an audit worker failure.
 
 ### 4. Spawner Prompt Assembly
 

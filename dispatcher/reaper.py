@@ -1485,29 +1485,34 @@ def reap_active_workers(
                 )
                 reaped += 1
                 continue
-            missing_draft = (
-                retcode == 0
-                and row_status == "running"
-                and not meta.get("awaiting_interview")
-                and (
-                    (
-                        curr_asgn == "zf-orchestrator"
-                        and meta.get("triage_phase") == "elephant_drafting"
-                        and (
-                            not worker_execution_id
-                            or meta.get("egm_draft_saved") != worker_execution_id
+            missing_output = None
+            if retcode == 0 and not meta.get("awaiting_interview"):
+                if curr_asgn == "zf-goldfish":
+                    spec = meta.get("specification")
+                    if not isinstance(spec, str) or not spec.strip():
+                        missing_output = (
+                            "Worker exited without a valid specification to audit"
                         )
+                    elif (
+                        not worker_execution_id
+                        or meta.get("egm_audit_saved") != worker_execution_id
+                    ):
+                        missing_output = (
+                            "Worker exited without submitting an audit for this run"
+                        )
+                elif (
+                    row_status == "running"
+                    and curr_asgn == "zf-orchestrator"
+                    and meta.get("triage_phase") == "elephant_drafting"
+                    and (
+                        not worker_execution_id
+                        or meta.get("egm_draft_saved") != worker_execution_id
                     )
-                    or (
-                        curr_asgn == "zf-goldfish"
-                        and not str(meta.get("specification") or "").strip()
-                    )
-                )
-            )
-            if missing_draft:
-                retcode = (
-                    1  # Treat missing output as a failure under the existing budget.
-                )
+                ):
+                    missing_output = "Worker exited without saving a draft for this run"
+            if missing_output:
+                retcode = 1  # Use the existing failure budget for missing output.
+
             if retcode == 0:
                 cursor.execute(
                     "SELECT assignee, status, title FROM tasks WHERE id = ?",
@@ -1685,7 +1690,7 @@ def reap_active_workers(
 
                 meta = _d()._mark_task_session_ended(meta, now, "failed")
                 meta["worker_process_identity"] = None
-                if _is_unattended_approval_failure(task_id):
+                if not missing_output and _is_unattended_approval_failure(task_id):
                     reason = (
                         "Worker stopped on an approval prompt while unattended approvals are disabled. "
                         "Configure command allowlists in zf-*/config.yaml or enable allow_unattended_approvals."
@@ -1729,17 +1734,13 @@ def reap_active_workers(
                 fail_retries = int(meta.get("worker_failure_retries", 0)) + 1
                 meta["worker_failure_retries"] = fail_retries
                 meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
-                failure = (
-                    "Worker exited without saving a draft for this run"
-                    if missing_draft
-                    else f"Worker process exited with code {retcode}"
-                )
-                if missing_draft:
-                    meta["last_worker_failure"]["reason"] = failure
+                failure = missing_output or f"Worker process exited with code {retcode}"
+                if missing_output:
+                    meta["last_worker_failure"]["reason"] = missing_output
                 max_worker_retries = _d().get_max_worker_retries()
                 if fail_retries >= max_worker_retries:
                     reason = f"Worker process failed {fail_retries} times (limit {max_worker_retries})"
-                    if missing_draft:
+                    if missing_output:
                         reason += f": {failure}"
                     meta["blocked_reason"] = reason
                     if (

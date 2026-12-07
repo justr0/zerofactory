@@ -52,6 +52,9 @@ def test_spec_gate_rejects_invalid_requests_without_side_effects(
         "spec_revision_comment_id",
         "spec_approval_gate_id",
         "triage_phase",
+        "egm_audit_saved",
+        "egm_draft_saved",
+        "worker_execution_id",
         "worker_failure_retries",
         "spawn_failure_retries",
         "orchestrator_recovery_count",
@@ -115,6 +118,176 @@ def test_generic_reassignment_cannot_start_spec_audit(api_client, create_task):
         == 409
     )
     assert _persisted_task(task_id) == initial
+
+
+@pytest.fixture
+def claim_egm_execution(initialized_db, monkeypatch):
+    import dispatcher
+
+    # The queue, claim, and attachment are real; only launching a process is faked.
+    monkeypatch.setattr(
+        dispatcher, "spawn_agent_worker", Mock(return_value=(8000, "egm-session"))
+    )
+    monkeypatch.setattr(dispatcher, "reap_active_workers", Mock(return_value=0))
+
+    def claim(task_id, assignee, **metadata):
+        queued = "triage" if assignee == "zf-orchestrator" else "todo"
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = ?, assignee = ?, metadata = ?, "
+                "workspace_path = ?, worker_pid = NULL, started_at = NULL WHERE id = ?",
+                (
+                    queued,
+                    assignee,
+                    json.dumps({"egm": True, **metadata}),
+                    str(initialized_db.parent),
+                    task_id,
+                ),
+            )
+        result = dispatcher.run_dispatch_cycle(initialized_db)
+        assert result["ok"] and not result.get("skipped"), result
+        row = _persisted_task(task_id)
+        assert (row["status"], row["assignee"], row["worker_pid"]) == (
+            "running",
+            assignee,
+            8000,
+        )
+        return json.loads(row["metadata"])["worker_execution_id"]
+
+    return claim
+
+
+def test_egm_specification_save_requires_the_claimed_execution(
+    api_client, create_task, claim_egm_execution
+):
+    task_id, url = create_task("Draft the specification")
+    old = claim_egm_execution(task_id, "zf-orchestrator")
+    api_client.patch(
+        url, json={"specification": "Prior draft", "worker_execution_id": old}
+    ).raise_for_status()
+    prior = json.loads(_persisted_task(task_id)["metadata"])
+    assert prior["egm_draft_saved"] == old
+
+    current = claim_egm_execution(
+        task_id,
+        "zf-orchestrator",
+        specification=prior["specification"],
+        egm_draft_saved=prior["egm_draft_saved"],
+    )
+    assert current != old
+    before = _task_snapshot(api_client, task_id, url)
+    retained = json.loads(before[0]["metadata"])
+    assert retained["specification"] == "Prior draft"
+    assert "egm_draft_saved" not in retained
+    for payload in (
+        {"specification": "No token"},
+        {"specification": "Stale draft", "worker_execution_id": old},
+        {
+            "metadata": {"specification": "Stale metadata draft"},
+            "worker_execution_id": old,
+        },
+    ):
+        assert api_client.patch(url, json=payload).status_code == 409
+        assert _task_snapshot(api_client, task_id, url) == before
+
+    api_client.patch(
+        url, json={"specification": "Fresh draft", "worker_execution_id": current}
+    ).raise_for_status()
+    saved = json.loads(_persisted_task(task_id)["metadata"])
+    assert saved["specification"] == "Fresh draft"
+    assert saved["egm_draft_saved"] == current
+    after_save = _task_snapshot(api_client, task_id, url)
+    assert (
+        api_client.patch(
+            url, json={"specification": "Late stale draft", "worker_execution_id": old}
+        ).status_code
+        == 409
+    )
+    assert _task_snapshot(api_client, task_id, url) == after_save
+
+
+@pytest.mark.parametrize("verdict", ["APPROVED", "REVISION REQUESTED"])
+def test_goldfish_audit_binds_one_genuine_report_to_the_claimed_execution(
+    api_client, create_task, claim_egm_execution, verdict
+):
+    task_id, url = create_task("Audit the specification")
+    comments_url = f"{url}/comments"
+    old = claim_egm_execution(task_id, "zf-goldfish", specification="Draft one")
+    _post(
+        api_client,
+        comments_url,
+        author="zf-goldfish",
+        body="### SPEC AUDIT: APPROVED",
+        worker_execution_id=old,
+    )
+    current = claim_egm_execution(
+        task_id, "zf-goldfish", specification="Draft two", egm_audit_saved=old
+    )
+    assert current != old
+
+    heading = f"### SPEC AUDIT: {verdict}"
+    report = {
+        "author": "zf-goldfish",
+        "body": f"Audit findings for draft two.\n\n{heading}",
+    }
+    before = _task_snapshot(api_client, task_id, url)
+    assert (
+        api_client.post(
+            TASKS_URL,
+            json={"title": "Forged audit", "metadata": {"egm_audit_saved": current}},
+        ).status_code
+        == 400
+    )
+    for payload in (report, {**report, "worker_execution_id": old}):
+        assert api_client.post(comments_url, json=payload).status_code == 409
+    assert (
+        api_client.patch(
+            url, json={"metadata": {"egm_audit_saved": current}}
+        ).status_code
+        == 400
+    )
+    assert _task_snapshot(api_client, task_id, url) == before
+
+    for body in (
+        "Review in progress",
+        f"> {heading}",
+        f"```markdown\n{heading}\n```",
+        f"<!--\n{heading}\n-->",
+        f"{heading}\n\n{heading}",
+        "### SPEC AUDIT: APPROVED\n\n### SPEC AUDIT: REVISION REQUESTED",
+    ):
+        _post(
+            api_client,
+            comments_url,
+            author="zf-goldfish",
+            body=body,
+            worker_execution_id=current,
+        )
+    _post(
+        api_client,
+        comments_url,
+        author="user",
+        body=report["body"],
+        worker_execution_id=current,
+        metadata={"egm_audit_saved": current},
+    )
+    state, _, comments_before = _task_snapshot(api_client, task_id, url)
+    assert state == before[0]
+
+    submitted = _post(api_client, comments_url, **report, worker_execution_id=current)
+    state, _, page = accepted = _task_snapshot(api_client, task_id, url)
+    meta = json.loads(state["metadata"])
+    assert meta["egm_audit_saved"] == current
+    assert not meta.get("awaiting_approval")
+    assert page["comment_count"] == comments_before["comment_count"] + 1
+    comment = next(row for row in page["comments"] if row["id"] == submitted["id"])
+    assert (comment["author"], comment["body"]) == (report["author"], report["body"])
+
+    duplicate = api_client.post(
+        comments_url, json={**report, "worker_execution_id": current}
+    )
+    assert duplicate.status_code == 409
+    assert _task_snapshot(api_client, task_id, url) == accepted
 
 
 @pytest.mark.parametrize("running", [False, True])

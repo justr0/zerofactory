@@ -363,6 +363,106 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert not meta.get("awaiting_pr")
         assert report("sess-newest") == f"Moved task {task_id} to done"
 
+    def test_cli_egm_artifacts_use_dispatch_handoff_context(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import with_execution_token
+
+        draft_id, audit_id = "zf-draft", "zf-audit"
+        draft_token, audit_token, stale = "a" * 32, "b" * 32, "c" * 32
+        profile_db = (
+            self.fake_home / ".hermes" / "profiles" / "zf-orchestrator" / "state.db"
+        )
+        profile_db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(profile_db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO messages VALUES (?, 'user', ?)",
+                [
+                    ("old", with_execution_token("Draft this spec", stale)),
+                    ("current", with_execution_token("Draft this spec", draft_token)),
+                ],
+            )
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, ?, 'running', ?, ?, 1, 1)",
+                [
+                    (
+                        draft_id,
+                        "A drafting task",
+                        "zf-orchestrator",
+                        json.dumps(
+                            {
+                                "egm": True,
+                                "triage_phase": "elephant_drafting",
+                                "worker_execution_id": draft_token,
+                            }
+                        ),
+                    ),
+                    (
+                        audit_id,
+                        "An auditing task",
+                        "zf-goldfish",
+                        json.dumps(
+                            {
+                                "egm": True,
+                                "triage_phase": "goldfish_auditing",
+                                "worker_execution_id": audit_token,
+                                "specification": "Review this draft",
+                            }
+                        ),
+                    ),
+                ],
+            )
+
+        draft_args = ["update", draft_id, "--specification", "Fresh draft"]
+        for session in ("old", "current"):
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_PROFILE": "zf-orchestrator",
+                    "HERMES_SESSION_ID": session,
+                    "ZEROFACTORY_WORKER_EXECUTION_ID": "",
+                },
+            ):
+                if session == "old":
+                    with self.assertRaises(HTTPException) as stale_update:
+                        self._run_cli(draft_args)
+                    self.assertEqual(stale_update.exception.status_code, 409)
+                else:
+                    self.assertIn(f"Updated task {draft_id}", self._run_cli(draft_args))
+
+        verdict = "### SPEC AUDIT: REVISION REQUESTED"
+        audit_args = ["comment", audit_id, verdict, "--author", "zf-goldfish"]
+        with patch.dict(os.environ, {"ZEROFACTORY_WORKER_EXECUTION_ID": stale}):
+            with self.assertRaises(HTTPException) as stale_audit:
+                self._run_cli(audit_args)
+            self.assertEqual(stale_audit.exception.status_code, 409)
+            self.assertIn(
+                f"Added comment to task {audit_id}",
+                self._run_cli([*audit_args, "--execution-id", audit_token]),
+            )
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            meta = {
+                task_id: json.loads(raw)
+                for task_id, raw in conn.execute("SELECT id, metadata FROM tasks")
+            }
+            self.assertEqual(meta[draft_id]["specification"], "Fresh draft")
+            self.assertEqual(meta[draft_id]["egm_draft_saved"], draft_token)
+            self.assertEqual(meta[audit_id]["egm_audit_saved"], audit_token)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT author, body FROM task_comments WHERE task_id = ?",
+                    (audit_id,),
+                ).fetchall(),
+                [("zf-goldfish", verdict)],
+            )
+
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""
         token = "trusted-execution-token"

@@ -298,6 +298,7 @@ class TaskUpdate(BaseModel):
     tenant: str | None = None
     tags: list[str] | None = None
     metadata: dict[str, Any] | None = None
+    worker_execution_id: str | None = None
 
     @field_validator("repo_alias")
     @classmethod
@@ -385,6 +386,7 @@ class TaskReportBugRequest(BaseModel):
 class CommentCreate(BaseModel):
     author: str | None = Field(default=None, max_length=64)
     body: str = Field(..., min_length=1)
+    worker_execution_id: str | None = None
 
 
 class InterviewReply(BaseModel):

@@ -490,6 +490,11 @@ def register(ctx: Any):
             default=None,
             help="Optional reason; recorded as a comment when moving to 'blocked' (mirrors the 'block' command)",
         )
+        handoff_token_help = (
+            "Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
+            "in the worker prompt); defaults to the env variable, then to the token of "
+            "this session's latest dispatch"
+        )
         p_move.add_argument(
             "--assignee",
             default=None,
@@ -503,9 +508,7 @@ def register(ctx: Any):
         p_move.add_argument(
             "--execution-id",
             default=None,
-            help="Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
-            "in the worker prompt); defaults to the env variable, then to the token of "
-            "this session's latest dispatch",
+            help=handoff_token_help,
         )
 
         # update
@@ -514,6 +517,7 @@ def register(ctx: Any):
         p_update.add_argument("--title", default=None, help="New title")
         p_update.add_argument("--description", default=None, help="New description")
         p_update.add_argument("--specification", default=None, help="New specification")
+        p_update.add_argument("--execution-id", default=None, help=handoff_token_help)
         p_update.add_argument(
             "--metadata", default=None, help="JSON string of metadata updates"
         )
@@ -550,6 +554,7 @@ def register(ctx: Any):
             default=None,
             help="Author name (defaults to HERMES_PROFILE or 'user')",
         )
+        p_comment.add_argument("--execution-id", default=None, help=handoff_token_help)
 
         # stats
         subparsers.add_parser("stats", help="Show Kanban board statistics")
@@ -1333,13 +1338,24 @@ def register(ctx: Any):
                 except Exception as e:
                     print(f"Error parsing --metadata JSON: {e}", file=sys.stderr)
                     sys.exit(1)
+            specification = getattr(args, "specification", None)
+            draft_update = specification is not None or (
+                isinstance(meta_val, dict) and "specification" in meta_val
+            )
             req = TaskUpdate(
                 title=getattr(args, "title", None),
                 description=getattr(args, "description", None),
-                specification=getattr(args, "specification", None),
+                specification=specification,
                 assignee=getattr(args, "assignee", None),
                 priority=getattr(args, "priority", None),
                 metadata=meta_val,
+                worker_execution_id=(
+                    resolve_worker_execution_id(
+                        getattr(args, "execution_id", None), actor=get_active_profile()
+                    )
+                    if draft_update
+                    else None
+                ),
             )
             res = _update_task(args.task_id, req)
             if status_val:
@@ -1399,7 +1415,20 @@ def register(ctx: Any):
                 sys.exit(1)
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
-            _add_comment(args.task_id, CommentCreate(author=author, body=args.body))
+            _add_comment(
+                args.task_id,
+                CommentCreate(
+                    author=author,
+                    body=args.body,
+                    worker_execution_id=(
+                        resolve_worker_execution_id(
+                            getattr(args, "execution_id", None), actor=author
+                        )
+                        if author == "zf-goldfish"
+                        else None
+                    ),
+                ),
+            )
             print(f"Added comment to task {args.task_id}")
 
         elif action == "stats":

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 import dispatcher
 from dashboard.db import init_db
 from dashboard.models import (
+    CommentCreate,
     TaskApproveRequest,
     TaskRecoverRequest,
     TaskRejectRequest,
@@ -19,6 +20,7 @@ from dashboard.models import (
     TaskUpdate,
 )
 from dashboard.routes.tasks import (
+    add_comment,
     approve_task,
     recover_task,
     reject_task,
@@ -38,7 +40,7 @@ from tests.unit.dispatcher.test_reviewer_prompt import (
 
 
 def reap_mock_worker(db_path: Path, task_id: str, now: int, retcode: int = 0) -> None:
-    """Reap a successful worker with matching persisted and registered evidence."""
+    """Reap an exited worker with matching persisted and registered evidence."""
     with (
         sqlite3.connect(str(db_path)) as conn,
         patch.dict(_active_workers, clear=True),
@@ -50,7 +52,7 @@ def reap_mock_worker(db_path: Path, task_id: str, now: int, retcode: int = 0) ->
         ).fetchone()
         meta = json.loads(row["metadata"])
         pid = meta["worker_pid"]
-        execution_id = meta.setdefault("worker_execution_id", f"test-{task_id}")
+        execution_id = meta.setdefault("worker_execution_id", f"test-{task_id}") or None
         identity = mock_worker_identity(pid, db_path, f"{pid:032x}")
         meta["worker_process_identity"] = identity
         conn.execute(
@@ -264,9 +266,9 @@ def test_claim_goldfish_auditing(test_db: Path):
         assert meta["triage_phase"] == "goldfish_auditing"
 
 
-def test_reaper_goldfish_exit_transitions_to_human_approval(test_db: Path):
-    """When goldfish worker exits 0, reaper parks task in triage with human_approval phase."""
+def test_clean_goldfish_exit_with_submitted_audit_waits_for_operator(test_db: Path):
     now = int(time.time())
+    execution_id = "4" * 32
     with sqlite3.connect(str(test_db)) as conn:
         conn.execute(
             """
@@ -278,6 +280,7 @@ def test_reaper_goldfish_exit_transitions_to_human_approval(test_db: Path):
                     {
                         "triage_phase": "goldfish_auditing",
                         "specification": "Spec content",
+                        "worker_execution_id": execution_id,
                         "worker_pid": 4444,
                         "sessions": [{"status": "ongoing", "started_at": now}],
                     }
@@ -287,6 +290,17 @@ def test_reaper_goldfish_exit_transitions_to_human_approval(test_db: Path):
             ),
         )
         conn.commit()
+    add_comment(
+        "task-gold-2",
+        CommentCreate(
+            author="zf-goldfish",
+            body="No blockers.\n\n### SPEC AUDIT: APPROVED",
+            worker_execution_id=execution_id,
+        ),
+    )
+    with pytest.raises(HTTPException) as premature:
+        approve_task("task-gold-2")
+    assert premature.value.status_code == 409
 
     reap_mock_worker(test_db, "task-gold-2", now)
 
@@ -298,6 +312,17 @@ def test_reaper_goldfish_exit_transitions_to_human_approval(test_db: Path):
         meta = json.loads(row["metadata"])
         assert meta["triage_phase"] == "human_approval"
         assert meta["awaiting_approval"] is True
+        assert meta["spec_approval_gate_id"]
+
+    with pytest.raises(HTTPException) as automated_approve:
+        approve_task(
+            "task-gold-2",
+            TaskApproveRequest(
+                actor="zf-goldfish",
+                expected_spec_approval_gate_id=meta["spec_approval_gate_id"],
+            ),
+        )
+    assert automated_approve.value.status_code == 403
 
 
 def test_approve_single_repo(test_db: Path):
@@ -530,7 +555,14 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
             ):
                 assert run_dispatch_cycle(db_path=test_db)["ok"]
             draft = "Draft 3" if round_no == 4 else f"Draft {round_no}"
-            update_task(task_id, TaskUpdate(specification=draft))
+            execution_id = conn.execute(
+                "SELECT json_extract(metadata, '$.worker_execution_id') FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()[0]
+            update_task(
+                task_id,
+                TaskUpdate(specification=draft, worker_execution_id=execution_id),
+            )
             reap_mock_worker(test_db, task_id, now)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -554,11 +586,18 @@ def test_repeated_human_revisions_are_redrafted_and_audited(test_db: Path):
                 dispatcher, "spawn_agent_worker", return_value=(8001, "goldfish")
             ):
                 assert run_dispatch_cycle(db_path=test_db)["ok"]
-            conn.execute(
-                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'zf-goldfish', '### SPEC AUDIT: REVISION REQUESTED', ?)",
-                (task_id, now),
+            execution_id = conn.execute(
+                "SELECT json_extract(metadata, '$.worker_execution_id') FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()[0]
+            add_comment(
+                task_id,
+                CommentCreate(
+                    author="zf-goldfish",
+                    body="### SPEC AUDIT: REVISION REQUESTED",
+                    worker_execution_id=execution_id,
+                ),
             )
-            conn.commit()
             reap_mock_worker(test_db, task_id, now)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -625,9 +664,54 @@ def test_clean_elephant_exit_without_save_uses_failure_budget(test_db, prior_spe
         assert meta["specification"] == prior_spec
 
 
-@pytest.mark.parametrize("lost", [False, True])
-def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, lost):
+@pytest.mark.parametrize(
+    ("specification", "audit_marker", "reason"),
+    [
+        ("\u00a0", "current", "without a valid specification"),
+        (42, "current", "without a valid specification"),
+        ("Revised draft", "", "without submitting an audit"),
+    ],
+    ids=["blank-spec", "invalid-spec", "empty-audit-marker"],
+)
+def test_clean_goldfish_exit_with_invalid_completion_evidence_retries(
+    test_db, specification, audit_marker, reason
+):
     now = int(time.time())
+    with sqlite3.connect(test_db) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+            "VALUES ('invalid-audit', 'Audit', 'running', 'zf-goldfish', 'P1', ?, ?, ?)",
+            (
+                json.dumps(
+                    {
+                        "egm": True,
+                        "triage_phase": "goldfish_auditing",
+                        "specification": specification,
+                        "worker_pid": 8900,
+                        "worker_execution_id": "current",
+                        "egm_audit_saved": audit_marker,
+                    }
+                ),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        reap_mock_worker(test_db, "invalid-audit", now)
+        status, assignee, metadata = conn.execute(
+            "SELECT status, assignee, metadata FROM tasks WHERE id = 'invalid-audit'"
+        ).fetchone()
+        assert (status, assignee) == ("todo", "zf-goldfish")
+        meta = json.loads(metadata)
+        assert meta["worker_failure_retries"] == 1
+        assert reason in meta["last_worker_failure"]["reason"]
+        assert not meta.get("awaiting_approval")
+
+
+@pytest.mark.parametrize("outcome", ["nonzero", "lost", "no-audit", "old-audit"])
+def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, outcome):
+    now = int(time.time())
+    old_execution_id = "a" * 32
     with sqlite3.connect(test_db) as conn:
         conn.execute(
             "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
@@ -639,19 +723,43 @@ def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, lost):
                         "triage_phase": "goldfish_auditing",
                         "specification": "Revised draft",
                         "revision_count": 3,
+                        **(
+                            {"egm_audit_saved": old_execution_id}
+                            if outcome == "old-audit"
+                            else {}
+                        ),
                     }
                 ),
                 now,
                 now,
             ),
         )
+        if outcome == "old-audit":
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) "
+                "VALUES ('audit', 'zf-goldfish', '### SPEC AUDIT: APPROVED', ?)",
+                (now,),
+            )
         conn.commit()
-        for retry in range(1, dispatcher.get_max_worker_retries() + 1):
+        max_retries = dispatcher.get_max_worker_retries()
+        for retry in range(1, max_retries + 1):
             with patch.object(
                 dispatcher, "spawn_agent_worker", return_value=(8900, "goldfish")
             ):
                 assert run_dispatch_cycle(db_path=test_db)["ok"]
-            if lost:
+            if retry == 1 and outcome in {"no-audit", "old-audit"}:
+                reported_id = old_execution_id if outcome == "old-audit" else None
+                with pytest.raises(HTTPException) as unowned_audit:
+                    add_comment(
+                        "audit",
+                        CommentCreate(
+                            author="zf-goldfish",
+                            body="### SPEC AUDIT: APPROVED",
+                            worker_execution_id=reported_id,
+                        ),
+                    )
+                assert unowned_audit.value.status_code == 409
+            if outcome == "lost":
                 identity = mock_worker_identity(8900, test_db, f"{8900:032x}")
                 conn.execute(
                     "UPDATE tasks SET metadata = json_set(metadata, '$.worker_process_identity', json(?)) WHERE id = 'audit'",
@@ -672,13 +780,24 @@ def test_goldfish_retry_exhaustion_cannot_release_revised_spec(test_db, lost):
                     assert reap_active_workers(conn.cursor(), now) == 1
                     conn.commit()
             else:
-                reap_mock_worker(test_db, "audit", now, retcode=1)
+                reap_mock_worker(
+                    test_db, "audit", now, retcode=1 if outcome == "nonzero" else 0
+                )
             status, assignee, metadata = conn.execute(
                 "SELECT status, assignee, metadata FROM tasks WHERE id = 'audit'"
             ).fetchone()
             meta = json.loads(metadata)
             assert meta["worker_failure_retries"] == retry
-            if lost:
+            assert not meta.get("awaiting_approval")
+            assert not meta.get("spec_approval_gate_id")
+            if retry < max_retries:
+                assert (status, assignee) == ("todo", "zf-goldfish")
+            if outcome in {"no-audit", "old-audit"}:
+                assert (
+                    "without submitting an audit"
+                    in meta["last_worker_failure"]["reason"]
+                )
+            if outcome == "lost":
                 assert meta["last_worker_failure"]["reason"] == "PID not found"
         status, assignee, metadata = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = 'audit'"
