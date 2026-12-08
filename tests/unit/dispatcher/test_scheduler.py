@@ -316,7 +316,10 @@ def test_dispatch_skips_recovered_task_while_worker_group_is_alive(
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
 def test_dispatch_retains_handle_until_remaining_group_member_exits(tmp_path: Path):
-    """An exited tracked parent does not permit takeover while its group survives."""
+    """Recover wins during the reaper probe and preserves the surviving group."""
+    from dashboard.models import TaskRecoverRequest
+    from dashboard.routes.tasks import recover_task
+    from dispatcher import reaper
     from dispatcher.config import _active_workers
 
     db_path = tmp_path / "descendant-worker.db"
@@ -327,7 +330,7 @@ def test_dispatch_retains_handle_until_remaining_group_member_exits(tmp_path: Pa
         db_path,
         id=task_id,
         title="Recovered task",
-        status="todo",
+        status="running",
         assignee="zf-builder",
         metadata='{"sessions":[{"session_id":"old-session","status":"ongoing"}]}',
         updated_at=now,
@@ -352,6 +355,31 @@ def test_dispatch_retains_handle_until_remaining_group_member_exits(tmp_path: Pa
             worker.stdin.close()
             # This case exercises retention of the handle, not reaping the leader.
             assert worker.wait(timeout=5) == 0
+
+            def recover_during_probe(*_args):
+                assert (
+                    recover_task(task_id, TaskRecoverRequest(actor="user"))["status"]
+                    == "todo"
+                )
+                return worker.returncode, None
+
+            with (
+                closing(sqlite3.connect(db_path)) as conn,
+                patch.object(
+                    reaper, "_probe_worker", side_effect=recover_during_probe
+                ) as probe,
+                patch.object(
+                    reaper, "_worker_process_identity", return_value={"pid": worker.pid}
+                ),
+                patch("dispatcher.terminate_worker_process") as terminate,
+            ):
+                conn.row_factory = sqlite3.Row
+                assert (
+                    reaper.reap_active_workers(conn.cursor(), now, db_path=db_path) == 0
+                )
+                probe.assert_called_once()
+                terminate.assert_not_called()
+            assert member.poll() is None
             for cycle in (1, 2):
                 assert run_dispatch_cycle(db_path)["ok"] is True
                 spawn.assert_not_called()
@@ -405,7 +433,7 @@ def test_dispatch_uses_column_only_worker_pid_for_liveness(tmp_path: Path):
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
 def test_dispatch_preserves_conflicting_worker_evidence(tmp_path: Path):
-    """Conflicting registry and row evidence neither permits spawn nor eviction."""
+    """Both the stale handle and the recorded group must be gone before takeover."""
     from dispatcher.config import _active_workers
 
     db_path = tmp_path / "mismatched-worker.db"
@@ -419,6 +447,7 @@ def test_dispatch_preserves_conflicting_worker_evidence(tmp_path: Path):
         start_new_session=True,
     )
     task_id = "t-mismatched-worker"
+    stale_handle._zerofactory_worker_db_path = str(db_path)
     now = int(time.time())
     _insert_task(
         db_path,
@@ -439,13 +468,26 @@ def test_dispatch_preserves_conflicting_worker_evidence(tmp_path: Path):
     spawn = MagicMock(return_value=(8185, "new-session"))
 
     try:
-        with patch.dict(_active_workers, {task_id: stale_handle}):
-            with _dispatch_context(db_path, tmp_path, spawn):
-                assert run_dispatch_cycle(db_path)["ok"] is True
-            spawn.assert_not_called()
+        with (
+            patch.dict(_active_workers, {task_id: stale_handle}),
+            patch("dispatcher.process_manager.os.killpg", wraps=os.killpg) as killpg,
+            _dispatch_context(db_path, tmp_path, spawn),
+        ):
+            assert run_dispatch_cycle(db_path)["ok"] is True
             assert _active_workers[task_id] is stale_handle
-            assert stale_handle.poll() is None
+            spawn.assert_not_called()
+            stale_handle.terminate()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            stale_handle.wait(timeout=5)
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            spawn.assert_not_called()
             assert current_worker.poll() is None
+            current_worker.terminate()
+            current_worker.wait(timeout=5)
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            spawn.assert_called_once()
+            assert task_id not in _active_workers
+            assert all(call.args[1] == 0 for call in killpg.call_args_list)
     finally:
         for worker in (stale_handle, current_worker):
             if worker.poll() is None:

@@ -1395,6 +1395,8 @@ def reap_active_workers(
             else ""
         )
         meta = _parse_task_metadata(row["metadata"])
+        if row_status == "triage" and meta.get("last_recovered_at") is not None:
+            continue  # Recover can preserve an ongoing session in the triage queue.
         metadata_pid = meta.get("worker_pid")
         column_pid = row["worker_pid"] if "worker_pid" in row.keys() else None
         if (
@@ -1510,14 +1512,31 @@ def reap_active_workers(
             )
             continue
 
-        if retcode is not None:
-            # A completed wrapper can leave descendants in its process group.
-            # Only its persisted identity may authorize group teardown.
-            if not _terminate_exited_worker_group(
-                task_id, proc, pid, meta, marker_db_path
-            ):
-                continue
+        if retcode is not None or (
+            proc is None and pid and proc_state == ProcessState.CRASHED
+        ):
+            # Serialize authorization and teardown with Recover. A CAS on the
+            # later outcome cannot undo signals sent from a stale scan row.
+            owns_cleanup_transaction = not conn.in_transaction
+            try:
+                if owns_cleanup_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET id = id WHERE 0"
+                    )  # Acquire writer lock.
+                if cursor.execute(
+                    f"SELECT 1 FROM tasks WHERE {timeout_snapshot_where}",
+                    (task_id, *(row[column] for column in timeout_snapshot_columns)),
+                ).fetchone() is None or not _terminate_exited_worker_group(
+                    task_id, proc, pid, meta, marker_db_path
+                ):
+                    continue
+            finally:
+                if owns_cleanup_transaction and conn.in_transaction:
+                    conn.rollback()
 
+        if retcode is not None:
             try:
                 deliberate_stop = pending_timeout is None and _has_deliberate_stop(
                     task_id, pid, worker_execution_id, marker_db_path
@@ -1873,10 +1892,6 @@ def reap_active_workers(
             continue
         elif proc is None and pid:
             if proc_state == ProcessState.CRASHED:
-                if not _terminate_exited_worker_group(
-                    task_id, None, pid, meta, marker_db_path
-                ):
-                    continue
                 try:
                     deliberate_stop = pending_timeout is None and _has_deliberate_stop(
                         task_id, pid, worker_execution_id, marker_db_path

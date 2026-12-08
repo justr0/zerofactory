@@ -361,7 +361,12 @@ def _has_unresolved_worker_evidence(
     )
 
 
-def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
+def _occupies_llm_worker_slot(
+    row: sqlite3.Row,
+    db_path: Path | None,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
+) -> bool:
     running = row["status"] == "running"
     if (
         running
@@ -375,9 +380,17 @@ def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError):
         return False
+    if not isinstance(meta, dict):
+        return False
+    if (
+        previous_worker_pending is not None
+        and row["status"] in ("todo", "triage")
+        and meta.get("last_recovered_at") is not None
+        and previous_worker_pending(row, meta)
+    ):
+        return True
     return (
-        isinstance(meta, dict)
-        and (running or bool(meta.get("reviewer_handoff_pending")))
+        (running or bool(meta.get("reviewer_handoff_pending")))
         # Quarantines are counted separately by execution.
         and _has_unresolved_worker_evidence(
             row, meta, db_path, include_quarantine=False
@@ -389,15 +402,18 @@ def _count_running_agent_tasks(
     cursor: sqlite3.Cursor,
     excluded_task_ids: set[str] | frozenset[str] = frozenset(),
     db_path: Path | None = None,
+    *,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
 ) -> int:
     """Count running agent stages and unresolved workers outside those stages."""
     rows = cursor.execute(
         "SELECT id, status, assignee, pr_url, metadata, worker_pid "
-        "FROM tasks WHERE status IN ('running', 'blocked', 'todo')"
+        "FROM tasks WHERE status IN ('running', 'blocked', 'todo', 'triage')"
     ).fetchall()
 
     return sum(
-        _occupies_llm_worker_slot(row, db_path)
+        _occupies_llm_worker_slot(row, db_path, previous_worker_pending)
         for row in rows
         if str(row["id"]) not in excluded_task_ids
     )
@@ -2166,7 +2182,7 @@ def _quarantine_superseded_worker(
 def _previous_worker_group_is_alive(
     task_id: str, metadata: dict[str, Any], worker_pid: int | None, db_path: Path
 ) -> bool:
-    """Reap a matching local child and defer unless its group is gone."""
+    """Reap local children and defer unless all previous worker groups are gone."""
     metadata_pid = metadata.get("worker_pid")
     if any(
         pid is not None and not is_signal_safe_target(pid)
@@ -2180,35 +2196,45 @@ def _previous_worker_group_is_alive(
     ):
         return True
     pid = metadata_pid if metadata_pid is not None else worker_pid
+    raw_identity = metadata.get("worker_process_identity")
+    if pid is None and isinstance(raw_identity, dict):
+        pid = raw_identity.get("pid")
+
+    def group_pending(proc, pid, raw_identity):
+        if raw_identity is not None:
+            identity = _validated_spawn_worker_identity(pid, raw_identity, db_path)
+            if identity is None or not _worker_process_group_gone(proc, pid, identity):
+                return True
+            return not _cleanup_worker_process_state(
+                task_id, pid, db_path=db_path, identity=identity
+            )
+        if pid is None:
+            return proc is not None
+        if not is_signal_safe_target(pid) or is_process_group_alive(pid):
+            return True
+        if proc is not None:
+            if _active_workers.get(task_id) is not proc:
+                return True
+            _active_workers.pop(task_id, None)
+        return False
+
     proc = _active_workers.get(task_id)
     if proc is not None:
         if _active_worker_db_identity(proc) not in (None, db_path.resolve()):
             return True
         handle_pid = getattr(proc, "pid", None)
+        if not is_signal_safe_target(handle_pid) or proc.poll() is None:
+            return True
+        registered_identity = get_worker_process_identity(task_id, db_path=db_path)
         if pid is not None and handle_pid != pid:
-            return True  # Preserve a conflicting registry entry, never evict it.
-        if proc.poll() is None:
-            return True
-        pid = handle_pid if pid is None else pid
-    raw_identity = metadata.get("worker_process_identity")
-    if raw_identity is None and proc is not None:
-        raw_identity = get_worker_process_identity(task_id, db_path=db_path)
-    if raw_identity is not None:
-        if pid is None and isinstance(raw_identity, dict):
-            pid = raw_identity.get("pid")
-        identity = _validated_spawn_worker_identity(pid, raw_identity, db_path)
-        if identity is None or not _worker_process_group_gone(proc, pid, identity):
-            return True
-        return not _cleanup_worker_process_state(
-            task_id, pid, db_path=db_path, identity=identity
-        )
-    if pid is None:
-        return proc is not None
-    if not is_signal_safe_target(pid) or is_process_group_alive(pid):
-        return True
-    if proc is not None and _active_workers.get(task_id) is proc:
-        _active_workers.pop(task_id, None)
-    return False
+            if group_pending(proc, handle_pid, registered_identity):
+                return True
+            proc = None
+        else:
+            pid = handle_pid
+            if raw_identity is None:
+                raw_identity = registered_identity
+    return group_pending(proc, pid, raw_identity)
 
 
 def _recovered_spawn_matches(row, execution_id: str | None) -> bool:
@@ -2734,6 +2760,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         cursor,
                         excluded_task_ids=workerless_handoffs,
                         db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
                     ),
                     db_path=db_path,
                 )
@@ -4381,7 +4408,11 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 # 4. Capacity-driven / Idle Improvement Scanner Check
                 _disp.reap_active_scanners(db_path=db_path)
                 llm_workers = _disp._global_llm_occupancy(
-                    _count_running_agent_tasks(cursor, db_path=db_path),
+                    _count_running_agent_tasks(
+                        cursor,
+                        db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
+                    ),
                     db_path=db_path,
                 )
                 scanner_pending_handoff_workers = (

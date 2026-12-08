@@ -396,7 +396,7 @@ class TestTaskRecovery(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "waitid"), "Non-reaping exit observation required")
     def test_recovered_tracked_child_exit_is_reaped_before_redispatch(self):
-        """Recover preserves the child; dispatch polls/reaps it before takeover."""
+        """A live recovered child holds the only LLM slot until dispatch reaps it."""
         import dispatcher
         from dispatcher.config import _active_workers
         from dispatcher.scheduler import run_dispatch_cycle
@@ -404,8 +404,17 @@ class TestTaskRecovery(unittest.TestCase):
         task_id = create_task(
             TaskCreate(
                 title="Re-dispatch after recovered worker exits",
+                priority="P0",
                 board_slug="test-board",
                 status="running",
+            )
+        )["id"]
+        queued_id = create_task(
+            TaskCreate(
+                title="Another queued task",
+                board_slug="test-board",
+                status="todo",
+                priority="P3",
             )
         )["id"]
         worker = subprocess.Popen(
@@ -415,6 +424,9 @@ class TestTaskRecovery(unittest.TestCase):
         workspace = self.db_path.parent / "recovered-worktree"
         workspace.mkdir(exist_ok=True)
         with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('max_concurrent_llm_workers', '1', 1)"
+            )
             conn.execute(
                 "UPDATE tasks SET worker_pid = ?, metadata = ?, workspace_path = ? WHERE id = ?",
                 (
@@ -453,6 +465,9 @@ class TestTaskRecovery(unittest.TestCase):
             ):
                 recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
                 self.assertEqual(recovered["status"], "todo")
+                self.assertTrue(run_dispatch_cycle(self.db_path)["ok"])
+                spawn.assert_not_called()
+                self.assertIsNone(worker.poll())
                 worker.terminate()
                 os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
                 self.assertTrue(run_dispatch_cycle(self.db_path)["ok"])
@@ -465,6 +480,12 @@ class TestTaskRecovery(unittest.TestCase):
                 row = conn.execute(
                     "SELECT status, worker_pid FROM tasks WHERE id = ?", (task_id,)
                 ).fetchone()
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT status FROM tasks WHERE id = ?", (queued_id,)
+                    ).fetchone(),
+                    ("todo",),
+                )
             self.assertEqual(row, ("running", 9292))
         finally:
             if worker.poll() is None:
