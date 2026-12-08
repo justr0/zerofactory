@@ -534,6 +534,13 @@ are recorded as content without triggering a reroute; substantive critique immed
 | Non-actionable comments only (approval notes, builder notes, automated bot messages) | record comments only; no reroute |
 | Arbitration protocol comments (the dispatcher's request, an arbiter's verdict line) | never feedback: ordinary routing neither records nor re-queues on them |
 
+The dispatcher reconciles GitHub's REST numeric IDs and GraphQL node IDs for
+review summaries and conversation comments. A match backfills missing aliases
+even when no new mirror is written. If a GraphQL-only record cannot be matched
+and that type already has processed numeric IDs, the dispatcher defers it until
+a poll can establish its identity. Identical text on different records is not
+deduplicated.
+
 Review rounds are **themed** (round 1: correctness/tests/security/Ponytail gatekeeping;
 round 2: verification & polish) and hard-capped — the dispatcher is the enforcement point,
 so an agent that ignores the cap still gets escalated to a human.

@@ -1149,6 +1149,9 @@ class TestArbitrationCycle:
         thread_unknown=False,
         issue_comment_api: list | None = None,
         thread_calls: list | None = None,
+        real_review_fetch=False,
+        graphql_data: dict | None = None,
+        review_api: dict[str, list | None] | None = None,
         before_view=None,
         before_conversation=None,
         rename_proof: subprocess.CompletedProcess | None = None,
@@ -1183,6 +1186,8 @@ class TestArbitrationCycle:
         }
         if head is not None:
             fake_pr_data["headRefOid"] = head
+        fake_pr_data.update(graphql_data or {})
+        review_api = review_api or {"inline": [], "reviews": [], "issues": []}
         gh_calls: list[list[str]] = []
         issue_api = list(issue_comment_api or [])
         arb_reads = list(thread_calls or [])
@@ -1207,6 +1212,23 @@ class TestArbitrationCycle:
             if cmd[:3] == ["gh", "pr", "merge"] and "--auto" not in cmd:
                 fake_pr_data["state"] = "MERGED"
                 return subprocess.CompletedProcess(cmd, 0, "", "")
+            if real_review_fetch and len(cmd) > 2 and cmd[1] == "api":
+                endpoint = str(cmd[2])
+                if "/pulls/9/comments" in endpoint:
+                    payload = review_api["inline"]
+                elif "/pulls/9/reviews" in endpoint:
+                    payload = review_api["reviews"]
+                    if payload is not None:
+                        page = int(endpoint.rsplit("&page=", 1)[1])
+                        payload = payload[(page - 1) * 100 : page * 100]
+                elif "/issues/9/comments" in endpoint:
+                    payload = review_api["issues"]
+                else:
+                    payload = []
+                if "/pulls/9/" in endpoint or "/issues/9/comments" in endpoint:
+                    if payload is None:
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                    return MagicMock(returncode=0, stdout=json.dumps(payload))
             if any("issues/comments/" in str(part) for part in cmd):
                 rc, out = issue_api.pop(0) if issue_api else (1, "")
                 return MagicMock(returncode=rc, stdout=out)
@@ -1300,7 +1322,11 @@ class TestArbitrationCycle:
             patch.object(dispatcher, "resolve_task_repo_path", return_value=db_path.parent),
             ExitStack() as checkout_patches,
             patch("dispatcher.scheduler.subprocess.run", side_effect=fake_subprocess_run),
-            patch.object(dispatcher, "fetch_pr_review_comments", return_value=list(comments)),
+            (
+                nullcontext() if real_review_fetch else patch.object(
+                    dispatcher, "fetch_pr_review_comments", return_value=list(comments)
+                )
+            ),
             patch.object(dispatcher, "fetch_pr_conversation_comments", side_effect=read_conversation),
             patch.object(arb, "fetch_pr_conversation_comments", return_value=thread,
                          side_effect=arb_thread if arb_reads else None),
@@ -2743,6 +2769,128 @@ class TestArbitrationCycle:
         result.conflict.assert_not_called()
         result.setup.assert_not_called()
 
+    @pytest.mark.parametrize("park_type", ["human-gate", "approved", "arbitration"])
+    def test_fetcher_identity_dedupes_graphql_rest_and_keeps_distinct_same_text(
+        self, tmp_path: Path, park_type: str
+    ):
+        db_path = tmp_path / "test.db"
+        _init_db(db_path)
+        task_id = "t-review-identity"
+        self._seed_parked_with_request(db_path, task_id)
+        review_node = "PRR_kwDOV3R6EM8AAAABa_rTgg"
+        issue_nodes = ["IC_kwDO1", "IC_kwDO2"]
+        body = "The same feedback text from separate GitHub items."
+        graphql_data = {
+            "reviews": [
+                {
+                    "id": review_node,
+                    "author": {"login": ALLOWED},
+                    "authorAssociation": "OWNER",
+                    "body": body,
+                    "state": "COMMENTED",
+                }
+            ],
+            "comments": [
+                {
+                    "id": node_id,
+                    "author": {"login": ALLOWED},
+                    "authorAssociation": "OWNER",
+                    "body": body,
+                }
+                for node_id in issue_nodes
+            ],
+        }
+        review_api: dict[str, list | None] = {
+            "inline": [],
+            "reviews": [{}] * 100 + [
+                {
+                    "id": 6106567554,
+                    "node_id": review_node,
+                    "user": {"login": ALLOWED},
+                    "author_association": "OWNER",
+                    "body": body,
+                    "state": "COMMENTED",
+                }
+            ],
+            "issues": [
+                {
+                    "id": 7001 + index,
+                    "node_id": node_id,
+                    "user": {"login": ALLOWED},
+                    "author_association": "OWNER",
+                    "body": body,
+                }
+                for index, node_id in enumerate(issue_nodes)
+            ],
+        }
+
+        self._run(
+            db_path,
+            [],
+            conversation=[],
+            cycles=2,
+            real_review_fetch=True,
+            graphql_data=graphql_data,
+            review_api=review_api,
+        )
+
+        recorded = _task_comments(db_path, task_id)
+        assert len(recorded) == 3
+        assert all(body in comment for comment in recorded)
+        processed = set(_meta(db_path, task_id)["processed_review_comment_ids"])
+        assert {
+            "review_6106567554",
+            f"review_{review_node}",
+            "issue_7001",
+            f"issue_{issue_nodes[0]}",
+            "issue_7002",
+            f"issue_{issue_nodes[1]}",
+        } <= processed
+
+        prior_ids = (
+            [f"review_{review_node}", *(f"issue_{node}" for node in issue_nodes)],
+            ["review_6106567554", "issue_7001", "issue_7002"],
+        )
+        for index, identities in enumerate(prior_ids, 1):
+            legacy_db = tmp_path / f"legacy-{index}.db"
+            _init_db(legacy_db)
+            legacy_meta: dict
+            if park_type == "arbitration":
+                self._seed_parked_with_request(legacy_db, task_id)
+                legacy_meta = _meta(legacy_db, task_id)
+            else:
+                legacy_meta = {"blocked_reason_type": park_type}
+                _seed(legacy_db, task_id, legacy_meta)
+            legacy_meta["processed_review_comment_ids"] = identities
+            _update_task(legacy_db, task_id, status="blocked", assignee="human", meta=legacy_meta)
+            with sqlite3.connect(legacy_db) as conn:
+                conn.executemany(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, 1)",
+                    [(task_id, ALLOWED, body)] * len(identities),
+                )
+            # A timeout before overlap, overlap, then a successful but empty REST result.
+            polls: list[tuple[dict[str, list | None], set[str]]] = [
+                (dict(inline=[], reviews=None, issues=None), set(identities)),
+                (review_api, set().union(*prior_ids)),
+                (dict(inline=[], reviews=[], issues=[]), set().union(*prior_ids)),
+            ]
+            for rest, expected in polls:
+                result = self._run(
+                    legacy_db,
+                    [],
+                    conversation=[],
+                    review_decision="",
+                    real_review_fetch=True,
+                    graphql_data=graphql_data,
+                    review_api=rest,
+                )
+                result.setup.assert_not_called()
+                result.spawn.assert_not_called()
+                row = _row(legacy_db, task_id)
+                assert (row["status"], row["assignee"]) == ("blocked", "human")
+                assert set(json.loads(row["metadata"])["processed_review_comment_ids"]) == expected
+                assert _task_comments(legacy_db, task_id) == [body] * len(identities)
+
     @pytest.mark.parametrize(
         "status, requested_at_ago",
         [
@@ -2783,6 +2931,7 @@ class TestArbitrationCycle:
             )
             for n in range(2)
         ]
+        follow_ups.append(dict(follow_ups[0]))
 
         result = self._run(db_path, follow_ups, conversation=[], cycles=3)
 

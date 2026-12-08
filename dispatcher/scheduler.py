@@ -419,6 +419,33 @@ def _count_running_agent_tasks(
     )
 
 
+def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
+    """Return a fetched comment's canonical and legacy source identities."""
+    comment_id = comment.get("comment_id")
+    identities = {str(comment_id)} if comment_id else set()
+    aliases = comment.get("legacy_comment_ids") or ()
+    if isinstance(aliases, (list, tuple, set)):
+        identities.update(str(alias) for alias in aliases if alias)
+    return identities
+
+
+def _is_new_review_comment(comment: dict, processed: set[str]) -> bool:
+    """Learn aliases of processed records without mirroring them again."""
+    identities = _review_comment_identity_ids(comment)
+    if not processed.isdisjoint(identities):
+        processed.update(identities)
+        return False
+    if comment.get("unresolved_comment_identity"):
+        # An omitted REST record might be one of these legacy numeric IDs.
+        prefix = comment["comment_id"].split("_", 1)[0] + "_"
+        if any(
+            cid.startswith(prefix) and cid[len(prefix) :].isdecimal()
+            for cid in processed
+        ):
+            return False
+    return bool(identities)
+
+
 def _task_worktree_boundary(
     board_slug: str | None, task_id: str, repo_path: Path | None
 ) -> tuple[Path, Path]:
@@ -6068,6 +6095,7 @@ def _poll_arbitration_park(
 
     task_id = str(row["id"])
     processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
+    saved_cmt_ids = processed_cmt_ids.copy()
     # Gather comments and audit events without holding a write lock during
     # GitHub reads. Publish them only if the polled park still owns the row.
     staged_comments: list[dict] = []
@@ -6081,10 +6109,9 @@ def _poll_arbitration_park(
         )
 
     def _stage_comment(comment: dict) -> None:
-        comment_id = comment["comment_id"]
-        if comment_id not in processed_cmt_ids:
+        if _is_new_review_comment(comment, processed_cmt_ids):
             staged_comments.append(comment)
-            processed_cmt_ids.add(comment_id)
+            processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
     def _record_staged(_history_changed: bool) -> None:
         for comment in staged_comments:
@@ -6116,7 +6143,7 @@ def _poll_arbitration_park(
             staged_activity.append(activity)
         if (
             replacement_reason is not None
-            or staged_comments
+            or processed_cmt_ids != saved_cmt_ids
             or staged_activity
             or bound_legacy_request
         ):
@@ -8196,11 +8223,13 @@ def _poll_pr_and_route_review_impl(
                     (task_id, "Arbitration request voided (task-left-park)", now),
                 )
 
-        discard_pending = fix_round_closed = False
+        discard_pending = fix_round_closed = alias_backfill = False
 
         def _persist_poll_metadata() -> bool:
             _check_poll_owner()
-            if not (voided_request or fix_round_closed or discard_pending):
+            if not (
+                voided_request or fix_round_closed or discard_pending or alias_backfill
+            ):
                 return True
             return (
                 _persist_review_park(
@@ -8483,25 +8512,36 @@ def _poll_pr_and_route_review_impl(
         def _unprocessed_feedback() -> list[dict]:
             """PR comments this task has not processed, minus the arbitration
             protocol's own records: requests and verdicts are not feedback."""
-            nonlocal feedback
+            nonlocal feedback, alias_backfill
             if feedback is not None:
                 return feedback
-            processed = set(meta.get("processed_review_comment_ids", []))
-            feedback = [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if c["comment_id"] not in processed
-                and not _cap_arb.is_protocol_comment(c)
-                and _fresh_after_journal_retirement(c.get("created_at"))
-            ]
+            saved_ids = set(meta.get("processed_review_comment_ids", []))
+            processed = saved_ids.copy()
+            seen = saved_ids.copy()
+            feedback = []
+            for c in _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            ):
+                if _cap_arb.is_protocol_comment(c):
+                    continue
+                identities = _review_comment_identity_ids(c)
+                if not processed.isdisjoint(identities):
+                    processed.update(identities)
+                    seen.update(identities)
+                elif _fresh_after_journal_retirement(
+                    c.get("created_at")
+                ) and _is_new_review_comment(c, seen):
+                    seen.update(identities)
+                    feedback.append(c)
+            if processed != saved_ids:
+                meta["processed_review_comment_ids"] = sorted(processed)
+                alias_backfill = True
             return feedback
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
@@ -8551,7 +8591,7 @@ def _poll_pr_and_route_review_impl(
             if repository is None or not _persist_poll_metadata():
                 return True
             owned_row = row
-            if voided_request or fix_round_closed or discard_pending:
+            if voided_request or fix_round_closed or discard_pending or alias_backfill:
                 owned_row = dict(row, metadata=json.dumps(meta), updated_at=now)
                 conn.commit()  # Conflict orchestration owns its transaction.
             _dispatch_polled_conflict(owned_row, repository)
@@ -8841,7 +8881,8 @@ def _poll_pr_and_route_review_impl(
                             "Auto-record memory from review comment failed: %s", exc
                         )
 
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
 
@@ -9112,8 +9153,9 @@ def _poll_pr_and_route_review_impl(
             return True
         elif not is_approved and (new_pr_comments or pending is not None):
             accepted = row
-            if new_pr_comments or voided_request:
-                processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            if new_pr_comments or voided_request or alias_backfill:
+                for c in new_pr_comments:
+                    processed_cmt_ids.update(_review_comment_identity_ids(c))
                 task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
                 accepted = _checkpoint_feedback()
                 if accepted is None:
@@ -9126,7 +9168,8 @@ def _poll_pr_and_route_review_impl(
             "todo",
             "running",
         ):
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             task_meta.pop("reviewer_orphan_recovered", None)
@@ -9346,6 +9389,7 @@ def _poll_pr_and_route_review_impl(
                     or voided_request
                     or fix_round_closed
                     or discard_pending
+                    or alias_backfill
                 ):
 
                     def _record_approved_poll(_history_changed: bool) -> None:

@@ -133,6 +133,10 @@ task-detail and comments GET APIs cap each page at 99 and return a cursor for
 older comments; [see the API flow](docs/FLOWS.md#dashboard-discussion-and-interview-reads).
 Grill-with-Docs questions and replies are loaded separately, even when they are
 older than the discussion page. No comments are removed.
+GitHub review feedback is mirrored by GitHub record ID, not by text. When a
+partial GitHub response cannot distinguish feedback from an already mirrored
+record, the dispatcher waits for identity confirmation before recording it or
+treating it as a new reason to requeue the builder.
 
 ### Standalone dashboard and external worker adapter
 
