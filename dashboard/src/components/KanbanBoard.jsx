@@ -2,6 +2,7 @@ import React from "react";
 import { AGENT_META, COLUMNS, STAGE_META } from "../constants.js";
 import { formatPrLabel, timeAgo } from "../utils/formatters.js";
 import { renderPrIcon } from "../utils/icons.js";
+import { PipelineStatus } from "./PipelineStatus.jsx";
 
 export function KanbanBoard(props) {
   const {
@@ -16,7 +17,7 @@ export function KanbanBoard(props) {
     selectedBoard,
     currentBoard,
     stoppingSessionId,
-    handleStopTaskSession,
+    handleStopProjectedWorker,
     handleAdvanceTask,
     handleTriageTask
   } = props;
@@ -147,7 +148,6 @@ export function KanbanBoard(props) {
                                   React.createElement("span", { className: "text-[0.6875rem] opacity-60 mt-1" }, "Drop tasks here")
                                 )
                                 : colTasks.map((t) => {
-                                  const isRunning = t.status === "running";
                                   const prioClass = t.priority === "P0"
                                     ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
                                     : t.priority === "P1"
@@ -168,7 +168,7 @@ export function KanbanBoard(props) {
                                       role: "button",
                                       tabIndex: 0,
                                       "aria-label": `Open task ${t.id}: ${t.title}`,
-                                      className: "group bg-slate-800/70 hover:bg-slate-800/95 border rounded-lg p-3 space-y-2.5 shadow-xs hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 transition-all duration-150 cursor-grab active:cursor-grabbing hover:-translate-y-0.5 " + (isRunning ? "border-emerald-500/60 shadow-[0_0_12px_rgba(16,185,129,0.25)]" : "border-slate-700/60 hover:border-slate-600"),
+                                      className: "group bg-slate-800/70 hover:bg-slate-800/95 border rounded-lg p-3 space-y-2.5 shadow-xs hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 transition-all duration-150 cursor-grab active:cursor-grabbing hover:-translate-y-0.5 border-slate-700/60 hover:border-slate-600",
                                       draggable: true,
                                       onDragStart: (e) => handleDragStart(e, t),
                                       onClick: () => loadTaskDetails(t.id),
@@ -234,142 +234,35 @@ export function KanbanBoard(props) {
                                       React.createElement(
                                         "span",
                                         { className: "text-[0.625rem] font-medium px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20" },
-                                        "⏳ " + t.blocking_parent_count + " blocker"
+                                        "⏳ " + t.blocking_parent_count + " unfinished parent" + (t.blocking_parent_count > 1 ? "s" : "")
                                       ),
                                       (() => {
                                         const tags = Array.isArray(t.tags) ? t.tags : (typeof t.tags === "string" ? t.tags.split(",") : []);
                                         const cleanTags = tags.map(x => String(x).trim().toLowerCase());
                                         if (cleanTags.some(x => x === "hitl" || x === "manual-review" || x === "tag:hitl" || x === "tag:manual-review")) return null;
-                                        if (cleanTags.some(x => x === "automerge" || x === "yolo" || x === "tag:automerge" || x === "tag:yolo")) {
-                                          return React.createElement(
-                                            "span",
-                                            { className: "inline-flex items-center gap-1 text-amber-300 font-mono text-[0.625rem] bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded truncate max-w-[120px] shadow-xs", title: "Auto-Merge Active: Merges automatically once approved by reviewer" },
-                                            "⚡ Auto-merge"
-                                          );
-                                        }
+                                        const policyBadge = () => React.createElement(
+                                          "span",
+                                          { className: "inline-flex items-center gap-1 text-amber-300 font-mono text-[0.625rem] bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded truncate max-w-[120px] shadow-xs", title: "Auto-merge policy (not merge readiness)" },
+                                          "⚡ Auto-merge"
+                                        );
+                                        if (cleanTags.some(x => x === "automerge" || x === "yolo" || x === "tag:automerge" || x === "tag:yolo")) return policyBadge();
                                         const meta = typeof t.metadata === "string" ? (() => { try { return JSON.parse(t.metadata); } catch(e) { return {}; } })() : (t.metadata || {});
                                         const issueLabels = (((meta && meta.external_issue && meta.external_issue.labels) || [])).map(x => String(x).trim().toLowerCase());
                                         if (issueLabels.some(x => x === "hitl" || x === "manual-review")) return null;
-                                        if (issueLabels.some(x => x === "automerge" || x === "yolo")) {
-                                          return React.createElement(
-                                            "span",
-                                            { className: "inline-flex items-center gap-1 text-amber-300 font-mono text-[0.625rem] bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded truncate max-w-[120px] shadow-xs", title: "Auto-Merge Active: Merges automatically once approved by reviewer" },
-                                            "⚡ Auto-merge"
-                                          );
-                                        }
-                                        if (currentBoard && currentBoard.automerge) {
-                                          return React.createElement(
-                                            "span",
-                                            { className: "inline-flex items-center gap-1 text-amber-300 font-mono text-[0.625rem] bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded truncate max-w-[120px] shadow-xs", title: "Auto-Merge Active: Merges automatically once approved by reviewer" },
-                                            "⚡ Auto-merge"
-                                          );
-                                        }
-                                        return null;
+                                        return issueLabels.some(x => x === "automerge" || x === "yolo") || currentBoard?.automerge ? policyBadge() : null;
                                       })()
                                     ),
-                                    (t.status === "running" || (t.session_progress && (t.session_progress.has_session || (t.session_progress.sessions && t.session_progress.sessions.length > 0)))) &&
+                                    React.createElement(PipelineStatus, {
+                                      task: t, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === t.id,
+                                    }),
+                                    t.session_progress?.sessions?.length > 0 &&
                                     (() => {
-                                      const tSessions = (t.session_progress && t.session_progress.sessions) || [];
-                                      const isRunning = t.status === "running";
-                                      const ongoingSess = isRunning
-                                        ? (tSessions.find(s => s.status === "ongoing" || s.is_active) || t.session_progress)
-                                        : null;
-                                      const activeAgent = t.assignee || (ongoingSess && ongoingSess.agent) || "zf-builder";
-                                      const activeMeta = AGENT_META[activeAgent] || AGENT_META["zf-builder"];
-                                      const agentIcon = activeMeta.icon;
-                                      const agentLabel = activeMeta.runningLabel;
-
-                                      if (isRunning) {
-                                        return React.createElement(
-                                          "div",
-                                          { className: "flex items-center justify-between gap-1.5 p-1.5 rounded-md border text-xs " + activeMeta.runningClass },
-                                          React.createElement(
-                                            "div",
-                                            { className: "flex items-center gap-1.5 min-w-0" },
-                                            React.createElement("span", {
-                                              className: "w-2 h-2 rounded-full shrink-0 " + (t.session_progress && t.session_progress.is_alive ? (activeMeta.dotClass + " zfk-pulse-active") : "bg-slate-500")
-                                            }),
-                                            React.createElement(
-                                              "span",
-                                              { className: "text-[0.6875rem] truncate font-medium" },
-                                              agentIcon + " " + agentLabel +
-                                              (t.session_progress && t.session_progress.turn_count ? " • " + t.session_progress.turn_count + " turns" : "") +
-                                              (t.session_progress && t.session_progress.last_action ? " • " + t.session_progress.last_action : "")
-                                            )
-                                          ),
-                                          React.createElement(
-                                            "div",
-                                            { className: "flex items-center gap-1 shrink-0" },
-                                            tSessions.length > 1 &&
-                                            React.createElement("span", { className: "text-[0.625rem] font-mono px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700/60" }, tSessions.length + " sess"),
-                                            React.createElement(
-                                              "button",
-                                              {
-                                                type: "button",
-                                                "aria-label": "Stop running AI session",
-                                                disabled: stoppingSessionId === ((ongoingSess && ongoingSess.session_id) || t.id),
-                                                className: "p-0.5 px-1.5 rounded text-[10px] font-semibold bg-rose-950/70 hover:bg-rose-900 text-rose-300 border border-rose-800/70 hover:border-rose-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 transition-colors cursor-pointer shadow-xs disabled:opacity-50",
-                                                title: "Stop running AI session",
-                                                onClick: (e) => {
-                                                  e.stopPropagation();
-                                                  handleStopTaskSession(t.id, ongoingSess && ongoingSess.session_id);
-                                                }
-                                              },
-                                              stoppingSessionId === ((ongoingSess && ongoingSess.session_id) || t.id) ? "..." : "⏹"
-                                            )
-                                          )
-                                        );
-                                      }
-
-                                      // Completed sessions on non-running task
-                                      if (tSessions.length > 0) {
-                                        const uniqueAgents = Array.from(new Set(tSessions.map(s => s.agent || t.assignee)));
-                                        const iconsStr = uniqueAgents.map(a => (AGENT_META[a] && AGENT_META[a].icon) || "🤖").join(" ");
-                                        return React.createElement(
-                                          "div",
-                                          { className: "flex items-center justify-between gap-1.5 p-1.5 rounded-md border border-slate-800/80 bg-slate-900/50 text-slate-400 text-xs" },
-                                          React.createElement(
-                                            "span",
-                                            { className: "text-[0.6875rem] truncate font-medium flex items-center gap-1 text-slate-300" },
-                                            React.createElement("span", { className: "w-1.5 h-1.5 rounded-full bg-slate-500 shrink-0" }),
-                                            tSessions.length + " AI session" + (tSessions.length > 1 ? "s" : "") + ": " + iconsStr
-                                          ),
-                                          t.session_progress && t.session_progress.turn_count ?
-                                            React.createElement("span", { className: "text-[0.625rem] text-slate-500 font-mono shrink-0" }, t.session_progress.turn_count + "t") : null
-                                        );
-                                      }
-                                      return null;
-                                    })(),
-                                    // Stage badge for non-running tasks (and queued AI tasks)
-                                    t.status !== "running" &&
-                                    t.status !== "done" &&
-                                    (() => {
-                                      const stg = t.stage ? STAGE_META[t.stage] : null;
-                                      const metaStr = typeof t.metadata === "string" ? t.metadata : JSON.stringify(t.metadata || {});
-                                      const isMultiRepoTriage = t.status === "triage" && t.target_repos && t.target_repos.length > 1;
-                                      if (!stg && !isMultiRepoTriage) return null;
-
-                                      let badgeClass = stg ? stg.badgeClass : "bg-indigo-500/15 border-indigo-500/30 text-indigo-300";
-                                      let dotClass = stg ? stg.dotClass : "bg-indigo-400";
-                                      let labelText = stg ? (stg.icon + " " + stg.label) : "🔀 Multi-Repo Triage • Ready to Split";
-
-                                      if (t.stage === "triage" && isMultiRepoTriage) {
-                                        labelText = "🔀 Multi-Repo Triage • Ready to Split";
-                                      } else if (t.stage === "blocked" && metaStr.includes("\"conflict_retries\"")) {
-                                        badgeClass = "bg-amber-500/15 border-amber-500/30 text-amber-300";
-                                        dotClass = "bg-amber-400";
-                                        labelText = "🟠 Merge Conflict";
-                                      } else if (t.stage === "blocked" && t.blocking_parent_count > 0) {
-                                        badgeClass = "bg-slate-800 border-slate-700 text-slate-300";
-                                        dotClass = "bg-slate-400";
-                                        labelText = "⏳ Blocked by Parent Task";
-                                      }
-
+                                      const sessions = t.session_progress.sessions;
+                                      const agents = Array.from(new Set(sessions.map(s => s.agent || t.assignee)));
                                       return React.createElement(
                                         "div",
-                                        { className: "flex items-center gap-2 p-1.5 rounded-md border text-xs " + badgeClass },
-                                        React.createElement("span", { className: "w-2 h-2 rounded-full shrink-0 " + dotClass }),
-                                        React.createElement("span", { className: "text-[0.6875rem] truncate font-medium" }, labelText)
+                                        { className: "text-xs text-slate-400" },
+                                        sessions.length + " AI session" + (sessions.length > 1 ? "s" : "") + ": " + agents.map(a => AGENT_META[a]?.icon || "🤖").join(" ")
                                       );
                                     })(),
                                     // Direct Triage Actions on Triage cards
@@ -423,7 +316,7 @@ export function KanbanBoard(props) {
                                           { className: "inline-flex items-center px-1.5 py-0.5 rounded text-[0.6875rem] bg-slate-700/50 text-slate-300 hover:text-white cursor-pointer", title: t.comment_count + " comments" },
                                           "💬 " + t.comment_count
                                         ),
-                                        t.status !== "done" &&
+                                        t.status !== "done" && !t.spec_approval_required &&
                                         React.createElement(
                                           "button",
                                           {

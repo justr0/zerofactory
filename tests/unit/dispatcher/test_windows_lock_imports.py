@@ -34,8 +34,8 @@ def test_dispatcher_lock_tests_run_without_repo_fcntl_imports(tmp_path: Path) ->
             repo_root = Path(sys.argv[1]).resolve()
             sys.path.insert(0, str(repo_root))
             sys.modules.pop("fcntl", None)
+
             def host_locking(fd, mode, _nbytes):
-                msvcrt = sys.modules["msvcrt"]
                 if mode == msvcrt.LK_NBLCK:
                     host_fcntl.flock(fd, host_fcntl.LOCK_EX | host_fcntl.LOCK_NB)
                 elif mode == msvcrt.LK_UNLCK:
@@ -50,38 +50,33 @@ def test_dispatcher_lock_tests_run_without_repo_fcntl_imports(tmp_path: Path) ->
             sys.modules["msvcrt"] = msvcrt
 
             original_import = builtins.__import__
+            windows_os = types.ModuleType("os")
+            windows_os.__getattr__ = lambda name: getattr(os, name)
+            windows_os.name = "nt"
+            lock_modules = {"dispatcher", "dispatcher.scheduler", "zf_wincompat"}
+            tests_dir = repo_root / "tests"
 
-            def deny_repo_fcntl(name, globals=None, locals=None, fromlist=(), level=0):
-                source = (globals or {}).get("__file__")
-                if name == "fcntl" and source:
-                    try:
-                        relative_source = (
-                            Path(source).resolve().relative_to(repo_root).as_posix()
-                        )
-                    except ValueError:
-                        pass
-                    else:
-                        if relative_source.startswith("tests/"):
-                            raise ImportError(
-                                "native fcntl is unavailable to test modules"
-                            )
+            def platform_import(name, globals=None, locals=None, fromlist=(), level=0):
+                importer = globals or {}
+                if importer.get("__name__") in lock_modules:
+                    if name == "os":
+                        return windows_os
+                    if name == "fcntl":
+                        raise ImportError("native fcntl is unavailable on Windows")
+                if name == "fcntl" and (source := importer.get("__file__")):
+                    if Path(source).resolve().is_relative_to(tests_dir):
+                        raise ImportError("native fcntl is unavailable to test modules")
                 return original_import(name, globals, locals, fromlist, level)
 
-            builtins.__import__ = deny_repo_fcntl
-            # ctypes reads os.name when first imported (COMError is Windows-only):
-            # load it under the host platform, so the shim's import is a cache hit.
-            import ctypes
+            # Fake only the adapter's platform check; pathlib and all other
+            # imports still see the real host OS.
+            builtins.__import__ = platform_import
+            import dispatcher
+            import zf_wincompat
 
-            original_name = os.name
-            os.name = "nt"
-            try:
-                import dispatcher
-                import zf_wincompat
-                scheduler = importlib.import_module("dispatcher.scheduler")
-                assert dispatcher.fcntl is zf_wincompat
-                assert scheduler.fcntl is zf_wincompat
-            finally:
-                os.name = original_name
+            scheduler = importlib.import_module("dispatcher.scheduler")
+            assert dispatcher.fcntl is scheduler.fcntl is zf_wincompat
+            del windows_os.name
 
             collect_code = pytest.main(["--collect-only", "-q", "tests/"])
             if collect_code != pytest.ExitCode.OK:

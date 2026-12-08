@@ -74,7 +74,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
               "div",
               { className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs" },
               [
-                { step: "1. Human", color: "bg-rose-950/80 border-rose-500/70 text-rose-100", role: "All Human Gates (0 Tokens)", actor: "human", desc: "Sorted by urgency: awaiting_merge (PR ready), spec_approval, interview, blocked, and triage. Consumes zero LLM tokens until activated or merged." },
+                { step: "1. Human", color: "bg-rose-950/80 border-rose-500/70 text-rose-100", role: "All Human Gates (0 Tokens)", actor: "human", desc: "Sorted by urgency: awaiting_merge (check PR on GitHub), spec_approval, interview, blocked, and triage. Consumes zero LLM tokens until activated or merged." },
                 { step: "2. Todo", color: "bg-sky-950/90 border-sky-500/70 text-sky-100", role: "AI Execution Queue", actor: "zf-* (Queued)", desc: "Tasks waiting for concurrency slots across 6 AI stages: grill, spec_draft, spec_audit, building, review, and recovery." },
                 { step: "3. Running", color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100", role: "Active AI & Packaging", actor: "zf-* / dispatcher", desc: "Active worker subprocesses inside isolated Git worktrees (grill, spec_draft, spec_audit, building, review, recovery) plus deterministic packaging (precommit & PR). Agent running/done reports require the current dispatch identity, not just the same assignee role. Workerless rows, including stalled awaiting_pr packaging, recover after the spawn grace; fresh packaging proceeds during it. Recovered reviewers remain pollable across no-verdict cycles without a redundant spawn until feedback is consumed or ownership changes." },
                 { step: "4. Done", color: "bg-slate-900 border-violet-500/70 text-violet-200", role: "Terminal Completed", actor: "System (Closed)", desc: "PR merged on GitHub or task closed terminally. Worktree pruned and background Mem0 repository memory extracted." }
@@ -248,7 +248,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   node(32, 302, 174, 58, "#064e3b", "#10b981", "building", "Todo ➔ Running", "zf-builder"),
                   node(276, 302, 180, 58, "#0c4a6e", "#38bdf8", "packaging", "Running (awaiting_pr)", "dispatcher • 0 tokens"),
                   node(526, 302, 180, 58, "#064e3b", "#10b981", "review", "Todo ➔ Running", "zf-reviewer (≤2 rnds)"),
-                  node(776, 302, 174, 58, "#134e4a", "#14b8a6", "awaiting_merge", "Human Column (Top)", "human • PR ready"),
+                  node(776, 302, 174, 58, "#134e4a", "#14b8a6", "awaiting_merge", "Human Column (Top)", "human • check PR"),
                   node(1010, 302, 118, 58, "#2e1065", "#a78bfa", "done", "Done Column", "terminal • Mem0"),
 
                   // --- PHASE 3 NODES ---
@@ -287,7 +287,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   title: "Human Release Gate",
                   badge: "Human ➔ Todo",
                   bcolor: "text-sky-100 bg-sky-900/90 border-sky-500/70",
-                  desc: "Operator approves in Human (spec_approval) via UI or CLI (approve [--split]), promoting single-repo tasks to Todo (building) or splitting multi-repo epics."
+                  desc: "At spec_approval, approve to release work (approve --split for multi-repo specs), or request another revision with feedback. Human requests have no fixed cap. Each revision is redrafted by zf-orchestrator and audited again by zf-goldfish before the next decision. Worker retry and PR review limits are unchanged. Recover on a parked, unapproved EGM task resumes drafting or auditing, not implementation."
                 },
                 {
                   num: "4",
@@ -546,7 +546,14 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "Tasks with active GitHub Pull Requests display an interactive PR link badge directly on the Kanban card. You can click the badge to jump straight to the GitHub review interface. Use the toolbar's ",
             React.createElement("span", { className: "font-mono text-purple-200 bg-slate-900 px-1.5 py-0.5 rounded border border-purple-500/60 font-bold text-xs" }, "Has PR"),
-            " filter button to instantly isolate all tickets currently under active Pull Request review."
+            " filter button to isolate tickets with a PR link. A link alone does not prove active review or merge readiness."
+          ),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Cards and task details share the same pipeline status and suggested next action. The Running lane does not prove activity. Only a confirmed worker can be stopped from these views; packaging belongs to the dispatcher. Expired activity becomes unconfirmed and expired merge observations show Check PR. Verify the PR on GitHub before merging."),
+          React.createElement(
+            "p",
+            { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "In task detail, Discussion & Activity shows the total comment count and opens with the newest 99 comments in chronological order. Use Load older comments to prepend earlier messages. The task-detail and comments APIs cap responses at 99 comments per page; the comments API uses a cursor for older pages. Grill-with-Docs questions and replies load separately, so they stay visible even when older than the newest page."
           )
         ),
         React.createElement(
@@ -563,6 +570,10 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"
           ),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Use Run Dispatcher from the default-profile dashboard. When the dashboard runs under a zf-* profile such as zf-gatekeeper, POST /dispatch/run skips the shared board with reason dispatcher_disabled; no tasks are changed."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
           React.createElement(
             "div",
             { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" },
@@ -583,7 +594,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 title: "3. Operator Rescue & HITL Gate",
                 badge: "Human Column",
                 badgeColor: "bg-purple-950 border-purple-500/70 text-purple-200",
-                desc: "Post-recovery failures or external blockers escalate to Human (blocked). Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to re-dispatch."
+                desc: "Worker prompts are stored in a private UTF-8 file and supplied on stdin; Hermes reads the file with --query-file, while external adapters receive its path through {prompt_file} ({prompt} is a path-valued compatibility alias). Actual OS worker-launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, ENOENT, including missing executables or shebang interpreters) retry up to 3 times, then park the task in Human (blocked) instead of retrying each cycle. Launch errno is tracked separately, so a worker that actually exits 126/127 is not misclassified. Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to clear the retry budget and restore the failed stage and assignee."
               }
             ].map((tier, idx) =>
               React.createElement(

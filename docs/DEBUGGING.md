@@ -35,9 +35,23 @@ flowchart TD
 Every dispatcher decision is written down. The kanban DB is `~/.hermes/zerofactory.db`
 (`ZEROFACTORY_DB` overrides):
 
+Intentional worker-stop markers are stored in the shared
+`~/.hermes/zerofactory-stop-markers/<sha256-of-resolved-db-path>/` directory
+(or the corresponding directory under `HERMES_HOME`). It is independent of
+the active Hermes profile and dispatcher lock path. This directory is reserved
+for Zero Factory metadata; do not place a database there. Database paths under
+the reserved directory are rejected.
+
 In this deployment, the default-profile Hermes gateway is the expected board
 dispatcher owner; an explicitly started `hermes zerofactory start` process may
 also own it. Auxiliary `zf-*` profiles must not auto-start their own dispatcher.
+If `POST /dispatch/run` returns `skipped: true` with `reason: "dispatcher_disabled"`,
+no cycle ran. Check the dashboard process's `HERMES_PROFILE` and `HERMES_HOME`:
+a home under `<base>/profiles/zf-*` uses the shared board under `<base>` even
+when `HERMES_PROFILE` is unset. Use the default-profile dashboard or dispatcher
+instead of dispatching from a worker profile.
+After repointing a Hermes home symlink, restart the owning Hermes process (gateway or dashboard) before starting the dispatcher again.
+
 On Linux, run `lslocks --notruncate --output PID,COMMAND,PATH`, match `PATH` to
 the configured `<lock path>.owner` (normally
 `~/.hermes/zerofactory_dispatcher.lock.owner`), then check that PID with
@@ -59,6 +73,9 @@ sqlite3 -readonly "$DB" "SELECT datetime(created_at,'unixepoch'), actor, action,
 sqlite3 -readonly "$DB" "SELECT datetime(created_at,'unixepoch'), author, substr(body,1,300)
                         FROM task_comments WHERE task_id='<task_id>' ORDER BY id DESC LIMIT 10;"
 ```
+
+`PATCH /tasks/{id}` returns HTTP 400 for `blocked_reason` or `blocked_reason_type` in metadata; set a new reason via `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
+Read previous reasons in the dashboard under **Activities → Timeline**, or in the `details` column of the `task_activity` query above.
 
 Reading the `metadata` blob is the fastest "why" check:
 

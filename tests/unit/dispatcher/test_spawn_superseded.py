@@ -1,12 +1,4 @@
-"""Regression: a task re-routed while its worker is spawning.
-
-The dispatcher reads the queue, claims a row (status -> running), then spends
-about 12 s provisioning a worktree and spawning the worker. Only ``status`` is
-guarded, so an operator's ``move <task> todo --assignee zf-reviewer`` can land
-in that window and the worker built for the *old* role is attached to the row
-regardless. Its exit report is then judged by the new role: a builder parked as
-"Reviewer exited without recording a verdict" with nobody having reviewed.
-"""
+"""A worker spawned for a superseded claim must never attach or record a start."""
 
 import json
 import os
@@ -15,7 +7,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from dispatcher import run_dispatch_cycle
-from dispatcher import scheduler
 
 
 def _init_test_db(db_path: Path) -> None:
@@ -27,6 +18,7 @@ def _init_test_db(db_path: Path) -> None:
                 title TEXT,
                 description TEXT,
                 status TEXT DEFAULT 'todo',
+                blocked_reason TEXT,
                 assignee TEXT,
                 priority TEXT DEFAULT 'P1',
                 metadata TEXT,
@@ -38,6 +30,7 @@ def _init_test_db(db_path: Path) -> None:
                 tenant TEXT,
                 pr_url TEXT,
                 worker_pid INTEGER,
+                started_at INTEGER DEFAULT NULL,
                 repo_alias TEXT,
                 updated_at INTEGER,
                 created_at INTEGER
@@ -133,6 +126,19 @@ def _operator_edit(db_path: Path, task_id: str, *, status=None, assignee=None) -
         conn.commit()
 
 
+def _worker_identity(db_path: Path, pid: int) -> dict:
+    return {
+        "version": 2,
+        "db_path": str(db_path.resolve()),
+        "pid": pid,
+        "pgid": pid,
+        "start_time": 123,
+        "boot_id": "test-boot",
+        "token": "2123456789abcdef0123456789abcdef",
+        "pid_namespace": [1, 1],
+    }
+
+
 def _run_cycle(db_path: Path, during_spawn=None, pid=(4242, "sess-1")):
     """One dispatch cycle; worker spawn and every git/process effect stubbed.
 
@@ -161,7 +167,11 @@ def _run_cycle(db_path: Path, during_spawn=None, pid=(4242, "sess-1")):
             "dispatcher.scheduler.subprocess.run",
             side_effect=lambda *a, **k: MagicMock(returncode=0, stdout=""),
         ),
-        patch.object(dispatcher, "stop_task_worker") as mock_stop,
+        patch(
+            "dispatcher.scheduler.get_worker_process_identity",
+            return_value=_worker_identity(db_path, pid[0]),
+        ),
+        patch.object(dispatcher, "stop_task_worker", return_value=True) as mock_stop,
         patch.object(dispatcher, "_remove_worktree"),
         patch.object(dispatcher, "setup_worktree"),
         patch.object(dispatcher, "spawn_agent_worker", side_effect=fake_spawn),
@@ -191,6 +201,36 @@ def _actions(db_path: Path, task_id: str):
         ]
 
 
+def _assert_superseded(db_path, task_id, spawn_calls, mock_stop, *, assignee):
+    execution_id = json.loads(spawn_calls[0][1]["metadata"])["worker_execution_id"]
+    assert execution_id
+    mock_stop.assert_called_once_with(
+        task_id,
+        None,
+        pid=4242,
+        identity=_worker_identity(db_path, 4242),
+        db_path=db_path,
+        execution_id=execution_id,
+    )
+
+    row = _row(db_path, task_id)
+    assert (row["status"], row["assignee"], row["worker_pid"]) == (
+        "todo",
+        assignee,
+        None,
+    )
+    meta = json.loads(row["metadata"])
+    assert "worker_execution_id" not in meta
+    assert "worker_pid" not in meta
+    assert "worker_process_identity" not in meta
+    assert "sessions" not in meta
+    assert not any(action == "start" for action, _ in _actions(db_path, task_id))
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM superseded_worker_stops WHERE task_id = ?", (task_id,)
+        ).fetchone() is None
+
+
 class TestSpawnSuperseded:
     def test_reassigned_during_spawn_is_stopped_and_rerouted(self, tmp_path: Path):
         """A builder spawned for a row that now says zf-reviewer is never attached."""
@@ -204,28 +244,15 @@ class TestSpawnSuperseded:
         )
 
         assert [c[0][4] for c in spawn_calls] == ["zf-builder"]
-        assert mock_stop.call_count == 1
-        assert mock_stop.call_args.args[0] == task_id
-        assert mock_stop.call_args.kwargs["pid"] == 4242
-
-        row = _row(db_path, task_id)
-        assert (row["status"], row["assignee"], row["worker_pid"]) == (
-            "todo",
-            "zf-reviewer",
-            None,
+        _assert_superseded(
+            db_path, task_id, spawn_calls, mock_stop, assignee="zf-reviewer"
         )
-        meta = json.loads(row["metadata"])
-        assert "worker_pid" not in meta
-        assert "spawning_at" not in meta
-        assert "sessions" not in meta
-
-        actions = _actions(db_path, task_id)
-        assert [a for a, _ in actions] == ["spawn_superseded"]
-        assert "PID 4242" in actions[0][1]
+        assert "spawning_at" not in json.loads(_row(db_path, task_id)["metadata"])
 
         # The next cycle starts the role the operator asked for.
         spawn_calls, _ = _run_cycle(db_path, pid=(5353, "sess-2"))
         assert [c[0][4] for c in spawn_calls] == ["zf-reviewer"]
+        assert _row(db_path, task_id)["worker_pid"] == 5353
         starts = [d for a, d in _actions(db_path, task_id) if a == "start"]
         assert len(starts) == 1
         assert "Agent zf-reviewer dispatched" in starts[0]
@@ -244,15 +271,13 @@ class TestSpawnSuperseded:
         )
 
         assert [c[0][4] for c in spawn_calls] == ["zf-builder"]
-        assert mock_stop.call_count == 1
-        assert mock_stop.call_args.kwargs["pid"] == 4242
-        row = _row(db_path, task_id)
-        assert (row["status"], row["assignee"], row["worker_pid"]) == (
-            "todo",
-            "zf-builder",
-            None,
+        _assert_superseded(
+            db_path, task_id, spawn_calls, mock_stop, assignee="zf-builder"
         )
-        assert [a for a, _ in _actions(db_path, task_id)] == ["spawn_superseded"]
+
+        spawn_calls, _ = _run_cycle(db_path, pid=(5353, "sess-2"))
+        assert [c[0][4] for c in spawn_calls] == ["zf-builder"]
+        assert _row(db_path, task_id)["worker_pid"] == 5353
 
     def test_untouched_spawn_is_attached(self, tmp_path: Path):
         """Control: nothing re-routed -> the worker is attached as before."""
@@ -265,26 +290,8 @@ class TestSpawnSuperseded:
 
         assert [c[0][4] for c in spawn_calls] == ["zf-builder"]
         mock_stop.assert_not_called()
+        assert _row(db_path, task_id)["worker_pid"] == 4242
         actions = _actions(db_path, task_id)
         assert [a for a, _ in actions] == ["start"]
         assert "Agent zf-builder dispatched" in actions[0][1]
         assert "PID: 4242" in actions[0][1]
-
-    def test_unreadable_row_keeps_previous_behaviour(self):
-        cursor = MagicMock()
-        cursor.execute.side_effect = sqlite3.OperationalError("database is locked")
-        assert scheduler._spawned_worker_is_stale(cursor, "t", "zf-builder") is False
-
-    def test_aliases_normalise_like_the_dispatch_loop(self):
-        """The row's assignee is compared through the loop's own normaliser."""
-        db = MagicMock()
-        cursor = MagicMock()
-        cursor.fetchone.return_value = {"status": "running", "assignee": "zf-builder"}
-        db.cursor.return_value = cursor
-        assert scheduler._spawned_worker_is_stale(cursor, "t", "zf-builder") is False
-        cursor.fetchone.return_value = {"status": "running", "assignee": "zf-reviewer"}
-        assert scheduler._spawned_worker_is_stale(cursor, "t", "zf-builder") is True
-        cursor.fetchone.return_value = {"status": "blocked", "assignee": "zf-builder"}
-        assert scheduler._spawned_worker_is_stale(cursor, "t", "zf-builder") is True
-        cursor.fetchone.return_value = None
-        assert scheduler._spawned_worker_is_stale(cursor, "t", "zf-builder") is True

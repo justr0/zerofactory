@@ -25,6 +25,8 @@ import sqlite3
 from pathlib import Path
 from typing import Callable, Mapping
 
+from .config import _paths
+
 EXECUTION_ID_ENV = "ZEROFACTORY_WORKER_EXECUTION_ID"
 SESSION_ID_ENV = "HERMES_SESSION_ID"
 
@@ -132,24 +134,14 @@ def _own_profile_state_db(actor: str) -> Path | None:
     directory nor the global ``~/.hermes/state.db`` (the general resolver's last
     resort, holding the human operator's sessions) can ever be read as a worker's.
     """
-    try:
-        from paths import (  # type: ignore
-            HUMAN,
-            UNASSIGNED,
-            _plugin_profiles_root,
-            get_hermes_profiles_root,
-            normalize_assignee,
-        )
-    except ImportError:
+    profile = _paths.normalize_assignee(actor)
+    if profile in (_paths.UNASSIGNED, _paths.HUMAN):
         return None
     try:
-        profile = normalize_assignee(actor)
-        if profile in (UNASSIGNED, HUMAN):
-            return None
-        candidate = get_hermes_profiles_root() / profile / "state.db"
+        candidate = _paths.get_hermes_profiles_root() / profile / "state.db"
         if candidate.is_file():
             return candidate
-        plugin_root = _plugin_profiles_root()
+        plugin_root = _paths._plugin_profiles_root()
         if plugin_root is not None:
             candidate = plugin_root / profile / "state.db"
             if candidate.is_file():

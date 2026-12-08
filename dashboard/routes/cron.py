@@ -21,58 +21,53 @@ _DASHBOARD_ROOT = str(Path(__file__).resolve().parent.parent)
 if _DASHBOARD_ROOT not in sys.path:
     sys.path.insert(0, _DASHBOARD_ROOT)
 
-from settings import (
-    DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-    DEFAULT_IDLE_SCAN_MAX_TODO,
-    _parse_bool,
-)
+_FLAT_IMPORTS = __package__ in ("dashboard.routes", "routes")
+
+if _FLAT_IMPORTS:
+    from settings import (
+        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
+        DEFAULT_IDLE_SCAN_MAX_TODO,
+        _parse_bool,
+    )
+else:
+    from ...settings import (
+        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
+        DEFAULT_IDLE_SCAN_MAX_TODO,
+        _parse_bool,
+    )
 
 from fastapi import APIRouter, HTTPException
 
-try:
-    from ..db import get_db_conn, init_db, row_to_dict
-    from ..models import CronJobUpdate, CronToggleRequest
-except (ImportError, ValueError):
+if __package__ == "routes":
     from db import get_db_conn, init_db, row_to_dict  # type: ignore
     from models import CronJobUpdate, CronToggleRequest  # type: ignore
+else:
+    from ..db import get_db_conn, init_db, row_to_dict
+    from ..models import CronJobUpdate, CronToggleRequest
 
 try:
-    from dispatcher.scanner import (
-        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-        DEFAULT_IDLE_SCAN_MAX_TODO,
-        _active_scanners,
-        get_active_scanner_pids,
-        get_scanner_cron_config,
-        kill_board_scanner,
-        spawn_board_scanner,
-    )
-    from dispatcher.scheduler import run_dispatch_cycle
-    from dispatcher.worktree import resolve_task_repo_path
-    from settings import load_settings
-except Exception:
-    try:
-        from ...dispatcher.scanner import (
-            DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-            DEFAULT_IDLE_SCAN_MAX_TODO,
-            _active_scanners,
+    if _FLAT_IMPORTS:
+        from dispatcher.scanner import (
             get_active_scanner_pids,
             get_scanner_cron_config,
             kill_board_scanner,
             spawn_board_scanner,
         )
-        from ...dispatcher.scheduler import run_dispatch_cycle
+        from dispatcher.worktree import resolve_task_repo_path
+    else:
+        from ...dispatcher.scanner import (
+            get_active_scanner_pids,
+            get_scanner_cron_config,
+            kill_board_scanner,
+            spawn_board_scanner,
+        )
         from ...dispatcher.worktree import resolve_task_repo_path
-        from ...settings import load_settings
-    except Exception:
-        _active_scanners = {}  # type: ignore
-        get_active_scanner_pids = lambda: {}  # type: ignore
-        kill_board_scanner = lambda slug: True  # type: ignore
-        get_scanner_cron_config = None  # type: ignore
-        spawn_board_scanner = None  # type: ignore
-        resolve_task_repo_path = None  # type: ignore
-        run_dispatch_cycle = None  # type: ignore
-        load_settings = None  # type: ignore
-
+except Exception:
+    get_active_scanner_pids = lambda **kwargs: {}  # type: ignore
+    kill_board_scanner = lambda slug: True  # type: ignore
+    get_scanner_cron_config = None  # type: ignore
+    spawn_board_scanner = None  # type: ignore
+    resolve_task_repo_path = None  # type: ignore
 
 _log = logging.getLogger(__name__)
 
@@ -93,6 +88,15 @@ def list_builtin_jobs(
 def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     jobs: List[Dict[str, Any]] = []
     cursor = conn.cursor()
+
+    main_database = next(
+        (
+            Path(row[2]).expanduser().resolve()
+            for row in conn.execute("PRAGMA database_list").fetchall()
+            if row[1] == "main" and row[2]
+        ),
+        None,
+    )
 
     raw_settings: Dict[str, str] = {}
     try:
@@ -148,7 +152,11 @@ def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any
     except Exception:
         boards = []
 
-    active_pids = get_active_scanner_pids() if get_active_scanner_pids else {}
+    active_pids = (
+        get_active_scanner_pids(db_path=main_database)
+        if get_active_scanner_pids
+        else {}
+    )
 
     for b in boards:
         b_dict = (
@@ -169,11 +177,13 @@ def _list_builtin_jobs_with_conn(conn: sqlite3.Connection) -> List[Dict[str, Any
         }
         if get_scanner_cron_config:
             try:
-                scanner_cfg = get_scanner_cron_config(slug, cursor=cursor)
+                scanner_cfg = get_scanner_cron_config(
+                    slug, cursor=cursor, db_path=main_database
+                )
             except Exception:
                 pass
 
-        is_running = slug in active_pids or slug in _active_scanners
+        is_running = slug in active_pids
         is_enabled = scanner_cfg.get("enabled", False) and scanner_cfg.get(
             "scan_on_idle", False
         )
@@ -243,19 +253,28 @@ def ensure_builtin_cron_jobs(
 
 def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
     """Trigger an immediate run of a periodic automation job."""
-    init_db()
     if job_id == "zero-factory-task-queue-check":
-        if run_dispatch_cycle:
-            try:
-                res = run_dispatch_cycle()
-                return {
-                    "ok": True,
-                    "message": f"Dispatched cycle: {res.get('reaped', 0)} reaped, {res.get('dispatched', 0)} dispatched",
-                }
-            except Exception as e:
-                return {"ok": False, "error": f"Dispatch cycle error: {e}"}
-        return {"ok": True, "message": "Queue watchdog triggered"}
+        try:
+            if _FLAT_IMPORTS:
+                from dispatcher.scheduler import run_dispatch_cycle
+            else:
+                from ...dispatcher.scheduler import run_dispatch_cycle
 
+            res = run_dispatch_cycle(prepare=init_db)
+            if not res["ok"]:
+                return res
+            if res.get("skipped"):
+                reason = res["reason"]
+                msg = f"Dispatch skipped: {reason}"
+                return {"ok": True, "skipped": True, "reason": reason, "message": msg}
+            return {
+                "ok": True,
+                "message": f"Dispatched cycle: {res.get('reaped', 0)} reaped, {res.get('dispatched', 0)} dispatched",
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Dispatch cycle error: {e}"}
+
+    init_db()
     if job_id.startswith("zero-factory-improvement-scanner-"):
         slug = job_id[len("zero-factory-improvement-scanner-") :]
         if spawn_board_scanner:
@@ -465,9 +484,9 @@ def run_builtin_cron_job(job_id: str):
     """Trigger an immediate run of a built-in Zero Factory cron job."""
     res = trigger_builtin_job(job_id)
     if not res.get("ok"):
-        raise HTTPException(
-            status_code=400, detail=res.get("error", "Failed to run job")
-        )
+        if message := res.get("message"):
+            raise HTTPException(409, detail=message)
+        raise HTTPException(400, detail=res.get("error", "Failed to run job"))
     return res
 
 

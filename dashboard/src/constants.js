@@ -29,7 +29,7 @@ export const COLUMNS = [
     icon: "⚡",
     dotColor: "#fbbf24",
     role: "Active AI & Packaging",
-    desc: "Active worker sessions inside isolated Git worktrees plus deterministic precommit and PR packaging.",
+    desc: "Worker and packaging tasks in the Running lane. Check each card for confirmed activity.",
     stages: ["grill", "spec_draft", "spec_audit", "building", "packaging", "review", "recovery"]
   },
   {
@@ -63,7 +63,7 @@ export const STAGE_META = {
   packaging:      { label: "Precommit & PR",     actor: "dispatcher",      icon: "📦", badgeClass: "bg-sky-500/15 border-sky-500/30 text-sky-300",         dotClass: "bg-sky-400 zfk-pulse-active", urgency: 99 },
   review:         { label: "PR Review",          actor: "zf-reviewer",     icon: "🔍", badgeClass: "bg-cyan-500/15 border-cyan-500/30 text-cyan-300",      dotClass: "bg-cyan-400 zfk-pulse-active", urgency: 99 },
   recovery:       { label: "AI Recovery",        actor: "zf-orchestrator", icon: "🩺", badgeClass: "bg-amber-500/20 border-amber-500/40 text-amber-200",   dotClass: "bg-amber-400 zfk-pulse-active", urgency: 99 },
-  awaiting_merge: { label: "Waiting for Merge",  actor: "human",           icon: "🟢", badgeClass: "bg-teal-500/15 border-teal-500/30 text-teal-300",      dotClass: "bg-teal-400 zfk-pulse-active", urgency: 0 },
+  awaiting_merge: { label: "Human PR check",     actor: "human",           icon: "🔎", badgeClass: "bg-teal-500/15 border-teal-500/30 text-teal-300",      dotClass: "bg-teal-400 zfk-pulse-active", urgency: 0 },
   blocked:        { label: "Blocked",            actor: "human",           icon: "🛑", badgeClass: "bg-rose-500/15 border-rose-500/30 text-rose-300",      dotClass: "bg-rose-400 zfk-pulse-active", urgency: 3 },
   done:           { label: "Done",               actor: "human",           icon: "✅", badgeClass: "bg-violet-500/15 border-violet-500/30 text-violet-300", dotClass: "bg-violet-400", urgency: 99 }
 };

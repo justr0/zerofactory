@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 import subprocess
@@ -197,6 +196,7 @@ def digest_board_memories_context(
     if not board_slug:
         return ""
 
+    db_path = str(db_path or get_db_path())
     memories: list[dict[str, Any]] = []
 
     # 1. Use Mem0 semantic search if task_context is provided
@@ -217,7 +217,7 @@ def digest_board_memories_context(
 
     # 2. Direct SQLite fallback if search_board_memories returned empty
     if not memories:
-        target_db = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        target_db = Path(db_path)
         if target_db.exists():
             try:
                 with (
@@ -285,7 +285,7 @@ def digest_board_architecture_context(
     if not board_slug:
         return ""
 
-    target_db = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
+    target_db = Path(db_path or get_db_path())
     if not target_db.exists():
         return ""
 
@@ -354,7 +354,7 @@ def digest_parent_and_peer_tasks_context(
     if not task_id:
         return ""
 
-    target_db = Path(db_path or os.environ.get("ZEROFACTORY_DB") or get_db_path())
+    target_db = Path(db_path or get_db_path())
     if not target_db.exists():
         return ""
 
