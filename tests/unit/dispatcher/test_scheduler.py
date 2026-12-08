@@ -315,27 +315,12 @@ def test_dispatch_skips_recovered_task_while_worker_group_is_alive(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
-def test_dispatch_waits_for_descendant_after_reaping_tracked_child(tmp_path: Path):
+def test_dispatch_retains_handle_until_remaining_group_member_exits(tmp_path: Path):
     """An exited tracked parent does not permit takeover while its group survives."""
     from dispatcher.config import _active_workers
 
     db_path = tmp_path / "descendant-worker.db"
     _init_test_db(db_path)
-    marker = tmp_path / "descendant-started"
-    child_code = "import time; time.sleep(30)"
-    parent_code = (
-        "import pathlib, subprocess, sys, time; "
-        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
-        f"pathlib.Path({str(marker)!r}).touch(); time.sleep(0.2)"
-    )
-    worker = subprocess.Popen(
-        [sys.executable, "-c", parent_code], start_new_session=True
-    )
-    deadline = time.monotonic() + 5
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert marker.exists()
-    time.sleep(0.3)
     task_id = "t-descendant-worker"
     now = int(time.time())
     _insert_task(
@@ -344,34 +329,41 @@ def test_dispatch_waits_for_descendant_after_reaping_tracked_child(tmp_path: Pat
         title="Recovered task",
         status="todo",
         assignee="zf-builder",
-        worker_pid=worker.pid,
-        metadata=json.dumps(
-            {
-                "worker_pid": worker.pid,
-                "sessions": [{"session_id": "old-session", "status": "ongoing"}],
-            }
-        ),
+        metadata='{"sessions":[{"session_id":"old-session","status":"ongoing"}]}',
         updated_at=now,
         created_at=now,
     )
     spawn = MagicMock(return_value=(8187, "new-session"))
 
-    try:
+    # Keep both group members as direct children so the test can reap the last
+    # member itself, even on hosts whose PID 1 does not reap orphaned zombies.
+    command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, process_group=0) as worker:
+        assert worker.stdin is not None
         with (
+            subprocess.Popen(
+                command, stdin=subprocess.PIPE, process_group=worker.pid
+            ) as member,
             patch.dict(_active_workers, {task_id: worker}),
             patch("dispatcher.process_manager.os.killpg", wraps=os.killpg) as killpg,
             _dispatch_context(db_path, tmp_path, spawn),
         ):
+            assert member.stdin is not None
+            worker.stdin.close()
+            # This case exercises retention of the handle, not reaping the leader.
+            assert worker.wait(timeout=5) == 0
+            for cycle in (1, 2):
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                spawn.assert_not_called()
+                assert _active_workers[task_id] is worker
+                assert killpg.call_args_list == [((worker.pid, 0),)] * cycle
+
+            member.stdin.close()
+            assert member.wait(timeout=5) == 0
             assert run_dispatch_cycle(db_path)["ok"] is True
-        spawn.assert_not_called()
-        assert worker.returncode is not None
-        assert killpg.call_args_list == [((worker.pid, 0),)]
-    finally:
-        try:
-            os.killpg(worker.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        worker.wait(timeout=5)
+            spawn.assert_called_once()
+            assert task_id not in _active_workers
+            assert killpg.call_args_list == [((worker.pid, 0),)] * 3
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")

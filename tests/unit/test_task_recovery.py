@@ -96,9 +96,12 @@ class TestTaskRecovery(unittest.TestCase):
         )
         self.assertTrue(moved["ok"])
         with sqlite3.connect(str(self.db_path)) as conn:
-            assert conn.execute(
-                "SELECT blocked_reason FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()[0] == "Operator pause"
+            assert (
+                conn.execute(
+                    "SELECT blocked_reason FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()[0]
+                == "Operator pause"
+            )
 
         # 2. Recover as zf-orchestrator
         res = recover_task(
@@ -251,9 +254,7 @@ class TestTaskRecovery(unittest.TestCase):
                 patch("dispatcher.reaper._cleanup_reaped_worker"),
             ):
                 self.assertEqual(
-                    reap_active_workers(
-                        conn.cursor(), now=77890, db_path=self.db_path
-                    ),
+                    reap_active_workers(conn.cursor(), now=77890, db_path=self.db_path),
                     0,
                 )
 
@@ -269,9 +270,7 @@ class TestTaskRecovery(unittest.TestCase):
                 "Keep the recovery guidance",
             )
             self.assertEqual(saved_metadata["recovered_by"], "user")
-            self.assertEqual(
-                saved_metadata["worker_execution_id"], execution_id
-            )
+            self.assertEqual(saved_metadata["worker_execution_id"], execution_id)
         finally:
             conn.close()
 
@@ -395,7 +394,7 @@ class TestTaskRecovery(unittest.TestCase):
                 worker.terminate()
                 worker.wait(timeout=5)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    @unittest.skipUnless(hasattr(os, "waitid"), "Non-reaping exit observation required")
     def test_recovered_tracked_child_exit_is_reaped_before_redispatch(self):
         """Recover preserves the child; dispatch polls/reaps it before takeover."""
         import dispatcher
@@ -455,7 +454,7 @@ class TestTaskRecovery(unittest.TestCase):
                 recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
                 self.assertEqual(recovered["status"], "todo")
                 worker.terminate()
-                worker.wait(timeout=5)
+                os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
                 self.assertTrue(run_dispatch_cycle(self.db_path)["ok"])
                 self.assertNotIn(task_id, _active_workers)
 

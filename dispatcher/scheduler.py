@@ -2174,7 +2174,9 @@ def _previous_worker_group_is_alive(
     ):
         return True
     if (
-        metadata_pid is not None and worker_pid is not None and metadata_pid != worker_pid
+        metadata_pid is not None
+        and worker_pid is not None
+        and metadata_pid != worker_pid
     ):
         return True
     pid = metadata_pid if metadata_pid is not None else worker_pid

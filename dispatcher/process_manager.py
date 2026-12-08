@@ -104,8 +104,6 @@ class ProcessGroupSignalSentUnconfirmed(RuntimeError):
     """At least one worker signal was sent, but teardown could not be confirmed."""
 
 
-
-
 _StopMarkerAttempt = dict[str, int | float | str]
 
 
@@ -121,12 +119,16 @@ def database_path_for_connection(
     try:
         row = conn.execute("PRAGMA database_list").fetchone()
     except sqlite3.Error as exc:
-        raise RuntimeError("Cannot determine the database path for worker markers") from exc
+        raise RuntimeError(
+            "Cannot determine the database path for worker markers"
+        ) from exc
     if row and row[2]:
         return Path(row[2]).expanduser().resolve()
     # SQLite in-memory connections have no file identity; use the caller's
     # known path when available, otherwise use the configured path.
     return _effective_marker_db_path(fallback)
+
+
 _WORKER_DB_PATH_ATTR = "_zerofactory_worker_db_path"
 
 
@@ -167,12 +169,14 @@ def _proc_stat_identity(pid: int) -> tuple[int, int, int] | None | object:
 
 def _kernel_boot_id() -> str | None:
     try:
-        value = Path("/proc/sys/kernel/random/boot_id").read_text(
-            encoding="ascii"
-        ).strip()
+        value = (
+            Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        )
     except (OSError, UnicodeError):
         return None
     return value or None
+
+
 def _pid_namespace_identity(pid: int) -> tuple[int, int] | None:
     """Return the PID namespace visible through procfs for a process."""
     if sys.platform != "linux":
@@ -206,13 +210,12 @@ def _proc_self_resolves_to_pid(pid: int) -> bool:
         return os.readlink("/proc/self") == str(pid)
     except OSError:
         return False
+
+
 def _procfs_matches_pid_namespace(namespace: tuple[int, int]) -> bool:
     """Confirm procfs PID lookups address this process in the expected namespace."""
     pid = os.getpid()
-    return (
-        _proc_self_resolves_to_pid(pid)
-        and _pid_namespace_identity(pid) == namespace
-    )
+    return _proc_self_resolves_to_pid(pid) and _pid_namespace_identity(pid) == namespace
 
 
 def _procfs_group_exempts_current_thread(gid: bytes) -> bool:
@@ -277,11 +280,7 @@ def _procfs_mount_allows_complete_census() -> bool:
         mount, separator, filesystem = line.partition(b" - ")
         mount_fields = mount.split()
         filesystem_fields = filesystem.split(None, 2)
-        if (
-            not separator
-            or len(mount_fields) < 6
-            or len(filesystem_fields) != 3
-        ):
+        if not separator or len(mount_fields) < 6 or len(filesystem_fields) != 3:
             return False
 
         proc_mounts[mount_fields[0]] = (
@@ -377,7 +376,6 @@ def _identity_pid_namespace(
     return int(device), int(inode)
 
 
-
 def _windows_job_object_name(token: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         raise ValueError("Invalid worker job token")
@@ -450,6 +448,7 @@ def _windows_job_active_processes(job: Any) -> int | None:
     ):
         return None
     return int(info.ActiveProcesses)
+
 
 def _windows_job_contains_pid(
     job: Any, pid: int, expected_creation_time: int | None = None
@@ -664,16 +663,12 @@ def _windows_resume_suspended_process(pid: int) -> bool:
         kernel32.CloseHandle(thread)
 
 
-def _windows_job_done_path(
-    token: str, db_path: str | Path | None = None
-) -> Path:
+def _windows_job_done_path(token: str, db_path: str | Path | None = None) -> Path:
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         raise ValueError("Invalid worker job token")
     database = _effective_marker_db_path(db_path)
     return (
-        database.parent
-        / f".{database.name}.zerofactory"
-        / f"worker_job_{token}.done"
+        database.parent / f".{database.name}.zerofactory" / f"worker_job_{token}.done"
     )
 
 
@@ -774,15 +769,9 @@ def _windows_process_exit_is_stable(
                 if actual_creation_time is not None
                 else _windows_process_has_exited(pid) is True
             )
-            if (
-                not exited
-                and proc is not None
-                and getattr(proc, "pid", None) == pid
-            ):
+            if not exited and proc is not None and getattr(proc, "pid", None) == pid:
                 exited = (
-                    _windows_pinned_process_has_exited(
-                        proc, expected_creation_time
-                    )
+                    _windows_pinned_process_has_exited(proc, expected_creation_time)
                     is True
                 )
         if not exited:
@@ -808,9 +797,7 @@ def _windows_job_absence_is_confirmed(
             return True
     if not _windows_job_done_marker_confirmed(token, db_path, boot_id):
         return False
-    return pid is None or _windows_process_exit_is_stable(
-        pid, expected_creation_time
-    )
+    return pid is None or _windows_process_exit_is_stable(pid, expected_creation_time)
 
 
 def windows_job_tree_gone(
@@ -856,9 +843,7 @@ def _windows_job_reservation_boot_id(
     return None
 
 
-def windows_job_tree_active(
-    token: str, db_path: str | Path | None = None
-) -> bool:
+def windows_job_tree_active(token: str, db_path: str | Path | None = None) -> bool:
     """Return true for a live or unknown Job; only proven absence is inactive."""
     if not IS_WINDOWS or not re.fullmatch(r"[0-9a-f]{32}", token):
         return True
@@ -881,6 +866,7 @@ def windows_job_tree_active(
         return active is None or active > 0
     finally:
         _windows_close_handle(job)
+
 
 def _reserve_windows_job_done_path(
     token: str, db_path: str | Path | None = None, boot_id: str | None = None
@@ -944,7 +930,6 @@ def _spawn_windows_job_guardian(
         os.set_handle_inheritable(job_handle, False)
 
 
-
 def _windows_terminate_job_handle(job: Any) -> bool:
     import ctypes
     from ctypes import wintypes
@@ -981,9 +966,7 @@ def _spawn_windows_job_process(
         startupinfo = popen_kwargs.pop("startupinfo", None)
         if startupinfo is None:
             startupinfo = subprocess.STARTUPINFO()
-        startup_attributes = dict(
-            getattr(startupinfo, "lpAttributeList", None) or {}
-        )
+        startup_attributes = dict(getattr(startupinfo, "lpAttributeList", None) or {})
         inherited_handles = list(startup_attributes.get("handle_list", ()))
         if job_handle not in inherited_handles:
             inherited_handles.append(job_handle)
@@ -1010,9 +993,7 @@ def _spawn_windows_job_process(
         if not _windows_assign_process_to_job(job, proc):
             raise OSError("Could not confirm worker Job Object assignment")
         assigned = True
-        guardian = _spawn_windows_job_guardian(
-            job_handle, token, database, boot_id
-        )
+        guardian = _spawn_windows_job_guardian(job_handle, token, database, boot_id)
         setattr(proc, _WORKER_JOB_GUARDIAN_ATTR, guardian)
         _WINDOWS_JOB_GUARDIANS[token] = guardian
         if (
@@ -1060,9 +1041,7 @@ def _spawn_windows_job_process(
                 )
                 if type(expected_creation_time) is int:
                     process_waited = (
-                        _windows_pinned_process_has_exited(
-                            proc, expected_creation_time
-                        )
+                        _windows_pinned_process_has_exited(proc, expected_creation_time)
                         is True
                     )
             try:
@@ -1136,6 +1115,7 @@ def _close_windows_job_for_process(
                 except AttributeError:
                     pass
 
+
 def transfer_windows_job_handle_to_guardian(
     proc: subprocess.Popen | None,
 ) -> bool:
@@ -1160,7 +1140,6 @@ def transfer_windows_job_handle_to_guardian(
         return False
     _close_local_windows_job_handle(proc)
     return True
-
 
 
 def _windows_process_creation_time(pid: int) -> int | None:
@@ -1411,6 +1390,7 @@ def _linux_detached_process_identity(
         "pid_namespace": list(worker_namespace),
     }
 
+
 def _set_active_worker_db_identity(
     proc: subprocess.Popen,
     db_path: str | Path | None = None,
@@ -1489,7 +1469,6 @@ def get_worker_process_identity(
     if identity.get("db_path") != os.fspath(database):
         return None
     return dict(identity)
-
 
 
 def _stop_marker_locations(
@@ -1614,7 +1593,9 @@ def _stop_marker_lock(root: Path):
                 flags |= os.O_NOFOLLOW
             fd = os.open(lock_path, flags, 0o600)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise StopMarkerError(f"Stop-marker lock is not a regular file: {lock_path}")
+            raise StopMarkerError(
+                f"Stop-marker lock is not a regular file: {lock_path}"
+            )
         _marker_flock(fd, _MARKER_LOCK_EX)
         try:
             yield
@@ -1655,9 +1636,7 @@ def _task_marker_hash(task_id: str) -> str:
     return hashlib.sha256(task_id.encode("utf-8")).hexdigest()
 
 
-def _stop_marker_path(
-    task_id: str, db_path: str | Path | None = None
-) -> Path:
+def _stop_marker_path(task_id: str, db_path: str | Path | None = None) -> Path:
     return _stop_markers_dir(db_path) / f"task-{_task_marker_hash(task_id)}.stop"
 
 
@@ -1669,7 +1648,9 @@ def _read_marker_record(
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise StopMarkerError(f"Could not inspect stop-marker record: {marker}") from exc
+        raise StopMarkerError(
+            f"Could not inspect stop-marker record: {marker}"
+        ) from exc
     if not stat.S_ISREG(info.st_mode):
         raise StopMarkerError(f"Stop-marker path is not a regular file: {marker}")
     try:
@@ -1689,7 +1670,9 @@ def _read_marker_record(
     except StopMarkerError:
         raise
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        raise StopMarkerError(f"Malformed or unreadable stop-marker record: {marker}") from exc
+        raise StopMarkerError(
+            f"Malformed or unreadable stop-marker record: {marker}"
+        ) from exc
 
     if not isinstance(record, dict) or record.get("task_hash") != task_hash:
         raise StopMarkerError(f"Malformed stop-marker record: {marker}")
@@ -1811,9 +1794,7 @@ def _sweep_stale_stop_markers(db_path: str | Path | None = None) -> None:
                 []
                 if mtime < cutoff
                 else [
-                    attempt
-                    for attempt in attempts
-                    if attempt["created_at"] >= cutoff
+                    attempt for attempt in attempts if attempt["created_at"] >= cutoff
                 ]
             )
             if len(fresh) == len(attempts):
@@ -1830,11 +1811,7 @@ def _sweep_stale_stop_markers(db_path: str | Path | None = None) -> None:
                     continue
 
 
-
-
-def _read_stop_marker(
-    task_id: str, db_path: str | Path | None = None
-) -> int | None:
+def _read_stop_marker(task_id: str, db_path: str | Path | None = None) -> int | None:
     task_hash = _task_marker_hash(task_id)
     with _locked_stop_marker_dir(db_path) as directory:
         attempts = _read_marker_record(directory / f"task-{task_hash}.stop", task_hash)
@@ -1946,8 +1923,7 @@ def consume_deliberate_stop(
         marker = directory / f"task-{task_hash}.stop"
         attempts = _read_marker_record(marker, task_hash)
         if not attempts or not any(
-            attempt["pid"] == reaped_pid
-            and attempt.get("execution_id") == execution_id
+            attempt["pid"] == reaped_pid and attempt.get("execution_id") == execution_id
             for attempt in attempts
         ):
             return False
@@ -1969,6 +1945,7 @@ def consume_deliberate_stop(
                     f"Could not consume stop-marker record: {marker}"
                 ) from exc
         return True
+
 
 def mark_residual_group_cleanup(
     task_id: str | None,
@@ -2055,9 +2032,7 @@ def consume_residual_group_cleanup(
             attempt["pid"] == cleanup_pid for attempt in attempts
         ):
             return False
-        remaining = [
-            attempt for attempt in attempts if attempt["pid"] != cleanup_pid
-        ]
+        remaining = [attempt for attempt in attempts if attempt["pid"] != cleanup_pid]
         if remaining:
             _write_marker_record(marker, task_hash, remaining)
         else:
@@ -2069,11 +2044,11 @@ def consume_residual_group_cleanup(
                 ) from exc
         return True
 
+
 class ProcessState(str, enum.Enum):
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     CRASHED = "CRASHED"
-
 
 
 def _windows_parent_pid_map() -> dict[int, int] | None:
@@ -2294,8 +2269,7 @@ def _cleanup_worker_process_state(
                 if (
                     _active_workers.get(task_id) is proc
                     and _active_worker_db_identity(proc) == database
-                    and getattr(proc, _WORKER_IDENTITY_ATTR, None)
-                    == dict(identity)
+                    and getattr(proc, _WORKER_IDENTITY_ATTR, None) == dict(identity)
                 ):
                     _active_workers.pop(task_id, None)
                 else:
@@ -2329,8 +2303,7 @@ def cleanup_stopped_task_worker(
         if (
             proc is not None
             and _active_worker_db_identity(proc) == database
-            and getattr(proc, "_zerofactory_worker_execution_id", None)
-            == execution_id
+            and getattr(proc, "_zerofactory_worker_execution_id", None) == execution_id
             and isinstance(candidate, Mapping)
             and candidate_pid == proc_pid
             and _identity_matches_database(candidate, database)
@@ -2360,7 +2333,6 @@ def cleanup_stopped_task_worker(
         identity=identity,
         allow_stale_handle=True,
     )
-
 
 
 def is_signal_safe_target(value: object) -> bool:
@@ -2598,7 +2570,6 @@ def get_process_exit_code(
     return ProcessState.CRASHED, -1
 
 
-
 def _identity_fields(
     identity: Mapping[str, Any] | None,
 ) -> tuple[int, int, int, str, str, str] | None:
@@ -2631,7 +2602,6 @@ def _identity_fields(
         return None
 
 
-
 def _windows_identity_fields(
     identity: Mapping[str, Any] | None,
 ) -> tuple[int, int, str, str] | None:
@@ -2647,10 +2617,13 @@ def _windows_identity_fields(
         if (
             identity.get("platform") != "windows"
             or version not in (4, _WORKER_WINDOWS_IDENTITY_VERSION)
-            or (version == _WORKER_WINDOWS_IDENTITY_VERSION and (
-                not isinstance(boot_id, str)
-                or not re.fullmatch(r"[0-9a-f]{16}", boot_id)
-            ))
+            or (
+                version == _WORKER_WINDOWS_IDENTITY_VERSION
+                and (
+                    not isinstance(boot_id, str)
+                    or not re.fullmatch(r"[0-9a-f]{16}", boot_id)
+                )
+            )
             or not is_signal_safe_target(pid)
             or not isinstance(created, int)
             or isinstance(created, bool)
@@ -2798,8 +2771,11 @@ def _identity_group_state(
             return (
                 ("gone", pid)
                 if _windows_job_absence_is_confirmed(
-                    token, pid, creation_time, _db_path,
-                    _windows_identity_boot_id(identity)
+                    token,
+                    pid,
+                    creation_time,
+                    _db_path,
+                    _windows_identity_boot_id(identity),
                 )
                 else ("unknown", pid)
             )
@@ -2843,10 +2819,7 @@ def _worker_process_group_gone(
                 return False
         state, _target = _identity_group_state(identity, proc)
         return state == "gone"
-    return _wait_for_worker_group_gone(
-        identity, _GROUP_ABSENCE_POLL_SECONDS, sig=None
-    )
-
+    return _wait_for_worker_group_gone(identity, _GROUP_ABSENCE_POLL_SECONDS, sig=None)
 
 
 def _pidfd_signal_verified_member(
@@ -2995,8 +2968,7 @@ def _windows_terminate_verified_process(
         return False
     if job is None:
         if _windows_job_absence_is_confirmed(
-            token, _pid, _creation_time, _db_path,
-            _windows_identity_boot_id(identity)
+            token, _pid, _creation_time, _db_path, _windows_identity_boot_id(identity)
         ):
             if not defer_cleanup:
                 _close_windows_job_for_process(proc, wait_for_guardian=True)
@@ -3044,6 +3016,7 @@ def _windows_terminate_verified_process(
         raise
     finally:
         _windows_close_handle(job)
+
 
 def terminate_process_group(
     proc: subprocess.Popen | None,
@@ -3329,6 +3302,7 @@ def terminate_unidentified_spawned_process(
     except Exception:
         return False
 
+
 def scanner_process_tree_state(
     proc: subprocess.Popen | None,
     pid: int,
@@ -3345,9 +3319,7 @@ def scanner_process_tree_state(
         token = getattr(proc, _SCANNER_UNIDENTIFIED_TOKEN_ATTR, None)
     database = db_path or getattr(proc, _SCANNER_JOB_DB_PATH_ATTR, None)
     identity = identity or getattr(proc, _WORKER_IDENTITY_ATTR, None)
-    if not isinstance(token, str) or not _identity_matches_database(
-        identity, database
-    ):
+    if not isinstance(token, str) or not _identity_matches_database(identity, database):
         return "unknown"
     if IS_WINDOWS:
         fields = _windows_identity_fields(identity)
@@ -3472,9 +3444,7 @@ def release_scanner_process_resources(
     )
     boot_id = attributes.get(_WORKER_JOB_BOOT_ID_ATTR)
     if boot_id is None:
-        boot_id = _windows_identity_boot_id(
-            attributes.get(_WORKER_IDENTITY_ATTR)
-        )
+        boot_id = _windows_identity_boot_id(attributes.get(_WORKER_IDENTITY_ATTR))
     if not windows_job_tree_gone(job_token, database, boot_id):
         return False
     if guardian is not None:
@@ -3496,8 +3466,6 @@ def release_scanner_process_resources(
     return True
 
 
-
-
 def terminate_scanner_process(
     proc: subprocess.Popen | None,
     pid: int | None,
@@ -3508,9 +3476,8 @@ def terminate_scanner_process(
     identity: Mapping[str, Any] | None = None,
 ) -> bool:
     """Stop a scanner only through its DB-scoped persisted identity."""
-    if (
-        not is_signal_safe_target(pid)
-        or (proc is not None and getattr(proc, "pid", None) != pid)
+    if not is_signal_safe_target(pid) or (
+        proc is not None and getattr(proc, "pid", None) != pid
     ):
         return False
     if IS_WINDOWS:
@@ -3667,14 +3634,12 @@ def resolve_quarantined_worker_stop(
         or _identity_pid(record_identity) != record_pid
         or (
             identity is not None
-            and (
-                not isinstance(identity, Mapping)
-                or dict(identity) != record_identity
-            )
+            and (not isinstance(identity, Mapping) or dict(identity) != record_identity)
         )
     ):
         return None
     return record_pid, record_identity, record_execution_id
+
 
 def terminate_worker_process(
     proc: subprocess.Popen | None,
@@ -3782,9 +3747,7 @@ def terminate_worker_process(
         return False
     if group_gone:
         if not defer_cleanup:
-            _close_windows_job_for_process(
-                target_proc, wait_for_guardian=True
-            )
+            _close_windows_job_for_process(target_proc, wait_for_guardian=True)
         forget_own_marker()
         return True
     signal_started = [False]
@@ -3901,6 +3864,8 @@ def terminate_task_worker(
             identity=identity,
             allow_stale_handle=True,
         )
+
+
 def stop_task_worker(
     task_id: str,
     cursor: sqlite3.Cursor | None = None,
@@ -3935,9 +3900,7 @@ def stop_task_worker(
         if (
             cursor is None
             or not isinstance(worker_teardown_snapshot, Mapping)
-            or not {"status", "assignee", "metadata"}.issubset(
-                worker_teardown_snapshot
-            )
+            or not {"status", "assignee", "metadata"}.issubset(worker_teardown_snapshot)
             or not set(worker_teardown_snapshot).issubset(allowed_snapshot_fields)
         ):
             return False
@@ -4031,9 +3994,7 @@ def stop_task_worker(
             recorded_pid_value = raw_pid if raw_pid is not None else metadata_pid
             has_recorded_pid_evidence = recorded_pid_value is not None
             recorded_pid = (
-                _as_pid(raw_pid)
-                if raw_pid is not None
-                else _as_pid(metadata_pid)
+                _as_pid(raw_pid) if raw_pid is not None else _as_pid(metadata_pid)
             )
     if db_path is not None:
         marker_db_path = _effective_marker_db_path(db_path)
@@ -4119,11 +4080,7 @@ def stop_task_worker(
         pid = recorded_pid
     if pid is None and isinstance(recorded_identity, Mapping):
         pid = _as_pid(recorded_identity.get("pid"))
-    if (
-        pid is None
-        and proc is not None
-        and not snapshot_blocks_registry_fallback
-    ):
+    if pid is None and proc is not None and not snapshot_blocks_registry_fallback:
         pid = getattr(proc, "pid", None)
     if proc is not None and getattr(proc, "pid", None) != pid:
         proc = None
@@ -4189,4 +4146,3 @@ def stop_task_worker(
             allow_stale_handle=True,
         )
     return True
-
