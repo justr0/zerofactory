@@ -111,16 +111,30 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             (["dispatch"], "Dispatch result: Dispatch cycle complete:"),
             (["cron", "run", "zero-factory-task-queue-check"], "Dispatched cycle:"),
         )
+        identities = {
+            "HERMES_PROFILE": "zf-gatekeeper",
+            "HERMES_KANBAN_TASK": "task-under-dispatch",
+            "ZEROFACTORY_WORKER_EXECUTION_ID": "a" * 32,
+        }
         for args, success in commands:
             db = self.db_path.with_name(f"{args[0]}-cold.db")
-            env = dict(ZEROFACTORY_DB=str(db), HERMES_PROFILE="zf-reviewer")
-            with self.subTest(command=args), patch.dict(os.environ, env):
-                for key in ("HERMES_KANBAN_TASK", "ZEROFACTORY_WORKER_EXECUTION_ID"):
+            lock = db.with_suffix(".lock")
+            with patch.dict(
+                os.environ, ZEROFACTORY_DB=str(db), ZEROFACTORY_LOCK_PATH=str(lock)
+            ):
+                for key in identities:
                     os.environ.pop(key, None)
-                self.assertEqual(
-                    self._run_cli(args).strip(), "Dispatch skipped: dispatcher_disabled"
-                )
-                self.assertFalse(db.exists())
+                for key, value in identities.items():
+                    with (
+                        self.subTest(command=args, identity=key),
+                        patch.dict(os.environ, {key: value}),
+                    ):
+                        self.assertEqual(
+                            self._run_cli(args).strip(),
+                            "Dispatch skipped: dispatcher_disabled",
+                        )
+                        self.assertFalse(db.exists())
+                        self.assertFalse(lock.exists())
                 os.environ["HERMES_PROFILE"] = "default"
                 self.assertIn(success, self._run_cli(args))
                 uri = f"{db.as_uri()}?mode=ro"
