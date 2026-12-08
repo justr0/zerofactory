@@ -9386,6 +9386,25 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
                     "SELECT body FROM task_comments WHERE task_id = 't-no-diff-reaped'"
                 ).fetchone()[0]
                 assert "Last worker message: blocked pending approval" in comment
+                conn.execute(
+                    "INSERT INTO tasks (id, title, status) VALUES ('parent', 'Parent', 'done')"
+                )
+                conn.execute(
+                    "INSERT INTO task_links (parent_id, child_id, link_type) "
+                    "VALUES ('parent', 't-no-diff-reaped', 'blocks')"
+                )
+                conn.commit()
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                assert (
+                    conn.execute(
+                        "SELECT status FROM tasks WHERE id = 't-no-diff-reaped'"
+                    ).fetchone()[0]
+                    == "blocked"
+                )
+                comments = conn.execute(
+                    "SELECT body FROM task_comments WHERE task_id = 't-no-diff-reaped'"
+                )
+                assert [entry[0] for entry in comments] == [comment]
             else:
                 assert state["assignee"] == "zf-builder"
 
@@ -11099,6 +11118,7 @@ def test_reaped_builder_is_packaged(
         )
     if not changes_requested:
         metadata.update(
+            builder_completion_reported=execution_id,
             worker_failure_retries=1,
             last_worker_failure={"retcode": 130, "failed_at": now - 300},
         )
@@ -12641,13 +12661,21 @@ def test_pending_reviewer_handoff_without_resolved_target_preserves_markers(
     assert json.loads(state[3]) == metadata
 
 
-def test_package_phase_waits_for_live_worker_with_awaiting_pr(tmp_path: Path):
+@pytest.mark.skipif(not hasattr(os, "WNOWAIT"), reason="requires non-reaping waitid")
+def test_package_phase_waits_for_worker_reconciliation(tmp_path: Path, git_repo: Path):
     import dispatcher
+    from dispatcher.process_manager import is_pid_alive
 
     db_path = tmp_path / "live-packaging.db"
     _init_test_db(db_path)
     task_id = "t-live-package"
     workspace = _task_workspace(tmp_path, task_id)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", workspace],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
     now = int(time.time())
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute("INSERT INTO boards (slug, name) VALUES ('b1', 'Board 1')")
@@ -12659,40 +12687,55 @@ def test_package_phase_waits_for_live_worker_with_awaiting_pr(tmp_path: Path):
         )
 
     with (
-        patch.object(
-            dispatcher, "get_dispatcher_lock_path", return_value=tmp_path / "lock"
-        ),
-        patch.object(dispatcher, "reap_active_workers", return_value=0),
-        patch.object(dispatcher, "resolve_task_repo_path", return_value=tmp_path),
-        patch.object(
-            dispatcher, "spawn_agent_worker", return_value=(os.getpid(), "test-session")
-        ) as spawn,
+        subprocess.Popen(
+            [sys.executable, "-c", "input(); raise SystemExit(17)"],
+            stdin=subprocess.PIPE,
+        ) as worker,
+        patch.object(dispatcher, "reap_active_workers", return_value=0) as reap,
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "spawn_agent_worker") as spawn,
         patch("dispatcher.scheduler._package_candidate_safely") as package,
-        patch.dict(
-            os.environ,
-            {"ZEROFACTORY_SKIP_GIT": "1", "ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)},
-        ),
+        patch.dict(os.environ, {"ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)}),
     ):
+        spawn.return_value = (worker.pid, "test-session")
         assert run_dispatch_cycle(db_path)["ok"] is True
         spawn.assert_called_once()
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(db_path) as conn:
             status, pid, raw_meta = conn.execute(
                 "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
-            assert (status, pid) == ("running", os.getpid())
-            meta = json.loads(raw_meta)
-            meta["awaiting_pr"] = True
+            assert (status, pid) == ("running", worker.pid)
             conn.execute(
                 "UPDATE tasks SET metadata = ? WHERE id = ?",
-                (json.dumps(meta), task_id),
+                (json.dumps(dict(json.loads(raw_meta), awaiting_pr=True)), task_id),
             )
 
         os.environ["ZEROFACTORY_SKIP_GIT"] = ""
         assert run_dispatch_cycle(db_path)["ok"] is True
         package.assert_not_called()
-        with patch("dispatcher.scheduler.is_pid_alive", return_value=False):
-            assert run_dispatch_cycle(db_path)["ok"] is True
+
+        def exit_during_reap(*args, **kwargs):
+            assert worker.stdin is not None
+            worker.stdin.write(b"\n")
+            worker.stdin.flush()
+            os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
+            assert not is_pid_alive(worker.pid)
+            return 0  # The exit happened after this cycle's reaper probe.
+
+        reap.side_effect = exit_during_reap
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        package.assert_not_called()
+        assert worker.wait(timeout=5) == 17
+
+        # With the worker detached, the same checkout reaches the package call.
+        reap.side_effect = None
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET worker_pid = NULL, metadata = ? WHERE id = ?",
+                (json.dumps({"awaiting_pr": True}), task_id),
+            )
+        assert run_dispatch_cycle(db_path)["ok"] is True
         package.assert_called_once()
 
 

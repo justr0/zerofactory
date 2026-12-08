@@ -1184,28 +1184,47 @@ def _is_unattended_approval_failure(task_id: str) -> bool:
         return False
 
 
-def _builder_blocked_status(task_id: str) -> str | None:
+def _builder_final_status(
+    task_id: str, execution_id: str | None
+) -> tuple[str | None, str | None]:
     """Read the builder's machine-readable final status from its worker log."""
+    if not execution_id:
+        return None, None
     log_path = _worker_log_path(task_id)
-    if not log_path.is_file():
-        return None
+    separator = WORKER_LOG_DISPATCH_SEPARATOR.encode("ascii")
+    current = f"{WORKER_LOG_DISPATCH_SEPARATOR} {execution_id}".encode("utf-8")
     try:
-        size = log_path.stat().st_size
         with log_path.open("rb") as log_file:
-            if size > 16_384:
-                log_file.seek(size - 16_384)
-            tail = log_file.read().decode("utf-8", errors="ignore")
+            start = max(0, log_file.seek(0, 2) - 16_384)
+            log_file.seek(start)
+            if start:
+                log_file.readline()  # Do not interpret a partial status or separator.
+            tail = log_file.read()
+            _, boundary, after = tail.rpartition(b"\n" + separator)
+            if boundary:
+                header, _, tail = after.partition(b"\n")
+                if separator + header.rstrip(b"\r") != current:
+                    return None, None
+            else:
+                # The worker may have logged more than the final-status window.
+                # Verify the latest execution header without loading the whole log.
+                log_file.seek(0)
+                last_header = None
+                for line in log_file:
+                    if line.startswith(separator):
+                        last_header = line.rstrip(b"\r\n")
+                if last_header != current:
+                    return None, None
     except OSError:
-        return None
+        return None, None
 
-    for line in reversed(tail.splitlines()):
+    for line in reversed(tail.decode("utf-8", errors="replace").splitlines()):
         line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip(" \t│")
-        if line == WORKER_LOG_DISPATCH_SEPARATOR:
-            break
-        match = re.fullmatch(r"ZF_WORKER_STATUS: (COMPLETE|BLOCKED - (.+))", line)
-        if match:
-            return match.group(2)
-    return None
+        if line == "ZF_WORKER_STATUS: COMPLETE":
+            return "COMPLETE", None
+        if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", line):
+            return "BLOCKED", match.group(1)
+    return None, None
 
 
 # Ad-hoc reaper DB connections match the dispatcher convention
@@ -1655,6 +1674,16 @@ def reap_active_workers(
                     )
                 ):
                     missing_output = "Worker exited without saving a draft for this run"
+            blocked_report = None
+            if retcode == 0 and curr_asgn == "zf-builder" and row_status == "running":
+                final_status, blocked_report = _builder_final_status(
+                    task_id, worker_execution_id
+                )
+                if final_status is None and (
+                    not worker_execution_id
+                    or meta.get("builder_completion_reported") != worker_execution_id
+                ):
+                    missing_output = "Builder exited without a completion handoff or explicit COMPLETE status"
             if missing_output:
                 retcode = 1  # Use the existing failure budget for missing output.
 
@@ -1698,11 +1727,6 @@ def reap_active_workers(
                 target_asgn = curr_asgn
                 recovery_park_reason = None
 
-                blocked_report = (
-                    _builder_blocked_status(task_id)
-                    if curr_asgn == "zf-builder" and curr_stat == "running"
-                    else None
-                )
                 if blocked_report:
                     reason = f"Builder reported blocked: {blocked_report}"
                     meta["blocked_reason"] = reason

@@ -447,6 +447,7 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
             assignee="zf-builder",
             workspace_path=str(tmp_path),
             branch_name="task/large-prompt",
+            metadata='{"worker_execution_id": "exec-large-prompt"}',
         )
 
         assert pid == 777
@@ -465,7 +466,10 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
         assert b"ZF_WORKER_STATUS: BLOCKED - <brief reason>" in payload
         assert received["worker_stdin"].read() == payload
         worker_log = hermes_home / "logs" / "worker_large-prompt.log"
-        assert worker_spawner.WORKER_LOG_DISPATCH_SEPARATOR in worker_log.read_text()
+        assert (
+            f"{worker_spawner.WORKER_LOG_DISPATCH_SEPARATOR} exec-large-prompt"
+            in worker_log.read_text()
+        )
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 

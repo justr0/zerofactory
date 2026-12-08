@@ -62,9 +62,7 @@ def _register_test_worker(
 def _persist_worker_identity(
     conn: sqlite3.Connection, task_id: str, identity: dict
 ) -> dict:
-    row = conn.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
+    row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
     metadata = json.loads(row["metadata"])
     metadata["worker_process_identity"] = identity
     conn.execute(
@@ -76,7 +74,9 @@ def _persist_worker_identity(
 
 
 @contextmanager
-def _tracked_reaper_task(db_path, now, assignee, returncode, metadata, blocked_reason=None):
+def _tracked_reaper_task(
+    db_path, now, assignee, returncode, metadata, blocked_reason=None
+):
     with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         proc = MagicMock(pid=6402, _zerofactory_worker_execution_id="exec-reaper")
@@ -85,12 +85,19 @@ def _tracked_reaper_task(db_path, now, assignee, returncode, metadata, blocked_r
         try:
             started_at = now - 100
             session = dict(
-                session_id="session-reaper", agent=assignee, status="ongoing", started_at=started_at
+                session_id="session-reaper",
+                agent=assignee,
+                status="ongoing",
+                started_at=started_at,
             )
             meta = dict(
-                metadata, worker_pid=proc.pid, worker_execution_id="exec-reaper",
-                worker_process_identity=identity, session_id=session["session_id"],
-                started_at=started_at, sessions=[session],
+                metadata,
+                worker_pid=proc.pid,
+                worker_execution_id="exec-reaper",
+                worker_process_identity=identity,
+                session_id=session["session_id"],
+                started_at=started_at,
+                sessions=[session],
             )
             with conn:
                 conn.execute(
@@ -101,7 +108,14 @@ def _tracked_reaper_task(db_path, now, assignee, returncode, metadata, blocked_r
                     "INSERT INTO tasks (id, board_slug, title, status, assignee, worker_pid, "
                     "started_at, blocked_reason, metadata, created_at, updated_at) "
                     "VALUES ('t-reaper', 'reaper', 'Reap worker', 'running', ?, 6402, ?, ?, ?, ?, ?)",
-                    (assignee, started_at, blocked_reason, json.dumps(meta), started_at, started_at),
+                    (
+                        assignee,
+                        started_at,
+                        blocked_reason,
+                        json.dumps(meta),
+                        started_at,
+                        started_at,
+                    ),
                 )
             with patch("dispatcher.terminate_worker_process", return_value=True):
                 yield conn, proc
@@ -313,9 +327,12 @@ def test_reap_active_workers_parks_exhausted_stuck_task(tmp_path: Path):
         _, identity = _register_test_worker(conn, "t-stuck2", proc, db_path=marker_db)
         callbacks = []
         with patch("dispatcher.terminate_worker_process", return_value=True) as stop:
-            assert reap_active_workers(
-                conn.cursor(), now=now, post_commit_callbacks=callbacks
-            ) == 1
+            assert (
+                reap_active_workers(
+                    conn.cursor(), now=now, post_commit_callbacks=callbacks
+                )
+                == 1
+            )
             conn.commit()
         for callback in callbacks:
             callback()
@@ -460,7 +477,6 @@ def test_reaper_recovers_orphan_after_spawn_grace_expires():
     assert activity == 1
 
 
-
 def test_reaper_defers_identity_orphan_and_recovers_sibling():
     now = 5000
     orphan_identity = {"pid": 4321, "token": "unowned-legacy-identity"}
@@ -493,10 +509,13 @@ def test_reaper_defers_identity_orphan_and_recovers_sibling():
             "SELECT status FROM tasks WHERE id = 't-unrelated-orphan'"
         ).fetchone()
         assert sibling["status"] == "todo"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity "
-            "WHERE task_id = 't-unrelated-orphan' AND action = 'worker_recovered'"
-        ).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity "
+                "WHERE task_id = 't-unrelated-orphan' AND action = 'worker_recovered'"
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         _active_workers.pop("t-orphan-without-pid", None)
         conn.close()
@@ -549,10 +568,13 @@ def test_reaper_defers_untracked_pending_outcome_and_recovers_sibling(
             "SELECT status FROM tasks WHERE id = 't-pending-sibling'"
         ).fetchone()
         assert sibling["status"] == "todo"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity "
-            "WHERE task_id = 't-pending-sibling' AND action = 'worker_recovered'"
-        ).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity "
+                "WHERE task_id = 't-pending-sibling' AND action = 'worker_recovered'"
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         conn.close()
 
@@ -669,9 +691,7 @@ def test_reaper_preserves_pending_outcome_without_current_execution_id():
 
     try:
         with patch("dispatcher.reaper.transition_task") as transition:
-            assert (
-                _apply_pending_worker_transition(conn, task_id, metadata) is False
-            )
+            assert _apply_pending_worker_transition(conn, task_id, metadata) is False
 
         transition.assert_not_called()
         saved = json.loads(
@@ -916,9 +936,7 @@ def test_check_stuck_tasks_all_4_states(tmp_path: Path, monkeypatch):
         ),
         patch(
             "dispatcher.reaper._worker_process_identity",
-            side_effect=lambda task_id, *_args: (
-                {} if task_id == "t-timeout" else None
-            ),
+            side_effect=lambda task_id, *_args: {} if task_id == "t-timeout" else None,
         ),
     ):
         running_stuck = check_stuck_tasks(
@@ -955,9 +973,7 @@ def test_check_stuck_tasks_all_4_states(tmp_path: Path, monkeypatch):
     conn.close()
 
 
-def test_reap_active_workers_exit0_clears_worker_pid(
-    tmp_path: Path, monkeypatch
-):
+def test_reap_active_workers_exit0_clears_worker_pid(tmp_path: Path, monkeypatch):
     """Exit-0 builder transition moves the task to the deterministic
     packaging phase and clears the live worker identity (worker_pid /
     session_id / started_at) so the dead-PID branch has nothing to misfire on.
@@ -1006,6 +1022,7 @@ def test_reap_active_workers_exit0_clears_worker_pid(
         {
             "worker_pid": 4242,
             "worker_execution_id": "exec-t-exit0",
+            "builder_completion_reported": "exec-t-exit0",
             "session_id": "sess-abc",
             "started_at": now - 100,
             "sessions": [
@@ -1063,9 +1080,9 @@ def test_reap_active_workers_exit0_clears_worker_pid(
     assert saved_meta.get("worker_failure_retries") in (None, 0)
 
 
-@pytest.mark.parametrize("current_blocked", [True, False])
+@pytest.mark.parametrize("final_status", ["blocked", "complete", "prose", "stale"])
 def test_builder_exit0_only_uses_the_current_dispatch_status(
-    tmp_path: Path, monkeypatch, current_blocked: bool
+    tmp_path: Path, monkeypatch, final_status: str
 ):
     """A builder's machine-readable blocked final line must not enter packaging."""
     import dispatcher.reaper as reaper_module
@@ -1083,14 +1100,16 @@ def test_builder_exit0_only_uses_the_current_dispatch_status(
         now,
     )
     log_path = tmp_path / "worker.log"
+    separator = reaper_module.WORKER_LOG_DISPATCH_SEPARATOR
     log_path.write_text(
-        "ZF_WORKER_STATUS: BLOCKED - old dispatch\n"
-        f"{reaper_module.WORKER_LOG_DISPATCH_SEPARATOR}\n"
-        + (
-            "Blocked pending approval.\n│ ZF_WORKER_STATUS: BLOCKED - protected file approval required │\n"
-            if current_blocked
-            else "Worker finished with no explicit status.\n"
-        ),
+        f"\n{separator} previous-execution\nZF_WORKER_STATUS: BLOCKED - old dispatch\n"
+        + ("" if final_status == "stale" else f"\n{separator} exec-t-blocked-final\n")
+        + {
+            "blocked": "Blocked pending approval.\n│ ZF_WORKER_STATUS: BLOCKED - protected file approval required │\n",
+            "complete": "tool output\n" * 1800 + "ZF_WORKER_STATUS: COMPLETE\n",
+            "prose": "hermes: 'zerofactory' is not a `hermes` command.\nBlocked pending approval.\n",
+            "stale": "",
+        }[final_status],
         encoding="utf-8",
     )
     monkeypatch.setattr(reaper_module, "_worker_log_path", lambda _task_id: log_path)
@@ -1112,9 +1131,16 @@ def test_builder_exit0_only_uses_the_current_dispatch_status(
     metadata = json.loads(row["metadata"])
     assert "worker_execution_id" not in metadata
     assert "worker_process_identity" not in metadata
-    if not current_blocked:
+    if final_status == "complete":
         assert (row["status"], row["assignee"]) == ("running", "zf-builder")
         assert metadata["awaiting_pr"] is True
+        return
+    if final_status in {"prose", "stale"}:
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert "awaiting_pr" not in metadata
+        assert (
+            "without a completion handoff" in metadata["last_worker_failure"]["reason"]
+        )
         return
     assert (row["status"], row["assignee"]) == ("blocked", "human")
     assert metadata["blocked_reason_type"] == "human-gate"
@@ -1299,10 +1325,13 @@ def test_reaper_does_not_apply_stale_orphan_recovery(tmp_path, monkeypatch, chan
         stop.assert_not_called()
         row = conn.execute(
             "SELECT status, assignee, metadata, updated_at, worker_pid FROM tasks "
-            "WHERE id = ?", (task_id,)
+            "WHERE id = ?",
+            (task_id,),
         ).fetchone()
         assert row["status"] == "running"
-        assert row["assignee"] == ("zf-reviewer" if change == "routing" else "zf-builder")
+        assert row["assignee"] == (
+            "zf-reviewer" if change == "routing" else "zf-builder"
+        )
         assert row["metadata"] == current_metadata
         assert row["updated_at"] == (now if change == "claim_time" else now - 400)
         assert row["worker_pid"] == (2222 if change == "worker" else None)
@@ -1375,18 +1404,15 @@ def test_manual_reaper_validates_database_path_before_opening(
     validate_path.assert_called_once_with(db_path)
     connect.assert_not_called()
 
-def _insert_stuck_reaper_task(
-    db_file: Path, task_id: str, pid: int, now: int
-) -> str:
+
+def _insert_stuck_reaper_task(db_file: Path, task_id: str, pid: int, now: int) -> str:
     started_at = now - 100_000
     metadata = json.dumps(
         {
             "worker_pid": pid,
             "worker_execution_id": f"exec-{task_id}",
             "started_at": started_at,
-            "sessions": [
-                {"session_id": f"session-{task_id}", "status": "ongoing"}
-            ],
+            "sessions": [{"session_id": f"session-{task_id}", "status": "ongoing"}],
         }
     )
     with sqlite3.connect(db_file) as conn:
@@ -1410,7 +1436,9 @@ def _insert_quarantined_reaper_worker(
     identity = _worker_identity(pid, db_file, f"quarantine-{task_id}")
     with sqlite3.connect(db_file) as conn:
         conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
-        row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
         metadata = json.loads(row[0])
         metadata.pop("worker_pid", None)
         metadata.pop("worker_process_identity", None)
@@ -1508,15 +1536,11 @@ def test_reap_active_workers_defers_only_marker_write_failure(
             raise StopMarkerError(
                 "Malformed stop-marker record for task t-marker-failure"
             )
-        return real_mark(
-            task_id, pid, db_path=db_path, execution_id=execution_id
-        )
+        return real_mark(task_id, pid, db_path=db_path, execution_id=execution_id)
 
     monkeypatch.setattr(process_manager, "mark_deliberate_stop", fail_only_this_task)
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
     # The fake PID is absent; simulate a live group to exercise marker creation.
     post_commit_cleanup = []
     try:
@@ -1574,9 +1598,7 @@ def test_reap_stuck_tasks_bulk_defers_marker_failure_and_single_returns_deferred
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    bad_metadata = _insert_stuck_reaper_task(
-        db_file, "t-bad-marker", 6201, now
-    )
+    bad_metadata = _insert_stuck_reaper_task(db_file, "t-bad-marker", 6201, now)
     _insert_stuck_reaper_task(db_file, "t-normal-marker", 6202, now)
     import dispatcher.process_manager as process_manager
 
@@ -1584,12 +1606,8 @@ def test_reap_stuck_tasks_bulk_defers_marker_failure_and_single_returns_deferred
 
     def fail_only_bad_task(task_id, pid, db_path=None, execution_id=None):
         if task_id == "t-bad-marker":
-            raise StopMarkerError(
-                "Malformed stop-marker record for task t-bad-marker"
-            )
-        return real_mark(
-            task_id, pid, db_path=db_path, execution_id=execution_id
-        )
+            raise StopMarkerError("Malformed stop-marker record for task t-bad-marker")
+        return real_mark(task_id, pid, db_path=db_path, execution_id=execution_id)
 
     monkeypatch.setattr(process_manager, "mark_deliberate_stop", fail_only_bad_task)
     with sqlite3.connect(db_file) as conn:
@@ -1602,9 +1620,7 @@ def test_reap_stuck_tasks_bulk_defers_marker_failure_and_single_returns_deferred
             _register_test_worker(conn, task_id, proc, db_path=db_file)
 
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
     # The fake PIDs are absent; simulate live groups to exercise marker creation.
     try:
         with (
@@ -1625,17 +1641,13 @@ def test_reap_stuck_tasks_bulk_defers_marker_failure_and_single_returns_deferred
                 "t-normal-marker"
             ]
             assert result["deferred_count"] == 1
-            assert [task["id"] for task in result["deferred_tasks"]] == [
-                "t-bad-marker"
-            ]
+            assert [task["id"] for task in result["deferred_tasks"]] == ["t-bad-marker"]
             assert "stop marker" in result["deferred_tasks"][0]["reason"].lower()
             assert terminate_group.call_count == 1
             with sqlite3.connect(db_file) as conn:
                 rows = {
                     row[0]: (row[1], row[2])
-                    for row in conn.execute(
-                        "SELECT id, status, metadata FROM tasks"
-                    )
+                    for row in conn.execute("SELECT id, status, metadata FROM tasks")
                 }
             bad_status, bad_raw = rows["t-bad-marker"]
             assert bad_status == "running"
@@ -1648,9 +1660,7 @@ def test_reap_stuck_tasks_bulk_defers_marker_failure_and_single_returns_deferred
             assert _active_workers["t-bad-marker"].pid == 6201
             assert "t-normal-marker" not in _active_workers
 
-            single_result = reap_stuck_tasks(
-                task_id="t-bad-marker", db_path=db_file
-            )
+            single_result = reap_stuck_tasks(task_id="t-bad-marker", db_path=db_file)
             assert single_result["ok"] is True
             assert single_result["reaped_count"] == 0
             assert single_result["reaped_tasks"] == []
@@ -1680,13 +1690,13 @@ def test_reap_active_workers_defers_when_worker_stop_unconfirmed(
     proc.poll.return_value = None
     _register_test_worker(conn, task_id, proc)
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
 
     try:
         with (
-            patch("dispatcher.terminate_worker_process", return_value=False) as stop_worker,
+            patch(
+                "dispatcher.terminate_worker_process", return_value=False
+            ) as stop_worker,
             patch("dispatcher.reaper.transition_task") as transition,
         ):
             reaped = reap_active_workers(conn.cursor(), now=now)
@@ -1703,9 +1713,12 @@ def test_reap_active_workers_defers_when_worker_stop_unconfirmed(
         assert pending_timeout["pid"] == 6301
         assert pending_timeout["reason"].startswith("Exceeded running timeout")
         assert pending_timeout["timed_out_at"] == now
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
         assert _active_workers[task_id] is proc
     finally:
         _active_workers.pop(task_id, None)
@@ -1727,9 +1740,7 @@ def test_reap_stuck_tasks_bulk_defers_without_committed_intent_or_confirmed_stop
         conn.row_factory = sqlite3.Row
         _register_test_worker(conn, task_id, proc, db_path=db_file)
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
     if outer_transaction:
         from dispatcher import reaper
 
@@ -1743,7 +1754,9 @@ def test_reap_stuck_tasks_bulk_defers_without_committed_intent_or_confirmed_stop
         monkeypatch.setattr(reaper, "_open_reaper_conn", open_in_transaction)
 
     try:
-        with patch("dispatcher.terminate_worker_process", return_value=False) as stop_worker:
+        with patch(
+            "dispatcher.terminate_worker_process", return_value=False
+        ) as stop_worker:
             result = reap_stuck_tasks(db_path=db_file)
 
         assert result["ok"] is True
@@ -1880,7 +1893,9 @@ def test_batch_timeout_wins_over_later_worker_transition(
                             "reason": "Task worker evidence changed during teardown",
                         }
                     ]
-                    before = conn.execute("SELECT status, metadata FROM tasks").fetchone()
+                    before = conn.execute(
+                        "SELECT status, metadata FROM tasks"
+                    ).fetchone()
                     assert before["status"] == "running"
                     assert handoff.items() <= json.loads(before["metadata"]).items()
                     assert marker.exists()
@@ -1889,9 +1904,12 @@ def test_batch_timeout_wins_over_later_worker_transition(
                         _active_workers.pop(task_id)
                     elif replay == "exited":
                         proc.poll.return_value = -9
-                    assert reap_active_workers(
-                        conn.cursor(), now + 1, post_commit_callbacks=callbacks
-                    ) == 1
+                    assert (
+                        reap_active_workers(
+                            conn.cursor(), now + 1, post_commit_callbacks=callbacks
+                        )
+                        == 1
+                    )
                 else:
                     assert result["reaped_count"] == 1
                     assert result["deferred_tasks"] == []
@@ -1922,7 +1940,9 @@ def test_batch_timeout_wins_over_later_worker_transition(
             assert "last_worker_stop" not in saved
             assert [
                 tuple(activity)
-                for activity in conn.execute("SELECT action, details FROM task_activity")
+                for activity in conn.execute(
+                    "SELECT action, details FROM task_activity"
+                )
             ] == [("worker_timeout", reason)]
         finally:
             _active_workers.pop(task_id, None)
@@ -1954,18 +1974,25 @@ def test_reaped_worker_outcome_rolls_back_when_final_audit_fails(
     if done:
         meta = {"triage_phase": "recovery"}
         if outcome == "done-legacy":
-            meta.update(blocked_reason=summary, failure_summary="Previous merge conflict")
+            meta.update(
+                blocked_reason=summary, failure_summary="Previous merge conflict"
+            )
         elif summary:
             meta["failure_summary"] = summary
     elif manual:
         meta = {"blocked_reason": "Previous reason"}
         monkeypatch.setattr("time.time", lambda: float(now))
-        monkeypatch.setattr("dispatcher._compute_stuck_state", lambda **_: (True, reason, 0))
+        monkeypatch.setattr(
+            "dispatcher._compute_stuck_state", lambda **_: (True, reason, 0)
+        )
         monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
     else:
         meta = {
             "pending_worker_timeout": dict(
-                pid=6402, worker_execution_id="exec-reaper", reason=reason, timed_out_at=now
+                pid=6402,
+                worker_execution_id="exec-reaper",
+                reason=reason,
+                timed_out_at=now,
             ),
             "worker_failure_retries": int(outcome != "retry"),
             "orchestrator_recovery_count": int(outcome == "park"),
@@ -1974,15 +2001,22 @@ def test_reaped_worker_outcome_rolls_back_when_final_audit_fails(
             meta["pending_worker_timeout"]["policy"] = "block"
     with (
         _tracked_reaper_task(
-            initialized_db, now, worker,
-            None if manual else 0 if done else -9, meta, "Previous reason",
+            initialized_db,
+            now,
+            worker,
+            None if manual else 0 if done else -9,
+            meta,
+            "Previous reason",
         ) as (conn, proc),
         closing(sqlite3.connect(initialized_db)) as observer,
     ):
+
         def reap():
             if manual:
                 return reap_stuck_tasks(db_path=initialized_db)["reaped_count"]
-            return reap_active_workers(conn.cursor(), now, post_commit_callbacks=callbacks)
+            return reap_active_workers(
+                conn.cursor(), now, post_commit_callbacks=callbacks
+            )
 
         observer.row_factory = sqlite3.Row
         conn.execute(f"""
@@ -1995,9 +2029,16 @@ def test_reaped_worker_outcome_rolls_back_when_final_audit_fails(
             reap()
         rolled_back = observer.execute("SELECT * FROM tasks").fetchone()
         if manual:
-            assert (rolled_back["status"], rolled_back["assignee"]) == ("running", worker)
+            assert (rolled_back["status"], rolled_back["assignee"]) == (
+                "running",
+                worker,
+            )
             saved = json.loads(rolled_back["metadata"])
-            assert rolled_back["blocked_reason"] == saved["blocked_reason"] == "Previous reason"
+            assert (
+                rolled_back["blocked_reason"]
+                == saved["blocked_reason"]
+                == "Previous reason"
+            )
         else:
             assert rolled_back == original
             if batch:
@@ -2024,18 +2065,32 @@ def test_reaped_worker_outcome_rolls_back_when_final_audit_fails(
             from dashboard.routes.tasks import recover_task
 
             monkeypatch.setattr("time.time", lambda: float(now + 1))
-            assert recover_task("t-reaper", TaskRecoverRequest(actor="human"))["status"] == "todo"
-            blocked_reason, metadata = observer.execute("SELECT blocked_reason, metadata FROM tasks").fetchone()
-            assert blocked_reason is None and "blocked_reason" not in json.loads(metadata)
-        history = [tuple(entry) for entry in observer.execute(
-            "SELECT action, actor, details, created_at FROM task_activity "
-            "WHERE action IN (?, 'blocked', ?) ORDER BY id",
-            ("worker_timeout" if manual else "status_change", action),
-        )]
+            assert (
+                recover_task("t-reaper", TaskRecoverRequest(actor="human"))["status"]
+                == "todo"
+            )
+            blocked_reason, metadata = observer.execute(
+                "SELECT blocked_reason, metadata FROM tasks"
+            ).fetchone()
+            assert blocked_reason is None and "blocked_reason" not in json.loads(
+                metadata
+            )
+        history = [
+            tuple(entry)
+            for entry in observer.execute(
+                "SELECT action, actor, details, created_at FROM task_activity "
+                "WHERE action IN (?, 'blocked', ?) ORDER BY id",
+                ("worker_timeout" if manual else "status_change", action),
+            )
+        ]
         if batch:
             assert history == [("worker_timeout", "dispatcher", reason, now)]
         else:
-            actions = ["status_change", "blocked"] if status == "blocked" else ["status_change"]
+            actions = (
+                ["status_change", "blocked"]
+                if status == "blocked"
+                else ["status_change"]
+            )
             assert [entry[0] for entry in history] == [*actions, action]
         if done:
             reason = (
@@ -2088,7 +2143,9 @@ def test_batch_timeout_precedence_requires_policy_and_exact_target(
             },
         )
         _persist_worker_identity(
-            conn, task_id, _worker_identity(pid, database_path_for_connection(conn), task_id)
+            conn,
+            task_id,
+            _worker_identity(pid, database_path_for_connection(conn), task_id),
         )
         with conn:
             conn.execute("UPDATE tasks SET assignee = 'zf-orchestrator'")
@@ -2129,9 +2186,12 @@ def test_batch_timeout_precedence_requires_policy_and_exact_target(
         assert "pending_worker_timeout" not in saved
         assert "pending_worker_transition" not in saved
         assert "worker_failure_retries" not in saved
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE action = 'worker_timeout'"
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE action = 'worker_timeout'"
+            ).fetchone()[0]
+            == 0
+        )
 
 
 def test_batch_reap_does_not_persist_timeout_for_quarantine_only_worker(
@@ -2158,7 +2218,6 @@ def test_batch_reap_does_not_persist_timeout_for_quarantine_only_worker(
         metadata = json.loads(conn.execute("SELECT metadata FROM tasks").fetchone()[0])
         assert "pending_worker_timeout" not in metadata
         assert metadata["superseded_worker_stop_pending"]["pid"] == pid
-
 
 
 @pytest.mark.parametrize(
@@ -2223,9 +2282,7 @@ def test_reap_stuck_tasks_skips_claim_changed_since_stuck_snapshot(
         "is_stuck": True,
         "worker_pid": original_metadata.get("worker_pid"),
         "worker_execution_id": original_metadata.get("worker_execution_id"),
-        "worker_process_identity": original_metadata.get(
-            "worker_process_identity"
-        ),
+        "worker_process_identity": original_metadata.get("worker_process_identity"),
     }
 
     def replace_claim_after_snapshot(*, cursor, db_path):
@@ -2237,9 +2294,7 @@ def test_reap_stuck_tasks_skips_claim_changed_since_stuck_snapshot(
         return [snapshot]
 
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
     with (
         patch(
             "dispatcher.check_stuck_tasks",
@@ -2256,9 +2311,7 @@ def test_reap_stuck_tasks_skips_claim_changed_since_stuck_snapshot(
     assert result["ok"] is True
     assert result["reaped_count"] == 0
     assert result["deferred_count"] == 1
-    assert result["deferred_tasks"] == [
-        {"id": task_id, "reason": expected_reason}
-    ]
+    assert result["deferred_tasks"] == [{"id": task_id, "reason": expected_reason}]
     stop.assert_not_called()
 
 
@@ -2266,6 +2319,7 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
     tmp_path: Path, monkeypatch, dir_link
 ):
     import dispatcher.process_manager as process_manager
+
     source_dir = tmp_path / "original"
     source_dir.mkdir()
     db_file = _reaper_db_file(source_dir)
@@ -2284,6 +2338,7 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
             configured_dir.rmdir()
         else:
             configured_dir.unlink()
+
     now = int(time.time())
     _insert_stuck_reaper_task(db_file, "t-db-identity", 6301, now)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
@@ -2293,7 +2348,9 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
     proc.poll.return_value = None
     with sqlite3.connect(db_file) as conn:
         conn.row_factory = sqlite3.Row
-        _, identity = _register_test_worker(conn, "t-db-identity", proc, db_path=db_file)
+        _, identity = _register_test_worker(
+            conn, "t-db-identity", proc, db_path=db_file
+        )
         _persist_worker_identity(conn, "t-db-identity", identity)
 
     def retarget_alias_and_report(cursor, db_path=None):
@@ -2311,9 +2368,7 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
             }
         ]
 
-    monkeypatch.setattr(
-        "dispatcher.check_stuck_tasks", retarget_alias_and_report
-    )
+    monkeypatch.setattr("dispatcher.check_stuck_tasks", retarget_alias_and_report)
     # The fake PID is absent; simulate a live group to exercise marker creation.
     try:
         with (
@@ -2334,12 +2389,8 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
 
         assert result["ok"] is True
         assert result["reaped_count"] == 1
-        assert not _stop_marker_path(
-            "t-db-identity", db_path=db_file
-        ).exists()
-        assert not _stop_marker_path(
-            "t-db-identity", db_path=replacement_db
-        ).exists()
+        assert not _stop_marker_path("t-db-identity", db_path=db_file).exists()
+        assert not _stop_marker_path("t-db-identity", db_path=replacement_db).exists()
         consume_marker.assert_called_once_with(
             "t-db-identity",
             6301,
@@ -2347,14 +2398,18 @@ def test_reap_stuck_tasks_uses_open_connection_marker_identity_on_directory_alia
             execution_id="exec-t-db-identity",
         )
         with sqlite3.connect(db_file) as conn:
-            assert conn.execute(
-                "SELECT status FROM tasks WHERE id = 't-db-identity'"
-            ).fetchone()[0] == "blocked"
+            assert (
+                conn.execute(
+                    "SELECT status FROM tasks WHERE id = 't-db-identity'"
+                ).fetchone()[0]
+                == "blocked"
+            )
 
     finally:
         if configured_dir.exists():
             remove_alias()
         _active_workers.pop("t-db-identity", None)
+
 
 def test_reap_stuck_tasks_locked_db_returns_not_ok(tmp_path: Path, monkeypatch):
     """A 'database is locked' OperationalError on the first connect attempt is
@@ -2464,7 +2519,9 @@ def test_reap_active_workers_reviewer_exit0_without_verdict_parks_blocked(
     mock_proc = MagicMock()
     mock_proc.pid = 5151
     mock_proc.poll.return_value = 0
-    _, identity = _register_test_worker(conn, "t-rev-exit0", mock_proc, db_path=marker_db)
+    _, identity = _register_test_worker(
+        conn, "t-rev-exit0", mock_proc, db_path=marker_db
+    )
     try:
         with (
             patch(
@@ -2472,9 +2529,7 @@ def test_reap_active_workers_reviewer_exit0_without_verdict_parks_blocked(
             ) as terminate_worker,
             patch("dispatcher.state_machine.terminate_task_worker") as duplicate_stop,
         ):
-            reaped = reap_active_workers(
-                conn.cursor(), now=now, db_path=marker_db
-            )
+            reaped = reap_active_workers(conn.cursor(), now=now, db_path=marker_db)
             conn.commit()
         terminate_worker.assert_called_once_with(
             mock_proc,
@@ -2499,8 +2554,10 @@ def test_reap_active_workers_reviewer_exit0_without_verdict_parks_blocked(
     saved_meta = json.loads(row["metadata"])
     assert not saved_meta.get("awaiting_pr")
     assert saved_meta.get("blocked_reason_type") == "human-gate"
-    assert row["blocked_reason"] == saved_meta["blocked_reason"] == (
-        "Reviewer exited without recording a verdict; awaiting human review"
+    assert (
+        row["blocked_reason"]
+        == saved_meta["blocked_reason"]
+        == ("Reviewer exited without recording a verdict; awaiting human review")
     )
     assert "worker_pid" not in saved_meta
     assert saved_meta["sessions"][0]["status"] == "finished"
@@ -2515,6 +2572,7 @@ def test_reap_active_workers_exit0_clears_stale_failure_state(monkeypatch):
     meta = {
         "worker_pid": 4321,
         "worker_execution_id": "exec-t-clear-stale",
+        "builder_completion_reported": "exec-t-clear-stale",
         "session_id": "sess-ok",
         "started_at": now - 100,
         "sessions": [
@@ -2645,9 +2703,7 @@ def _insert_live_reaper_task(
     return metadata
 
 
-def test_exit_zero_defers_when_stop_marker_access_fails(
-    tmp_path: Path, monkeypatch
-):
+def test_exit_zero_defers_when_stop_marker_access_fails(tmp_path: Path, monkeypatch):
     conn = _running_task_conn()
     now = 7000
     metadata = _insert_live_reaper_task(
@@ -2656,7 +2712,9 @@ def test_exit_zero_defers_when_stop_marker_access_fails(
     proc = MagicMock()
     proc.pid = 7151
     proc.poll.return_value = 0
-    _register_test_worker(conn, "t-marker-read-error", proc, db_path=tmp_path / "board.db")
+    _register_test_worker(
+        conn, "t-marker-read-error", proc, db_path=tmp_path / "board.db"
+    )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
 
     try:
@@ -2727,9 +2785,12 @@ def test_exit_zero_deliberate_stop_marker_survives_scheduler_rollback(
             patch("dispatcher.reaper.cleanup_process_artifacts"),
             patch("dispatcher.reaper._cleanup_reaped_worker"),
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=tmp_path / "board.db"
-            ) == 1
+            assert (
+                reap_active_workers(
+                    conn.cursor(), now=now, db_path=tmp_path / "board.db"
+                )
+                == 1
+            )
 
         conn.rollback()
         assert marker_path.exists()
@@ -2740,18 +2801,24 @@ def test_exit_zero_deliberate_stop_marker_survives_scheduler_rollback(
         assert row["status"] == "running"
         assert row["worker_pid"] == pid
         assert json.loads(row["metadata"]) == metadata
-        assert conn.execute(
-            "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchall() == []
+        assert (
+            conn.execute(
+                "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            == []
+        )
 
         with (
             patch("dispatcher.terminate_worker_process", return_value=True),
             patch("dispatcher.reaper.cleanup_process_artifacts"),
             patch("dispatcher.reaper._cleanup_reaped_worker"),
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now + 1, db_path=tmp_path / "board.db"
-            ) == 1
+            assert (
+                reap_active_workers(
+                    conn.cursor(), now=now + 1, db_path=tmp_path / "board.db"
+                )
+                == 1
+            )
 
         row = conn.execute(
             "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?",
@@ -2787,9 +2854,7 @@ def test_deliberate_stop_marker_survives_row_cas_conflict_until_committed(
     pid = 7162
     _insert_live_reaper_task(conn, task_id, pid, now)
     conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
-    conn.execute(
-        "UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, task_id)
-    )
+    conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, task_id))
     proc = MagicMock()
     proc.pid = pid
     proc.poll.return_value = 0
@@ -2844,9 +2909,12 @@ def test_deliberate_stop_marker_survives_row_cas_conflict_until_committed(
         assert saved["worker_pid"] == pid
         assert saved["operator_note"] == "concurrent edit"
         assert saved["worker_process_identity"]["pid"] == pid
-        assert conn.execute(
-            "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchall() == []
+        assert (
+            conn.execute(
+                "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            == []
+        )
 
         with patch("dispatcher.terminate_worker_process", return_value=True):
             assert (
@@ -2866,9 +2934,12 @@ def test_deliberate_stop_marker_survives_row_cas_conflict_until_committed(
         assert row["worker_pid"] is None
         assert saved["operator_note"] == "concurrent edit"
         assert saved["last_worker_stop"]["pid"] == pid
-        assert conn.execute(
-            "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchall()[0]["action"] == "worker_stopped"
+        assert (
+            conn.execute(
+                "SELECT action FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchall()[0]["action"]
+            == "worker_stopped"
+        )
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
@@ -2883,12 +2954,16 @@ def test_exited_worker_transition_does_not_attempt_teardown_again(
     proc = MagicMock()
     proc.pid = 7171
     proc.poll.return_value = 1
-    _, identity = _register_test_worker(conn, "t-failed-exit", proc, db_path=tmp_path / "board.db")
+    _, identity = _register_test_worker(
+        conn, "t-failed-exit", proc, db_path=tmp_path / "board.db"
+    )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
 
     try:
         with (
-            patch("dispatcher.terminate_worker_process", return_value=True) as terminate_worker,
+            patch(
+                "dispatcher.terminate_worker_process", return_value=True
+            ) as terminate_worker,
             patch("dispatcher.reaper.consume_deliberate_stop", return_value=False),
             patch("dispatcher.state_machine.terminate_task_worker") as stop_worker,
         ):
@@ -2914,7 +2989,9 @@ def test_exited_worker_transition_does_not_attempt_teardown_again(
         conn.close()
 
 
-@pytest.mark.parametrize("missing_worker", [False, True], ids=["nonzero-exit", "lost-worker"])
+@pytest.mark.parametrize(
+    "missing_worker", [False, True], ids=["nonzero-exit", "lost-worker"]
+)
 def test_worker_retry_does_not_clear_replacement_attached_after_observation(
     tmp_path: Path, monkeypatch, missing_worker: bool
 ):
@@ -2975,20 +3052,16 @@ def test_worker_retry_does_not_clear_replacement_attached_after_observation(
                 side_effect=attach_replacement_then_transition,
             ) as transition,
         ):
-            assert (
-                reap_active_workers(
-                    conn.cursor(), now=now, db_path=db_path
-                )
-                == 0
-            )
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 0
 
         snapshot = transition.call_args.kwargs["worker_teardown_snapshot"]
         assert snapshot["status"] == "running"
         assert snapshot["assignee"] == "zf-builder"
         assert snapshot["metadata"] == initial_raw_metadata
-        assert transition.call_args.kwargs["worker_execution_id"] == initial_metadata[
-            "worker_execution_id"
-        ]
+        assert (
+            transition.call_args.kwargs["worker_execution_id"]
+            == initial_metadata["worker_execution_id"]
+        )
         row = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
@@ -3000,9 +3073,12 @@ def test_worker_retry_does_not_clear_replacement_attached_after_observation(
         assert saved.get("worker_failure_retries", 0) == initial_metadata.get(
             "worker_failure_retries", 0
         )
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
@@ -3031,9 +3107,9 @@ def test_nonzero_worker_exit_preserves_operator_transition_metadata(
     _, identity = _register_test_worker(conn, task_id, proc, db_path=db_path)
     _persist_worker_identity(conn, task_id, identity)
     operator_metadata = json.loads(
-        conn.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()["metadata"]
+        conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()[
+            "metadata"
+        ]
     )
     operator_metadata["operator_note"] = f"operator moved task to {operator_status}"
     operator_metadata["worker_execution_id"] = "exec-operator-owned"
@@ -3069,9 +3145,7 @@ def test_nonzero_worker_exit_preserves_operator_transition_metadata(
             ),
             patch("dispatcher.reaper.cleanup_process_artifacts"),
         ):
-            assert (
-                reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
-            )
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
 
         row = conn.execute(
             "SELECT status, assignee, metadata, updated_at FROM tasks WHERE id = ?",
@@ -3089,7 +3163,6 @@ def test_nonzero_worker_exit_preserves_operator_transition_metadata(
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
-
 
 
 def test_timeout_transition_does_not_repeat_worker_teardown(
@@ -3171,7 +3244,8 @@ def test_timeout_intent_survives_metadata_edit_after_successful_stop(
         callbacks = []
         try:
             with patch(
-                "dispatcher.terminate_worker_process", side_effect=stop_and_edit_metadata
+                "dispatcher.terminate_worker_process",
+                side_effect=stop_and_edit_metadata,
             ) as stop:
                 assert (
                     reap_active_workers(
@@ -3180,7 +3254,9 @@ def test_timeout_intent_survives_metadata_edit_after_successful_stop(
                     == 0
                 )
                 assert callbacks == []
-                assert conn.execute("SELECT status FROM tasks").fetchone()[0] == "running"
+                assert (
+                    conn.execute("SELECT status FROM tasks").fetchone()[0] == "running"
+                )
                 assert (
                     reap_active_workers(
                         conn.cursor(), now + 1, post_commit_callbacks=callbacks
@@ -3202,14 +3278,19 @@ def test_timeout_intent_survives_metadata_edit_after_successful_stop(
             assert saved["sessions"][0]["status"] == "timed_out"
             assert "pending_worker_timeout" not in saved
             assert "last_worker_stop" not in saved
-            assert conn.execute(
-                "SELECT action FROM task_activity ORDER BY id"
-            ).fetchall()[-1][0] == "worker_timeout"
+            assert (
+                conn.execute("SELECT action FROM task_activity ORDER BY id").fetchall()[
+                    -1
+                ][0]
+                == "worker_timeout"
+            )
         finally:
             _active_workers.pop(task_id, None)
 
 
-def test_timeout_intent_waits_for_owning_transaction_commit(tmp_path: Path, monkeypatch):
+def test_timeout_intent_waits_for_owning_transaction_commit(
+    tmp_path: Path, monkeypatch
+):
     now = 7360
     task_id = "t-timeout-uncommitted"
     pid = 7183
@@ -3227,7 +3308,9 @@ def test_timeout_intent_waits_for_owning_transaction_commit(tmp_path: Path, monk
             return json.loads(conn.execute("SELECT metadata FROM tasks").fetchone()[0])
 
         try:
-            with patch("dispatcher.terminate_worker_process", return_value=False) as stop:
+            with patch(
+                "dispatcher.terminate_worker_process", return_value=False
+            ) as stop:
                 conn.execute("BEGIN")
                 assert reap_active_workers(conn.cursor(), now) == 0
                 assert "pending_worker_timeout" in stored_meta()
@@ -3243,7 +3326,9 @@ def test_timeout_intent_waits_for_owning_transaction_commit(tmp_path: Path, monk
                 conn.execute("BEGIN")
                 assert reap_active_workers(conn.cursor(), now + 3) == 0
                 stop.assert_called_once()
-                assert stored_meta()["pending_worker_timeout"]["timed_out_at"] == now + 2
+                assert (
+                    stored_meta()["pending_worker_timeout"]["timed_out_at"] == now + 2
+                )
         finally:
             _active_workers.pop(task_id, None)
 
@@ -3317,9 +3402,7 @@ def test_timeout_retry_is_accounted_after_delayed_worker_exit(
                 "dispatcher.terminate_worker_process",
                 side_effect=[False, True],
             ) as stop,
-            patch(
-                "dispatcher.reaper.consume_deliberate_stop"
-            ) as consume_stop,
+            patch("dispatcher.reaper.consume_deliberate_stop") as consume_stop,
         ):
             assert (
                 reap_active_workers(
@@ -3392,15 +3475,14 @@ def test_current_worker_handle_rejects_handle_from_earlier_worker():
     handle of a task's previous worker booked that worker's exit 0 as the result of
     the newly spawned reviewer and gated the task a minute into its review."""
     from dispatcher.config import _active_workers
+
     db_path = Path(os.environ["ZEROFACTORY_DB"]).resolve()
     stale = MagicMock()
     stale.pid = 42960
     stale.poll.return_value = 0
     _active_workers["t-rerouted"] = stale
     try:
-        proc, pid = _current_worker_handle(
-            "t-rerouted", {"worker_pid": 42152}, db_path
-        )
+        proc, pid = _current_worker_handle("t-rerouted", {"worker_pid": 42152}, db_path)
         assert proc is None
         assert pid == 42152
         assert _active_workers["t-rerouted"] is stale
@@ -3411,9 +3493,7 @@ def test_current_worker_handle_rejects_handle_from_earlier_worker():
     live.pid = 42152
     live.poll.return_value = None
     identity = _worker_identity(42152, db_path, "test-t-rerouted-42152")
-    assert _register_active_worker(
-        "t-rerouted", live, db_path, identity=identity
-    )
+    assert _register_active_worker("t-rerouted", live, db_path, identity=identity)
     try:
         proc, pid = _current_worker_handle(
             "t-rerouted",
@@ -3436,9 +3516,7 @@ def test_current_worker_handle_rejects_stale_registry_token_for_replacement():
     stale.poll.return_value = 0
     old_identity = _worker_identity(pid, db_path, "old-worker-token")
     replacement_identity = _worker_identity(pid, db_path, "replacement-worker-token")
-    assert _register_active_worker(
-        task_id, stale, db_path, identity=old_identity
-    )
+    assert _register_active_worker(task_id, stale, db_path, identity=old_identity)
     try:
         proc, found_pid = _current_worker_handle(
             task_id,
@@ -3523,7 +3601,14 @@ def test_windows_identity_reaps_after_restart_and_consumes_residual_marker(
         "creation_time": 132456789012345678,
     }
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn,
+        task_id,
+        pid,
+        now,
+        {
+            "worker_process_identity": identity,
+            "builder_completion_reported": f"exec-{task_id}",
+        },
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -3551,18 +3636,24 @@ def test_windows_identity_reaps_after_restart_and_consumes_residual_marker(
 
     post_commit_cleanup = []
     try:
-        assert reap_active_workers(
-            conn.cursor(),
-            now=now,
-            db_path=db_path,
-            post_commit_callbacks=post_commit_cleanup,
-        ) == 1
+        assert (
+            reap_active_workers(
+                conn.cursor(),
+                now=now,
+                db_path=db_path,
+                post_commit_callbacks=post_commit_cleanup,
+            )
+            == 1
+        )
         conn.commit()
         for cleanup in post_commit_cleanup:
             cleanup()
-        assert process_manager.consume_residual_group_cleanup(
-            task_id, pid, db_path=db_path
-        ) is False
+        assert (
+            process_manager.consume_residual_group_cleanup(
+                task_id, pid, db_path=db_path
+            )
+            is False
+        )
         row = conn.execute(
             "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
@@ -3629,9 +3720,7 @@ def test_crashed_worker_applies_pending_verdict_before_timeout_retry(
                 return_value=False,
             ),
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 1
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
 
         row = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
@@ -3692,9 +3781,7 @@ def test_successful_timeout_stop_applies_pending_verdict_instead_of_retry(
     )
     try:
         with patch("dispatcher.terminate_worker_process", return_value=True) as stop:
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 1
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
 
         stop.assert_called_once()
         row = conn.execute(
@@ -3745,9 +3832,7 @@ def test_reaper_discards_verdict_from_superseded_execution():
     conn.commit()
     try:
         with patch("dispatcher.reaper.transition_task") as transition:
-            assert (
-                _apply_pending_worker_transition(conn, task_id, metadata) is False
-            )
+            assert _apply_pending_worker_transition(conn, task_id, metadata) is False
 
         transition.assert_not_called()
         saved = json.loads(
@@ -3847,9 +3932,7 @@ def test_pending_worker_verdict_uses_assignee_cas_and_discards_race(
             "UPDATE tasks SET assignee = ? WHERE id = ?",
             (replacement_assignee, task_id),
         )
-        raise WorkerTeardownUnconfirmed(
-            f"{worker_role} assignment changed"
-        )
+        raise WorkerTeardownUnconfirmed(f"{worker_role} assignment changed")
 
     try:
         with patch(
@@ -3950,9 +4033,10 @@ def test_reaper_rejects_triage_pending_on_nonrunning_row():
         assert _apply_pending_worker_transition(conn, task_id, metadata) is False
 
     transition.assert_not_called()
-    assert conn.execute(
-        "SELECT status FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()[0] == "blocked"
+    assert (
+        conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+        == "blocked"
+    )
     conn.close()
 
 
@@ -4003,18 +4087,16 @@ def test_reaper_rejects_noncanonical_orchestrator_triage(
 
     transition.assert_not_called()
     saved = json.loads(
-        conn.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()[0]
+        conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()[
+            0
+        ]
     )
     assert saved.get("worker_execution_id") == execution_id
     assert saved.get("pending_worker_transition") in (None, pending)
     conn.close()
 
 
-def test_check_stuck_tasks_snapshots_persisted_worker_pid_column(
-    tmp_path, monkeypatch
-):
+def test_check_stuck_tasks_snapshots_persisted_worker_pid_column(tmp_path, monkeypatch):
     from dispatcher.reaper import check_stuck_tasks
 
     db_file = _reaper_db_file(tmp_path)
@@ -4059,9 +4141,7 @@ def test_manual_reap_requires_both_quarantined_and_current_worker_stops(
         db_file, task_id, quarantine_pid, now
     )
     current_execution_id = "exec-current-A"
-    current_identity = _worker_identity(
-        current_pid, db_file, "current-worker-A"
-    )
+    current_identity = _worker_identity(current_pid, db_file, "current-worker-A")
     with sqlite3.connect(db_file) as conn:
         row = conn.execute(
             "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
@@ -4165,9 +4245,7 @@ def test_manual_reap_requires_exact_target_for_pending_outcome(
 
     with sqlite3.connect(db_file) as conn:
         row = conn.execute(select_task, (task_id,)).fetchone()
-        quarantine = conn.execute(
-            select_quarantine, (task_id, execution_id)
-        ).fetchone()
+        quarantine = conn.execute(select_quarantine, (task_id, execution_id)).fetchone()
     if matching_execution and matching_pid:
         assert result["reaped_count"] == 1
         stop.assert_called_once()
@@ -4197,9 +4275,7 @@ def test_manual_reap_preserves_quarantine_evidence_when_marker_does_not_match_le
         db_file, task_id, quarantine_pid, now
     )
     marker_pid = quarantine_pid + 1 if marker_mismatch == "pid" else quarantine_pid
-    marker_identity = _worker_identity(
-        marker_pid, db_file, f"marker-{marker_mismatch}"
-    )
+    marker_identity = _worker_identity(marker_pid, db_file, f"marker-{marker_mismatch}")
     pending_marker = {
         "pid": marker_pid,
         "identity": marker_identity,
@@ -4241,6 +4317,7 @@ def test_manual_reap_preserves_quarantine_evidence_when_marker_does_not_match_le
     assert saved["superseded_worker_stop_pending"] == pending_marker
     assert ledger[0] == quarantine_pid
     assert json.loads(ledger[1]) == quarantine_identity
+
 
 def test_manual_reap_defers_same_execution_with_missing_pid_and_different_identity(
     tmp_path, monkeypatch
@@ -4315,8 +4392,8 @@ def test_manual_reap_preserves_both_execution_evidence_unless_all_stops_proven(
     task_id = "t-manual-distinct-worker-stop-failure"
     quarantine_pid = 8524
     current_pid = 8525
-    quarantine_execution_id, _quarantine_identity = (
-        _insert_quarantined_reaper_worker(db_file, task_id, quarantine_pid, now)
+    quarantine_execution_id, _quarantine_identity = _insert_quarantined_reaper_worker(
+        db_file, task_id, quarantine_pid, now
     )
     current_execution_id = "exec-current-A-failsafe"
     current_identity = _worker_identity(
@@ -4346,9 +4423,7 @@ def test_manual_reap_preserves_both_execution_evidence_unless_all_stops_proven(
         ],
     )
 
-    with patch(
-        "dispatcher.terminate_worker_process", side_effect=stop_results
-    ) as stop:
+    with patch("dispatcher.terminate_worker_process", side_effect=stop_results) as stop:
         result = reap_stuck_tasks(task_id=task_id, db_path=db_file)
 
     assert result["reaped_count"] == 0
@@ -4515,9 +4590,8 @@ def test_manual_reap_clears_worker_pid_column_and_metadata_identity(
     assert "worker_pid" not in saved
     assert "worker_process_identity" not in saved
 
-def test_manual_reap_resolves_exact_durable_worker_quarantine(
-    tmp_path, monkeypatch
-):
+
+def test_manual_reap_resolves_exact_durable_worker_quarantine(tmp_path, monkeypatch):
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
     task_id = "t-manual-quarantined-worker"
@@ -4566,7 +4640,6 @@ def test_manual_reap_resolves_exact_durable_worker_quarantine(
         defer_cleanup=True,
     )
     assert len(cleanup_observations) == 1
-
 
 
 def test_manual_reap_discovers_nonrunning_quarantine_only_ledger_record(
@@ -4702,9 +4775,8 @@ def test_manual_reap_defers_quarantine_only_record_with_malformed_identity(
     assert row[0] == "blocked"
     assert ledger_count == 1
 
-def test_manual_reap_defers_when_quarantine_identity_is_missing(
-    tmp_path, monkeypatch
-):
+
+def test_manual_reap_defers_when_quarantine_identity_is_missing(tmp_path, monkeypatch):
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
     task_id = "t-manual-quarantine-missing"
@@ -4726,9 +4798,10 @@ def test_manual_reap_defers_when_quarantine_identity_is_missing(
             "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
     assert row[0] == "running"
-    assert json.loads(row[1])["superseded_worker_stop_pending"][
-        "worker_execution_id"
-    ] == execution_id
+    assert (
+        json.loads(row[1])["superseded_worker_stop_pending"]["worker_execution_id"]
+        == execution_id
+    )
 
 
 def test_manual_reap_commit_failure_preserves_worker_cleanup_evidence(
@@ -4745,9 +4818,7 @@ def test_manual_reap_commit_failure_preserves_worker_cleanup_evidence(
     _remove_reaper_quarantine_marker(db_file, task_id)
     current_pid = 8526
     current_execution_id = "exec-current-manual-commit"
-    current_identity = _worker_identity(
-        current_pid, db_file, "manual-current-commit"
-    )
+    current_identity = _worker_identity(current_pid, db_file, "manual-current-commit")
     with sqlite3.connect(db_file) as conn:
         row = conn.execute(
             "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
@@ -4843,6 +4914,7 @@ def test_manual_reap_commit_failure_preserves_worker_cleanup_evidence(
     assert ledger_count == 1
     assert opened_connections[0].ledger_count_at_failed_commit == 0
 
+
 def test_manual_reap_ledger_only_quarantine_cas_failure_preserves_ledger(
     tmp_path, monkeypatch
 ):
@@ -4897,9 +4969,7 @@ def test_manual_reap_ledger_only_quarantine_cas_failure_preserves_ledger(
     assert ledger_count == 1
 
 
-def test_manual_reap_does_not_clear_replaced_worker_pid_evidence(
-    tmp_path, monkeypatch
-):
+def test_manual_reap_does_not_clear_replaced_worker_pid_evidence(tmp_path, monkeypatch):
     db_file = _reaper_db_file(tmp_path)
     now = int(time.time())
     task_id = "t-manual-replaced-worker"
@@ -4989,7 +5059,14 @@ def test_windows_identity_reads_its_token_scoped_exit_artifact(tmp_path, monkeyp
         "creation_time": 132456789012345678,
     }
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn,
+        task_id,
+        pid,
+        now,
+        {
+            "worker_process_identity": identity,
+            "builder_completion_reported": f"exec-{task_id}",
+        },
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -5018,9 +5095,7 @@ def test_windows_identity_reads_its_token_scoped_exit_artifact(tmp_path, monkeyp
                 return_value=False,
             ),
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 1
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
 
         row = conn.execute(
             "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
@@ -5030,6 +5105,7 @@ def test_windows_identity_reads_its_token_scoped_exit_artifact(tmp_path, monkeyp
         assert not exit_path.exists()
     finally:
         conn.close()
+
 
 def test_reap_does_not_book_stale_handle_exit_as_new_worker_result():
     """A running task whose recorded worker is still out there is left alone even if
@@ -5098,6 +5174,8 @@ def test_reap_does_not_book_stale_handle_exit_as_new_worker_result():
     assert not conn.execute(
         "SELECT 1 FROM task_comments WHERE task_id = 't-rerouted'"
     ).fetchall()
+
+
 def test_reap_active_workers_excludes_requested_task_without_mutation():
     conn = _running_task_conn()
     now = 8000
@@ -5110,9 +5188,7 @@ def test_reap_active_workers_excludes_requested_task_without_mutation():
 
     try:
         assert (
-            reap_active_workers(
-                conn.cursor(), now=now, excluded_task_ids={task_id}
-            )
+            reap_active_workers(conn.cursor(), now=now, excluded_task_ids={task_id})
             == 0
         )
         proc.poll.assert_not_called()
@@ -5121,9 +5197,12 @@ def test_reap_active_workers_excludes_requested_task_without_mutation():
         ).fetchone()
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
@@ -5212,9 +5291,12 @@ def test_missing_worker_loss_defers_if_process_group_teardown_is_unconfirmed():
         ).fetchone()
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 
@@ -5231,9 +5313,9 @@ def test_missing_process_applies_persisted_timeout_policy(deliberate_stop: bool)
     )
     _persist_worker_identity(conn, task_id, identity)
     metadata = json.loads(
-        conn.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()["metadata"]
+        conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()[
+            "metadata"
+        ]
     )
     metadata["worker_execution_id"] = f"exec-{task_id}"
     metadata["pending_worker_timeout"] = {
@@ -5313,13 +5395,13 @@ def test_live_descendant_after_wrapper_exit_defers_without_confirmed_group_teard
 
     try:
         with (
-            patch("dispatcher.terminate_worker_process", return_value=False) as teardown,
+            patch(
+                "dispatcher.terminate_worker_process", return_value=False
+            ) as teardown,
             patch("dispatcher.reaper.consume_deliberate_stop") as consume_stop,
             patch("dispatcher.reaper.cleanup_process_artifacts") as cleanup,
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=owner
-            ) == 0
+            assert reap_active_workers(conn.cursor(), now=now, db_path=owner) == 0
 
         teardown.assert_called_once_with(
             proc,
@@ -5339,14 +5421,15 @@ def test_live_descendant_after_wrapper_exit_defers_without_confirmed_group_teard
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
         assert _active_workers[task_id] is proc
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
-
-
 
 
 def test_natural_exit_artifact_survives_descendant_cleanup_classification(
@@ -5359,7 +5442,14 @@ def test_natural_exit_artifact_survives_descendant_cleanup_classification(
     db_path = tmp_path / "board.db"
     identity = _worker_identity(pid, db_path, "natural-exit-8451")
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn,
+        task_id,
+        pid,
+        now,
+        {
+            "worker_process_identity": identity,
+            "builder_completion_reported": f"exec-{task_id}",
+        },
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -5378,12 +5468,15 @@ def test_natural_exit_artifact_survives_descendant_cleanup_classification(
                 return_value=False,
             ) as consume_stop,
         ):
-            assert reap_active_workers(
-                conn.cursor(),
-                now=now,
-                db_path=db_path,
-                post_commit_callbacks=post_commit_cleanup,
-            ) == 1
+            assert (
+                reap_active_workers(
+                    conn.cursor(),
+                    now=now,
+                    db_path=db_path,
+                    post_commit_callbacks=post_commit_cleanup,
+                )
+                == 1
+            )
             conn.commit()
             for cleanup in post_commit_cleanup:
                 cleanup()
@@ -5415,7 +5508,6 @@ def test_natural_exit_artifact_survives_descendant_cleanup_classification(
         assert not exit_path.exists()
     finally:
         conn.close()
-
 
 
 def test_pending_worker_block_transition_applies_after_confirmed_exit(
@@ -5462,9 +5554,7 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
     try:
         with (
             patch("dispatcher.terminate_worker_process", return_value=True) as teardown,
-            patch(
-                "dispatcher.reaper.transition_task", wraps=apply_transition
-            ) as apply,
+            patch("dispatcher.reaper.transition_task", wraps=apply_transition) as apply,
             patch(
                 "dispatcher.reaper.consume_residual_group_cleanup",
                 return_value=True,
@@ -5474,9 +5564,7 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
                 return_value=False,
             ),
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 1
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 1
 
         teardown.assert_called_once_with(
             None,
@@ -5488,9 +5576,10 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
             execution_id=pending["worker_execution_id"],
             defer_cleanup=True,
         )
-        assert apply.call_args.kwargs["worker_execution_id"] == pending[
-            "worker_execution_id"
-        ]
+        assert (
+            apply.call_args.kwargs["worker_execution_id"]
+            == pending["worker_execution_id"]
+        )
         row = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?",
             (task_id,),
@@ -5512,7 +5601,8 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
         assert session["status"] == "finished"
         assert session["ended_at"] >= now
         activity = conn.execute(
-            "SELECT actor, action FROM task_activity WHERE task_id = ? ORDER BY id", (task_id,)
+            "SELECT actor, action FROM task_activity WHERE task_id = ? ORDER BY id",
+            (task_id,),
         )
         assert [tuple(item) for item in activity] == [
             ("zf-builder", "status_change"),
@@ -5528,6 +5618,7 @@ def test_pending_worker_block_transition_applies_after_confirmed_exit(
         )
     finally:
         conn.close()
+
 
 @pytest.mark.parametrize("has_handle", [True, False])
 def test_worker_poll_probes_do_not_write_deliberate_stop_markers(
@@ -5562,6 +5653,7 @@ def test_worker_poll_probes_do_not_write_deliberate_stop_markers(
         proc.poll.assert_called_once_with()
     else:
         exit_probe.assert_called_once()
+
 
 def test_pending_worker_block_uses_attached_sessions_from_current_row(tmp_path: Path):
     from dispatcher.reaper import _apply_pending_worker_transition
@@ -5671,13 +5763,9 @@ def test_pending_worker_transition_is_retained_when_cleanup_is_unconfirmed(
             patch(
                 "dispatcher.reaper.consume_residual_group_cleanup"
             ) as consume_cleanup,
-            patch(
-                "dispatcher.reaper.consume_deliberate_stop"
-            ) as consume_stop,
+            patch("dispatcher.reaper.consume_deliberate_stop") as consume_stop,
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 0
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 0
 
         row = conn.execute(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?",
@@ -5691,11 +5779,15 @@ def test_pending_worker_transition_is_retained_when_cleanup_is_unconfirmed(
         assert saved["pending_worker_transition"] == pending
         consume_cleanup.assert_not_called()
         consume_stop.assert_not_called()
-        assert conn.execute(
-            "SELECT 1 FROM task_comments WHERE task_id = ?", (task_id,)
-        ).fetchone() is None
+        assert (
+            conn.execute(
+                "SELECT 1 FROM task_comments WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            is None
+        )
     finally:
         conn.close()
+
 
 @pytest.mark.parametrize(
     "pending_key", ["pending_worker_transition", "pending_worker_timeout"]
@@ -5752,7 +5844,9 @@ def test_reaper_defers_pending_outcome_without_worker_stop_target(
 
     try:
         with (
-            patch("dispatcher.reaper._probe_worker", return_value=(None, None)) as probe,
+            patch(
+                "dispatcher.reaper._probe_worker", return_value=(None, None)
+            ) as probe,
             patch(
                 "dispatcher._compute_stuck_state",
                 return_value=(True, "Exceeded running timeout (1s)", 100_000),
@@ -5773,9 +5867,12 @@ def test_reaper_defers_pending_outcome_without_worker_stop_target(
         ).fetchone()
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         _active_workers.pop(task_id, None)
         conn.close()
@@ -5808,7 +5905,9 @@ def test_reaper_defers_new_timeout_without_worker_stop_target():
         select_task = "SELECT * FROM tasks WHERE id = ?"
         before = conn.execute(select_task, (task_id,)).fetchone()
         with (
-            patch("dispatcher.reaper._current_worker_handle", return_value=(None, None)),
+            patch(
+                "dispatcher.reaper._current_worker_handle", return_value=(None, None)
+            ),
             patch("dispatcher.reaper._probe_worker", return_value=(None, None)),
             patch(
                 "dispatcher._compute_stuck_state",
@@ -5823,9 +5922,12 @@ def test_reaper_defers_new_timeout_without_worker_stop_target():
         stop.assert_not_called()
         transition.assert_not_called()
         assert conn.execute(select_task, (task_id,)).fetchone() == before
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 
@@ -5841,9 +5943,9 @@ def test_persisted_timeout_defers_until_process_group_teardown_is_confirmed():
     )
     _persist_worker_identity(conn, task_id, identity)
     metadata = json.loads(
-        conn.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()["metadata"]
+        conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()[
+            "metadata"
+        ]
     )
     metadata["worker_execution_id"] = f"exec-{task_id}"
     metadata["pending_worker_timeout"] = {
@@ -5864,7 +5966,9 @@ def test_persisted_timeout_defers_until_process_group_teardown_is_confirmed():
                 "dispatcher.reaper.get_process_exit_code",
                 return_value=(ProcessState.CRASHED, -1),
             ),
-            patch("dispatcher.terminate_worker_process", return_value=False) as teardown,
+            patch(
+                "dispatcher.terminate_worker_process", return_value=False
+            ) as teardown,
             patch("dispatcher.reaper.consume_deliberate_stop") as consume_stop,
         ):
             assert reap_active_workers(conn.cursor(), now=now) == 0
@@ -5885,9 +5989,12 @@ def test_persisted_timeout_defers_until_process_group_teardown_is_confirmed():
         ).fetchone()
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 
@@ -5902,17 +6009,13 @@ def test_single_reaper_stop_marker_alias_error_is_structured_deferral(
     metadata = _insert_stuck_reaper_task(db_file, task_id, pid, now)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setattr("dispatcher.get_task_timeout_seconds", lambda cursor: 1)
-    monkeypatch.setattr(
-        "dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1
-    )
+    monkeypatch.setattr("dispatcher.get_inactivity_timeout_seconds", lambda cursor: 1)
     proc = MagicMock()
     proc.pid = pid
     proc.poll.return_value = None
     with sqlite3.connect(db_file) as conn:
         conn.row_factory = sqlite3.Row
-        _owner, identity = _register_test_worker(
-            conn, task_id, proc, db_path=db_file
-        )
+        _owner, identity = _register_test_worker(conn, task_id, proc, db_path=db_file)
         metadata = json.dumps(_persist_worker_identity(conn, task_id, identity))
 
     class PackageAliasStopMarkerError(OSError):
@@ -5967,18 +6070,14 @@ def test_stale_mismatched_exit_file_never_signals_recycled_pid(
         now,
         {"worker_process_identity": foreign_identity},
     )
-    foreign_exit = get_exit_file_path(
-        task_id, identity=foreign_identity, db_path=db_b
-    )
+    foreign_exit = get_exit_file_path(task_id, identity=foreign_identity, db_path=db_b)
     legacy_exit = get_exit_file_path(task_id, db_path=db_a)
     foreign_exit.write_text("0", encoding="utf-8")
     legacy_exit.write_text("0", encoding="utf-8")
 
     try:
         with patch("dispatcher.terminate_worker_process") as terminate:
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_a
-            ) == 0
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_a) == 0
 
         terminate.assert_not_called()
         row = conn.execute(
@@ -5988,9 +6087,12 @@ def test_stale_mismatched_exit_file_never_signals_recycled_pid(
         assert json.loads(row["metadata"]) == metadata
         assert foreign_exit.read_text(encoding="utf-8") == "0"
         assert legacy_exit.read_text(encoding="utf-8") == "0"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 
@@ -6018,17 +6120,13 @@ def test_same_task_id_in_another_database_keeps_its_handle_and_exit_artifact(
     proc_b = MagicMock()
     proc_b.pid = pid_b
     proc_b.poll.return_value = 0
-    owner_b, identity_b = _register_test_worker(
-        conn_b, task_id, proc_b, db_path=db_b
-    )
+    owner_b, identity_b = _register_test_worker(conn_b, task_id, proc_b, db_path=db_b)
     assert owner_b == db_b.resolve()
     _persist_worker_identity(conn_b, task_id, identity_b)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv("ZEROFACTORY_TASK_TIMEOUT_SECONDS", "3600")
     monkeypatch.setenv("ZEROFACTORY_INACTIVITY_TIMEOUT_SECONDS", "3600")
-    foreign_exit = get_exit_file_path(
-        task_id, identity=identity_b, db_path=db_b
-    )
+    foreign_exit = get_exit_file_path(task_id, identity=identity_b, db_path=db_b)
     foreign_exit.write_text("0", encoding="utf-8")
 
     try:
@@ -6039,9 +6137,7 @@ def test_same_task_id_in_another_database_keeps_its_handle_and_exit_artifact(
             ),
             patch("dispatcher.terminate_worker_process") as terminate,
         ):
-            assert reap_active_workers(
-                conn_a.cursor(), now=now, db_path=db_a
-            ) == 0
+            assert reap_active_workers(conn_a.cursor(), now=now, db_path=db_a) == 0
 
         proc_b.poll.assert_not_called()
         terminate.assert_not_called()
@@ -6052,9 +6148,12 @@ def test_same_task_id_in_another_database_keeps_its_handle_and_exit_artifact(
         assert json.loads(row["metadata"]) == metadata_a
         assert _active_workers[task_id] is proc_b
         assert foreign_exit.read_text(encoding="utf-8") == "0"
-        assert conn_a.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn_a.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         if _active_workers.get(task_id) is proc_b:
             _active_workers.pop(task_id, None)
@@ -6097,9 +6196,7 @@ def test_worker_loss_transition_deferral_preserves_identity_and_exit_evidence(
             ) as transition,
             patch("dispatcher.reaper.cleanup_process_artifacts") as cleanup,
         ):
-            assert reap_active_workers(
-                conn.cursor(), now=now, db_path=db_path
-            ) == 0
+            assert reap_active_workers(conn.cursor(), now=now, db_path=db_path) == 0
 
         teardown.assert_called_once_with(
             None,
@@ -6119,9 +6216,12 @@ def test_worker_loss_transition_deferral_preserves_identity_and_exit_evidence(
         assert row["status"] == "running"
         assert json.loads(row["metadata"]) == metadata
         assert exit_file.read_text(encoding="utf-8") == "-1"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 
@@ -6147,9 +6247,12 @@ def test_reaper_preserves_ambiguous_legacy_worker_row(tmp_path: Path, monkeypatc
     ).fetchone()
     assert row["status"] == "running"
     assert json.loads(row["metadata"]) == metadata
-    assert conn.execute(
-        "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-    ).fetchone()[0] == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+        == 0
+    )
     conn.close()
 
 
@@ -6188,9 +6291,12 @@ def test_reaper_defers_conflicting_legacy_pids_before_probing(
     assert row["status"] == "running"
     assert json.loads(row["metadata"]) == metadata
     assert row["worker_pid"] == live_column_pid
-    assert conn.execute(
-        "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
-    ).fetchone()[0] == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM task_activity WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+        == 0
+    )
     conn.close()
 
 
@@ -6559,9 +6665,7 @@ def test_manual_reap_blocked_reviewer_handoff_releases_occupancy_markers(
     assert "reviewer_handoff_worker_stop_unconfirmed" not in saved
     assert saved["awaiting_pr"] is True
     assert saved["reviewer_handoff_pending"] is True
-    assert saved["last_reviewer_handoff_error"] == (
-        "worker teardown was unconfirmed"
-    )
+    assert saved["last_reviewer_handoff_error"] == ("worker teardown was unconfirmed")
     session = saved["sessions"][0]
     assert session["status"] == "finished"
     assert isinstance(session["ended_at"], int)
@@ -6745,9 +6849,10 @@ def test_reaper_preserves_legacy_packaging_attachment_state(
         ):
             # Even after spawn grace, neither PID-only evidence nor an existing
             # detached marker should cause a requeue or a new detachment.
-            assert reap_active_workers(
-                conn.cursor(), now=now + 10_000, db_path=db_path
-            ) == 0
+            assert (
+                reap_active_workers(conn.cursor(), now=now + 10_000, db_path=db_path)
+                == 0
+            )
             conn.commit()
             terminate_worker.assert_not_called()
             exit_probe.assert_not_called()

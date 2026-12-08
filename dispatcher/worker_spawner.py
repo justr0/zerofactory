@@ -1145,8 +1145,12 @@ def spawn_agent_worker(
             try:
                 log_f = streams.enter_context(open(log_file_path, "ab"))
                 prompt_f = streams.enter_context(prompt_file_path.open("rb"))
-                if assignee == "zf-builder":
-                    log_f.write(f"\n{WORKER_LOG_DISPATCH_SEPARATOR}\n".encode("utf-8"))
+                if assignee == "zf-builder" and execution_id:
+                    log_f.write(
+                        f"\n{WORKER_LOG_DISPATCH_SEPARATOR} {execution_id}\n".encode(
+                            "utf-8"
+                        )
+                    )
                     log_f.flush()
             except OSError as exc:
                 raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc

@@ -1795,7 +1795,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100",
 					role: "Active AI & Packaging",
 					actor: "zf-* / dispatcher",
-					desc: "Active worker subprocesses inside isolated Git worktrees (grill, spec_draft, spec_audit, building, review, recovery) plus deterministic packaging (precommit & PR). Packaging waits for a live worker PID; a no-commit result requeues the builder once, then blocks with a worker-log comment. Agent running/done reports require the current dispatch identity, not just the same assignee role. Workerless rows, including stalled awaiting_pr packaging, recover after the spawn grace; recovered reviewers remain pollable across no-verdict cycles without a redundant spawn until feedback is consumed or ownership changes."
+					desc: "Active worker subprocesses in isolated Git worktrees plus deterministic packaging (precommit & PR). Packaging waits for the reaper to reconcile the worker outcome. An exit code of zero alone is not a builder completion; the current execution must report completion. A no-commit result requeues the builder once, then waits for a human decision and shows the worker log tail in a comment. Workerless rows recover after the spawn grace; recovered reviewers stay eligible for PR polling without a redundant spawn."
 				},
 				{
 					step: "4. Done",

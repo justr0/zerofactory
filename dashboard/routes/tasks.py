@@ -198,6 +198,7 @@ router = APIRouter()
 
 _TASK_INTENT_METADATA = frozenset(
     {
+        "builder_completion_reported",
         "close_pr",
         "conflict_review_feedback",
         "legacy_review_park_pr",
@@ -2671,6 +2672,8 @@ def move_task(
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
                     meta_updated = True
+                if req.actor == "zf-builder":
+                    meta["builder_completion_reported"] = meta["worker_execution_id"]
                 # Keep the dispatch token while the worker PID remains attached.
                 # The reaper clears both after confirming the worker has detached.
                 if "close_pr" in meta:

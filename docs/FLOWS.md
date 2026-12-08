@@ -339,9 +339,10 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
    target branch → push `task/<id>` → `gh pr create` (body carries `Fixes #N` / Jira link, reviewer assigned from repository's trusted list) →
    `todo` + `assignee=zf-reviewer` + `metadata.packaged_by` → worktree removed →
    **issue reply** (§10). No diff vs base ("No commits between") → clear packaging flags and
-   retry the builder once without removing its worktree. Packaging skips a row with a live
-   worker PID. If the retry still produces no commits, move it to `blocked` (`no-commits`),
-   retain the worktree, and add a task comment with the worker log tail; never mark it done.
+   retry the builder once without removing its worktree. Packaging waits for the reaper to
+   reconcile the worker outcome, even after its PID exits. If the retry still produces no
+   commits, park it for a human decision (`no-commits`), retain the worktree, and add a task
+   comment with the worker log tail. Completed prerequisites do not release this park.
 
 ### Step 4 — Idle improvement scanner gate
 The dispatcher spawns the per-board improvement scanner only when scanning is enabled,
@@ -362,7 +363,8 @@ flowchart TD
     POLL -->|"exit 0"| OK{"target status?"}
     OK -->|"triage + interview"| TRI["triage + human<br/>awaiting_interview"]
     OK -->|"already blocked/todo/triage"| KEEP["keep status"]
-    OK -->|"builder/reviewer finished"| AUTO["running + awaiting_pr = true<br/>-> step 3 packages PR"]
+    OK -->|"builder completion handoff or COMPLETE"| AUTO["running + awaiting_pr = true<br/>-> step 3 packages PR"]
+    OK -->|"builder missing handoff and COMPLETE"| FAIL
     POLL -->|"exit != 0"| FAIL["worker_failure_retries++"]
     FAIL --> FB{"budget left?"}
     FB -->|no| PERM["blocked + permanently_blocked<br/>human gate"]
@@ -374,10 +376,10 @@ flowchart TD
 - Spawn command: `hermes -p <profile> --cli chat --query-file -` (with `--yolo --accept-hooks` only if unattended approvals are enabled).
   The private UTF-8 prompt file is supplied on stdin to avoid argv size limits. External adapters receive the file path through `{prompt_file}` (or the legacy `{prompt}` alias). Workers receive `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, profile-specific `HERMES_HOME`, and `ZEROFACTORY_WORKER_EXECUTION_ID`. The first two lines of the prompt also carry the dispatch identity because a worker's shell commands cannot rely on inheriting that environment variable.
 - `hermes zerofactory` worker commands resolve through the selected Hermes profile's enabled plugin and `$HERMES_HOME/profiles/<profile>/plugins/zerofactory` link. The dispatcher repairs dangling profile links before spawning; task worktrees deliberately do not need a `.hermes/` plugin directory. To verify from a worktree, run `hermes -p <profile> zerofactory list` for the selected worker profile.
-- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. The reaper reads the current dispatch's marker and sends a blocked builder to Human/blocked even on exit 0. If a worker omits the marker, the normal exit and packaging checks still apply.
+- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. Only the current execution's log marker counts. A blocked marker parks the task for human review even on exit 0; otherwise, exit 0 without an accepted current-execution completion handoff or explicit `COMPLETE` uses the existing worker failure budget.
 
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
-- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed. The packaging phase itself also skips any `awaiting_pr` task while its worker PID is alive.
+- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
   `running > 900s && no log activity > 900s` (`DEFAULT_INACTIVITY_TIMEOUT_SECONDS`).

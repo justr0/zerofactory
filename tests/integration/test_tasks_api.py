@@ -2374,6 +2374,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     meta = metadata()
     assert meta.get("awaiting_pr") is True
     assert meta["worker_execution_id"] == "execution-current"
+    assert meta["builder_completion_reported"] == "execution-current"
     assert _persisted_task(task_id)["worker_pid"] == 4242
     terminate.assert_not_called()
 
@@ -2383,6 +2384,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     assert terminate.call_args.kwargs["execution_id"] == "execution-current"
     assert _persisted_task(task_id)["worker_pid"] is None
     assert "worker_execution_id" not in metadata()
+    assert "builder_completion_reported" not in metadata()
     assert "awaiting_pr" not in metadata()
 
     # A human close with an open PR marks it for archival until requeued.

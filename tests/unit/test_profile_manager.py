@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
+import site
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +18,7 @@ import pytest
 import yaml
 
 import profile_manager as PM
+from tests.conftest import fake_home_env
 
 
 def _dir_symlinks_supported() -> bool:
@@ -735,11 +740,57 @@ class TestProfileManagerUnit(unittest.TestCase):
             self.assertIn("zerofactory", loaded_after["plugins"]["enabled"])
 
 
+def _hermes_console_script(launcher: str | None, env: dict[str, str]) -> str | None:
+    if sys.prefix != sys.base_prefix:
+        script = shutil.which("hermes", path=sysconfig.get_path("scripts"))
+        if script:
+            return script
+    for directory in os.get_exec_path(env):
+        if (Path(directory).parent / "pyvenv.cfg").is_file():
+            script = shutil.which("hermes", path=directory)
+            if script:
+                return script
+    if not launcher:
+        return None
+
+    # Bare Python precommit may only have the managed launcher on PATH. Discover
+    # its committed dependency environment before replacing the Hermes home.
+    probe_env = env.copy()
+    probe_env.pop("HERMES_HOME", None)
+    probe = subprocess.run(
+        [launcher, "--run-module", "site"],
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode == 0 and probe.stdout.startswith("sys.path = ["):
+        paths = probe.stdout.removeprefix("sys.path = ").partition("\nUSER_BASE:")[0]
+        for entry in ast.literal_eval(paths):
+            path = Path(entry)
+            if path.name != "site-packages":
+                continue
+            for parent in path.parents[:3]:
+                if (parent / "pyvenv.cfg").is_file():
+                    scripts = parent / ("Scripts" if os.name == "nt" else "bin")
+                    script = shutil.which("hermes", path=str(scripts))
+                    if script:
+                        return script
+    return None
+
+
 def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(
     git_repo, tmp_path, monkeypatch
 ):
     """Repair dangling links, then load the plugin without a worktree .hermes."""
-    hermes_bin = shutil.which("hermes")
+    cli_env = dict(os.environ, HERMES_DISABLE_LAZY_INSTALLS="1")
+    cli_env.pop("HERMES_INSTALL_STATE_DIR", None)
+    launcher = shutil.which("hermes")
+    hermes_bin = _hermes_console_script(launcher, cli_env)
+    # The provisioned console script has dependencies and needs no host state.
+    if hermes_bin:
+        cli_env["HERMES_INSTALL_STATE_DIR"] = str(tmp_path / "install-state")
+    hermes_bin = hermes_bin or launcher
     if not hermes_bin or not _dir_symlinks_supported():
         pytest.skip("Hermes CLI and directory symlinks are required")
     hermes_home = tmp_path / "hermes-home"
@@ -751,6 +802,9 @@ def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(
         capture_output=True,
     )
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    if site.ENABLE_USER_SITE and site.USER_BASE:
+        cli_env.setdefault("PYTHONUSERBASE", site.USER_BASE)
+    cli_env.update(fake_home_env(tmp_path), HERMES_HOME=str(hermes_home))
     PM.ensure_zf_profiles()
     for role in PM.ZF_PROFILES:
         link = hermes_home / "profiles" / role / "plugins" / "zerofactory"
@@ -760,14 +814,18 @@ def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(
 
     assert not (worktree / ".hermes").exists()
     for role in PM.ZF_PROFILES:
+        link = hermes_home / "profiles" / role / "plugins" / "zerofactory"
+        assert link.resolve(strict=True) == PM.get_plugin_root().resolve()
         result = subprocess.run(
             [hermes_bin, "-p", role, "zerofactory", "list"],
             cwd=worktree,
+            env=cli_env,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        assert result.returncode == 0, f"{role}: {result.stderr}"
+        assert result.returncode == 0, f"{role} via {hermes_bin}: {result.stderr}"
+        assert "Zero Factory Kanban (0 tasks):" in result.stdout
 
 
 if __name__ == "__main__":

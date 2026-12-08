@@ -2125,7 +2125,7 @@ def _quarantine_superseded_worker(
 
 
 # Parks that wait on a person or the arbiter rather than on a parent task.
-_DECISION_WAIT_PARK_TYPES = frozenset({"approved", "human-gate", "stuck"})
+_DECISION_WAIT_PARK_TYPES = frozenset({"approved", "human-gate", "no-commits", "stuck"})
 
 
 def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
@@ -2133,8 +2133,7 @@ def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
 
     Step 1 releases a blocked child once its parents are done; a decision-wait
     park had its parents done before it was parked, so that is no release
-    signal. The review-cap park, an open fix round and the typed parks
-    ``approved``, ``human-gate`` and ``stuck`` all hold.
+    signal. The review-cap park, an open fix round and typed decision parks hold.
     """
     if status == "blocked" and str(assignee or "").strip().lower() == "human":
         return True
@@ -3779,7 +3778,13 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             meta = json.loads(raw_meta or "{}")
                         except Exception:
                             pass
-                        if isinstance(meta, dict) and _has_pending_worker_outcome(meta):
+                        if isinstance(meta, dict) and (
+                            _has_pending_worker_outcome(meta)
+                            or (
+                                status == "running"
+                                and _has_unresolved_worker_evidence(row, meta, db_path)
+                            )
+                        ):
                             log_step_state(
                                 "package",
                                 task_id,
@@ -3940,24 +3945,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 continue
                             row, meta = resumed
                             workspace_path = row["workspace_path"]
-
-                        worker_pid = row["worker_pid"] or meta.get("worker_pid")
-                        try:
-                            worker_pid = int(worker_pid) if worker_pid else None
-                        except (TypeError, ValueError):
-                            worker_pid = None
-                        if (
-                            status == "running"
-                            and worker_pid
-                            and is_pid_alive(worker_pid)
-                        ):
-                            log_step_state(
-                                "package",
-                                task_id,
-                                "deferred",
-                                f"worker still active (pid={worker_pid}); packaging waits for worker exit",
-                            )
-                            continue
 
                         repo_for_task: Path | None = None
                         siblings_remain = False
