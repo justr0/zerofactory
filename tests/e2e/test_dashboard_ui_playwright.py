@@ -928,8 +928,12 @@ def test_pipeline_status_on_cards_and_details(
         close.click()
 
     expect(stop(card(worker))).to_be_visible()
+    expect(stop(card(worker)).get_by_text("⏹", exact=True)).to_be_visible()
+    expect(stop(card(worker))).to_have_attribute("title", "Stop current task worker")
     card(worker).get_by_role("heading", name="Verified worker").click()
     expect(stop(dialog)).to_be_visible()
+    expect(stop(dialog).get_by_text("⏹", exact=True)).to_be_visible()
+    expect(stop(dialog)).to_have_attribute("title", "Stop current task worker")
     expect(ongoing).to_be_visible()
     worker_path = f"{base}/{worker}"
     fail_polls(3500, worker_path, f"{worker_path}/session")
@@ -938,10 +942,12 @@ def test_pipeline_status_on_cards_and_details(
     expect(detail_status).to_contain_text("Status unconfirmed")
     expect(ongoing).to_have_count(0)
     expect(stop(dialog)).to_have_count(0)
+    expect(detail_status.get_by_text("⏹", exact=True)).to_have_count(0)
     close.click()
     for task in (worker, packaging):
         expect(card(task).locator(status)).to_contain_text("Status unconfirmed")
     expect(stop(card(worker))).to_have_count(0)
+    expect(card(worker).locator(status).get_by_text("⏹", exact=True)).to_have_count(0)
 
     page.unroute_all()
     server_now = now
