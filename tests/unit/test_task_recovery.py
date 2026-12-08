@@ -339,10 +339,15 @@ class TestTaskRecovery(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "todo")
 
-    @unittest.skipUnless(
-        sys.platform == "linux", "Persisted Linux worker identity required"
-    )
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker identity required")
     def test_recovered_tracked_child_exit_is_reaped_before_redispatch(self):
+        self.assertEqual(self._recovered_child_redispatch(race=False), 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker identity required")
+    def test_recover_between_handoff_snapshot_and_stop(self):
+        self.assertEqual(self._recovered_child_redispatch(race=True), 1)
+
+    def _recovered_child_redispatch(self, *, race):
         """Recover revokes PR handoff teardown while keeping the live worker's slot."""
         import dispatcher
         from dispatcher import scheduler
@@ -413,6 +418,18 @@ class TestTaskRecovery(unittest.TestCase):
             conn.commit()
         spawn = MagicMock(return_value=(9292, "replacement-session"))
 
+        def recover():
+            with patch("dispatcher.process_manager.os.killpg") as killpg:
+                result = recover_task(task_id, TaskRecoverRequest(actor="user"))
+            killpg.assert_not_called()
+            self.assertEqual(result["status"], "todo")
+
+        stop_evidence = scheduler._worker_stop_evidence
+
+        def recover_after_snapshot(row, meta):
+            recover()
+            return stop_evidence(row, meta)
+
         with (
             patch.dict(os.environ),
             patch.dict(_active_workers),
@@ -435,18 +452,23 @@ class TestTaskRecovery(unittest.TestCase):
                 dispatcher, "pull_and_merge_main", return_value=(True, [], "")
             ) as merge,
             patch.object(
-                dispatcher, "stop_task_worker", return_value=False
+                dispatcher, "stop_task_worker", wraps=dispatcher.stop_task_worker
             ) as mock_stop,
+            patch.object(
+                scheduler, "_worker_stop_evidence", side_effect=recover_after_snapshot
+            ) as snapshot,
+            patch(
+                "dispatcher.process_manager.terminate_worker_process", return_value=False
+            ) as terminate,
         ):
             os.environ.pop("ZEROFACTORY_SKIP_GIT", None)
             self.assertTrue(
                 _register_active_worker(task_id, worker, self.db_path, identity)
             )
-            with patch("dispatcher.process_manager.os.killpg") as killpg:
-                recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
-                killpg.assert_not_called()
-            self.assertEqual(recovered["status"], "todo")
+            if not race:
+                recover()
             self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+            terminate.assert_not_called()
             mock_stop.assert_not_called()
             spawn.assert_not_called()
             merge.assert_not_called()
@@ -474,6 +496,7 @@ class TestTaskRecovery(unittest.TestCase):
         self.assertCountEqual(
             rows, [(task_id, "running", 9292), (queued_id, "todo", None)]
         )
+        return snapshot.call_count
 
     @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
     def test_recover_during_spawn_defers_without_stopping_or_duplicate_launch(self):

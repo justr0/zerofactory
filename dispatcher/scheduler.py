@@ -2370,10 +2370,7 @@ def _recover_pending_reviewer_handoffs(
                             "package.reviewer_handoff_retry",
                             db_path,
                             now,
-                            expected_status="todo",
-                            expected_assignee="zf-reviewer",
-                            expected_metadata=current["metadata"],
-                            expected_worker_pid=current["worker_pid"],
+                            current,
                         )
                         if not stopped or stopped_meta is None:
                             pending_ids.add(task_id)
@@ -9891,26 +9888,9 @@ def _stop_task_worker_and_clear_evidence(
     phase: str,
     db_path: Path,
     now: int,
-    *,
-    expected_status: str,
-    expected_assignee: str | None,
-    expected_metadata: str | None,
-    expected_worker_pid: int | None,
+    row: sqlite3.Row,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Stop using the row's persisted identity, then CAS-clear its evidence."""
-    cursor.execute(
-        "SELECT status, assignee, metadata, worker_pid FROM tasks WHERE id = ?",
-        (task_id,),
-    )
-    row = cursor.fetchone()
-    if (
-        row is None
-        or row["status"] != expected_status
-        or row["assignee"] != expected_assignee
-        or row["metadata"] != expected_metadata
-        or row["worker_pid"] != expected_worker_pid
-    ):
-        return False, None
+    """Stop under the writer lock only while the observed handoff still owns the row."""
     try:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError):
@@ -9926,6 +9906,10 @@ def _stop_task_worker_and_clear_evidence(
         )
         return False, None
     pid, identity = _worker_stop_evidence(row, meta)
+    conn = cursor.connection
+    started_transaction = not conn.in_transaction
+    if _lock_packaging_snapshot(cursor, {"id": task_id, **dict(row)}) is None:
+        return False, None
     if not _stop_worker_for_cleanup(
         task_id,
         cursor,
@@ -9935,14 +9919,16 @@ def _stop_task_worker_and_clear_evidence(
         db_path=db_path,
         require_target=True,
     ):
+        if started_transaction:
+            conn.rollback()
         return False, None
     cleared = _clear_confirmed_worker_evidence(
         cursor,
         task_id,
-        expected_status=expected_status,
-        expected_assignee=expected_assignee,
-        expected_metadata=expected_metadata,
-        expected_worker_pid=expected_worker_pid,
+        expected_status=row["status"],
+        expected_assignee=row["assignee"],
+        expected_metadata=row["metadata"],
+        expected_worker_pid=row["worker_pid"],
         now=now,
     )
     return (cleared is not None), cleared
@@ -10012,10 +9998,7 @@ def _route_pr_to_reviewer(
             "package.route_reviewer",
             db_path,
             now,
-            expected_status=expected_status,
-            expected_assignee=expected_assignee,
-            expected_metadata=current["metadata"],
-            expected_worker_pid=current["worker_pid"],
+            current,
         )
     if not stopped or meta is None:
         _defer_reviewer_handoff(
@@ -10789,10 +10772,7 @@ def _package_and_open_pr(
                     phase,
                     db_path,
                     now,
-                    expected_status=current["status"],
-                    expected_assignee=current["assignee"],
-                    expected_metadata=current["metadata"],
-                    expected_worker_pid=current["worker_pid"],
+                    current,
                 )
             if not stopped or cleared_meta is None:
                 steps.end(
