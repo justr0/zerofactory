@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -1933,16 +1933,29 @@ def _review_refresh_proof(
         return None
 
 
-def _review_checkout_dirty(checkout: Path) -> bool:
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--ignored",
-         "--ignore-submodules=none"],
+def _review_checkout_status(checkout: Path, *, ignored: str = "traditional", strict: bool = False) -> bytes:
+    command = ["git"]
+    if strict:
+        command += ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+    result = subprocess.run(
+        [*command, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+         f"--ignored={ignored}", "--ignore-submodules=none"],
         cwd=checkout, capture_output=True, check=True, timeout=5,
         env=git_subprocess_env(),
     )
-    return bool(status.stdout) or Path(_review_git_output(
+    if strict and result.stderr:
+        raise ValueError(f"Git could not confirm checkout status: {os.fsdecode(result.stderr).strip()}")
+    return result.stdout
+
+
+def _review_checkout_merging(checkout: Path) -> bool:
+    return Path(_review_git_output(
         checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD",
     )).exists()
+
+
+def _review_checkout_dirty(checkout: Path, *, strict: bool = False) -> bool:
+    return bool(_review_checkout_status(checkout, strict=strict)) or _review_checkout_merging(checkout)
 
 
 def _remove_clean_review_worktrees(
@@ -2268,11 +2281,124 @@ def _terminal_worktree_inventory(
         raise _TerminalInventoryInconclusive(workspace_path, exc, pinned) from exc
 
 
+def _review_artifact_roots(status: bytes) -> set[tuple[bytes, ...]]:
+    """Accept only ignored entries inside explicit disposable-directory names."""
+    records = status.split(b"\0")
+    if records.pop() != b"":
+        return set()
+    roots = set()
+    for record in records:
+        if not record.startswith(b"!! "):
+            return set()  # Includes tracked changes, unmerged paths, and renames.
+        parts = tuple(record[3:].removesuffix(b"/").split(b"/"))
+        if any(part in {b"", b".", b".."} for part in parts):
+            return set()
+        if parts[0] in {b".pytest_cache", b".ruff_cache", b"node_modules"}:
+            roots.add(parts[:1])
+        elif b"__pycache__" in parts:
+            roots.add(parts[:parts.index(b"__pycache__") + 1])
+        else:
+            return set()
+    return roots
+
+
+@contextmanager
+def _open_review_directory(fd: int, parts: Iterable[str | bytes], *, create: bool = False):
+    """Walk from a pinned directory descriptor without following a symlink."""
+    with ExitStack() as stack:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass  # Open below still requires a real directory.
+            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def _retain_review_artifact_roots(
+    workspace: Path, task_root: Path, board_slug: str | None, task_id: str,
+    inventory: dict[str, dict[str, str]], roots: set[tuple[bytes, ...]],
+) -> bool:
+    if not board_slug or os.open not in os.supports_dir_fd:
+        return False
+    identity = inventory[str(workspace)]
+    if identity["branch"] != f"refs/heads/task/{task_id}":
+        return False
+    if workspace.parent == task_root and any(
+        str(sibling) not in inventory for sibling, _ in _sibling_worktrees(workspace, task_root)
+    ):
+        return False
+
+    board = _validate_worktree_component(board_slug, "board_slug")
+    board_root = _paths.get_workspaces_root().resolve(strict=True) / board
+    worktrees = board_root / "worktrees"
+    if not task_root.is_relative_to(worktrees) or not workspace.is_relative_to(task_root):
+        return False
+    index = subprocess.run(
+        ["git", "ls-files", "-v", "--cached", "--full-name", "-z"],
+        cwd=workspace, capture_output=True, check=True, timeout=5, env=git_subprocess_env(),
+    )
+    # The index still contains clean, skip-worktree, and assume-unchanged paths.
+    # A tracked ancestor (including a gitlink) also forbids the move.
+    ancestors = {root[:depth] for root in roots for depth in range(1, len(root))}
+    tracked = index.stdout.split(b"\0")
+    if index.stderr or tracked.pop() != b"":
+        return False
+    for record in tracked:
+        if not record.startswith(b"H "):
+            return False  # Status cannot prove skip-worktree/assume-unchanged entries clean.
+        parts = tuple(record[2:].split(b"/"))
+        if parts in ancestors or any(parts[:depth] in roots for depth in range(1, len(parts) + 1)):
+            return False
+
+    archive_root = "review-refresh-artifacts"
+    batch = f"{task_id}-{uuid4().hex}"
+    relative = workspace.relative_to(board_root)
+    root_fd = os.open(board_root.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with (
+            _open_review_directory(root_fd, board_root.parts[1:]) as board_fd,
+            _open_review_directory(board_fd, relative.parts) as checkout_fd,
+        ):
+            checkout = os.fstat(checkout_fd)
+            device = os.fstat(board_fd).st_dev
+            if checkout.st_dev != device or f"{checkout.st_dev}:{checkout.st_ino}" != identity["workspace_inode"]:
+                return False
+            # Reject unsafe sources before making any move.
+            for parts in roots:
+                with _open_review_directory(checkout_fd, parts) as artifact_fd:
+                    if os.fstat(artifact_fd).st_dev != device:
+                        return False
+            with _open_review_directory(board_fd, (archive_root,), create=True) as archive_fd:
+                if os.fstat(archive_fd).st_dev != device:
+                    return False
+                # Never reuse an old destination: a partial prior attempt is
+                # already safely retained and the next status sees only leftovers.
+                os.mkdir(batch, 0o700, dir_fd=archive_fd)
+                _log.info(
+                    "Task %s retaining review checkout artifacts at %s",
+                    task_id, board_root / archive_root / batch,
+                )
+                with _open_review_directory(archive_fd, (batch,)) as batch_fd:
+                    for parts in sorted(roots):
+                        with (
+                            _open_review_directory(checkout_fd, parts[:-1]) as src_fd,
+                            _open_review_directory(batch_fd, parts[:-1], create=True) as dst_fd,
+                        ):
+                            os.rename(parts[-1], parts[-1], src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+    finally:
+        os.close(root_fd)
+    return True
+
+
 def _remove_terminal_task_checkout(
     workspace_path: str | None, repo_path: Path, board_slug: str | None,
     task_id: str, lock_fd: int, *, expected_inventory: dict[str, dict[str, str]],
+    retain_review_artifacts: bool = False,
 ) -> bool:
-    """Retire only clean checkouts in the saved inventory, under the terminal fence."""
+    """Retire only the saved inventory; only opted-in feedback can retain artifacts."""
     if not workspace_path:
         return not expected_inventory
     boundary = _terminal_workspace_boundary(workspace_path, repo_path, board_slug, task_id)
@@ -2283,6 +2409,7 @@ def _remove_terminal_task_checkout(
         return False
 
     checkouts = []
+    artifact_roots = set()
     try:
         for path, identity in expected_inventory.items():
             checkout = Path(path)
@@ -2296,16 +2423,30 @@ def _remove_terminal_task_checkout(
                 continue  # An earlier cleanup attempt may already have removed it.
             if _terminal_worktree_identity(path) != identity or identity["workspace"] != path:
                 return False
-            if _review_checkout_dirty(checkout):
+            if checkout == workspace and retain_review_artifacts:
+                # Matching mode reports ignored directory boundaries rather
+                # than hiding an unknown ignored ancestor among its contents.
+                status = _review_checkout_status(checkout, ignored="matching", strict=True)
+                artifact_roots = _review_artifact_roots(status) if status else set()
+                dirty = (bool(status) and not artifact_roots) or _review_checkout_merging(checkout)
+            else:
+                dirty = _review_checkout_dirty(checkout, strict=retain_review_artifacts)
+            if dirty:
                 _log.warning("Terminal checkout cleanup deferred; uncommitted files in %s", checkout)
                 return False
             repo = (
                 repo_path if checkout == workspace else _worktree_removal_repo(Path(identity["common_dir"]))
             )
             checkouts.append((checkout, repo, identity))
+        if artifact_roots and not _retain_review_artifact_roots(
+            workspace, task_root, board_slug, task_id, expected_inventory, artifact_roots,
+        ):
+            return False
 
         for checkout, repo, identity in checkouts:
             if _terminal_worktree_identity(str(checkout)) != identity:
+                return False
+            if retain_review_artifacts and _review_checkout_dirty(checkout, strict=True):
                 return False
             _run_fenced_checkout_git(
                 lock_fd, ["git", "worktree", "remove", str(checkout)],
@@ -2625,6 +2766,7 @@ def _retire_review_source(
     cursor: sqlite3.Cursor, task_id: str, workspace: str | None,
     repo_path: Path, board_slug: str | None, fence_fd: int, *,
     event: sqlite3.Row,
+    retain_review_artifacts: bool = False,
 ) -> tuple[int, dict[str, Any]] | None:
     """Use only the first captured inventory, including across a failed Git probe."""
     conn = cursor.connection
@@ -2670,6 +2812,7 @@ def _retire_review_source(
                 )
         if not _remove_terminal_task_checkout(
             workspace, repo_path, board_slug, task_id, fence_fd, expected_inventory=inventory,
+            **({"retain_review_artifacts": True} if retain_review_artifacts else {}),
         ):
             _log.info("Task %s review refresh deferred; pinned checkout cleanup incomplete", task_id)
             return None
@@ -2760,6 +2903,7 @@ def _refresh_review_checkout(
     board_slug: str | None, author: str, fence_fd: int, *, intent: tuple,
     provisioned: dict[str, dict[str, str]] | None = None,
     expected_repository: _CheckoutRepositoryBinding | None = None,
+    retain_review_artifacts: bool = False,
 ) -> str | None:
     from .scheduler import _safe_task_workspace_path
 
@@ -2848,6 +2992,7 @@ def _refresh_review_checkout(
             retired = _retire_review_source(
                 cursor, task_id, workspace_path, repo_path, board_slug, fence_fd,
                 event=event,
+                retain_review_artifacts=retain_review_artifacts and intent[0] == "review_feedback",
             )
             if retired is None:
                 return None

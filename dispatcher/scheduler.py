@@ -6786,6 +6786,7 @@ def _poll_pr_and_route_review_impl(
                 fd,
                 intent=intent,
                 provisioned=provisioned,
+                retain_review_artifacts=intent[0] == "review_feedback",
             )
             if checkout and (verify_head is None or verify_head()):
                 return checkout, provisioned, owned_row
