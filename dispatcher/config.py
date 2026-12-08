@@ -4,26 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-try:
-    from ..settings import (  # type: ignore
-        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
-        DEFAULT_IDLE_SCAN_COOLDOWN_SECONDS,
-        DEFAULT_IDLE_SCAN_MAX_TODO,
-        DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
-        DEFAULT_MAX_ACTIVE_TASKS,
-        DEFAULT_MAX_CONCURRENT_LLM_WORKERS,
-        DEFAULT_MAX_CONCURRENT_WORKERS,
-        DEFAULT_TASK_TIMEOUT_SECONDS,
-        load_settings,
-    )
-except (ImportError, ValueError):
+if __package__ == "dispatcher":
     from settings import (  # type: ignore
         DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
         DEFAULT_IDLE_SCAN_COOLDOWN_SECONDS,
@@ -35,21 +22,21 @@ except (ImportError, ValueError):
         DEFAULT_TASK_TIMEOUT_SECONDS,
         load_settings,
     )
-
-try:
-    from ..paths import (  # type: ignore
-        HUMAN,
-        PROFILE_MAP,
-        UNASSIGNED,
-        VALID_TODO_ASSIGNEES,
-        get_board_repos_dir,
-        get_board_worktrees_dir,
-        get_workspaces_root,
-        normalize_assignee,
-        resolve_profile_state_db,
-        resolve_status_assignee,
+else:
+    from ..settings import (  # type: ignore
+        DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES,
+        DEFAULT_IDLE_SCAN_COOLDOWN_SECONDS,
+        DEFAULT_IDLE_SCAN_MAX_TODO,
+        DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+        DEFAULT_MAX_ACTIVE_TASKS,
+        DEFAULT_MAX_CONCURRENT_LLM_WORKERS,
+        DEFAULT_MAX_CONCURRENT_WORKERS,
+        DEFAULT_TASK_TIMEOUT_SECONDS,
+        load_settings,
     )
-except (ImportError, ValueError):
+
+if __package__ == "dispatcher":
+    import paths as _paths
     from paths import (  # type: ignore
         HUMAN,
         PROFILE_MAP,
@@ -62,6 +49,22 @@ except (ImportError, ValueError):
         resolve_profile_state_db,
         resolve_status_assignee,
     )
+else:
+    from .. import paths as _paths
+    from ..paths import (  # type: ignore
+        HUMAN,
+        PROFILE_MAP,
+        UNASSIGNED,
+        VALID_TODO_ASSIGNEES,
+        get_board_repos_dir,
+        get_board_worktrees_dir,
+        get_workspaces_root,
+        normalize_assignee,
+        resolve_profile_state_db,
+        resolve_status_assignee,
+    )
+
+from ._runtime import _get_runtime_state
 
 _log = logging.getLogger("zerofactory.kanban.dispatcher")
 
@@ -80,17 +83,11 @@ DISPATCH_INTERVAL_SECONDS = 30
 # Background thread handle running the continuous dispatch loop.
 _dispatcher_thread: threading.Thread | None = None
 
-# Global re-entrant lock ensuring only one dispatch cycle executes at any given time.
-_dispatcher_lock = threading.RLock()
-
-# Registry tracking active worker subprocesses keyed by task_id: {task_id: subprocess.Popen}
-_active_workers: dict[str, subprocess.Popen] = {}
-
-# Timestamp tracking when an idle improvement scan was last triggered per board slug: {board_slug: timestamp}
-_last_idle_scan_times: dict[str, int] = {}
-
-# Registry tracking active scanner worker subprocesses per board slug: {board_slug: subprocess.Popen}
-_active_scanners: dict[str, subprocess.Popen] = {}
+_runtime_state = _get_runtime_state()
+_dispatcher_lock = _runtime_state.dispatcher_lock
+_active_workers = _runtime_state.active_workers
+_last_idle_scan_times = _runtime_state.last_idle_scan_times
+_active_scanners = _runtime_state.active_scanners
 
 # Bounded timeout (seconds) for `git worktree remove` cleanup on the PR-lifecycle hot path.
 _WORKTREE_REMOVE_TIMEOUT = 30
@@ -103,45 +100,42 @@ _REMOTE_BRANCH_DELETE_TIMEOUT = 30
 
 VALID_PROFILES = tuple(PROFILE_MAP)
 
+# Hermes can evict this qualified namespace while an old dispatch loop is alive.
+_dispatcher_package = sys.modules[__package__]
+
 
 def _d():
-    """Return top-level dispatcher module/package for dynamic dispatch and mocking compatibility."""
-    return (
-        sys.modules.get("dispatcher")
-        or sys.modules.get(__package__)
-        or sys.modules.get(__name__)
-    )
+    """Resolve dynamic calls through the dispatcher package that loaded us."""
+    return _dispatcher_package
 
 
 def get_dispatcher_lock_path() -> Path:
     """Path to the cross-process lock file for Kanban dispatch cycles."""
+    if (snapshot := _paths._dispatch_paths.get()) is not None:
+        return snapshot.lock
     env_lock = os.environ.get("ZEROFACTORY_LOCK_PATH")
     if env_lock:
         return Path(env_lock)
-    from paths import get_hermes_home
+    return _paths.get_hermes_home() / "zerofactory_dispatcher.lock"
 
-    return get_hermes_home() / "zerofactory_dispatcher.lock"
+
+def _is_dispatch_worker() -> bool:
+    return (
+        bool(os.environ.get("HERMES_KANBAN_TASK"))
+        or bool(os.environ.get("ZEROFACTORY_WORKER_EXECUTION_ID"))
+        or _paths.is_zerofactory_profile(_paths.get_active_profile())
+    )
 
 
 def is_worker_or_child_process() -> bool:
     """Return True for workers, child CLI processes, or any ``zf-*`` profile."""
-    if (
+    return (
         os.environ.get("ZEROFACTORY_DISABLE_DISPATCHER") == "1"
         or os.environ.get("ZEROFACTORY_SKIP_DISPATCHER") == "1"
-    ):
-        return True
-    from paths import get_active_profile
-
-    profile = get_active_profile() or ""
-    if profile.startswith("zf-"):
-        return True
-    if os.environ.get("ZEROFACTORY_IDLE_SCAN") == "1":
-        return True
-    if os.environ.get("HERMES_KANBAN_TASK"):
-        return True
-    if os.environ.get("_HERMES_CRON_EXTERNAL_WORKER"):
-        return True
-    return False
+        or os.environ.get("ZEROFACTORY_IDLE_SCAN") == "1"
+        or bool(os.environ.get("_HERMES_CRON_EXTERNAL_WORKER"))
+        or _is_dispatch_worker()
+    )
 
 
 def get_max_worker_retries() -> int:
@@ -213,9 +207,7 @@ def get_inactivity_timeout_seconds(conn_or_cursor: Any = None) -> int:
 
 def get_db_path() -> Path:
     """Return path to the Zero Factory SQLite database."""
-    from paths import get_zerofactory_db_path
-
-    return get_zerofactory_db_path()
+    return _paths.get_zerofactory_db_path()
 
 
 # --- Step logging: grep-able start/end markers for every pipeline step -------

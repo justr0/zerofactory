@@ -3,10 +3,14 @@
 import builtins
 import importlib
 import sqlite3
+from pathlib import Path
+from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.routes import cron as cron_routes
+from dispatcher import scheduler
 from settings import DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES, DEFAULT_IDLE_SCAN_MAX_TODO
 
 
@@ -101,6 +105,73 @@ def test_get_cron_jobs_scanner_config_error_falls_back(
     )
     assert scanner["idle_scan_max_todo"] == cron_routes.DEFAULT_IDLE_SCAN_MAX_TODO
 
+
+
+def test_cron_listing_uses_connection_database_for_scanner_state(
+    tmp_path, monkeypatch
+):
+    from dispatcher import scanner
+
+    database_one = tmp_path / "database-one.sqlite"
+    database_two = tmp_path / "database-two.sqlite"
+    monkeypatch.delenv("ZEROFACTORY_SCAN_ON_IDLE", raising=False)
+    for database, cooldown, max_todo in (
+        (database_one, "3", "2"),
+        (database_two, "11", "7"),
+    ):
+        with sqlite3.connect(database) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                "CREATE TABLE settings (key TEXT, value TEXT);"
+                "CREATE TABLE boards (slug TEXT, description TEXT);"
+                "INSERT INTO boards VALUES ('same-board', '');"
+            )
+            conn.executemany(
+                "INSERT INTO settings VALUES (?, ?)",
+                [
+                    ("scan_on_idle_same-board", "true"),
+                    ("idle_scan_cooldown_minutes_same-board", cooldown),
+                    ("idle_scan_max_todo_same-board", max_todo),
+                ],
+            )
+
+    db_one = database_one.resolve()
+    db_two = database_two.resolve()
+    cooldown_one = scanner._scanner_cooldown_key("same-board", db_one)
+    cooldown_two = scanner._scanner_cooldown_key("same-board", db_two)
+    active_calls = []
+
+    def active_scanners(*, db_path=None):
+        active_calls.append(db_path)
+        return {"same-board": 43210} if Path(db_path) == db_one else {}
+
+    with (
+        patch.object(
+            cron_routes, "get_active_scanner_pids", side_effect=active_scanners
+        ),
+        patch.dict(
+            scanner._last_idle_scan_times,
+            {cooldown_one: 111, cooldown_two: 222},
+        ),
+        sqlite3.connect(db_one) as conn_one,
+        sqlite3.connect(db_two) as conn_two,
+    ):
+        conn_one.row_factory = sqlite3.Row
+        conn_two.row_factory = sqlite3.Row
+        jobs_one = cron_routes._list_builtin_jobs_with_conn(conn_one)
+        jobs_two = cron_routes._list_builtin_jobs_with_conn(conn_two)
+
+    scanner_one = next(job for job in jobs_one if job["category"] == "scanner")
+    scanner_two = next(job for job in jobs_two if job["category"] == "scanner")
+    assert scanner_one["idle_scan_cooldown_minutes"] == 3
+    assert scanner_two["idle_scan_cooldown_minutes"] == 11
+    assert scanner_one["idle_scan_max_todo"] == 2
+    assert scanner_two["idle_scan_max_todo"] == 7
+    assert scanner_one["last_run_at"] == 111
+    assert scanner_two["last_run_at"] == 222
+    assert scanner_one["status"] == "running"
+    assert scanner_two["status"] == "idle"
+    assert active_calls == [db_one, db_two]
 
 def test_cron_import_fallback_uses_canonical_scanner_defaults(monkeypatch):
     """The disabled scanner import fallback reports settings.py defaults."""
@@ -243,17 +314,45 @@ def test_scanner_update_accepts_zero_and_rejects_negative(
     assert scanner["idle_scan_max_todo"] == 3
 
 
-def test_cron_run_job(api_client: TestClient, default_board: str):
-    """Verify triggering an immediate run of a cron job."""
+@pytest.mark.parametrize(
+    "reason",
+    [None, "dispatcher_disabled", "concurrent_cycle_active", "error", "import_error"],
+)
+def test_cron_run_job(api_client: TestClient, monkeypatch, reason):
+    if reason == "import_error":
+        original_import = builtins.__import__
+
+        def fail_scheduler_import(name, *args, **kwargs):
+            if name == "dispatcher.scheduler":
+                raise ImportError("dispatcher scheduler unavailable")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fail_scheduler_import)
+        expected = {"detail": "Dispatch cycle error: dispatcher scheduler unavailable"}
+    else:
+        if reason == "error":
+            cycle = {"ok": False, "error": "Dispatch transaction failed"}
+            expected = {"detail": cycle["error"]}
+        elif reason:
+            cycle = {"ok": True, "skipped": True, "reason": reason}
+            expected = {**cycle, "message": f"Dispatch skipped: {reason}"}
+        else:
+            cycle = {"ok": True, "reaped": 2, "dispatched": 1}
+            expected = {
+                "ok": True,
+                "message": "Dispatched cycle: 2 reaped, 1 dispatched",
+            }
+        monkeypatch.setattr(scheduler, "run_dispatch_cycle", lambda *, prepare: cycle)
     res = api_client.post(
         "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
     )
-    assert res.status_code == 200
-    assert res.json()["ok"] is True
+    assert res.status_code == (400 if "detail" in expected else 200)
+    assert res.json() == expected
 
-    # Unknown job
-    res_unknown = api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run")
-    assert res_unknown.status_code == 400
+
+def test_cron_run_unknown_job(api_client: TestClient):
+    res = api_client.post("/api/plugins/zerofactory/cron/unknown-job-id/run")
+    assert res.status_code == 400
 
 
 def test_cron_job_pause_persists_status(api_client: TestClient, default_board: str):

@@ -71,6 +71,53 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Pipeline Status
+
+Task list, detail and session reads expose `pipeline_status`: `key`, `label`,
+`reason`, `next_action`, `activity`, `active_session_id`, and `valid_until`.
+For timed snapshots, subtract server `observed_at` from `valid_until` (Unix
+seconds), then subtract monotonic time elapsed since request start. Both
+dashboards stop claiming active work or merge readiness after expiry, even
+when refresh fails. Task rows and batched SQLite facts share a snapshot; the
+projection makes no live GitHub request.
+
+Only a matching `active_session_id` marks a session ongoing. Fresh
+`activity: "worker"` with `worker_execution_id` exposes Stop; dispatcher
+packaging does not. `POST /tasks/{task_id}/stop` accepts that ID as optional
+`expected_execution_id`. A stale or unconfirmed execution returns 409 without
+stopping it; refresh before retrying. Omission retains legacy behavior.
+Existing lanes, session history and auto-merge badges do not prove activity
+or merge readiness; **Check PR** asks the operator to verify GitHub state.
+
+### Dashboard Discussion and Interview Reads
+
+The embedded and standalone dashboards share the same task router.
+`GET /tasks/{task_id}` returns the newest comment page inside `task`.
+`GET /tasks/{task_id}/comments` returns that page at the top level or seeks strictly
+older when given both `before_created_at` and `before_id`. Both GETs default
+`limit` to 99 and clamp larger positive integers to 99; invalid limits or
+partial/invalid cursor pairs return 422.
+
+Pages are ordered by `(created_at DESC, id DESC)`. `comment_count` counts all
+stored comments for the task, and `next_cursor` is the last returned row's
+`{created_at, id}` when another page exists, otherwise `null`. The modal shows
+the total and reverses each page for chronological display. **Load older
+comments** prepends to the loaded history; comments inserted ahead of the cursor
+appear after reopening or refreshing task details, not while paging backwards.
+Session polling does not reset the discussion.
+
+`GET /tasks/{task_id}/interview` returns `{ok, question, reply, active_interview,
+question_id}` independently of discussion pagination, without changing comments.
+It selects the latest Grill-with-Docs question and earliest matching reply, or
+the metadata fallback when neither a question comment nor a recorded reply
+exists. Absent fields are `null`.
+
+`question_id` (`interview_question_id` in details and session status) is the
+comment ID or an opaque `metadata:` token while awaiting input, otherwise
+`null`. Send it with `POST /tasks/{task_id}/interview-reply` to reject stale
+answers with 409 and no changes; refresh and review before retrying. Omission
+retains legacy behavior.
+
 ---
 
 ## 2. Board & Task Model
@@ -309,7 +356,7 @@ does not spawn an agent, so the gate costs 0 tokens. The spawned scanner runs as
 
 ```mermaid
 flowchart TD
-    SP["spawn_agent_worker<br/>hermes -p PROFILE --yolo --cli --accept-hooks chat -q PROMPT"] --> META["write metadata:<br/>worker_pid / session_id / sessions[] ongoing"]
+    SP["spawn_agent_worker<br/>hermes -p PROFILE --yolo --cli --accept-hooks chat --query-file PROMPT_FILE"] --> META["write metadata:<br/>worker_pid / session_id / sessions[] ongoing"]
     META --> RUN["agentic session runs<br/>in worktree; logs to worker log"]
     RUN --> POLL{"reaper: proc.poll()"}
     POLL -->|"exit 0"| OK{"target status?"}
@@ -324,16 +371,18 @@ flowchart TD
     RUN -.->|"no proc, no live PID, no session,<br/>spawn grace expired"| ORPH["orphaned running -> todo<br/>activity worker_recovered"]
 ```
 
-- Spawn command: `hermes -p {zf-builder|zf-reviewer|zf-orchestrator} --yolo --cli --accept-hooks chat -q <prompt>`
-  with `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, `HERMES_HOME=~/.hermes/profiles/<p>`, and a per-dispatch `ZEROFACTORY_WORKER_EXECUTION_ID`. The same token is the first two lines of the prompt (`dispatcher/worker_handoff.py`: instruction line + `ZEROFACTORY_WORKER_EXECUTION_ID=<uuid4 hex>`, then the task header) — the prompt is the channel that actually reaches the worker, because its shell commands run in the Hermes gateway process and never see the worker's env.
+- Spawn command: `hermes -p <profile> --cli chat --query-file -` (with `--yolo --accept-hooks` only if unattended approvals are enabled).
+  The private UTF-8 prompt file is supplied on stdin to avoid argv size limits. External adapters receive the file path through `{prompt_file}` (or the legacy `{prompt}` alias). Workers receive `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, profile-specific `HERMES_HOME`, and `ZEROFACTORY_WORKER_EXECUTION_ID`. The first two lines of the prompt also carry the dispatch identity because a worker's shell commands cannot rely on inheriting that environment variable.
 - `hermes zerofactory` worker commands resolve through the selected Hermes profile's enabled plugin and `$HERMES_HOME/profiles/<profile>/plugins/zerofactory` link. The dispatcher repairs dangling profile links before spawning; task worktrees deliberately do not need a `.hermes/` plugin directory. To verify from a worktree, run `hermes -p <profile> zerofactory list` for the selected worker profile.
-- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. The reaper reads the final status marker and sends a blocked builder to Human/blocked even on exit 0; only completion enters PR packaging.
+- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. The reaper reads the current dispatch's marker and sends a blocked builder to Human/blocked even on exit 0. If a worker omits the marker, the normal exit and packaging checks still apply.
+
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
 - Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed. The packaging phase itself also skips any `awaiting_pr` task while its worker PID is alive.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
   `running > 900s && no log activity > 900s` (`DEFAULT_INACTIVITY_TIMEOUT_SECONDS`).
 - Retry budget: `DEFAULT_MAX_WORKER_RETRIES = 3` per task, then `permanently_blocked` (human only).
+- Deterministic worker exec errors (`E2BIG`, `EINVAL`, `EACCES`, `ENOEXEC`, `ENOENT`), including missing shebang interpreters, consume the same retry budget and park the task as blocked after the limit instead of being retried every dispatch cycle. The wrapper reports the actual OS launch errno separately from a successfully launched worker's exit status, so normal 126/127 exits are not treated as exec failures. Public recovery clears that budget and restores the stage and assignee that failed to spawn; reviewer recovery on the same PR retains cumulative review counters.
 
 ---
 
@@ -432,6 +481,14 @@ flowchart LR
   persist a deduplicated `rejected_path` memory into `board_memories` + Mem0 so future runs on
   the board avoid repeating rejected approaches.
 
+### Human-requested EGM revisions
+
+At an open `spec_approval` gate, an operator can approve (including EGM splits) or request another revision. `POST /tasks/{id}/reject` trims and records the feedback in a task comment, increments `revision_count`, and queues Elephant drafting. Elephant sees the prior draft; both Elephant and Goldfish see the full accepted feedback before a limited excerpt of recent discussion. This does not shorten the discussion shown to the operator.
+
+Elephant must save a nonblank spec, even if unchanged, before Goldfish can audit it. If Elephant needs clarification, it must post a fresh question before handing the task back; the operator’s reply resumes the revision with its prior draft and feedback. Missing worker output uses the existing retry budget. Goldfish opens the next human gate, but its recommendation never starts another revision on its own. Stop parks a pending spec; an operator can Recover to resume drafting or auditing without releasing implementation. Worker retries, autonomous recovery limits, and PR review caps are independent of the uncapped human count.
+
+Each audit opens a new `spec_approval_gate_id`. Approve and reject accept an optional `expected_spec_approval_gate_id`: omit it to act on the gate open at write time, or send the displayed ID (`null` only for a legacy gate with no ID). Stale decisions fail with HTTP 409. Repository targets and spec text cannot change under an audit or open gate; park and redraft to change the scope. An EGM split requires explicit linked targets from the audited task, not the board's current repository list.
+
 ---
 
 ## 7. Git & PR Pipeline (all deterministic)
@@ -501,8 +558,8 @@ stateDiagram-v2
 
 - **Agent** `move done` (actor `zf-*`): only the current dispatcher-tracked execution may report completion; stale/untracked reports are rejected. A valid builder completion → the task stays **`running`** with `awaiting_pr` → packaging pipeline → `todo` + reviewer. `done` appears only after merge/close/human close.
 - **Workerless recovery**: `running` tasks with no process, live PID, or ongoing session recover to `todo` after the spawn grace even if `awaiting_pr` is set. A recovered reviewer remains eligible for PR verdict polling before any reviewer worker can be started.
-- **Human** `move done` (actor `user`, e.g. drag-and-drop): **terminal** — without an open PR,
-  requires the explicit `--no-pr` CLI/API decision; aborts sessions,
+- **Human** `move done` (actor `user`): **terminal** — without a linked PR,
+  requires `--no-pr` in the CLI, `no_pr: true` in the API, or confirmation in the dashboard (including drag-and-drop). It aborts sessions,
   stops the worker, and if a PR is open sets `close_pr` so the next cycle
   archives the PR (close + branch delete, activity `manual_done`). Never re-dispatched.
 - **Reviving** (`move todo/running/...`): clears `awaiting_pr` / `close_pr` / `no_pr_decision` and resets

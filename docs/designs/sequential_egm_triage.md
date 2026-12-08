@@ -46,7 +46,7 @@ A solution is needed that enforces adversarial specification stress-testing upst
 ## Open Questions
 
 *   **Question 1 (Model Tiering):** Should `zf-goldfish` run on the same 27B model as `zf-orchestrator`, or should its profile `config.yaml` default to a lighter, faster quantized checkpoint (e.g., 14B) specifically for the audit pass?
-*   **Question 2 (Revision Cap):** When a human requests spec revisions, should the rework loop between Elephant and Goldfish be capped at a maximum of 2 iterations before requiring manual specification?
+
 
 ## Critical User Journeys (CUJs)
 
@@ -56,10 +56,10 @@ A solution is needed that enforces adversarial specification stress-testing upst
 *   **When**: An operator submits a high-level goal: `hermes zerofactory create "Add Webhook Delivery" --target-repos backend,frontend`.
 *   **Then**:
     1. The dispatcher marks `triage_phase = 'elephant_drafting'` and spawns `zf-orchestrator`.
-    2. `zf-orchestrator` drafts a technical specification into `tasks.description` and exits code 0.
-    3. The reaper detects exit 0, updates `triage_phase = 'goldfish_auditing'`, and spawns `zf-goldfish` with a zero-context audit prompt.
-    4. `zf-goldfish` audits the specification for YAGNI bloat and testability, posts findings to `task_comments`, and exits code 0.
-    5. The reaper marks `triage_phase = 'human_approval'`, sets `assignee = 'human'`, and flags the card on the dashboard with `📋 Spec & Audit Ready`.
+    2. `zf-orchestrator` saves a nonblank `metadata.specification` with the current dispatch's execution identity and exits code 0. A delayed save from an earlier dispatch is rejected.
+    3. The reaper verifies the save and queues `goldfish_auditing`. A clean exit without a save follows the existing worker retry budget.
+    4. `zf-goldfish` posts an audit with either recommendation, bound to the current dispatch, and exits code 0. No current audit means the worker retry budget applies, even if an older audit is still in the discussion.
+    5. With a verified audit, the reaper moves the task to human approval. Only the operator decides whether to approve the specification or request another revision.
     6. The operator reviews the spec and audit, runs `hermes zerofactory approve <task_id> --split`, and the task decomposes into linked `Todo` tasks for each repository.
 
 ### CUJ 2: Parked GitHub Issue Ingestion (Abuse Protection)
@@ -172,7 +172,7 @@ or Split across repos        triage_phase = 'elephant_drafting'
      - Set `metadata["triage_phase"] = "goldfish_auditing"`.
      - Set `assignee = "zf-goldfish"`.
      - Retain `status = "triage"`.
-   * When `assignee == 'zf-goldfish'` exits 0 and `metadata["triage_phase"] == "goldfish_auditing"`:
+   * When `assignee == 'zf-goldfish'` exits 0 with a nonblank draft and a verified audit submitted by the current execution during `goldfish_auditing`:
      - Set `metadata["triage_phase"] = "human_approval"`.
      - Set `metadata["awaiting_approval"] = True`.
      - Set `assignee = "human"`.
@@ -294,12 +294,12 @@ All changes are organized into a single sequential implementation plan across 6 
             *   Transition `metadata["triage_phase"] = "goldfish_auditing"`.
             *   Update task: `UPDATE tasks SET status = 'triage', assignee = 'zf-goldfish', metadata = ? WHERE id = ?`.
             *   Append activity log: `"Elephant specification complete; queued for Goldfish YAGNI audit"`.
-        *   If `curr_asgn == 'zf-goldfish'` and `metadata.get("triage_phase") == "goldfish_auditing"`:
+        *   If `curr_asgn == 'zf-goldfish'` is in `goldfish_auditing` and that execution submitted a valid audit:
             *   Transition `metadata["triage_phase"] = "human_approval"`.
             *   Set `metadata["awaiting_approval"] = True`.
             *   Update task: `UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?`.
             *   Append activity log: `"Goldfish audit complete; parked in Triage for human approval"`.
-    *   *Rationale*: Ensure worker failure retries (`worker_failure_retries <= 3`) apply to `zf-goldfish`, moving to `blocked` if the audit worker times out or crashes repeatedly.
+    *   A clean exit without an audit from the current execution follows the same retry budget as an audit worker failure.
 
 ### 4. Spawner Prompt Assembly
 
@@ -333,7 +333,7 @@ All changes are organized into a single sequential implementation plan across 6 
 *   **`__init__.py`** (Modify):
     *   *Rationale*: Register the `approve` and `reject` subcommands under `hermes zerofactory`:
         *   `hermes zerofactory approve <task_id> [--split]`: Validates that `triage_phase == 'human_approval'`, clears `awaiting_approval`, and promotes single-repo tasks to `status = 'todo', assignee = 'zf-builder'` (or decomposes multi-repo tasks via `split_task()`).
-        *   `hermes zerofactory reject <task_id> --feedback "<feedback>"`: Posts the human feedback to task comments, increments `revision_count`, and resets `assignee = 'zf-orchestrator', metadata['triage_phase'] = 'elephant_drafting'`.
+        *   `hermes zerofactory reject <task_id> --feedback "<feedback>"`: Consumes the current human gate, posts feedback to task comments, increments the human `revision_count` without a cap, and queues `elephant_drafting`. Every revision goes through Goldfish again. The worker retry and PR review limits are separate. Only approval releases EGM work or splits it into the audited repositories; Stop parks it and operator Recover resumes drafting or auditing.
 
 ### 7. Dashboard & Web UI Integration
 
@@ -356,3 +356,16 @@ All changes are organized into a single sequential implementation plan across 6 
         6. `test_approve_splits_multi_repo`: CLI `approve --split` decomposes multi-repo task into linked `todo` tasks.
         7. `test_parked_github_ingestion`: Verifies watchdog imports issues with `assignee = 'human'` and scheduler skips them.
 
+For repeat revisions and the separate PR review cap, run:
+
+```sh
+python3 -m pytest -q tests/unit/dispatcher/test_egm_triage.py \
+  tests/integration/test_tasks_api.py tests/e2e/test_cli_lifecycle.py \
+  tests/unit/dispatcher/test_review_cap.py
+```
+
+After `npm run build`, run the stale-decision browser regression (embedded and standalone):
+
+```sh
+python3 -m pytest -q tests/e2e/test_dashboard_ui_playwright.py -k spec_revision_dialog
+```

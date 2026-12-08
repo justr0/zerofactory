@@ -6,8 +6,7 @@ export function BoardSelector(props) {
     selectedBoard = "all",
     onSelectBoard,
     onOpenNewBoard,
-    onOpenEditBoard,
-    liveSessions = []
+    onOpenEditBoard
   } = props;
 
   const [isOpen, setIsOpen] = useState(false);
@@ -59,28 +58,8 @@ export function BoardSelector(props) {
   const currentBoard = boards.find((b) => b.slug === selectedBoard);
   const totalTasksAllBoards = boards.reduce((acc, b) => acc + (b.task_count || 0), 0);
 
-  // Count active live workers per board from liveSessions & board metadata
-  const activeWorkersByBoard = {};
-  if (Array.isArray(liveSessions)) {
-    liveSessions.forEach((s) => {
-      if (s.is_alive || s.status === "ongoing" || s.status === "running" || s.is_active) {
-        const b = s.board_slug || "unknown";
-        activeWorkersByBoard[b] = (activeWorkersByBoard[b] || 0) + 1;
-      }
-    });
-  }
-
-  const getRunningCount = (b) => {
-    const fromSessions = activeWorkersByBoard[b.slug] || 0;
-    return Math.max(b.running_count || 0, fromSessions);
-  };
-
-  const totalRunningAllBoards = boards.reduce((acc, b) => acc + getRunningCount(b), 0);
-  const currentRunningWorkers = isAll
-    ? totalRunningAllBoards
-    : currentBoard
-      ? getRunningCount(currentBoard)
-      : activeWorkersByBoard[selectedBoard] || 0;
+  const totalRunningAllBoards = boards.reduce((acc, b) => acc + (b.running_count || 0), 0);
+  const runningTasks = isAll ? totalRunningAllBoards : currentBoard?.running_count || 0;
 
   const filteredBoards = boards.filter((b) => {
     if (!search.trim()) return true;
@@ -154,19 +133,19 @@ export function BoardSelector(props) {
         )
       ),
 
-      // Live Active Worker Pulse if running
-      currentRunningWorkers > 0 &&
+      // Count tasks in the Running lane, not confirmed workers.
+      runningTasks > 0 &&
         React.createElement(
           "span",
           {
             className:
               "inline-flex items-center gap-1 text-[10px] font-medium text-amber-300 bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded-full",
-            title: `${currentRunningWorkers} active worker(s) running`
+            title: `${runningTasks} task(s) in the Running lane`
           },
           React.createElement("span", {
-            className: "w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"
+            className: "w-1.5 h-1.5 rounded-full bg-amber-400"
           }),
-          currentRunningWorkers
+          runningTasks
         ),
 
       // Auto-Merge Badge on trigger if enabled for this board
@@ -297,8 +276,8 @@ export function BoardSelector(props) {
                     "span",
                     {
                       className:
-                        "w-2 h-2 rounded-full bg-amber-400 animate-pulse",
-                      title: `${totalRunningAllBoards} worker(s) active across all boards`
+                        "w-2 h-2 rounded-full bg-amber-400",
+                      title: `${totalRunningAllBoards} task(s) in the Running lane across all boards`
                     }
                   ),
                 React.createElement(
@@ -328,7 +307,7 @@ export function BoardSelector(props) {
             : filteredBoards.map((b) => {
                 const isSelected = selectedBoard === b.slug;
                 const repoCount = b.repositories?.length || (b.git_url ? 1 : 0);
-                const runningWorkers = getRunningCount(b);
+                const runningCount = b.running_count || 0;
 
                 return React.createElement(
                   "div",
@@ -382,13 +361,13 @@ export function BoardSelector(props) {
                             },
                             "⚡"
                           ),
-                        runningWorkers > 0 &&
+                        runningCount > 0 &&
                           React.createElement(
                             "span",
                             {
                               className:
-                                "w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse",
-                              title: `${runningWorkers} worker(s) active`
+                                "w-1.5 h-1.5 rounded-full bg-amber-400",
+                              title: `${runningCount} task(s) in the Running lane`
                             }
                           )
                       ),

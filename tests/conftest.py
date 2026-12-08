@@ -46,18 +46,12 @@ def isolated_env() -> Iterator[dict]:
 
 @pytest.fixture(autouse=True)
 def _hermetic_dispatcher_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep dispatcher lock state out of the real ``~/.hermes``.
-
-    The dispatcher lock file lives at ``ZEROFACTORY_LOCK_PATH`` (default: the
-    Hermes home) and stop markers are written beside it.  Tests that reach
-    those code paths must not touch - or leave files in - the operator's real
-    home.  Tests about the lock itself override this with their own path.
-    """
+    """Keep dispatcher locks and shared stop markers out of the real Hermes home."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv(
         "ZEROFACTORY_LOCK_PATH", str(tmp_path / "zerofactory_dispatcher.lock")
     )
     monkeypatch.setenv("OPENWIKI_CONFIG_DIR", str(tmp_path / "openwiki-config"))
-
 
 @pytest.fixture(autouse=True)
 def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,6 +65,14 @@ def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     override this with ``monkeypatch.delenv``/``setenv`` of their own.
     """
     monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "zerofactory_default.db"))
+    # A disposable database is still the configured board for these tests.
+    # Only tests that intentionally exercise worker dispatch should set identity.
+    for key in (
+        "HERMES_PROFILE",
+        "HERMES_KANBAN_TASK",
+        "ZEROFACTORY_WORKER_EXECUTION_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 # ``Path.home()`` and ``expanduser("~")`` read ``HOME`` on POSIX but ``USERPROFILE``
@@ -236,3 +238,48 @@ def dir_link() -> Iterator[Callable[[Path, Path], None]]:
             link.symlink_to(target, target_is_directory=True)
 
     yield _link
+
+
+# --- Signal firewall (zf-jz-e274ee61) ----------------------------------------
+# A `kill(-1, SIGTERM)` broadcast from inside this suite TERMed every process
+# the suite's user owned and took down the whole desktop session (2026-11-29).
+# Wrap os.kill/os.killpg for the entire run: sig-0 liveness probes pass
+# through; non-zero signals aimed at broadcast-class targets (<= 1: kill(-1),
+# kill(0) = own process group, killpg(0), killpg(1)) raise and fail the
+# offending test instead of signalling anything.
+signal_audit_log: list[tuple[int, int]] = []
+
+
+def _signal_firewall_check(target: object, sig: int) -> None:
+    if sig == 0:
+        return
+    if isinstance(target, bool) or not isinstance(target, int) or target <= 1:
+        raise AssertionError(
+            f"signal firewall: refusing broadcast-class signal target {target!r} (sig={sig})"
+        )
+    signal_audit_log.append((int(target), int(sig)))
+
+
+if os.name == "posix":
+    # Windows has no os.killpg: resolve the real functions INSIDE this guard
+    # so importing this conftest never fails on nt. The firewall itself is
+    # POSIX-only; on nt, signals flow unwrapped.
+    _real_kill = os.kill
+    _real_killpg = os.killpg
+
+    def _firewall_kill(pid, sig, *args, **kwargs):
+        _signal_firewall_check(pid, sig)
+        return _real_kill(pid, sig, *args, **kwargs)
+
+    def _firewall_killpg(pgid, sig, *args, **kwargs):
+        _signal_firewall_check(pgid, sig)
+        return _real_killpg(pgid, sig, *args, **kwargs)
+
+    os.kill = _firewall_kill
+    os.killpg = _firewall_killpg
+
+
+@pytest.fixture
+def fired_signals() -> list[tuple[int, int]]:
+    """(target, sig) pairs actually sent during this test session."""
+    return signal_audit_log

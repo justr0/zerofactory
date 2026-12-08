@@ -49,8 +49,7 @@ export function Header(props) {
                 selectedBoard,
                 onSelectBoard,
                 onOpenNewBoard: handleOpenNewBoardModal,
-                onOpenEditBoard: handleOpenEditBoard || handleOpenEditBoardModal,
-                liveSessions: sessionsList
+                onOpenEditBoard: handleOpenEditBoard || handleOpenEditBoardModal
               }),
               // Navigation Tabs: Board vs Activities vs Instructions
               React.createElement(

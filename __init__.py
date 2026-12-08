@@ -9,190 +9,62 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_args
 
-# Import the database logic from dashboard.plugin_api
-try:
-    from .dashboard.plugin_api import (
-        ACTIVITY_ACTORS,
-        BoardCreate,
-        BoardUpdate as _BoardUpdate,
-        CommentCreate,
-        MemoryCreate,
-        TaskApproveRequest,
-        TaskCreate,
-        TaskMove,
-        TaskRecoverRequest,
-        TaskRejectRequest,
-        TaskReportBugRequest,
-        TaskSplitRequest,
-        TaskUpdate,
-        get_db_conn,
-        init_db,
-    )
-    from .dashboard.plugin_api import (
-        MEMORY_CONTENT_MAX_LENGTH as _MEMORY_CONTENT_MAX_LENGTH,
-    )
-    from .dashboard.plugin_api import (
-        approve_task as _approve_task,
-        recover_task as _recover_task,
-        reject_task as _reject_task,
-        report_task_bug as _report_task_bug,
-        triage_task as _triage_task,
-    )
-    from .dashboard.plugin_api import (
-        TaskTriageRequest as _TaskTriageRequest,
-    )
-    from .dashboard.plugin_api import (
-        split_task as _split_task,
-    )
-    from .dashboard.plugin_api import (
-        add_comment as _add_comment,
-    )
-    from .dashboard.plugin_api import (
-        check_board_openwiki_status as _check_board_openwiki_status,
-    )
-    from .dashboard.plugin_api import (
-        check_board_precommit_status as _check_board_precommit_status,
-    )
-    from .dashboard.plugin_api import (
-        create_board as _create_board,
-    )
-    from .dashboard.plugin_api import (
-        create_memory as _create_memory,
-    )
-    from .dashboard.plugin_api import (
-        create_openwiki_setup_task as _create_openwiki_setup_task,
-    )
-    from .dashboard.plugin_api import (
-        create_precommit_setup_task as _create_precommit_setup_task,
-    )
-    from .dashboard.plugin_api import (
-        create_task as _create_task,
-    )
-    from .dashboard.plugin_api import (
-        delete_board as _delete_board,
-    )
-    from .dashboard.plugin_api import (
-        delete_memory as _delete_memory,
-    )
-    from .dashboard.plugin_api import (
-        get_stats as _get_stats,
-    )
-    from .dashboard.plugin_api import (
-        list_boards as _list_boards,
-    )
-    from .dashboard.plugin_api import (
-        list_memories as _list_memories,
-    )
-    from .dashboard.plugin_api import (
-        list_tasks as _list_tasks,
-    )
-    from .dashboard.plugin_api import (
-        move_task as _move_task,
-    )
-    from .dashboard.plugin_api import (
-        trigger_dispatch as _trigger_dispatch,
-    )
-    from .dashboard.plugin_api import (
-        update_task as _update_task,
-    )
-    from .dashboard.plugin_api import (
-        update_board as _update_board,
-    )
-except ImportError:
-    current_dir = Path(__file__).parent
-    if str(current_dir / "dashboard") not in sys.path:
-        sys.path.insert(0, str(current_dir / "dashboard"))
-    from plugin_api import (  # type: ignore
-        ACTIVITY_ACTORS,
-        BoardCreate,
-        BoardUpdate as _BoardUpdate,
-        CommentCreate,
-        MemoryCreate,
-        TaskApproveRequest,
-        TaskCreate,
-        TaskMove,
-        TaskRecoverRequest,
-        TaskRejectRequest,
-        TaskReportBugRequest,
-        TaskSplitRequest,
-        TaskUpdate,
-        get_db_conn,
-        init_db,
-    )
-    from plugin_api import (
-        MEMORY_CONTENT_MAX_LENGTH as _MEMORY_CONTENT_MAX_LENGTH,
-    )
-    from plugin_api import (
-        approve_task as _approve_task,
-        recover_task as _recover_task,
-        reject_task as _reject_task,
-        report_task_bug as _report_task_bug,
-        triage_task as _triage_task,
-    )
-    from plugin_api import (
-        TaskTriageRequest as _TaskTriageRequest,
-    )
-    from plugin_api import (
-        split_task as _split_task,
-    )
-    from plugin_api import (
-        add_comment as _add_comment,
-    )
-    from plugin_api import (
-        check_board_openwiki_status as _check_board_openwiki_status,
-    )
-    from plugin_api import (
-        check_board_precommit_status as _check_board_precommit_status,
-    )
-    from plugin_api import (
-        create_board as _create_board,
-    )
-    from plugin_api import (
-        create_memory as _create_memory,
-    )
-    from plugin_api import (
-        create_openwiki_setup_task as _create_openwiki_setup_task,
-    )
-    from plugin_api import (
-        create_precommit_setup_task as _create_precommit_setup_task,
-    )
-    from plugin_api import (
-        create_task as _create_task,
-    )
-    from plugin_api import (
-        delete_board as _delete_board,
-    )
-    from plugin_api import (
-        delete_memory as _delete_memory,
-    )
-    from plugin_api import (
-        get_stats as _get_stats,
-    )
-    from plugin_api import (
-        list_boards as _list_boards,
-    )
-    from plugin_api import (
-        list_memories as _list_memories,
-    )
-    from plugin_api import (
-        list_tasks as _list_tasks,
-    )
-    from plugin_api import (
-        move_task as _move_task,
-    )
-    from plugin_api import (
-        trigger_dispatch as _trigger_dispatch,
-    )
-    from plugin_api import (
-        update_task as _update_task,
-    )
-    from plugin_api import (
-        update_board as _update_board,
-    )
+if __package__:
+    from .dashboard import plugin_api as _api
+    from .dashboard.models import AuditVerdict
+else:
+    from dashboard import plugin_api as _api
+    from dashboard.models import AuditVerdict
 
-try:
+ACTIVITY_ACTORS = _api.ACTIVITY_ACTORS
+BoardCreate = _api.BoardCreate
+CommentCreate = _api.CommentCreate
+MemoryCreate = _api.MemoryCreate
+TaskApproveRequest = _api.TaskApproveRequest
+TaskCreate = _api.TaskCreate
+TaskMove = _api.TaskMove
+TaskRecoverRequest = _api.TaskRecoverRequest
+TaskRejectRequest = _api.TaskRejectRequest
+TaskReportBugRequest = _api.TaskReportBugRequest
+TaskSplitRequest = _api.TaskSplitRequest
+TaskUpdate = _api.TaskUpdate
+get_db_conn = _api.get_db_conn
+init_db = _api.init_db
+_BoardUpdate = _api.BoardUpdate
+_MEMORY_CONTENT_MAX_LENGTH = _api.MEMORY_CONTENT_MAX_LENGTH
+_TaskTriageRequest = _api.TaskTriageRequest
+_add_comment = _api.add_comment
+_approve_task = _api.approve_task
+_check_board_openwiki_status = _api.check_board_openwiki_status
+_check_board_precommit_status = _api.check_board_precommit_status
+_create_board = _api.create_board
+_create_memory = _api.create_memory
+_create_openwiki_setup_task = _api.create_openwiki_setup_task
+_create_precommit_setup_task = _api.create_precommit_setup_task
+_create_task = _api.create_task
+_delete_board = _api.delete_board
+_delete_memory = _api.delete_memory
+_get_stats = _api.get_stats
+_list_boards = _api.list_boards
+_list_memories = _api.list_memories
+_list_tasks = _api.list_tasks
+_move_task = _api.move_task
+_recover_task = _api.recover_task
+_reject_task = _api.reject_task
+_report_task_bug = _api.report_task_bug
+_split_task = _api.split_task
+_triage_task = _api.triage_task
+_update_board = _api.update_board
+_update_task = _api.update_task
+
+if __package__:
+    from .dashboard.routes.cron import (
+        ensure_builtin_cron_jobs,
+        list_builtin_jobs,
+        trigger_builtin_job,
+    )
     from .dispatcher import (
         dispatcher_owned_elsewhere,
         is_worker_or_child_process,
@@ -200,7 +72,12 @@ try:
         start_background_dispatcher,
     )
     from .dispatcher.worker_handoff import resolve_worker_execution_id
-except ImportError:
+else:
+    from dashboard.routes.cron import (
+        ensure_builtin_cron_jobs,
+        list_builtin_jobs,
+        trigger_builtin_job,
+    )
     from dispatcher import (  # type: ignore
         dispatcher_owned_elsewhere,
         is_worker_or_child_process,
@@ -208,30 +85,6 @@ except ImportError:
         start_background_dispatcher,
     )
     from dispatcher.worker_handoff import resolve_worker_execution_id  # type: ignore
-
-try:
-    from .dashboard.routes.cron import (
-        ensure_builtin_cron_jobs,
-        list_builtin_jobs,
-        trigger_builtin_job,
-    )
-except ImportError:
-    try:
-        from dashboard.routes.cron import (
-            ensure_builtin_cron_jobs,
-            list_builtin_jobs,
-            trigger_builtin_job,
-        )  # type: ignore
-    except ImportError:
-
-        def ensure_builtin_cron_jobs(*args, **kwargs):  # type: ignore
-            return {"ok": True, "synced": 0, "synced_targets": []}
-
-        def list_builtin_jobs(*args, **kwargs):  # type: ignore
-            return []
-
-        def trigger_builtin_job(*args, **kwargs):  # type: ignore
-            return {"ok": False, "error": "Cron subsystem not available"}
 
 
 try:
@@ -388,15 +241,18 @@ def _should_auto_start_dispatcher() -> bool:
         return False
 
 
+def _prepare_dispatcher():
+    init_db()
+    ensure_builtin_cron_jobs()
+
+
 def register(ctx: Any):
     """Register plugin CLI commands and lifecycle hooks with Hermes."""
 
     # Passive registration: never mutate profiles or start background threads unless opted in.
     try:
         if _should_auto_start_dispatcher():
-            init_db()
-            ensure_builtin_cron_jobs()
-            start_background_dispatcher()
+            start_background_dispatcher(before_start=_prepare_dispatcher)
     except Exception as e:
         print(f"[zerofactory] Initialization error: {e}")
 
@@ -636,6 +492,11 @@ def register(ctx: Any):
             default=None,
             help="Optional reason; recorded as a comment when moving to 'blocked' (mirrors the 'block' command)",
         )
+        handoff_token_help = (
+            "Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
+            "in the worker prompt); defaults to the env variable, then to the token of "
+            "this session's latest dispatch"
+        )
         p_move.add_argument(
             "--assignee",
             default=None,
@@ -649,9 +510,7 @@ def register(ctx: Any):
         p_move.add_argument(
             "--execution-id",
             default=None,
-            help="Handoff token of the dispatch reporting (ZEROFACTORY_WORKER_EXECUTION_ID "
-            "in the worker prompt); defaults to the env variable, then to the token of "
-            "this session's latest dispatch",
+            help=handoff_token_help,
         )
         p_move.add_argument(
             "--no-pr",
@@ -665,6 +524,7 @@ def register(ctx: Any):
         p_update.add_argument("--title", default=None, help="New title")
         p_update.add_argument("--description", default=None, help="New description")
         p_update.add_argument("--specification", default=None, help="New specification")
+        p_update.add_argument("--execution-id", default=None, help=handoff_token_help)
         p_update.add_argument(
             "--metadata", default=None, help="JSON string of metadata updates"
         )
@@ -701,6 +561,18 @@ def register(ctx: Any):
             default=None,
             help="Author name (defaults to HERMES_PROFILE or 'user')",
         )
+        comment_kind = p_comment.add_mutually_exclusive_group()
+        comment_kind.add_argument(
+            "--audit-verdict",
+            choices=get_args(AuditVerdict),
+            help="Record this comment as the current Goldfish execution's audit",
+        )
+        comment_kind.add_argument(
+            "--interview-question",
+            action="store_true",
+            help="Post the current Elephant execution's interview question (first line)",
+        )
+        p_comment.add_argument("--execution-id", default=None, help=handoff_token_help)
 
         # stats
         subparsers.add_parser("stats", help="Show Kanban board statistics")
@@ -768,8 +640,7 @@ def register(ctx: Any):
         p_triage.add_argument(
             "--mode",
             choices=["grill", "egm"],
-            default="grill",
-            help="Triage mode: 'grill' (Grill-with-Docs) or 'egm' (Sequential EGM)",
+            help="Triage mode: 'grill' or 'egm' (omit to infer the mode)",
         )
         p_triage.add_argument(
             "--actor",
@@ -1023,8 +894,12 @@ def register(ctx: Any):
         )
 
     def cmd_run(args: argparse.Namespace):
-        init_db()
         action = getattr(args, "action", "list")
+        if action not in ("dispatch", "start") and not (
+            action == "cron"
+            and getattr(args, "job_id", None) == "zero-factory-task-queue-check"
+        ):
+            init_db()
 
         if action == "setup":
             force = getattr(args, "force", False)
@@ -1081,8 +956,8 @@ def register(ctx: Any):
 
             import signal
 
-            ensure_builtin_cron_jobs()
-            start_background_dispatcher()
+            if not start_background_dispatcher(before_start=_prepare_dispatcher):
+                sys.exit("Zero Factory dispatcher was not started.")
             stop_requested = False
 
             def _handle_stop(signum, frame):
@@ -1396,12 +1271,28 @@ def register(ctx: Any):
                 no_pr=bool(getattr(args, "no_pr", False)),
             )
             res = _move_task(args.task_id, req)
+            if res.get("ok") is False or res.get("outcome") == "unconfirmed":
+                reason = (
+                    res.get("reason")
+                    or res.get("message")
+                    or "worker stop remains unconfirmed"
+                )
+                print(
+                    f"Move for task {args.task_id} was not completed: {reason}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             if res.get("ignored"):
                 print(
                     f"Warning: Move for task {args.task_id} was ignored: {res.get('reason')}",
                     file=sys.stderr,
                 )
                 sys.exit(1)
+            elif res.get("pending_transition") or res.get("outcome") == "pending":
+                print(
+                    f"Move for task {args.task_id} to {args.status} is pending "
+                    f"worker teardown; task remains {res.get('status', 'running')}"
+                )
             elif res.get("status") == "blocked" and reason:
                 print(f"Moved task {args.task_id} to {args.status} (reason: {reason})")
             else:
@@ -1452,7 +1343,7 @@ def register(ctx: Any):
 
         elif action == "triage":
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
-            mode = getattr(args, "mode", "grill")
+            mode = getattr(args, "mode", None)
             res = _triage_task(args.task_id, _TaskTriageRequest(mode=mode, actor=actor))
             print(f"\n✓ {res.get('message', 'Task dispatched for triage')}\n")
 
@@ -1465,20 +1356,48 @@ def register(ctx: Any):
                 except Exception as e:
                     print(f"Error parsing --metadata JSON: {e}", file=sys.stderr)
                     sys.exit(1)
+            specification = getattr(args, "specification", None)
+            draft_update = specification is not None or (
+                isinstance(meta_val, dict) and "specification" in meta_val
+            )
             req = TaskUpdate(
                 title=getattr(args, "title", None),
                 description=getattr(args, "description", None),
-                specification=getattr(args, "specification", None),
                 assignee=getattr(args, "assignee", None),
                 priority=getattr(args, "priority", None),
                 metadata=meta_val,
+                worker_execution_id=(
+                    resolve_worker_execution_id(
+                        getattr(args, "execution_id", None), actor=get_active_profile()
+                    )
+                    if draft_update
+                    else None
+                ),
             )
+            if specification is not None:
+                req.specification = specification
             res = _update_task(args.task_id, req)
             if status_val:
                 # Status is a lifecycle transition — always via move_task so the
                 # move semantics (flags, worker stop, dispatch trigger) apply.
                 actor = getattr(args, "actor", None) or get_active_profile() or "user"
-                _move_task(args.task_id, TaskMove(status=status_val, actor=actor))
+                move_res = _move_task(
+                    args.task_id, TaskMove(status=status_val, actor=actor)
+                )
+                if (
+                    move_res.get("ok") is False
+                    or move_res.get("outcome") == "unconfirmed"
+                ):
+                    reason = (
+                        move_res.get("reason")
+                        or move_res.get("message")
+                        or "worker stop remains unconfirmed"
+                    )
+                    print(
+                        f"Update for task {args.task_id} was not completed: {reason}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             print(f"Updated task {args.task_id}")
 
         elif action == "block":
@@ -1486,13 +1405,53 @@ def register(ctx: Any):
             # code path in dashboard/plugin_api.py records the "Blocked: ..."
             # comment — identical to `move <id> blocked --reason ...`.
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
-            req = TaskMove(status="blocked", actor=actor, reason=args.reason)
-            _move_task(args.task_id, req)
-            print(f"Task {args.task_id} marked as BLOCKED ({args.reason})")
-
+            req = TaskMove(
+                status="blocked",
+                actor=actor,
+                reason=args.reason,
+                worker_execution_id=resolve_worker_execution_id(actor=actor),
+            )
+            res = _move_task(args.task_id, req)
+            if res.get("ignored"):
+                print(
+                    f"Warning: Block for task {args.task_id} was ignored: {res.get('reason')}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if res.get("pending_transition") or res.get("outcome") == "pending":
+                print(
+                    f"Block for task {args.task_id} is pending worker teardown; "
+                    f"task remains {res.get('status', 'running')}"
+                )
+            elif res.get("status") == "blocked":
+                print(f"Task {args.task_id} marked as BLOCKED ({args.reason})")
+            else:
+                print(
+                    f"Warning: Block for task {args.task_id} did not complete; "
+                    f"current status is {res.get('status', 'unknown')}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         elif action == "comment":
             author = getattr(args, "author", None) or get_active_profile() or "user"
-            _add_comment(args.task_id, CommentCreate(author=author, body=args.body))
+            audit_verdict = getattr(args, "audit_verdict", None)
+            interview_question = getattr(args, "interview_question", False)
+            _add_comment(
+                args.task_id,
+                CommentCreate(
+                    author=author,
+                    body=args.body,
+                    audit_verdict=audit_verdict,
+                    interview_question=interview_question,
+                    worker_execution_id=(
+                        resolve_worker_execution_id(
+                            getattr(args, "execution_id", None), actor=author
+                        )
+                        if audit_verdict is not None or interview_question
+                        else None
+                    ),
+                ),
+            )
             print(f"Added comment to task {args.task_id}")
 
         elif action == "stats":
@@ -1506,8 +1465,13 @@ def register(ctx: Any):
             print()
 
         elif action == "dispatch":
-            res = _trigger_dispatch()
-            print(f"Dispatch result: {res.get('message', res)}")
+            res = run_dispatch_cycle(prepare=init_db)
+            if res.get("skipped"):
+                print(f"Dispatch skipped: {res['reason']}")
+            elif not res["ok"]:
+                sys.exit(res.get("message") or res["error"])
+            else:
+                print(f"Dispatch result: {res.get('message', res)}")
 
         elif action == "check-stuck":
             try:
@@ -1555,12 +1519,23 @@ def register(ctx: Any):
             if getattr(args, "reap", False):
                 reap_res = reap_stuck_tasks(task_id=target_task)
                 reaped = reap_res.get("reaped_tasks", [])
+                deferred = reap_res.get("deferred_tasks", [])
                 if reaped:
                     print(f"✓ Reaped {len(reaped)} stuck task(s):")
                     for rt in reaped:
                         print(f"  - {rt['id']} ({rt['title']}): {rt['reason']}")
-                else:
-                    print("✓ No stuck tasks needed reaping.")
+                if deferred:
+                    print(f"⚠️ Deferred {len(deferred)} stuck task(s):")
+                    for dt in deferred:
+                        print(f"  - {dt['id']}: {dt['reason']}")
+                elif not reaped:
+                    if reap_res.get("ok", True):
+                        print("✓ No stuck tasks needed reaping.")
+                    else:
+                        print(
+                            "✗ Could not reap stuck tasks: "
+                            f"{reap_res.get('reason', 'unknown error')}"
+                        )
                 print()
 
         elif action == "recover":
@@ -1572,7 +1547,9 @@ def register(ctx: Any):
                     task_id=task_id,
                     req=TaskRecoverRequest(guidance=guidance, actor=actor),
                 )
-                print(f"✓ Recovered task '{task_id}' back to todo for zf-builder.")
+                print(
+                    f"✓ Recovered task '{task_id}' back to {res['status']} for {res['assignee']}."
+                )
                 if guidance:
                     print(f"  Guidance: {guidance}")
                 rec_cnt = res.get("orchestrator_recovery_count", 0)
@@ -1658,10 +1635,13 @@ def register(ctx: Any):
                     print(f"  ✓ {t}")
             elif cron_act == "run":
                 res = trigger_builtin_job(args.job_id)
-                if res.get("ok"):
+                if res.get("skipped"):
+                    print(f"Dispatch skipped: {res['reason']}")
+                elif res.get("ok"):
                     print(f"✓ {res.get('message')}")
                 else:
-                    print(f"✗ Failed to trigger job: {res.get('error')}")
+                    message = res.get("error") or res.get("message")
+                    sys.exit(message or "Failed to trigger job")
 
         elif action == "board":
             b_act = getattr(args, "board_action", "list") or "list"

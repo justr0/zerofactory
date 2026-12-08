@@ -1,7 +1,8 @@
 import React from "react";
 import { formatPrLabel, timeAgo } from "../utils/formatters.js";
 import { renderPrIcon } from "../utils/icons.js";
-import { API_BASE, COLUMNS, STAGE_META } from "../constants.js";
+import { API_BASE, COLUMNS } from "../constants.js";
+import { PipelineStatus, usePipelineStatus } from "../components/PipelineStatus.jsx";
 import { fetchJSON } from "../sdk.js";
 import { Modal } from "../components/Modal.jsx";
 import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
@@ -9,20 +10,23 @@ import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
 export function TaskDetailModal(props) {
   const {
     selectedTask,
-    setSelectedTask,
+    closeTaskDetails,
+    detailVersion,
+    commentPageBusy,
+    loadOlderComments,
     boards = [],
     handleUpdateTask,
     handleDeleteTask,
     handleRunAgent,
-    handleStopTaskSession,
+    handleStopProjectedWorker,
     stoppingSessionId,
-    activeRunningTaskId,
     newCommentText,
     setNewCommentText,
     handleAddComment,
     handleAddCommentSubmit = handleAddComment,
     loadTasksAndStats,
     loadTaskDetails,
+    requestTaskMove,
     showToast = () => {},
     selectedSessionIdx = null,
     setSelectedSessionIdx = () => {},
@@ -31,6 +35,9 @@ export function TaskDetailModal(props) {
     tasks = []
   } = props;
 
+  const pipeline = usePipelineStatus(selectedTask);
+  const liveSessionId = pipeline.activity === "worker" ? pipeline.active_session_id : null;
+  const [prUrlEdit, setPrUrlEdit] = React.useState(null);
   const [depTaskId, setDepTaskId] = React.useState("");
   const [depLinkType, setDepLinkType] = React.useState("blocks");
   const [depSearchQuery, setDepSearchQuery] = React.useState("");
@@ -83,12 +90,14 @@ export function TaskDetailModal(props) {
   if (!selectedTask) return null;
 
   const taskMeta = typeof selectedTask.metadata === "string" ? (() => { try { return JSON.parse(selectedTask.metadata); } catch(e) { return {}; } })() : (selectedTask.metadata || {});
+  const prUrl = selectedTask.pr_url || "";
+  const runningPendingSpec = selectedTask.status === "running" && selectedTask.spec_approval_required;
 
   return React.createElement(
     Modal,
     {
       isOpen: Boolean(selectedTask),
-      onClose: () => setSelectedTask(null),
+      onClose: closeTaskDetails,
       title: React.createElement(
         "div",
         { className: "flex items-center gap-2 sm:gap-3 min-w-0" },
@@ -97,31 +106,16 @@ export function TaskDetailModal(props) {
           const tags = Array.isArray(selectedTask.tags) ? selectedTask.tags : (typeof selectedTask.tags === "string" ? selectedTask.tags.split(",") : []);
           const cleanTags = tags.map(x => String(x).trim().toLowerCase());
           if (cleanTags.some(x => x === "hitl" || x === "manual-review" || x === "tag:hitl" || x === "tag:manual-review")) return null;
-          if (cleanTags.some(x => x === "automerge" || x === "yolo" || x === "tag:automerge" || x === "tag:yolo")) {
-            return React.createElement(
-              "span",
-              { className: "font-mono text-xs font-semibold px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 shadow-xs", title: "Auto-Merge Active" },
-              "⚡ Auto-merge"
-            );
-          }
+          const policyBadge = () => React.createElement(
+            "span",
+            { className: "font-mono text-xs font-semibold px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 shadow-xs", title: "Auto-merge policy (not merge readiness)" },
+            "⚡ Auto-merge"
+          );
+          if (cleanTags.some(x => x === "automerge" || x === "yolo" || x === "tag:automerge" || x === "tag:yolo")) return policyBadge();
           const issueLabels = (((taskMeta && taskMeta.external_issue && taskMeta.external_issue.labels) || [])).map(x => String(x).trim().toLowerCase());
           if (issueLabels.some(x => x === "hitl" || x === "manual-review")) return null;
-          if (issueLabels.some(x => x === "automerge" || x === "yolo")) {
-            return React.createElement(
-              "span",
-              { className: "font-mono text-xs font-semibold px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 shadow-xs", title: "Auto-Merge Active" },
-              "⚡ Auto-merge"
-            );
-          }
           const b = (boards || []).find(x => x.slug === selectedTask.board_slug);
-          if (b && b.automerge) {
-            return React.createElement(
-              "span",
-              { className: "font-mono text-xs font-semibold px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 shadow-xs", title: "Auto-Merge Active" },
-              "⚡ Auto-merge"
-            );
-          }
-          return null;
+          return issueLabels.some(x => x === "automerge" || x === "yolo") || b?.automerge ? policyBadge() : null;
         })(),
         React.createElement("h2", { className: "text-base font-semibold text-white truncate m-0" }, selectedTask.title)
       ),
@@ -142,8 +136,7 @@ export function TaskDetailModal(props) {
         React.createElement(
           "div",
           { className: "flex flex-wrap items-center justify-end gap-2" },
-          selectedTask.status === "triage" &&
-            Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
+          selectedTask.spec_approval_open &&
             React.createElement(
               "button",
               {
@@ -154,26 +147,28 @@ export function TaskDetailModal(props) {
                     await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/approve", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ actor: "user" })
+                      body: JSON.stringify({ actor: "user", expected_spec_approval_gate_id: taskMeta.spec_approval_gate_id ?? null })
                     });
                     showToast("✅ Specification approved! Promoted to Todo", "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
                     showToast("Approve failed: " + err.message, "error");
+                    loadTaskDetails(selectedTask.id);
+                    loadTasksAndStats();
                   }
                 }
               },
               "✅ Approve Spec"
             ),
-          selectedTask.status === "triage" &&
-            Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
+          selectedTask.spec_approval_open &&
             React.createElement(
               "button",
               {
                 type: "button",
                 className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-rose-300 hover:text-white bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
                 onClick: async () => {
+                  const expectedGate = taskMeta.spec_approval_gate_id ?? null;
                   const feedback = props.promptAction
                     ? await props.promptAction({
                         title: "Request Specification Revision",
@@ -187,19 +182,21 @@ export function TaskDetailModal(props) {
                     await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/reject", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ feedback: feedback.trim(), actor: "user" })
+                      body: JSON.stringify({ feedback: feedback.trim(), actor: "user", expected_spec_approval_gate_id: expectedGate })
                     });
                     showToast("🔄 Revision requested. Returned to Elephant drafting", "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
                     showToast("Revision request failed: " + err.message, "error");
+                    loadTaskDetails(selectedTask.id);
+                    loadTasksAndStats();
                   }
                 }
               },
               "🔄 Request Revision"
             ),
-          selectedTask.status === "triage" &&
+          selectedTask.status === "triage" && !selectedTask.spec_approval_required &&
             React.createElement(
               "button",
               {
@@ -219,59 +216,7 @@ export function TaskDetailModal(props) {
               },
               "🔀 Split into Todo"
             ),
-          selectedTask.status === "triage" &&
-            !Boolean(taskMeta && (taskMeta.awaiting_approval || taskMeta.triage_phase === "human_approval")) &&
-            React.createElement(
-              React.Fragment,
-              null,
-              React.createElement(
-                "button",
-                {
-                  type: "button",
-                  className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 hover:text-white bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-                  title: "Grill Me: fast 1-turn clarification & trade-offs interview",
-                  onClick: async () => {
-                    try {
-                      await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/triage", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ mode: "grill" })
-                      });
-                      showToast("🧭 Grill-with-Docs triage dispatched to zf-orchestrator", "success");
-                      loadTaskDetails(selectedTask.id);
-                      loadTasksAndStats();
-                    } catch (err) {
-                      showToast("Triage dispatch failed: " + err.message, "error");
-                    }
-                  }
-                },
-                "🧭 Grill Me"
-              ),
-              React.createElement(
-                "button",
-                {
-                  type: "button",
-                  className: "px-3 py-1.5 rounded-lg text-xs font-semibold text-purple-300 hover:text-white bg-purple-950/70 hover:bg-purple-900 border border-purple-500/40 transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs",
-                  title: "Run EGM Spec: 2-stage spec drafting and adversarial audit",
-                  onClick: async () => {
-                    try {
-                      await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/triage", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ mode: "egm" })
-                      });
-                      showToast("🐘 Sequential EGM spec drafting dispatched to zf-orchestrator", "success");
-                      loadTaskDetails(selectedTask.id);
-                      loadTasksAndStats();
-                    } catch (err) {
-                      showToast("Triage dispatch failed: " + err.message, "error");
-                    }
-                  }
-                },
-                "🐘 Run EGM Spec"
-              )
-            ),
-          (selectedTask.status === "blocked" || selectedTask.status === "running") &&
+          !runningPendingSpec && (selectedTask.status === "blocked" || selectedTask.status === "running") &&
             React.createElement(
               "button",
               {
@@ -280,12 +225,12 @@ export function TaskDetailModal(props) {
                 title: "Reset failure counters and retry task in Todo",
                 onClick: async () => {
                   try {
-                    await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/recover", {
+                    const res = await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/recover", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ actor: "user" })
                     });
-                    showToast("🔄 Task recovered back to Todo", "success");
+                    showToast(`🔄 Task recovered for ${res.assignee}`, "success");
                     loadTaskDetails(selectedTask.id);
                     loadTasksAndStats();
                   } catch (err) {
@@ -295,7 +240,7 @@ export function TaskDetailModal(props) {
               },
               "⚡ Recover Task"
             ),
-          React.createElement(
+          !selectedTask.spec_approval_required && React.createElement(
             "button",
             {
               type: "button",
@@ -415,13 +360,13 @@ export function TaskDetailModal(props) {
                         value: selectedTask.ui_column || (selectedTask.status === "triage" || selectedTask.status === "blocked" ? "human" : selectedTask.status),
                         onChange: async (e) => {
                           const newStatus = e.target.value;
-                          await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/move", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ status: newStatus })
-                          });
-                          loadTaskDetails(selectedTask.id);
-                          loadTasksAndStats();
+                          try {
+                            if (!await requestTaskMove(selectedTask, newStatus)) return;
+                            loadTaskDetails(selectedTask.id);
+                            loadTasksAndStats();
+                          } catch (err) {
+                            showToast("Failed to move task: " + err.message, "error");
+                          }
                         }
                       },
                       COLUMNS.map((c) => React.createElement("option", { key: c.id, value: c.id }, c.title))
@@ -430,16 +375,15 @@ export function TaskDetailModal(props) {
                   React.createElement(
                     "div",
                     { className: "space-y-1.5" },
-                    React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Stage & Actor"),
-                    (() => {
-                      const stg = (selectedTask.stage && STAGE_META[selectedTask.stage]) || STAGE_META.triage;
-                      return React.createElement(
-                        "div",
-                        { className: "w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 flex items-center justify-between gap-2" },
-                        React.createElement("span", { className: "font-semibold truncate" }, stg.icon + " " + stg.label),
-                        React.createElement("span", { className: "font-mono text-[11px] text-slate-400 shrink-0" }, selectedTask.assignee || stg.actor)
-                      );
-                    })()
+                    React.createElement("label", { className: "block text-xs font-semibold text-slate-400 tracking-wide" }, "Pipeline status"),
+                    React.createElement(PipelineStatus, {
+                      task: selectedTask, onStop: handleStopProjectedWorker, stopping: stoppingSessionId === selectedTask.id,
+                    }),
+                    runningPendingSpec && pipeline.activity === "worker" && pipeline.worker_execution_id &&
+                      stoppingSessionId !== selectedTask.id && React.createElement(
+                        "p", { className: "text-xs text-slate-400" },
+                        "Stop the current task worker before recovering this task."
+                      )
                   )
                 ),
 
@@ -532,25 +476,32 @@ export function TaskDetailModal(props) {
                     "div",
                     { className: "flex items-center gap-2" },
                     React.createElement("input", {
-                      key: selectedTask.id + (selectedTask.pr_url || ""),
-                      defaultValue: selectedTask.pr_url || "",
+                      value: prUrlEdit?.value ?? prUrl,
+                      onChange: (e) => {
+                        const value = e.target.value;
+                        setPrUrlEdit(edit => ({ base: edit?.base ?? prUrl, value }));
+                      },
                       placeholder: "e.g. https://github.com/owner/repo/pull/123",
                       className: "flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors font-mono",
-                      onBlur: async (e) => {
-                        const newPr = e.target.value.trim();
-                        if (newPr !== (selectedTask.pr_url || "")) {
-                          try {
-                            await fetchJSON(API_BASE + "/tasks/" + selectedTask.id, {
-                              method: "PATCH",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ pr_url: newPr || null })
-                            });
-                            loadTaskDetails(selectedTask.id);
-                            loadTasksAndStats();
-                            showToast("Updated Pull Request URL", "success");
-                          } catch (err) {
-                            showToast("Failed to update PR URL: " + err.message, "error");
-                          }
+                      onBlur: async () => {
+                        if (!prUrlEdit) return;
+                        const newPr = prUrlEdit.value.trim();
+                        if (newPr === prUrlEdit.base || newPr === prUrl) {
+                          setPrUrlEdit(null);
+                          return;
+                        }
+                        try {
+                          await fetchJSON(API_BASE + "/tasks/" + selectedTask.id, {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ pr_url: newPr || null })
+                          });
+                          await loadTaskDetails(selectedTask.id);
+                          setPrUrlEdit(edit => edit === prUrlEdit ? null : edit);
+                          loadTasksAndStats();
+                          showToast("Updated Pull Request URL", "success");
+                        } catch (err) {
+                          showToast("Failed to update PR URL: " + err.message, "error");
                         }
                       },
                       onKeyDown: (e) => {
@@ -589,6 +540,7 @@ export function TaskDetailModal(props) {
                       { className: "block text-xs font-semibold text-purple-400 tracking-wide flex items-center gap-1.5" },
                       "📋 Technical Specification (Sequential EGM)"
                     ),
+                    React.createElement("span", { className: "text-xs text-slate-300" }, `Human revisions: ${taskMeta.revision_count ?? 0}`),
                     taskMeta.triage_phase &&
                       React.createElement(
                         "span",
@@ -607,7 +559,13 @@ export function TaskDetailModal(props) {
 
                 // Grill-with-Docs Interactive Requirements & Decision Panel
                 React.createElement(GrillInterviewPanel, {
+                  detailVersion,
                   task: selectedTask,
+                  lastInterviewReply: taskMeta?.last_interview_reply,
+                  canStartTriage: selectedTask.status === "triage" &&
+                    !selectedTask.spec_approval_required &&
+                    !taskMeta?.awaiting_interview && !taskMeta?.awaiting_approval &&
+                    taskMeta?.triage_phase !== "human_approval",
                   loadTaskDetails,
                   loadTasksAndStats,
                   showToast
@@ -705,7 +663,7 @@ export function TaskDetailModal(props) {
                     ? selectedSessionIdx
                     : 0;
                   const currentSession = taskSessions[activeIdx] || prog || {};
-                  const isOngoing = currentSession.status === "ongoing" || currentSession.is_active || (prog && prog.is_alive && (currentSession.session_id ? currentSession.session_id === prog.session_id : activeIdx === 0));
+                  const isOngoing = Boolean(liveSessionId && currentSession.session_id === liveSessionId);
                   const agentRole = currentSession.agent || selectedTask.assignee || "zf-builder";
                   const agentIcon = currentSession.agent_icon || (agentRole === "zf-reviewer" ? "🔍" : agentRole === "zf-orchestrator" ? "🧭" : "🔨");
                   const agentLabel = currentSession.agent_label || (agentRole === "zf-reviewer" ? "Reviewer" : agentRole === "zf-orchestrator" ? "Orchestrator" : "Builder");
@@ -713,7 +671,7 @@ export function TaskDetailModal(props) {
                   const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
                     ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
                     : "";
-                  const curSid = currentSession.session_id || (prog && prog.session_id);
+                  const curSid = currentSession.session_id;
                   const chatUrl = curSid ? (basePath + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : "")) : null;
 
                   return React.createElement(
@@ -732,7 +690,7 @@ export function TaskDetailModal(props) {
                         "div",
                         { className: "flex items-center gap-1.5 overflow-x-auto pb-1 zfk-scrollbar" },
                         taskSessions.map((s, sIdx) => {
-                          const sIsOngoing = s.status === "ongoing" || s.is_active || (prog && prog.is_alive && (s.session_id ? s.session_id === prog.session_id : sIdx === 0));
+                          const sIsOngoing = Boolean(liveSessionId && s.session_id === liveSessionId);
                           const sIcon = s.agent_icon || (s.agent === "zf-reviewer" ? "🔍" : s.agent === "zf-orchestrator" ? "🧭" : "🔨");
                           const sLabel = s.agent_label || (s.agent === "zf-reviewer" ? "Reviewer" : s.agent === "zf-orchestrator" ? "Orchestrator" : "Builder");
                           const sNum = taskSessions.length - sIdx;
@@ -773,7 +731,7 @@ export function TaskDetailModal(props) {
                           { className: "font-semibold text-xs text-white flex items-center gap-1.5" },
                           agentIcon,
                           agentLabel,
-                          React.createElement("span", { className: "font-normal text-slate-400" }, isOngoing ? "• Ongoing Execution" : "• Finished Session")
+                          React.createElement("span", { className: "font-normal text-slate-400" }, isOngoing ? "• Ongoing Execution" : "• No live session confirmed")
                         ),
                         prog && prog.worker_pid && isOngoing &&
                         React.createElement("span", { className: "text-[0.625rem] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700/60" }, "PID: " + prog.worker_pid),
@@ -790,18 +748,6 @@ export function TaskDetailModal(props) {
                       React.createElement(
                         "div",
                         { className: "flex items-center gap-2" },
-                        isOngoing && React.createElement(
-                          "button",
-                          {
-                            type: "button",
-                            disabled: stoppingSessionId === (curSid || selectedTask.id),
-                            className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-950/70 hover:bg-rose-900 text-rose-300 border border-rose-800/80 hover:border-rose-800/60 transition-colors cursor-pointer shadow-xs disabled:opacity-50",
-                            onClick: () => handleStopTaskSession(selectedTask.id, curSid),
-                            title: "Safely terminate worker process group and stop session"
-                          },
-                          React.createElement("span", null, "⏹"),
-                          React.createElement("span", null, stoppingSessionId === (curSid || selectedTask.id) ? "Stopping..." : "Stop Session")
-                        ),
                         chatUrl &&
                         React.createElement(
                           "a",
@@ -1154,7 +1100,17 @@ export function TaskDetailModal(props) {
                   React.createElement(
                     "label",
                     { className: "block text-xs font-semibold text-slate-400 tracking-wide" },
-                    "Discussion & Activity (" + ((selectedTask.comments && selectedTask.comments.length) || 0) + ")"
+                    "Discussion & Activity (" + (selectedTask.comment_count ?? 0) + ")"
+                  ),
+                  selectedTask.next_cursor && React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      disabled: commentPageBusy,
+                      onClick: loadOlderComments,
+                      className: "px-2 py-1 rounded text-xs text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+                    },
+                    "Load older comments"
                   ),
                   React.createElement(
                     "div",
@@ -1164,7 +1120,7 @@ export function TaskDetailModal(props) {
                       : selectedTask.comments.map((c) =>
                         React.createElement(
                           "div",
-                          { key: c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
+                          { key: c.id, "data-comment-id": c.id, className: "bg-slate-950/60 border border-slate-800/80 rounded-lg p-3 space-y-1.5" },
                           React.createElement(
                             "div",
                             { className: "flex items-center justify-between text-xs" },

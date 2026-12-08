@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 import profile_manager as PM
@@ -465,37 +466,6 @@ class TestProfileManagerUnit(unittest.TestCase):
                 all(link.resolve() == plugin_root.resolve() for link in links)
             )
 
-    def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(self):
-        """Worker-profile CLI commands use profile plugin links, not worktree .hermes."""
-        hermes_bin = shutil.which("hermes")
-        if not hermes_bin:
-            self.skipTest("Hermes CLI is not installed")
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            hermes_home = root / "hermes-home"
-            fresh_worktree = root / "fresh-worktree"
-            fresh_worktree.mkdir()
-            with patch("profile_manager.get_hermes_home", return_value=hermes_home):
-                PM.ensure_zf_profiles()
-
-            for role in PM.ZF_PROFILES:
-                env = os.environ.copy()
-                env["HERMES_HOME"] = str(hermes_home)
-                result = subprocess.run(
-                    [hermes_bin, "-p", role, "zerofactory", "list"],
-                    cwd=fresh_worktree,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(
-                    result.returncode,
-                    0,
-                    f"{role} could not resolve `hermes zerofactory list`: {result.stderr}",
-                )
-
     def test_ensure_plugin_symlinks_removes_directory_symlink_without_rmtree(self):
         """Windows directory symlinks must be unlinked without recursive deletion."""
         if os.name != "nt":
@@ -763,6 +733,41 @@ class TestProfileManagerUnit(unittest.TestCase):
             loaded_after = yaml.safe_load(cfg_p.read_text(encoding="utf-8"))
             self.assertNotIn("langfuse", loaded_after["plugins"]["enabled"])
             self.assertIn("zerofactory", loaded_after["plugins"]["enabled"])
+
+
+def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(
+    git_repo, tmp_path, monkeypatch
+):
+    """Repair dangling links, then load the plugin without a worktree .hermes."""
+    hermes_bin = shutil.which("hermes")
+    if not hermes_bin or not _dir_symlinks_supported():
+        pytest.skip("Hermes CLI and directory symlinks are required")
+    hermes_home = tmp_path / "hermes-home"
+    worktree = tmp_path / "fresh-worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(worktree)],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    PM.ensure_zf_profiles()
+    for role in PM.ZF_PROFILES:
+        link = hermes_home / "profiles" / role / "plugins" / "zerofactory"
+        link.unlink()
+        link.symlink_to(hermes_home / "missing-install", target_is_directory=True)
+    PM.ensure_plugin_symlinks()
+
+    assert not (worktree / ".hermes").exists()
+    for role in PM.ZF_PROFILES:
+        result = subprocess.run(
+            [hermes_bin, "-p", role, "zerofactory", "list"],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, f"{role}: {result.stderr}"
 
 
 if __name__ == "__main__":

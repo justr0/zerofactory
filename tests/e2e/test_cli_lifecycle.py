@@ -6,15 +6,17 @@ import argparse
 import io
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
-from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
+from itertools import count
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import __init__ as zf_cli
 from dashboard.plugin_api import init_db
@@ -104,6 +106,120 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         out_sync = self._run_cli(["sync-profiles"])
         self.assertIn("Zero Factory Profiles Synced", out_sync)
 
+    def test_cli_cold_dispatch_and_watchdog(self):
+        commands = (
+            (["dispatch"], "Dispatch result: Dispatch cycle complete:"),
+            (["cron", "run", "zero-factory-task-queue-check"], "Dispatched cycle:"),
+        )
+        identities = {
+            "HERMES_PROFILE": "zf-gatekeeper",
+            "HERMES_KANBAN_TASK": "task-under-dispatch",
+            "ZEROFACTORY_WORKER_EXECUTION_ID": "a" * 32,
+        }
+        for args, success in commands:
+            db = self.db_path.with_name(f"{args[0]}-cold.db")
+            lock = db.with_suffix(".lock")
+            with patch.dict(
+                os.environ, ZEROFACTORY_DB=str(db), ZEROFACTORY_LOCK_PATH=str(lock)
+            ):
+                for key in identities:
+                    os.environ.pop(key, None)
+                for key, value in identities.items():
+                    with (
+                        self.subTest(command=args, identity=key),
+                        patch.dict(os.environ, {key: value}),
+                    ):
+                        self.assertEqual(
+                            self._run_cli(args).strip(),
+                            "Dispatch skipped: dispatcher_disabled",
+                        )
+                        self.assertFalse(db.exists())
+                        self.assertFalse(lock.exists())
+                os.environ["HERMES_PROFILE"] = "default"
+                self.assertIn(success, self._run_cli(args))
+                uri = f"{db.as_uri()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM tasks").fetchone())
+
+    def test_spec_cli_actor_override_does_not_grant_operator_authority(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        def snapshot():
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                return tuple(
+                    conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                    for table in ("tasks", "task_comments", "task_activity")
+                )
+
+        gate = {
+            "awaiting_approval": True,
+            "specification": "Draft",
+            "revision_count": 3,
+        }
+        parked = {
+            "egm": True,
+            "triage_phase": "goldfish_auditing",
+            "specification": "Draft",
+            "permanently_blocked": True,
+            "worker_failure_retries": 3,
+            "orchestrator_recovery_count": 1,
+        }
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, status, assignee, priority, metadata, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'human', 'P2', ?, 1, 1)",
+                (
+                    ("gate", "Audited draft", "triage", json.dumps(gate)),
+                    ("parked", "Failed audit", "blocked", json.dumps(parked)),
+                ),
+            )
+        initial = snapshot()
+        with patch.dict(os.environ):
+            for key in ("HERMES_HOME", "HERMES_PROFILE", EXECUTION_ID_ENV):
+                os.environ.pop(key, None)
+            for identity in (
+                {"HERMES_PROFILE": "zf-orchestrator"},
+                {EXECUTION_ID_ENV: "a" * 32},
+            ):
+                with (
+                    self.subTest(identity=next(iter(identity))),
+                    patch.dict(os.environ, identity),
+                ):
+                    for args, status in (
+                        (["triage", "gate", "--mode", "egm"], 403),
+                        (["reject", "gate", "--feedback", "Revise"], 403),
+                        (["approve", "gate"], 403),
+                        (["move", "gate", "done"], 409),
+                        (["move", "gate", "done", "--no-pr"], 400),
+                    ):
+                        with self.assertRaises(HTTPException) as refused:
+                            self._run_cli([*args, "--actor", "user"])
+                        self.assertEqual(refused.exception.status_code, status)
+                        self.assertEqual(snapshot(), initial)
+                    with self.assertRaises(SystemExit) as refused:
+                        self._run_cli(["recover", "parked", "--actor", "user"])
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertEqual(snapshot(), initial)
+
+            out = self._run_cli(["reject", "gate", "--feedback", "Human revision four"])
+            self.assertIn("Revision requested", out)
+            out = self._run_cli(["recover", "parked"])
+            self.assertIn("back to todo for zf-goldfish", out)
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            gate, recovered = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks "
+                "WHERE id IN ('gate', 'parked') ORDER BY id"
+            ).fetchall()
+        self.assertEqual(gate[1], "zf-orchestrator")
+        self.assertEqual(json.loads(gate[2])["revision_count"], 4)
+        self.assertEqual(recovered[:2], ("todo", "zf-goldfish"))
+        recovered_metadata = json.loads(recovered[2])
+        self.assertEqual(recovered_metadata["recovered_by"], "user")
+        self.assertEqual(recovered_metadata["orchestrator_recovery_count"], 1)
+
     def test_cli_move_reports_with_the_dispatch_handoff_token(self):
         """A worker's `move done` carries the token of its own dispatch, or is rejected.
 
@@ -113,8 +229,10 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         token back from that transcript. The route's stale-report gate is unchanged.
         """
         import dispatcher as dispatcher_mod
+        import dispatcher.process_manager as process_manager
         import dispatcher.worker_spawner as spawner_mod
-        from dispatcher.worker_handoff import HEADER_INSTRUCTION, token_from_prompt
+        from dispatcher.worker_handoff import token_from_prompt
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
 
         self._run_cli(["board", "create", "https://github.com/example/handoff.git"])
         out_create = self._run_cli(
@@ -142,48 +260,51 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 "CREATE TABLE sessions (id TEXT, started_at REAL, title TEXT, cwd TEXT)"
             )
 
-        # Dispatch state this test owns: the worker adapter settings (an inherited
-        # external adapter would launch a real process) and the registry of spawned
-        # workers. The first is cleared for the test, the second restored on teardown,
-        # assertion failure or not.
-        adapter_env = {
-            key: os.environ.pop(key)
-            for key in ("ZEROFACTORY_WORKER_COMMAND", "ZEROFACTORY_WORKER_ARGS")
-            if key in os.environ
-        }
-        self.addCleanup(os.environ.update, adapter_env)
-        self.addCleanup(spawner_mod._active_workers.pop, task_id, None)
+        # Keep this test's synthetic children out of the shared registry.
+        self.enterContext(patch.dict(spawner_mod._active_workers, clear=True))
+
+        def worker_group_gone(proc, pid, identity):
+            assert proc is not None and proc.pid == pid == identity["pid"]
+            assert identity == process_manager.get_worker_process_identity(
+                task_id, db_path=self.db_path
+            )
+            return proc.poll() is not None
+
+        self.enterContext(
+            patch.object(
+                process_manager, "_worker_process_group_gone", worker_group_gone
+            )
+        )
 
         launched = []
-        real_popen = subprocess.Popen
         launch_marker = "zf-e2e-worker-launch"
         starting = {"session": None}
+        next_pid = count(424242)
 
-        def worker_launch_marker(cmd, exit_prefix):
-            """Stand-in for the platform wrapper: every launch family — POSIX shell
-            script, Windows helper, external adapter — passes here with the unwrapped
-            worker argv, and only the marker reaches Popen."""
-            launched.append([list(cmd), None, None])
-            return [launch_marker, *cmd]
+        def worker_launch_marker(cmd, exit_prefix, *, report_launch=False):
+            assert report_launch
+            return [launch_marker, str(exit_prefix), *cmd]
 
-        def popen(argv, *args, **kwargs):
-            if not argv or argv[0] != launch_marker:
-                # Git and other helpers the dispatch cycle runs are real.
-                return real_popen(argv, *args, **kwargs)
-            launched[-1][1:] = [kwargs["env"], kwargs["cwd"]]
-            # Hermes starts the worker session: a sessions row, and the submitted
-            # prompt persisted as its first user message.
-            prompt = next(arg for arg in argv if HEADER_INSTRUCTION in arg)
+        def popen(argv, *, stdin, env, cwd, **_kwargs):
+            assert argv[0] == launch_marker
+            exit_prefix, *cmd = argv[1:]
+            assert cmd[cmd.index("--query-file") + 1] == "-"
+            prompt = stdin.read().decode("utf-8")
+            launched.append((env, prompt))
+            # Hermes persists the prompt read from stdin as the first user message.
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
                     "INSERT INTO sessions VALUES (?, ?, '', ?)",
-                    (starting["session"], time.time(), kwargs["cwd"]),
+                    (starting["session"], time.time(), cwd),
                 )
                 conn.execute(
                     "INSERT INTO messages VALUES (?, 'user', ?)",
                     (starting["session"], prompt),
                 )
-            return SimpleNamespace(pid=424242, poll=lambda: 0)
+            Path(f"{exit_prefix}.spawn").write_text(
+                '{"started": true}', encoding="utf-8"
+            )
+            return SimpleNamespace(pid=next(next_pid), poll=Mock(return_value=None))
 
         def tracked():
             """The task's status and metadata as the dispatcher tracks them."""
@@ -196,36 +317,50 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         def dispatch(session):
             """Dispatch the task for real; the worker's Hermes session `session`
             starts and persists the launched prompt as its first user message."""
-            with sqlite3.connect(str(self.db_path)) as conn:
-                conn.execute(
-                    "UPDATE tasks SET status = 'todo', metadata = '{}' WHERE id = ?",
-                    (task_id,),
+            if tracked()[0] == "running":
+                spawner_mod._active_workers[task_id].poll.return_value = 0
+                # Requeue through the real stop-and-transition path; the last
+                # synthetic child has already exited and has no descendants.
+                self.assertEqual(
+                    self._run_cli(["move", task_id, "todo", "--actor", "user"]).strip(),
+                    f"Moved task {task_id} to todo",
                 )
             launched.clear()
             starting["session"] = session
-            # Only the process launch is stood in for: scheduler, spawner, git
-            # helpers and the move route are the real ones.
-            subprocess_stub = SimpleNamespace(
-                Popen=popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT
-            )
-            skip_spawn = os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
-            try:
-                with (
-                    patch.object(
-                        spawner_mod, "build_shell_wrapper", worker_launch_marker
+            # The fake wrapper acknowledges exec; prompt transport, scheduler
+            # attachment and session lookup are the real implementations.
+            subprocess_stub = SimpleNamespace(Popen=popen, STDOUT=subprocess.STDOUT)
+            with (
+                patch.dict(os.environ),
+                patch.object(spawner_mod, "build_shell_wrapper", worker_launch_marker),
+                patch.object(
+                    spawner_mod, "worker_identity_capture_supported", return_value=True
+                ),
+                patch.object(
+                    spawner_mod,
+                    "_worker_identity_for_process",
+                    side_effect=lambda proc, db, token: mock_worker_identity(
+                        proc.pid, db, token
                     ),
-                    patch.object(spawner_mod, "subprocess", subprocess_stub),
-                ):
-                    dispatcher_mod.run_dispatch_cycle(self.db_path)
-            finally:
-                if skip_spawn is not None:
-                    os.environ["ZEROFACTORY_SKIP_WORKER_SPAWN"] = skip_spawn
+                ),
+                patch.object(spawner_mod, "_spawn_windows_job_process", popen),
+                patch.object(spawner_mod, "subprocess", subprocess_stub),
+            ):
+                os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+                os.environ.pop("ZEROFACTORY_WORKER_COMMAND", None)
+                os.environ.pop("ZEROFACTORY_WORKER_ARGS", None)
+                self.assertTrue(dispatcher_mod.run_dispatch_cycle(self.db_path)["ok"])
             self.assertEqual(len(launched), 1, "one worker per dispatch")
-            cmd, env, _cwd = launched[0]
-            token = tracked()[1]["worker_execution_id"]
+            env, prompt = launched[0]
+            status, meta = tracked()
+            self.assertEqual(status, "running")
+            token = meta["worker_execution_id"]
             self.assertEqual(env["ZEROFACTORY_WORKER_EXECUTION_ID"], token)
+            self.assertEqual(
+                meta["worker_process_identity"]["token"],
+                env["ZEROFACTORY_WORKER_GROUP_TOKEN"],
+            )
             # The header sits above the untouched task body, as the parser expects.
-            prompt = next(arg for arg in cmd if HEADER_INSTRUCTION in arg)
             self.assertEqual(token_from_prompt(prompt), token)
             self.assertIn(f"Task ID: {task_id}", prompt)
             return token
@@ -267,7 +402,7 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         assert report("sess-worker") == f"Moved task {task_id} to done"
         status, meta = tracked()
         assert status == "running" and meta["awaiting_pr"] is True
-        assert "worker_execution_id" not in meta
+        assert meta["worker_execution_id"] == current
 
         # A worker whose transcript has no token passes it by flag, or by env.
         later = dispatch("sess-flag")
@@ -283,15 +418,399 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
 
         # A stale env token outranks the transcript even where the transcript holds
         # the current one: precedence is env over session, not "whichever matches".
-        newest = dispatch("sess-worker")
+        newest = dispatch("sess-newest")
         assert (
-            report("sess-worker", env={"ZEROFACTORY_WORKER_EXECUTION_ID": stale})
+            report("sess-newest", env={"ZEROFACTORY_WORKER_EXECUTION_ID": stale})
             == "exit 1"
         )
         status, meta = tracked()
         assert status == "running" and meta["worker_execution_id"] == newest
         assert not meta.get("awaiting_pr")
-        assert report("sess-worker") == f"Moved task {task_id} to done"
+        assert report("sess-newest") == f"Moved task {task_id} to done"
+
+    def _seed_running_egm(self, task_id, role, phase, token, **extra):
+        metadata = dict(
+            egm=True, triage_phase=phase, worker_execution_id=token, **extra
+        )
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, 'Triage task', 'running', ?, ?, 1, 1)",
+                (task_id, role, json.dumps(metadata)),
+            )
+        return metadata
+
+    def _egm_metadata(self, task_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            raw = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()[0]
+        return json.loads(raw)
+
+    def test_cli_egm_draft_uses_dispatch_handoff_context(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import with_execution_token
+
+        draft_id = "zf-draft"
+        draft_token, stale = "a" * 32, "c" * 32
+        profile_db = (
+            self.fake_home / ".hermes" / "profiles" / "zf-orchestrator" / "state.db"
+        )
+        profile_db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(profile_db)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO messages VALUES (?, 'user', ?)",
+                [
+                    ("old", with_execution_token("Draft this spec", stale)),
+                    ("current", with_execution_token("Draft this spec", draft_token)),
+                ],
+            )
+
+        self._seed_running_egm(
+            draft_id, "zf-orchestrator", "elephant_drafting", draft_token
+        )
+        draft_args = ["update", draft_id, "--specification", "Fresh draft"]
+        with patch.dict(
+            os.environ,
+            HERMES_PROFILE="zf-orchestrator",
+            HERMES_SESSION_ID="old",
+            ZEROFACTORY_WORKER_EXECUTION_ID="",
+        ):
+            with self.assertRaises(HTTPException) as stale_update:
+                self._run_cli(draft_args)
+            assert stale_update.exception.status_code == 409
+            os.environ["HERMES_SESSION_ID"] = "current"
+            assert f"Updated task {draft_id}" in self._run_cli(draft_args)
+            assert f"Updated task {draft_id}" in self._run_cli(
+                ["update", draft_id, "--title", "Renamed without resubmitting a draft"]
+            )
+
+        meta = self._egm_metadata(draft_id)
+        self.assertEqual(meta["specification"], "Fresh draft")
+        self.assertEqual(meta["egm_draft_saved"], draft_token)
+
+    def _capture_egm_adapter_launch(self, task_id, role, metadata):
+        from dispatcher import worker_spawner
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
+
+        launches = []
+
+        def launch(_argv, *, stdin, env, **_kwargs):
+            launches.append((stdin.read().decode(), env))
+            return SimpleNamespace(pid=424242, poll=Mock(return_value=None))
+
+        with (
+            patch.dict(
+                os.environ,
+                HERMES_HOME=str(self.fake_home / ".hermes"),
+                ZEROFACTORY_WORKER_COMMAND="test-adapter",
+                ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]',
+            ),
+            patch.dict(worker_spawner._active_workers, clear=True),
+            patch.multiple(
+                worker_spawner,
+                worker_identity_capture_supported=lambda: True,
+                _worker_identity_for_process=lambda proc, db, token: (
+                    mock_worker_identity(proc.pid, db, token)
+                ),
+                _wait_for_worker_launch=Mock(),
+                _spawn_windows_job_process=launch,
+                subprocess=SimpleNamespace(Popen=launch, STDOUT=subprocess.STDOUT),
+            ),
+        ):
+            os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+            worker_spawner.spawn_agent_worker(
+                task_id,
+                "Triage task",
+                "Review this draft",
+                "P1",
+                role,
+                self.td,
+                None,
+                metadata=json.dumps(metadata),
+                db_path=self.db_path,
+            )
+        (launched,) = launches
+        return launched
+
+    def test_cli_goldfish_runs_prompted_audit_without_specialist_profile(self):
+        from fastapi import HTTPException
+
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        def persisted(task_id):
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                comments = conn.execute(
+                    "SELECT author, body FROM task_comments WHERE task_id = ?",
+                    (task_id,),
+                ).fetchall()
+            return self._egm_metadata(task_id), comments
+
+        for verdict, heading, token in (
+            ("approved", "### SPEC AUDIT: APPROVED", "a" * 32),
+            ("revision-requested", "### SPEC AUDIT: REVISION REQUESTED", "b" * 32),
+        ):
+            with self.subTest(verdict=verdict):
+                task_id = f"zf-audit-{verdict}"
+                role = "zf-goldfish"
+                metadata = self._seed_running_egm(
+                    task_id, role, "goldfish_auditing", token, specification="Draft"
+                )
+                prompt, env = self._capture_egm_adapter_launch(task_id, role, metadata)
+                command = (
+                    f'hermes zerofactory comment {task_id} "<audit report markdown>" '
+                    f"--author {role} --audit-verdict {verdict}"
+                )
+                assert any(line.strip() == command for line in prompt.splitlines())
+                report = "Findings from the current draft."
+                args = shlex.split(command)[2:]
+                args[2] = report
+                self.assertNotIn("HERMES_PROFILE", env)
+                self.assertEqual(env[EXECUTION_ID_ENV], token)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertIsNone(zf_cli.get_active_profile())
+                    with (
+                        redirect_stderr(io.StringIO()),
+                        self.assertRaises(SystemExit) as invalid,
+                    ):
+                        self._run_cli([*args[:-1], "rejected"])
+                    assert invalid.exception.code == 2
+                    del os.environ[EXECUTION_ID_ENV]
+                    for supplied in (None, "c" * 32):
+                        if supplied is not None:
+                            os.environ[EXECUTION_ID_ENV] = supplied
+                        with self.assertRaises(HTTPException) as refused:
+                            self._run_cli(args)
+                        assert refused.exception.status_code == 409
+                    self.assertEqual(persisted(task_id), (metadata, []))
+                    os.environ[EXECUTION_ID_ENV] = token
+                    self.assertIn(
+                        f"Added comment to task {task_id}", self._run_cli(args)
+                    )
+                self.assertEqual(
+                    persisted(task_id),
+                    (
+                        {**metadata, "egm_audit_saved": token},
+                        [("zf-goldfish", f"{heading}\n\n{report}")],
+                    ),
+                )
+
+    def test_cli_block_uses_trusted_execution_context_only(self):
+        """Block forwards worker context, but never invents an execution ID."""
+        token = "trusted-execution-token"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "ZEROFACTORY_WORKER_EXECUTION_ID": token,
+                    "HERMES_SESSION_ID": "",
+                },
+            ),
+            patch.object(
+                zf_cli, "_move_task", return_value={"status": "blocked"}
+            ) as move,
+        ):
+            self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        request = move.call_args.args[1]
+        self.assertEqual(request.worker_execution_id, token)
+        self.assertEqual(request.status, "blocked")
+
+        # An actor name alone is not a worker identity.
+        with (
+            patch.dict(
+                os.environ,
+                {"ZEROFACTORY_WORKER_EXECUTION_ID": "", "HERMES_SESSION_ID": ""},
+            ),
+            patch.object(
+                zf_cli, "_move_task", return_value={"status": "blocked"}
+            ) as move,
+        ):
+            self._run_cli(["block", "zf-task", "--actor", "zf-builder"])
+        self.assertIsNone(move.call_args.args[1].worker_execution_id)
+
+        # Block intentionally has no caller-supplied execution-ID option.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parser.parse_args(
+                [
+                    "block",
+                    "zf-task",
+                    "--actor",
+                    "zf-builder",
+                    "--execution-id",
+                    token,
+                ]
+            )
+
+    def test_cli_block_reports_pending_teardown_truthfully(self):
+        with patch.object(
+            zf_cli,
+            "_move_task",
+            return_value={
+                "ok": True,
+                "status": "running",
+                "outcome": "pending",
+                "pending_transition": True,
+            },
+        ):
+            output = self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertIn("pending worker teardown", output)
+        self.assertIn("task remains running", output)
+        self.assertNotIn("marked as BLOCKED", output)
+
+    def test_cli_move_reports_pending_block_teardown_truthfully(self):
+        with patch.object(
+            zf_cli,
+            "_move_task",
+            return_value={
+                "ok": True,
+                "status": "running",
+                "outcome": "pending",
+                "pending_transition": True,
+            },
+        ):
+            output = self._run_cli(
+                [
+                    "move",
+                    "zf-task",
+                    "blocked",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertIn("pending worker teardown", output)
+        self.assertIn("task remains running", output)
+        self.assertNotIn("Moved task zf-task", output)
+
+    def test_cli_move_rejects_unconfirmed_worker_stop(self):
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": False,
+                    "status": "blocked",
+                    "outcome": "unconfirmed",
+                    "reason": "Worker stop remains unconfirmed",
+                },
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.cli_handler(
+                self.parser.parse_args(
+                    ["move", "zf-task", "done", "--actor", "zf-builder"]
+                )
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was not completed", stderr.getvalue())
+        self.assertIn("Worker stop remains unconfirmed", stderr.getvalue())
+        self.assertNotIn("Moved task zf-task", stdout.getvalue())
+
+    def test_cli_update_status_rejects_unconfirmed_worker_stop(self):
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (
+            patch.object(zf_cli, "_update_task", return_value={}),
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": False,
+                    "status": "running",
+                    "outcome": "unconfirmed",
+                    "reason": "Worker stop remains unconfirmed",
+                },
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.cli_handler(
+                self.parser.parse_args(["update", "zf-task", "--status", "done"])
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was not completed", stderr.getvalue())
+        self.assertIn("Worker stop remains unconfirmed", stderr.getvalue())
+        self.assertNotIn("Updated task zf-task", stdout.getvalue())
+
+    def test_cli_update_status_reports_successful_transition(self):
+        with (
+            patch.object(zf_cli, "_update_task", return_value={}),
+            patch.object(
+                zf_cli, "_move_task", return_value={"ok": True, "status": "done"}
+            ) as move_task,
+        ):
+            output = self._run_cli(["update", "zf-task", "--status", "done"])
+
+        self.assertIn("Updated task zf-task", output)
+        move_task.assert_called_once()
+        self.assertEqual(move_task.call_args.args[1].status, "done")
+
+    def test_cli_block_rejects_ignored_stale_or_missing_execution_context(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                zf_cli,
+                "_move_task",
+                return_value={
+                    "ok": True,
+                    "status": "running",
+                    "ignored": True,
+                    "outcome": "ignored",
+                    "reason": "no matching dispatcher-tracked worker execution",
+                },
+            ),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self._run_cli(
+                [
+                    "block",
+                    "zf-task",
+                    "--reason",
+                    "review-required",
+                    "--actor",
+                    "zf-builder",
+                ]
+            )
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("was ignored", stderr.getvalue())
+        self.assertIn(
+            "no matching dispatcher-tracked worker execution", stderr.getvalue()
+        )
 
     def test_cli_migrate_status(self):
         """Migration status uses the module-level time import in cmd_run."""
@@ -471,17 +990,65 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         self.assertIn("Total Tasks:     1", out_stats)
 
     def test_04_cli_check_stuck_and_reap(self):
-        """CLI check-stuck audits hung workers and --reap terminates them."""
+        """CLI check-stuck audits and safely stops an identified stuck worker."""
+        import sys
+        import uuid
+
+        from dispatcher import process_manager
+
         self._run_cli(["board", "create", "https://github.com/example/stuck.git"])
 
-        now_ts = int(time.time())
-        # Insert a simulated stuck task (running for 3600 seconds with dead PID)
+        token = uuid.uuid4().hex
+        worker_env = os.environ.copy()
+        worker_env[process_manager._WORKER_GROUP_TOKEN_ENV] = token
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=worker_env,
+            start_new_session=True,
+        )
+
+        def cleanup_worker():
+            if worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=10)
+
+        self.addCleanup(cleanup_worker)
+        identity = process_manager._worker_identity_for_process(
+            worker, self.db_path, token
+        )
+        self.assertIsNotNone(identity)
+        execution_id = "exec-zf-stuck-1"
+        metadata = json.dumps(
+            {
+                "worker_execution_id": execution_id,
+                "worker_pid": worker.pid,
+                "worker_process_identity": identity,
+                "running_since": 1000,
+            }
+        )
+
+        # Persist the genuine database-scoped process identity so --reap can
+        # terminate this worker without weakening the unknown-identity guard.
         with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute("""
-                INSERT INTO tasks (id, board_slug, title, status, assignee, priority, metadata, created_at, updated_at)
-                VALUES ('zf-stuck-1', 'example-stuck', 'Hung Task Test', 'running', 'zf-builder', 'P1',
-                        '{"worker_pid": 9999999, "running_since": 1000}', 1000, 1000)
-            """)
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, board_slug, title, status, assignee, priority, metadata,
+                    created_at, updated_at
+                )
+                VALUES (
+                    'zf-stuck-1', 'example-stuck', 'Hung Task Test', 'running',
+                    'zf-builder', 'P1', ?, 1000, 1000
+                )
+                """,
+                (metadata,),
+            )
             conn.commit()
 
         # check-stuck inspection
@@ -504,11 +1071,6 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 "SELECT status FROM tasks WHERE id = 'zf-stuck-1'"
             ).fetchone()[0]
             self.assertEqual(status, "blocked")
-
-    def test_05_cli_dispatch(self):
-        """CLI dispatch trigger."""
-        out_disp = self._run_cli(["dispatch"])
-        self.assertIn("Dispatch result", out_disp)
 
     def test_06_cli_setup_repo(self):
         """CLI setup-repo command creates P0 setup task."""

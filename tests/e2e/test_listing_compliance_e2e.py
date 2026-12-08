@@ -287,6 +287,8 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
     env = _subprocess_env(hermes_home, db_path, bin_dir)
     env["HERMES_BIN"] = str(stub_hermes)
     env["SECRET_PARENT_TOKEN"] = "should-not-leak"
+    env.pop("ZEROFACTORY_WORKER_COMMAND", None)
+    env.pop("ZEROFACTORY_WORKER_ARGS", None)
 
     # Setup creates zf-* inside the exact HERMES_HOME (not parent)
     res_setup = _run_py(
@@ -302,7 +304,8 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
         import json, os, sqlite3, time
         from pathlib import Path
         from dashboard.db import init_db
-        from dispatcher.worker_spawner import spawn_agent_worker
+        from dispatcher.process_manager import get_worker_process_identity
+        from dispatcher.worker_spawner import _active_workers, spawn_agent_worker
         from dispatcher.reaper import reap_active_workers
         from dispatcher.github_pr import is_task_automerge_enabled
         from issues.base import ExternalIssue
@@ -311,6 +314,7 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
         init_db()
         db = Path(os.environ["ZEROFACTORY_DB"])
         now = int(time.time())
+        execution_id = "e2e-approval-check"
         with sqlite3.connect(str(db)) as conn:
             conn.execute(
                 "INSERT INTO boards (slug, created_at, updated_at) VALUES ('b1', ?, ?)",
@@ -339,40 +343,39 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
             workspace_path=str(workdir),
             branch_name="feat/test",
             board_slug="b1",
+            metadata=json.dumps({{"worker_execution_id": execution_id}}),
+            db_path=db,
         )
         assert pid is not None
+        identity = get_worker_process_identity("t-yolo-check", db_path=db)
+        assert identity is not None and identity["pid"] == pid
 
-        # Wait for stub hermes to finish and write capture + log. The child's stdout
-        # is redirected straight into the worker log, so the "approval" line lands
-        # while the interpreter is still tearing down; reaping in that window sees a
-        # live PID and leaves the task running. Wait for the process to have exited
-        # (long window: concurrent gate runs on a saturated box slow start-up).
-        capture_path = Path({str(capture_file)!r})
-        log_path = Path(os.environ["HERMES_HOME"]) / "logs" / "worker_t-yolo-check.log"
-        from dispatcher.worker_spawner import _active_workers
-
-        stub_proc = _active_workers.get("t-yolo-check")
-        for _ in range(300):
-            stub_exited = stub_proc is None or stub_proc.poll() is not None
-            if (
-                stub_exited
-                and capture_path.exists()
-                and log_path.exists()
-                and "approval" in log_path.read_text(encoding="utf-8")
-            ):
-                break
-            time.sleep(0.1)
+        # The stub writes an approval failure, then exits. Its registered
+        # process identity must survive until the reaper can confirm teardown.
+        stub_proc = _active_workers["t-yolo-check"]
+        assert stub_proc.wait(timeout=10) == 1
 
         with sqlite3.connect(str(db)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute(
-                "UPDATE tasks SET metadata = ? WHERE id = 't-yolo-check'",
-                (json.dumps({{"worker_pid": pid, "worker_started_at": now - 60}}),),
+                "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ? "
+                "WHERE id = 't-yolo-check'",
+                (pid, now, json.dumps({{
+                    "worker_pid": pid,
+                    "started_at": now,
+                    "worker_execution_id": execution_id,
+                    "worker_process_identity": identity,
+                }})),
             )
             conn.commit()
             cur = conn.cursor()
-            reap_active_workers(cur, int(time.time()))
+            cleanup = []
+            assert reap_active_workers(
+                cur, int(time.time()), db, post_commit_callbacks=cleanup,
+            ) == 1
             conn.commit()
+            for callback in cleanup:
+                callback()
             row = dict(
                 conn.execute(
                     "SELECT status, metadata FROM tasks WHERE id = 't-yolo-check'"
