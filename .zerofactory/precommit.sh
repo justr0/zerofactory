@@ -53,8 +53,8 @@ UVICORN_VERSION="0.40.0"
 # Packaging commits the worktree after this gate. Do not sweep unrelated
 # baseline formatting into the task branch.
 format_task_changes() (
-  local base tmp_dir path file entry status
-  local -a files=() format_files=()
+  local base tmp_dir path source file entry status i
+  local -a files=() baseline_paths=() format_files=()
   base=$(git rev-parse --verify --end-of-options "${ZEROFACTORY_PRECOMMIT_BASE:?}^{commit}")
   if [ "$base" != "$ZEROFACTORY_PRECOMMIT_BASE" ]; then
     echo "  (error) Scoped formatting requires a verified commit ID" >&2
@@ -62,11 +62,29 @@ format_task_changes() (
   fi
   tmp_dir=$(mktemp -d)
   trap 'rm -rf -- "$tmp_dir"' EXIT
-  git diff --name-only --diff-filter=ACMRT -z "$base" -- '*.py' '*.pyi' > "$tmp_dir/paths"
-  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' >> "$tmp_dir/paths"
+  # Detect renames before filtering destinations; the source may not end in .py.
+  git diff --name-status --find-renames --diff-filter=ACMRT -z "$base" -- > "$tmp_dir/changes"
+  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' > "$tmp_dir/paths"
+  while IFS= read -r -d '' status; do
+    IFS= read -r -d '' source || exit 1
+    path=$source
+    case "$status" in
+      R*|C*) IFS= read -r -d '' path || exit 1 ;;
+    esac
+    [[ "$status" == R* ]] || source=$path
+    case "$path" in
+      *.py|*.pyi)
+        if [[ -f "$path" && ! -L "$path" ]]; then
+          files+=("./$path")
+          baseline_paths+=("$source")
+        fi
+        ;;
+    esac
+  done < "$tmp_dir/changes"
   while IFS= read -r -d '' path; do
     if [[ -f "$path" && ! -L "$path" ]]; then
       files+=("./$path")
+      baseline_paths+=("$path")
     fi
   done < "$tmp_dir/paths"
   if ((${#files[@]} == 0)); then
@@ -74,9 +92,10 @@ format_task_changes() (
   fi
 
   ruff check --force-exclude --no-fix --no-fix-only -- "${files[@]}"
-  for file in "${files[@]}"; do
+  for i in "${!files[@]}"; do
     # Inspect the tree entry first: a missing blob is an error, not a new file.
-    path=${file#./}
+    file=${files[i]}
+    path=${baseline_paths[i]}
     entry=$(git --literal-pathspecs ls-tree "$base" -- "$path")
     case "${entry%% *}" in
       100644|100755)

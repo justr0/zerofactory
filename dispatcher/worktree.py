@@ -2342,6 +2342,7 @@ def _review_checkout_index_safe(checkout: Path, roots: set[tuple[bytes, ...]]) -
 def _retain_review_artifact_roots(
     workspace: Path, task_root: Path, board_slug: str | None, task_id: str,
     inventory: dict[str, dict[str, str]], roots: set[tuple[bytes, ...]],
+    verify_before_retirement: Callable[[], bool] | None,
 ) -> bool:
     if not board_slug or os.open not in os.supports_dir_fd:
         return False
@@ -2377,6 +2378,8 @@ def _retain_review_artifact_roots(
                 with _open_review_directory(checkout_fd, parts) as artifact_fd:
                     if os.fstat(artifact_fd).st_dev != device:
                         return False
+            if verify_before_retirement is not None and not verify_before_retirement():
+                return False
             with _open_review_directory(board_fd, (archive_root,), create=True) as archive_fd:
                 if os.fstat(archive_fd).st_dev != device:
                     return False
@@ -2403,6 +2406,7 @@ def _remove_terminal_task_checkout(
     workspace_path: str | None, repo_path: Path, board_slug: str | None,
     task_id: str, lock_fd: int, *, expected_inventory: dict[str, dict[str, str]],
     retain_review_artifacts: bool = False,
+    verify_before_retirement: Callable[[], bool] | None = None,
 ) -> bool:
     """Retire only the saved inventory; only opted-in feedback can retain artifacts."""
     if not workspace_path:
@@ -2449,10 +2453,13 @@ def _remove_terminal_task_checkout(
                 repo_path if checkout == workspace else _worktree_removal_repo(Path(identity["common_dir"]))
             )
             checkouts.append((checkout, repo, identity))
-        if artifact_roots and not _retain_review_artifact_roots(
-            workspace, task_root, board_slug, task_id, expected_inventory, artifact_roots,
-        ):
-            return False
+        if artifact_roots:
+            if not _retain_review_artifact_roots(
+                workspace, task_root, board_slug, task_id, expected_inventory, artifact_roots,
+                verify_before_retirement,
+            ):
+                return False
+            verify_before_retirement = None  # Already checked before archiving.
 
         for checkout, repo, identity in checkouts:
             if _terminal_worktree_identity(str(checkout)) != identity:
@@ -2462,6 +2469,10 @@ def _remove_terminal_task_checkout(
                 or not _review_checkout_index_safe(checkout, set())
             ):
                 return False
+            if verify_before_retirement is not None:
+                if not verify_before_retirement():
+                    return False
+                verify_before_retirement = None
             _run_fenced_checkout_git(
                 lock_fd, ["git", "worktree", "remove", str(checkout)],
                 cwd=repo, capture_output=True, check=True, timeout=_WORKTREE_REMOVE_TIMEOUT,
@@ -2781,6 +2792,7 @@ def _retire_review_source(
     repo_path: Path, board_slug: str | None, fence_fd: int, *,
     event: sqlite3.Row,
     retain_review_artifacts: bool = False,
+    verify_before_retirement: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Use only the first captured inventory, including across a failed Git probe."""
     conn = cursor.connection
@@ -2826,7 +2838,10 @@ def _retire_review_source(
                 )
         if not _remove_terminal_task_checkout(
             workspace, repo_path, board_slug, task_id, fence_fd, expected_inventory=inventory,
-            **({"retain_review_artifacts": True} if retain_review_artifacts else {}),
+            **({
+                "retain_review_artifacts": True,
+                "verify_before_retirement": verify_before_retirement,
+            } if retain_review_artifacts else {}),
         ):
             _log.info("Task %s review refresh deferred; pinned checkout cleanup incomplete", task_id)
             return None
@@ -2918,6 +2933,7 @@ def _refresh_review_checkout(
     provisioned: dict[str, dict[str, str]] | None = None,
     expected_repository: _CheckoutRepositoryBinding | None = None,
     retain_review_artifacts: bool = False,
+    verify_before_retirement: Callable[[], bool] | None = None,
 ) -> str | None:
     from .scheduler import _safe_task_workspace_path
 
@@ -3007,6 +3023,7 @@ def _refresh_review_checkout(
                 cursor, task_id, workspace_path, repo_path, board_slug, fence_fd,
                 event=event,
                 retain_review_artifacts=retain_review_artifacts and intent[0] == "review_feedback",
+                verify_before_retirement=verify_before_retirement,
             )
             if retired is None:
                 return None

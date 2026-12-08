@@ -1311,7 +1311,8 @@ def test_review_handoff_fences_owner_and_preserves_dirty_checkout(
 @pytest.mark.parametrize("blocker", [
     "none", "unknown-ignored", "tracked", "tracked-in-cache", "untracked",
     "dirty-sibling", "--assume-unchanged", "--skip-worktree", "stop-unconfirmed",
-    "head-changed-during-stop", "pr-changed-during-stop", "partial-archive",
+    "head-changed-during-stop", "pr-changed-during-stop", "head-changed-during-preflight",
+    "partial-archive",
 ])
 def test_review_handoff_retains_known_ignored_artifacts(
     initialized_db, git_repo, monkeypatch, caplog, blocker,
@@ -1614,6 +1615,23 @@ def _assert_review_handoff(
             if artifact_blocker == "stop-unconfirmed":
                 stop_worker.reset_mock(return_value=True)
                 stop_worker.return_value = False
+            if artifact_blocker == "head-changed-during-preflight":
+                sibling_identity = _terminal_worktree_identity(str(sibling))
+                assert sibling_identity is not None
+                index_safe = worktree._review_checkout_index_safe
+
+                def advance_head(checkout, roots):
+                    nonlocal remote_head
+                    safe = index_safe(checkout, roots)
+                    if checkout == sibling and safe:
+                        remote_head = "f" * 40
+                    return safe
+
+                with patch.object(worktree, "_review_checkout_index_safe", side_effect=advance_head):
+                    poll(3)
+                assert remote_head != head
+                assert _terminal_worktree_identity(str(sibling)) == sibling_identity
+                assert not archive_root.exists()
             if artifact_blocker in {"head-changed-during-stop", "pr-changed-during-stop"}:
                 def stop_and_change_pr(*args, **kwargs):
                     nonlocal remote_head, remote_id
@@ -1646,7 +1664,7 @@ def _assert_review_handoff(
                 retried = conn.execute("SELECT details FROM task_activity WHERE id = ?", (journal_id,)).fetchone()
                 assert retried is not None
                 assert json.loads(retried["details"])["inventory"] == json.loads(journal["details"])["inventory"]
-            else:
+            elif artifact_blocker != "head-changed-during-preflight":
                 poll(3)
             if artifact_blocker in {"stop-unconfirmed", "head-changed-during-stop", "pr-changed-during-stop"}:
                 stop_worker.assert_called_once()

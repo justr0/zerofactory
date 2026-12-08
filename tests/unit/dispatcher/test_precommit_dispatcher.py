@@ -179,6 +179,29 @@ def test_packaging_precommit_formats_only_task_python(
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
+def test_packaging_precommit_preserves_drifted_rename(git_repo: Path, format_gate):
+    old = "old name\n.py" if os.name == "posix" else "old name.py"
+    new = "-new name\n.py" if os.name == "posix" else "-new name.py"
+    contents = b"value=  0\n"
+    (git_repo / old).write_bytes(contents)
+    (git_repo / "ruff.toml").touch()
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "Release baseline")
+    _git(git_repo, "branch", "release")
+    _git(git_repo, "mv", "--", old, new)
+    diff_args = ("diff", "--find-renames", "--binary", "release")
+    before = _git(git_repo, *diff_args).stdout
+    assert "similarity index 100%" in before
+    format_gate(git_repo)
+
+    passed, out, code = run_deterministic_precommit(git_repo, target_branch="release")
+
+    assert passed and code == 0, out
+    assert (git_repo / new).read_bytes() == contents
+    assert _git(git_repo, *diff_args).stdout == before
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
 def test_packaging_precommit_reports_fixable_lint_in_drifted_file(
     git_repo: Path, format_gate
 ):

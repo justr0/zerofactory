@@ -6774,6 +6774,7 @@ def _poll_pr_and_route_review_impl(
                     return None
                 owned_row = accepted
             provisioned: dict[str, dict[str, str]] = {}
+            review_feedback = intent[0] == "review_feedback"
             checkout = _refresh_review_checkout(
                 cursor,
                 owned_row,
@@ -6786,7 +6787,8 @@ def _poll_pr_and_route_review_impl(
                 fd,
                 intent=intent,
                 provisioned=provisioned,
-                retain_review_artifacts=intent[0] == "review_feedback",
+                retain_review_artifacts=review_feedback,
+                verify_before_retirement=verify_head if review_feedback else None,
             )
             if checkout and (verify_head is None or verify_head()):
                 return checkout, provisioned, owned_row
