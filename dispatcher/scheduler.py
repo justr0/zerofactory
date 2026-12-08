@@ -7024,11 +7024,34 @@ def _poll_pr_and_route_review_impl(
         from .worktree import _review_feedback_refresh_intent
 
         builder_author = pending["builder"]
+        verdict = pending["verdict"]
+        pr_url = verdict["pr_url"]
+        identity = _github_pr_identity(pr_url)
+        pr_id = verdict.get("pr_id", pr_data.get("id"))
+        reviewed_head = pending["head"]
+
+        def _verify_head() -> bool:
+            if identity is None or not reviewed_head:
+                return False
+            try:
+                result = _view_pr(pr_url)
+                observed = json.loads(result.stdout) if result.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return False
+            return (
+                isinstance(observed, dict)
+                and observed.get("state") == "OPEN"
+                and _github_pr_identity(observed.get("url")) == identity
+                and observed.get("id") == pr_id
+                and observed.get("headRefOid") == reviewed_head
+            )
+
         refreshed = _refresh_builder_worktree(
             owned_row,
             builder_author,
             "pr_poll",
             intent=_review_feedback_refresh_intent(pending),
+            verify_head=_verify_head,
         )
         if refreshed is None:
             return
@@ -8073,8 +8096,13 @@ def _poll_pr_and_route_review_impl(
                 return True
             # The source row can still name the PR that the branch lookup replaced.
             pending_pr_url = pending["verdict"]["pr_url"]
-            if current_pr_url != pending_pr_url or (
-                pending.get("head") and pending["head"] != head
+            pending_pr_id = pending["verdict"].get("pr_id")
+            if pending_pr_id and not pr_data.get("id"):
+                return True
+            if (
+                current_pr_url != pending_pr_url
+                or (pending.get("head") and pending["head"] != head)
+                or (pending_pr_id and pending_pr_id != pr_data.get("id"))
             ):
                 discard_pending = True
                 meta = dict(meta)
@@ -8648,6 +8676,7 @@ def _poll_pr_and_route_review_impl(
 
             verdict = dict(
                 pr_url=current_pr_url,
+                pr_id=pr_data.get("id"),
                 decision=decision,
                 approval_id=approval_id,
                 approval_at=approval_at,

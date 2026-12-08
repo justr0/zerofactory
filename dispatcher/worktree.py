@@ -2317,6 +2317,28 @@ def _open_review_directory(fd: int, parts: Iterable[str | bytes], *, create: boo
         yield fd
 
 
+def _review_checkout_index_safe(checkout: Path, roots: set[tuple[bytes, ...]]) -> bool:
+    index = subprocess.run(
+        ["git", "ls-files", "-v", "--cached", "--full-name", "-z"],
+        cwd=checkout, capture_output=True, check=True, timeout=5, env=git_subprocess_env(),
+    )
+    # The index still contains clean, skip-worktree, and assume-unchanged paths.
+    # A tracked ancestor (including a gitlink) also forbids the move.
+    ancestors = {root[:depth] for root in roots for depth in range(1, len(root))}
+    tracked = index.stdout.split(b"\0")
+    if index.stderr or tracked.pop() != b"":
+        return False
+    for record in tracked:
+        if not record.startswith(b"H "):
+            return False  # Status cannot prove skip-worktree/assume-unchanged entries clean.
+        if not roots:
+            continue
+        parts = tuple(record[2:].split(b"/"))
+        if parts in ancestors or any(parts[:depth] in roots for depth in range(1, len(parts) + 1)):
+            return False
+    return True
+
+
 def _retain_review_artifact_roots(
     workspace: Path, task_root: Path, board_slug: str | None, task_id: str,
     inventory: dict[str, dict[str, str]], roots: set[tuple[bytes, ...]],
@@ -2336,22 +2358,6 @@ def _retain_review_artifact_roots(
     worktrees = board_root / "worktrees"
     if not task_root.is_relative_to(worktrees) or not workspace.is_relative_to(task_root):
         return False
-    index = subprocess.run(
-        ["git", "ls-files", "-v", "--cached", "--full-name", "-z"],
-        cwd=workspace, capture_output=True, check=True, timeout=5, env=git_subprocess_env(),
-    )
-    # The index still contains clean, skip-worktree, and assume-unchanged paths.
-    # A tracked ancestor (including a gitlink) also forbids the move.
-    ancestors = {root[:depth] for root in roots for depth in range(1, len(root))}
-    tracked = index.stdout.split(b"\0")
-    if index.stderr or tracked.pop() != b"":
-        return False
-    for record in tracked:
-        if not record.startswith(b"H "):
-            return False  # Status cannot prove skip-worktree/assume-unchanged entries clean.
-        parts = tuple(record[2:].split(b"/"))
-        if parts in ancestors or any(parts[:depth] in roots for depth in range(1, len(parts) + 1)):
-            return False
 
     archive_root = "review-refresh-artifacts"
     batch = f"{task_id}-{uuid4().hex}"
@@ -2434,6 +2440,11 @@ def _remove_terminal_task_checkout(
             if dirty:
                 _log.warning("Terminal checkout cleanup deferred; uncommitted files in %s", checkout)
                 return False
+            if retain_review_artifacts and not _review_checkout_index_safe(
+                checkout, artifact_roots if checkout == workspace else set(),
+            ):
+                _log.warning("Terminal checkout cleanup deferred; unsafe index in %s", checkout)
+                return False
             repo = (
                 repo_path if checkout == workspace else _worktree_removal_repo(Path(identity["common_dir"]))
             )
@@ -2446,7 +2457,10 @@ def _remove_terminal_task_checkout(
         for checkout, repo, identity in checkouts:
             if _terminal_worktree_identity(str(checkout)) != identity:
                 return False
-            if retain_review_artifacts and _review_checkout_dirty(checkout, strict=True):
+            if retain_review_artifacts and (
+                _review_checkout_dirty(checkout, strict=True)
+                or not _review_checkout_index_safe(checkout, set())
+            ):
                 return False
             _run_fenced_checkout_git(
                 lock_fd, ["git", "worktree", "remove", str(checkout)],

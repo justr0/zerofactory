@@ -359,6 +359,11 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 " assigned to ",
                 React.createElement("span", { className: "font-mono text-emerald-200 bg-slate-900 px-1.5 py-0.5 rounded border border-emerald-500/60 font-bold" }, "zf-builder"),
                 ". The builder updates code and tests on the same branch, triggering automatic re-review."
+              ),
+              React.createElement(
+                "p",
+                { className: "text-slate-100 text-xs leading-relaxed m-0 font-normal" },
+                "If the checkout needs refreshing, the handoff waits for reviewer teardown, a matching open PR and head, and safe checkouts. Known ignored caches are kept in the board workspace under review-refresh-artifacts/<task_id>-<batch>/. Check dispatcher logs for the exact paths: a retry can create another batch. Inspect the batches before deleting them manually."
               )
             ),
             // HITL Safety Gates

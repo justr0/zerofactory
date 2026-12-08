@@ -126,10 +126,14 @@ def test_packaging_precommit_formats_only_task_python(
     git("branch", "-m", "task/format")
     baseline = git_repo / "baseline.py"
     dirty = git_repo / "dirty.py"
-    staged = git_repo / "staged.pyi"
-    baseline.write_text("value=  0\n", encoding="utf-8")
-    for path in (dirty, staged):
-        path.write_text("value = 0\n", encoding="utf-8")
+    staged = git_repo / "nested" / "staged.pyi"
+    drifted = git_repo / "touched_drift.py"
+    baseline.write_bytes(b"value=  0\n")
+    drifted.write_bytes(b"value=  0\n")
+    dirty.write_bytes(b"value = 0\n")
+    staged.parent.mkdir()
+    (staged.parent / "ruff.toml").write_bytes(b'[format]\nquote-style = "single"\n')
+    staged.write_bytes(b"value: str = 'before'\n")
     (git_repo / "ruff.toml").touch()
     git("add", ".")
     git("commit", "-m", "Release baseline")
@@ -147,8 +151,9 @@ def test_packaging_precommit_formats_only_task_python(
     # Using HEAD~1 for a valid target would miss the committed Python file.
     git("commit", "--allow-empty", "-m", "Later task commit")
     dirty.write_text("value=  1\n", encoding="utf-8")
-    staged.write_text("value: int=  1\n", encoding="utf-8")
-    git("add", "staged.pyi")
+    drifted.write_bytes(b"value=  1\n")
+    staged.write_bytes(b'value: str=  "after"\n')
+    git("add", "nested/staged.pyi")
     untracked = git_repo / "untracked file.py"
     untracked.write_text("value=  1\n", encoding="utf-8")
 
@@ -161,13 +166,56 @@ def test_packaging_precommit_formats_only_task_python(
     assert passed and code == 0, out
     for path in (committed, dirty, untracked):
         assert path.read_text(encoding="utf-8") == "value = 1\n", path
-    assert staged.read_text(encoding="utf-8") == "value: int = 1\n"
-    assert baseline.read_text(encoding="utf-8") == "value=  0\n"
+    assert staged.read_bytes() == b"value: str = 'after'\n"
+    assert drifted.read_bytes() == b"value=  1\n"
+    assert drifted.name in out
+    assert baseline.read_bytes() == b"value=  0\n"
 
     monkeypatch.delenv("ZEROFACTORY_PRECOMMIT", raising=False)
     monkeypatch.delenv("ZEROFACTORY_PRECOMMIT_BASE", raising=False)
     subprocess.run(_bash_invocation(format_script, "format"), check=True, timeout=10)
     assert baseline.read_text(encoding="utf-8") == "value = 0\n"
+    assert drifted.read_bytes() == b"value = 1\n"
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
+def test_packaging_precommit_reports_fixable_lint_in_drifted_file(
+    git_repo: Path, format_gate
+):
+    task = git_repo / "task.py"
+    task.write_bytes(b"value=  0\n")
+    (git_repo / "ruff.toml").write_bytes(b"fix = true\nfix-only = true\n")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "Release baseline")
+    _git(git_repo, "branch", "release")
+    supplied = b"import os\n\nvalue=  1\n"
+    task.write_bytes(supplied)
+    format_gate(git_repo)
+
+    passed, out, code = run_deterministic_precommit(git_repo, target_branch="release")
+
+    assert not passed and code != 0, out
+    assert "F401" in out and task.name in out
+    assert task.read_bytes() == supplied
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
+def test_packaging_precommit_propagates_base_formatter_error(git_repo: Path, format_gate):
+    task = git_repo / "task.py"
+    task.write_bytes(b"value = (\n")
+    (git_repo / "ruff.toml").touch()
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "Release baseline")
+    _git(git_repo, "branch", "release")
+    supplied = b"value=  1\n"
+    task.write_bytes(supplied)
+    format_gate(git_repo)
+
+    passed, out, code = run_deterministic_precommit(git_repo, target_branch="release")
+
+    assert not passed and code != 0, out
+    assert task.name in out
+    assert task.read_bytes() == supplied
 
 
 @pytest.fixture

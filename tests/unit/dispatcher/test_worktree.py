@@ -1302,22 +1302,25 @@ def _assert_polled_github_conflict_recreates_multi_repo_worktree(
 def test_review_handoff_fences_owner_and_preserves_dirty_checkout(
     initialized_db, git_repo, monkeypatch, caplog, mergeable, dirty, sibling_state,
 ):
-    _assert_review_handoff(
+    comment_count, fence_present = _assert_review_handoff(
         initialized_db, git_repo, monkeypatch, caplog, mergeable, dirty, sibling_state,
     )
+    assert comment_count == 1 and not fence_present
 
 
 @pytest.mark.parametrize("blocker", [
     "none", "unknown-ignored", "tracked", "tracked-in-cache", "untracked",
-    "dirty-sibling", "stop-unconfirmed",
+    "dirty-sibling", "--assume-unchanged", "--skip-worktree", "stop-unconfirmed",
+    "head-changed-during-stop", "pr-changed-during-stop", "partial-archive",
 ])
 def test_review_handoff_retains_known_ignored_artifacts(
     initialized_db, git_repo, monkeypatch, caplog, blocker,
 ):
-    _assert_review_handoff(
+    comment_count, fence_present = _assert_review_handoff(
         initialized_db, git_repo, monkeypatch, caplog, "MERGEABLE", None, "valid",
         artifact_blocker=blocker,
     )
+    assert comment_count == 1 and not fence_present
 
 
 def _assert_review_handoff(
@@ -1402,12 +1405,20 @@ def _assert_review_handoff(
             "tracked": old_primary / "README.md",
             "untracked": old_primary / "operator.txt",
             "dirty-sibling": sibling / "operator.txt",
+            "--assume-unchanged": sibling / "README.md",
+            "--skip-worktree": sibling / "README.md",
         }.get(artifact_blocker)
         if blocker_path is not None:
             contents[blocker_path] = b"operator work\n"
         for path, data in contents.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        if artifact_blocker in {"--assume-unchanged", "--skip-worktree"}:
+            subprocess.run(
+                ["git", "update-index", artifact_blocker, "README.md"],
+                cwd=sibling, check=True, capture_output=True,
+            )
+            assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=sibling)
         if artifact_blocker == "tracked-in-cache":
             contents[old_primary / tracked_cache_file] = tracked_cache_contents
             assert not subprocess.check_output(
@@ -1457,6 +1468,7 @@ def _assert_review_handoff(
         "state": "CHANGES_REQUESTED", "body": "Please add focused regression coverage.",
     }
     mergeability = "UNKNOWN"
+    remote_head, remote_id = head, "pinned-pr"
     actual_run = subprocess.run
     removals = []
     probe_fails = sibling_state in {"probe-error", "probe-replaced", "probe-recovered"}
@@ -1477,7 +1489,7 @@ def _assert_review_handoff(
         if cmd[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({
                 "state": "OPEN", "url": pr_url, "mergeable": mergeability,
-                "reviewDecision": "CHANGES_REQUESTED", "headRefOid": head,
+                "reviewDecision": "CHANGES_REQUESTED", "headRefOid": remote_head, "id": remote_id,
             }))
         if (
             probe_fails and kwargs.get("cwd") == sibling
@@ -1602,8 +1614,41 @@ def _assert_review_handoff(
             if artifact_blocker == "stop-unconfirmed":
                 stop_worker.reset_mock(return_value=True)
                 stop_worker.return_value = False
-            poll(3)
-            if artifact_blocker == "stop-unconfirmed":
+            if artifact_blocker in {"head-changed-during-stop", "pr-changed-during-stop"}:
+                def stop_and_change_pr(*args, **kwargs):
+                    nonlocal remote_head, remote_id
+                    if artifact_blocker == "head-changed-during-stop":
+                        remote_head = "f" * 40
+                    else:
+                        remote_id = "replacement-pr"
+                    return True
+
+                stop_worker.reset_mock()
+                stop_worker.side_effect = stop_and_change_pr
+            if artifact_blocker == "partial-archive":
+                rename = os.rename
+
+                def fail_second_rename(src, dst, **kwargs):
+                    if src == b".ruff_cache":
+                        raise OSError("injected archive failure")
+                    return rename(src, dst, **kwargs)
+
+                with patch.object(worktree.os, "rename", side_effect=fail_second_rename):
+                    poll(3)
+                assert conn.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone() == accepted
+                assert not removals
+                (first_batch,) = archive_root.iterdir()
+                first_path = artifact_paths[0]
+                assert (first_batch / first_path).read_bytes() == artifacts[first_path]
+                assert not (old_primary / first_path).exists()
+                assert all((old_primary / path).read_bytes() == artifacts[path] for path in artifact_paths[1:])
+                poll(4)
+                retried = conn.execute("SELECT details FROM task_activity WHERE id = ?", (journal_id,)).fetchone()
+                assert retried is not None
+                assert json.loads(retried["details"])["inventory"] == json.loads(journal["details"])["inventory"]
+            else:
+                poll(3)
+            if artifact_blocker in {"stop-unconfirmed", "head-changed-during-stop", "pr-changed-during-stop"}:
                 stop_worker.assert_called_once()
             if sibling_state in {"pre-merge-replacement", "owner-change", "journal-lost"}:
                 poll(4)  # A repeated standing verdict must not reacquire ownership.
@@ -1685,11 +1730,11 @@ def _assert_review_handoff(
 
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
         metadata = json.loads(row["metadata"])
-        assert conn.execute(
+        comment_count = conn.execute(
             "SELECT count(*) FROM task_comments WHERE task_id = ? AND body LIKE ?",
             (task, "%Please add focused regression coverage.%"),
-        ).fetchone()[0] == 1
-        assert not conn.execute("SELECT 1 FROM zf_checkout_fences").fetchone()
+        ).fetchone()[0]
+        fence_present = conn.execute("SELECT 1 FROM zf_checkout_fences").fetchone() is not None
         if sibling_state in {"dangling", "empty-git-dir", "separate-git-dir", "invalid-primary"}:
             assert (malformed / ".git").read_text() == pointer
             if sibling_state == "separate-git-dir":
@@ -1700,7 +1745,7 @@ def _assert_review_handoff(
             "SELECT details FROM task_activity WHERE task_id = ? AND action = 'worktree_provisioned'",
             (task,),
         ).fetchall()
-        if artifact_blocker is not None and artifact_blocker != "none":
+        if artifact_blocker not in {None, "none", "partial-archive"}:
             assert row == accepted
             assert not proof and not removals
             assert _terminal_worktree_identity(str(old_primary)) == original_identity
@@ -1744,13 +1789,15 @@ def _assert_review_handoff(
             assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
             assert Path(row["workspace_path"]).is_dir()
             assert "pending_review_builder_route" not in metadata
-            if artifact_blocker == "none":
+            if artifact_blocker in {"none", "partial-archive"}:
                 archives = list(archive_root.iterdir())
-                (archive,) = archives
-                assert not archive.resolve().is_relative_to(root.parent.resolve())
+                assert len(archives) == (2 if artifact_blocker == "partial-archive" else 1)
+                assert all(not archive.resolve().is_relative_to(root.parent.resolve()) for archive in archives)
                 assert {
-                    path: (archive / path).read_bytes() for path in artifacts
+                    path: (archive / path).read_bytes()
+                    for archive in archives for path in artifacts if (archive / path).is_file()
                 } == artifacts
+                assert sum((archive / path).is_file() for archive in archives for path in artifacts) == len(artifacts)
                 assert not subprocess.check_output(
                     ["git", "status", "--porcelain", "--ignored", "--untracked-files=all"],
                     cwd=row["workspace_path"],
@@ -1769,6 +1816,7 @@ def _assert_review_handoff(
             ).fetchone()[0] == "Unrelated write committed"
         conn.execute("UPDATE tasks SET assignee = 'human' WHERE id = ?", (task,))
         conn.commit()
+        return comment_count, fence_present
 
 
 @pytest.mark.parametrize("layout", [
