@@ -419,6 +419,58 @@ def _count_running_agent_tasks(
     )
 
 
+def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
+    """Return a fetched comment's canonical and legacy source identities."""
+    comment_id = comment.get("comment_id")
+    identities = {str(comment_id)} if comment_id else set()
+    aliases = comment.get("legacy_comment_ids") or ()
+    if isinstance(aliases, (list, tuple, set)):
+        identities.update(str(alias) for alias in aliases if alias)
+    return identities
+
+
+def _learn_review_comment_aliases(
+    comments: list[dict], processed: set[str], meta: dict[str, Any]
+) -> bool:
+    """Retain typed pairs from the fetcher, even if no new mirror is written."""
+    saved = meta.get("review_comment_id_aliases", {})
+    aliases = dict(saved)
+    for comment in comments:
+        numeric = str(comment.get("comment_id") or "")
+        kind, _, suffix = numeric.partition("_")
+        if kind in ("review", "issue") and suffix.isdecimal():
+            for node in _review_comment_identity_ids(comment) - {numeric}:
+                prefix, _, node_id = node.partition("_")
+                if prefix == kind and node_id and not node_id.isdecimal():
+                    aliases[numeric] = node
+    for numeric, node in aliases.items():
+        if numeric in processed or node in processed:
+            processed.update((numeric, node))
+    if aliases == saved:
+        return False
+    meta["review_comment_id_aliases"] = aliases
+    return True
+
+
+def _is_new_review_comment(
+    comment: dict, processed: set[str], aliases: dict[str, str]
+) -> bool:
+    identities = _review_comment_identity_ids(comment)
+    if not identities or not processed.isdisjoint(identities):
+        return False
+    if comment.get("unresolved_comment_identity"):
+        # Only an unpaired numeric ID could belong to this unmatched node.
+        prefix = comment["comment_id"].split("_", 1)[0] + "_"
+        if any(
+            cid not in aliases
+            and cid.startswith(prefix)
+            and cid[len(prefix) :].isdecimal()
+            for cid in processed
+        ):
+            return False
+    return True
+
+
 def _task_worktree_boundary(
     board_slug: str | None, task_id: str, repo_path: Path | None
 ) -> tuple[Path, Path]:
@@ -6068,11 +6120,13 @@ def _poll_arbitration_park(
 
     task_id = str(row["id"])
     processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
+    saved_cmt_ids = processed_cmt_ids.copy()
     # Gather comments and audit events without holding a write lock during
     # GitHub reads. Publish them only if the polled park still owns the row.
     staged_comments: list[dict] = []
     staged_activity: list[tuple[str, str]] = []
     bound_legacy_request = False
+    alias_backfill = False
 
     def _activity(action: str, details: str) -> None:
         cursor.execute(
@@ -6081,10 +6135,11 @@ def _poll_arbitration_park(
         )
 
     def _stage_comment(comment: dict) -> None:
-        comment_id = comment["comment_id"]
-        if comment_id not in processed_cmt_ids:
+        if _is_new_review_comment(
+            comment, processed_cmt_ids, task_meta.get("review_comment_id_aliases", {})
+        ):
             staged_comments.append(comment)
-            processed_cmt_ids.add(comment_id)
+            processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
     def _record_staged(_history_changed: bool) -> None:
         for comment in staged_comments:
@@ -6116,7 +6171,8 @@ def _poll_arbitration_park(
             staged_activity.append(activity)
         if (
             replacement_reason is not None
-            or staged_comments
+            or processed_cmt_ids != saved_cmt_ids
+            or alias_backfill
             or staged_activity
             or bound_legacy_request
         ):
@@ -6138,7 +6194,7 @@ def _poll_arbitration_park(
     # (an earlier attempt's request included: it asks for a decision, it is
     # not feedback).
     own_request_id = state.get("comment_id")
-    for comment in _disp.fetch_pr_review_comments(
+    fetched_comments = _disp.fetch_pr_review_comments(
         repo_path=repo_path,
         pr_url=current_pr_url,
         task_id=task_id,
@@ -6146,7 +6202,11 @@ def _poll_arbitration_park(
         additional_reviewer_usernames=_board_additional_reviewers(
             cursor, row, board_slug
         ),
-    ):
+    )
+    alias_backfill = _learn_review_comment_aliases(
+        fetched_comments, processed_cmt_ids, task_meta
+    )
+    for comment in fetched_comments:
         if comment.get("comment_id") == own_request_id:
             continue
         first_line = str(comment.get("body") or "").strip().splitlines()[:1]
@@ -8196,11 +8256,13 @@ def _poll_pr_and_route_review_impl(
                     (task_id, "Arbitration request voided (task-left-park)", now),
                 )
 
-        discard_pending = fix_round_closed = False
+        discard_pending = fix_round_closed = alias_backfill = False
 
         def _persist_poll_metadata() -> bool:
             _check_poll_owner()
-            if not (voided_request or fix_round_closed or discard_pending):
+            if not (
+                voided_request or fix_round_closed or discard_pending or alias_backfill
+            ):
                 return True
             return (
                 _persist_review_park(
@@ -8483,25 +8545,36 @@ def _poll_pr_and_route_review_impl(
         def _unprocessed_feedback() -> list[dict]:
             """PR comments this task has not processed, minus the arbitration
             protocol's own records: requests and verdicts are not feedback."""
-            nonlocal feedback
+            nonlocal feedback, alias_backfill
             if feedback is not None:
                 return feedback
-            processed = set(meta.get("processed_review_comment_ids", []))
-            feedback = [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if c["comment_id"] not in processed
-                and not _cap_arb.is_protocol_comment(c)
-                and _fresh_after_journal_retirement(c.get("created_at"))
-            ]
+            saved_ids = set(meta.get("processed_review_comment_ids", []))
+            processed = saved_ids.copy()
+            fetched_comments = _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            )
+            alias_backfill = _learn_review_comment_aliases(
+                fetched_comments, processed, meta
+            )
+            if processed != saved_ids:
+                meta["processed_review_comment_ids"] = sorted(processed)
+                alias_backfill = True
+            aliases = meta.get("review_comment_id_aliases", {})
+            feedback = []
+            for c in fetched_comments:
+                if _cap_arb.is_protocol_comment(c):
+                    continue
+                if _fresh_after_journal_retirement(
+                    c.get("created_at")
+                ) and _is_new_review_comment(c, processed, aliases):
+                    processed.update(_review_comment_identity_ids(c))
+                    feedback.append(c)
             return feedback
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
@@ -8551,7 +8624,7 @@ def _poll_pr_and_route_review_impl(
             if repository is None or not _persist_poll_metadata():
                 return True
             owned_row = row
-            if voided_request or fix_round_closed or discard_pending:
+            if voided_request or fix_round_closed or discard_pending or alias_backfill:
                 owned_row = dict(row, metadata=json.dumps(meta), updated_at=now)
                 conn.commit()  # Conflict orchestration owns its transaction.
             _dispatch_polled_conflict(owned_row, repository)
@@ -8841,7 +8914,8 @@ def _poll_pr_and_route_review_impl(
                             "Auto-record memory from review comment failed: %s", exc
                         )
 
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
 
@@ -9112,8 +9186,9 @@ def _poll_pr_and_route_review_impl(
             return True
         elif not is_approved and (new_pr_comments or pending is not None):
             accepted = row
-            if new_pr_comments or voided_request:
-                processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            if new_pr_comments or voided_request or alias_backfill:
+                for c in new_pr_comments:
+                    processed_cmt_ids.update(_review_comment_identity_ids(c))
                 task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
                 accepted = _checkpoint_feedback()
                 if accepted is None:
@@ -9126,7 +9201,8 @@ def _poll_pr_and_route_review_impl(
             "todo",
             "running",
         ):
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             task_meta.pop("reviewer_orphan_recovered", None)
@@ -9346,6 +9422,7 @@ def _poll_pr_and_route_review_impl(
                     or voided_request
                     or fix_round_closed
                     or discard_pending
+                    or alias_backfill
                 ):
 
                     def _record_approved_poll(_history_changed: bool) -> None:

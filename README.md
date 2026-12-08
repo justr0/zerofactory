@@ -133,6 +133,12 @@ task-detail and comments GET APIs cap each page at 99 and return a cursor for
 older comments; [see the API flow](docs/FLOWS.md#dashboard-discussion-and-interview-reads).
 Grill-with-Docs questions and replies are loaded separately, even when they are
 older than the discussion page. No comments are removed.
+GitHub review feedback is mirrored by record ID, not by text. The dispatcher
+remembers confirmed REST/GraphQL ID pairs. A new GraphQL-only record waits only
+if a previously mirrored numeric ID of the same type still lacks a confirmed
+node ID; once the IDs are paired, partial REST responses do not hold up new
+feedback. Mirroring keeps successfully read pages when a later page fails;
+arbitration verdicts still require a complete conversation read.
 
 ### Standalone dashboard and external worker adapter
 
