@@ -535,11 +535,11 @@ are recorded as content without triggering a reroute; substantive critique immed
 | Arbitration protocol comments (the dispatcher's request, an arbiter's verdict line) | never feedback: ordinary routing neither records nor re-queues on them |
 
 The dispatcher reconciles GitHub's REST numeric IDs and GraphQL node IDs for
-review summaries and conversation comments. A match backfills missing aliases
-even when no new mirror is written. If a GraphQL-only record cannot be matched
-and that type already has processed numeric IDs, the dispatcher defers it until
-a poll can establish its identity. Identical text on different records is not
-deduplicated.
+review summaries and conversation comments. Ordinary and arbitration polling
+retain confirmed numeric-to-node pairs even when no new mirror is written. An
+unmatched GraphQL-only record waits only while a processed numeric ID of the
+same type still has no confirmed node alias. Distinct records with identical
+text are not deduplicated.
 
 Review rounds are **themed** (round 1: correctness/tests/security/Ponytail gatekeeping;
 round 2: verification & polish) and hard-capped — the dispatcher is the enforcement point,

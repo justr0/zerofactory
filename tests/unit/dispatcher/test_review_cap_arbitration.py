@@ -2851,7 +2851,24 @@ class TestArbitrationCycle:
             [f"review_{review_node}", *(f"issue_{node}" for node in issue_nodes)],
             ["review_6106567554", "issue_7001", "issue_7002"],
         )
-        for index, identities in enumerate(prior_ids, 1):
+        all_ids = set().union(*prior_ids)
+        confirmed_pairs = {
+            "review_6106567554": f"review_{review_node}",
+            "issue_7001": f"issue_{issue_nodes[0]}",
+            "issue_7002": f"issue_{issue_nodes[1]}",
+        }
+        new_body = "Please fix the newly reported race in refresh()."
+        new_node = "IC_kwDO_new"
+        partial_graphql = {
+            **graphql_data,
+            "comments": [
+                {**graphql_data["comments"][0], "id": new_node, "body": new_body},
+                *graphql_data["comments"],
+            ],
+        }
+        # Also cover tasks written by the previous version: both IDs are in a
+        # flat list, but no associations have been confirmed yet.
+        for index, identities in enumerate((*prior_ids, sorted(all_ids))):
             legacy_db = tmp_path / f"legacy-{index}.db"
             _init_db(legacy_db)
             legacy_meta: dict
@@ -2866,30 +2883,53 @@ class TestArbitrationCycle:
             with sqlite3.connect(legacy_db) as conn:
                 conn.executemany(
                     "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, 1)",
-                    [(task_id, ALLOWED, body)] * len(identities),
+                    [(task_id, ALLOWED, body)] * 3,
                 )
             # A timeout before overlap, overlap, then a successful but empty REST result.
             polls: list[tuple[dict[str, list | None], set[str]]] = [
                 (dict(inline=[], reviews=None, issues=None), set(identities)),
-                (review_api, set().union(*prior_ids)),
-                (dict(inline=[], reviews=[], issues=[]), set().union(*prior_ids)),
+                (review_api, all_ids),
+                (dict(inline=[], reviews=[], issues=[]), all_ids),
             ]
-            for rest, expected in polls:
+            for poll, (rest, expected) in enumerate(polls):
                 result = self._run(
                     legacy_db,
                     [],
                     conversation=[],
                     review_decision="",
                     real_review_fetch=True,
-                    graphql_data=graphql_data,
+                    graphql_data=partial_graphql if poll == 0 and index else graphql_data,
                     review_api=rest,
                 )
                 result.setup.assert_not_called()
                 result.spawn.assert_not_called()
                 row = _row(legacy_db, task_id)
                 assert (row["status"], row["assignee"]) == ("blocked", "human")
-                assert set(json.loads(row["metadata"])["processed_review_comment_ids"]) == expected
-                assert _task_comments(legacy_db, task_id) == [body] * len(identities)
+                meta = json.loads(row["metadata"])
+                assert set(meta["processed_review_comment_ids"]) == expected
+                assert meta.get("review_comment_id_aliases", {}) == (confirmed_pairs if poll else {})
+                assert _task_comments(legacy_db, task_id) == [body] * 3
+
+            result = self._run(
+                legacy_db,
+                [],
+                conversation=[],
+                review_decision="",
+                cycles=2,
+                real_review_fetch=True,
+                graphql_data=partial_graphql,
+                review_api=dict(inline=[], reviews=[], issues=None),
+            )
+            row = _row(legacy_db, task_id)
+            if park_type == "arbitration":
+                assert (row["status"], row["assignee"]) == ("blocked", "human")
+                result.spawn.assert_not_called()
+            else:
+                assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+                result.spawn.assert_called_once()
+            recorded = _task_comments(legacy_db, task_id)
+            assert recorded[:-1] == [body] * 3
+            assert new_body in recorded[-1]
 
     @pytest.mark.parametrize(
         "status, requested_at_ago",

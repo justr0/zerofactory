@@ -429,21 +429,46 @@ def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
     return identities
 
 
-def _is_new_review_comment(comment: dict, processed: set[str]) -> bool:
-    """Learn aliases of processed records without mirroring them again."""
+def _learn_review_comment_aliases(
+    comments: list[dict], processed: set[str], meta: dict[str, Any]
+) -> bool:
+    """Retain typed pairs from the fetcher, even if no new mirror is written."""
+    saved = meta.get("review_comment_id_aliases", {})
+    aliases = dict(saved)
+    for comment in comments:
+        numeric = str(comment.get("comment_id") or "")
+        kind, _, suffix = numeric.partition("_")
+        if kind in ("review", "issue") and suffix.isdecimal():
+            for node in _review_comment_identity_ids(comment) - {numeric}:
+                prefix, _, node_id = node.partition("_")
+                if prefix == kind and node_id and not node_id.isdecimal():
+                    aliases[numeric] = node
+    for numeric, node in aliases.items():
+        if numeric in processed or node in processed:
+            processed.update((numeric, node))
+    if aliases == saved:
+        return False
+    meta["review_comment_id_aliases"] = aliases
+    return True
+
+
+def _is_new_review_comment(
+    comment: dict, processed: set[str], aliases: dict[str, str]
+) -> bool:
     identities = _review_comment_identity_ids(comment)
-    if not processed.isdisjoint(identities):
-        processed.update(identities)
+    if not identities or not processed.isdisjoint(identities):
         return False
     if comment.get("unresolved_comment_identity"):
-        # An omitted REST record might be one of these legacy numeric IDs.
+        # Only an unpaired numeric ID could belong to this unmatched node.
         prefix = comment["comment_id"].split("_", 1)[0] + "_"
         if any(
-            cid.startswith(prefix) and cid[len(prefix) :].isdecimal()
+            cid not in aliases
+            and cid.startswith(prefix)
+            and cid[len(prefix) :].isdecimal()
             for cid in processed
         ):
             return False
-    return bool(identities)
+    return True
 
 
 def _task_worktree_boundary(
@@ -6101,6 +6126,7 @@ def _poll_arbitration_park(
     staged_comments: list[dict] = []
     staged_activity: list[tuple[str, str]] = []
     bound_legacy_request = False
+    alias_backfill = False
 
     def _activity(action: str, details: str) -> None:
         cursor.execute(
@@ -6109,7 +6135,9 @@ def _poll_arbitration_park(
         )
 
     def _stage_comment(comment: dict) -> None:
-        if _is_new_review_comment(comment, processed_cmt_ids):
+        if _is_new_review_comment(
+            comment, processed_cmt_ids, task_meta.get("review_comment_id_aliases", {})
+        ):
             staged_comments.append(comment)
             processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
@@ -6144,6 +6172,7 @@ def _poll_arbitration_park(
         if (
             replacement_reason is not None
             or processed_cmt_ids != saved_cmt_ids
+            or alias_backfill
             or staged_activity
             or bound_legacy_request
         ):
@@ -6165,7 +6194,7 @@ def _poll_arbitration_park(
     # (an earlier attempt's request included: it asks for a decision, it is
     # not feedback).
     own_request_id = state.get("comment_id")
-    for comment in _disp.fetch_pr_review_comments(
+    fetched_comments = _disp.fetch_pr_review_comments(
         repo_path=repo_path,
         pr_url=current_pr_url,
         task_id=task_id,
@@ -6173,7 +6202,11 @@ def _poll_arbitration_park(
         additional_reviewer_usernames=_board_additional_reviewers(
             cursor, row, board_slug
         ),
-    ):
+    )
+    alias_backfill = _learn_review_comment_aliases(
+        fetched_comments, processed_cmt_ids, task_meta
+    )
+    for comment in fetched_comments:
         if comment.get("comment_id") == own_request_id:
             continue
         first_line = str(comment.get("body") or "").strip().splitlines()[:1]
@@ -8517,9 +8550,7 @@ def _poll_pr_and_route_review_impl(
                 return feedback
             saved_ids = set(meta.get("processed_review_comment_ids", []))
             processed = saved_ids.copy()
-            seen = saved_ids.copy()
-            feedback = []
-            for c in _disp.fetch_pr_review_comments(
+            fetched_comments = _disp.fetch_pr_review_comments(
                 repo_path=repo_path,
                 pr_url=current_pr_url,
                 task_id=task_id,
@@ -8527,21 +8558,23 @@ def _poll_pr_and_route_review_impl(
                 additional_reviewer_usernames=_board_additional_reviewers(
                     cursor, row, board_slug
                 ),
-            ):
-                if _cap_arb.is_protocol_comment(c):
-                    continue
-                identities = _review_comment_identity_ids(c)
-                if not processed.isdisjoint(identities):
-                    processed.update(identities)
-                    seen.update(identities)
-                elif _fresh_after_journal_retirement(
-                    c.get("created_at")
-                ) and _is_new_review_comment(c, seen):
-                    seen.update(identities)
-                    feedback.append(c)
+            )
+            alias_backfill = _learn_review_comment_aliases(
+                fetched_comments, processed, meta
+            )
             if processed != saved_ids:
                 meta["processed_review_comment_ids"] = sorted(processed)
                 alias_backfill = True
+            aliases = meta.get("review_comment_id_aliases", {})
+            feedback = []
+            for c in fetched_comments:
+                if _cap_arb.is_protocol_comment(c):
+                    continue
+                if _fresh_after_journal_retirement(
+                    c.get("created_at")
+                ) and _is_new_review_comment(c, processed, aliases):
+                    processed.update(_review_comment_identity_ids(c))
+                    feedback.append(c)
             return feedback
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
