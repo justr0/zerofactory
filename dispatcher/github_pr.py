@@ -93,26 +93,28 @@ _MAX_COMMENT_PAGES = 20
 
 
 def fetch_pr_conversation_comments(
-    repo_path: Path, pr_url: str | None = None
+    repo_path: Path, pr_url: str | None = None, *, require_complete: bool = True
 ) -> list[dict[str, Any]] | None:
-    """Every PR conversation (issue) comment, oldest first, across all pages.
+    """Read raw PR conversation (issue) comments, oldest first.
 
-    Returns the raw GitHub REST items (``id``, ``body``, ``user.login``,
-    ``created_at``, ``author_association``), or None when GitHub could not be
-    queried - callers such as the review-cap arbitration poller fail closed
-    on that. No trust filtering happens here; each caller applies its own
-    identity rules.
+    Verdict callers require a complete read (None on an incomplete read).
+    Feedback mirroring can opt in to retaining any successfully fetched pages.
+    No trust filtering happens here; each caller applies its own identity rules.
     """
     info = extract_gh_repo_info(pr_url or "")
     if not info or os.environ.get("ZEROFACTORY_SKIP_GIT"):
         return None
     owner, repo, pr_num = info
     return _fetch_comment_pages(
-        repo_path, f"repos/{owner}/{repo}/issues/{pr_num}/comments"
+        repo_path,
+        f"repos/{owner}/{repo}/issues/{pr_num}/comments",
+        require_complete=require_complete,
     )
 
 
-def _fetch_comment_pages(repo_path: Path, endpoint: str) -> list[dict[str, Any]] | None:
+def _fetch_comment_pages(
+    repo_path: Path, endpoint: str, *, require_complete: bool
+) -> list[dict[str, Any]] | None:
     items: list[dict[str, Any]] = []
     for page in range(1, _MAX_COMMENT_PAGES + 1):
         try:
@@ -130,6 +132,10 @@ def _fetch_comment_pages(repo_path: Path, endpoint: str) -> list[dict[str, Any]]
             if res.returncode != 0:
                 raise RuntimeError((res.stderr or "").strip()[:200])
             batch = json.loads(res.stdout)
+            if not isinstance(batch, list) or any(
+                not isinstance(item, dict) for item in batch
+            ):
+                raise ValueError("Expected a list of GitHub records")
         except Exception as e:
             _log.debug(
                 "Failed to fetch comment records at %s (page %s): %s",
@@ -137,13 +143,12 @@ def _fetch_comment_pages(repo_path: Path, endpoint: str) -> list[dict[str, Any]]
                 page,
                 e,
             )
-            return None
-        if not isinstance(batch, list) or not batch:
             break
-        items.extend(item for item in batch if isinstance(item, dict))
+        items.extend(batch)
         if len(batch) < _COMMENT_PAGE_SIZE:
-            break
-    return items
+            return items
+    # A failed page or an exhausted page budget cannot establish completeness.
+    return None if require_complete else items
 
 
 def fetch_pr_review_comments(
@@ -258,11 +263,18 @@ def fetch_pr_review_comments(
 
         raw_inline = fetch_items(f"pulls/{pr_num}/comments", "inline review comments")
         raw_reviews = (
-            _fetch_comment_pages(repo_path, f"repos/{owner}/{repo}/pulls/{pr_num}/reviews")
+            _fetch_comment_pages(
+                repo_path,
+                f"repos/{owner}/{repo}/pulls/{pr_num}/reviews",
+                require_complete=False,
+            )
             or []
         )
         raw_issues = (
-            fetch_pr_conversation_comments(repo_path=repo_path, pr_url=pr_url) or []
+            fetch_pr_conversation_comments(
+                repo_path=repo_path, pr_url=pr_url, require_complete=False
+            )
+            or []
         )
         for prefix, items in (("review", raw_reviews), ("issue", raw_issues)):
             for item in items:

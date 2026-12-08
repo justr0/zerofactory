@@ -358,7 +358,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 React.createElement("span", { className: "font-mono text-sky-200 bg-slate-900 px-1.5 py-0.5 rounded border border-sky-500/60 font-bold" }, "Todo"),
                 " assigned to ",
                 React.createElement("span", { className: "font-mono text-emerald-200 bg-slate-900 px-1.5 py-0.5 rounded border border-emerald-500/60 font-bold" }, "zf-builder"),
-                ". The builder updates code and tests on the same branch, triggering automatic re-review. GitHub feedback is mirrored by record ID, not text. New GraphQL-only feedback waits only while a previously mirrored REST ID of the same type still lacks a confirmed node ID."
+                ". The builder updates code and tests on the same branch, triggering automatic re-review. GitHub feedback is mirrored by record ID, not text. New GraphQL-only feedback waits only while a previously mirrored REST ID of the same type still lacks a confirmed node ID. A later page failure does not discard earlier feedback pages. Arbitration verdicts still require a complete conversation read."
               ),
               React.createElement(
                 "p",

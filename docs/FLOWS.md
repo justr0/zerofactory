@@ -539,7 +539,10 @@ review summaries and conversation comments. Ordinary and arbitration polling
 retain confirmed numeric-to-node pairs even when no new mirror is written. An
 unmatched GraphQL-only record waits only while a processed numeric ID of the
 same type still has no confirmed node alias. Distinct records with identical
-text are not deduplicated.
+text are not deduplicated. A later REST page failure does not discard earlier
+pages used for mirroring or identity reconciliation. Arbitration verdicts
+still require a complete conversation read; an unreadable page or exhausted
+page budget cannot authorize a verdict.
 
 Review rounds are **themed** (round 1: correctness/tests/security/Ponytail gatekeeping;
 round 2: verification & polish) and hard-capped — the dispatcher is the enforcement point,

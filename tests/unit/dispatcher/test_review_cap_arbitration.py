@@ -1046,6 +1046,29 @@ class TestConversationPagination:
                 is None
             )
 
+    @pytest.mark.parametrize("failure", ["timeout", "invalid", "page-limit"])
+    def test_incomplete_conversation_is_only_usable_for_mirroring(
+        self, tmp_path, failure
+    ):
+        first_page = [_convo(i, f"c{i}") for i in range(100)]
+
+        def fake_run(cmd, **kwargs):
+            if cmd[2].endswith("&page=1"):
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(first_page), "")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with (
+            patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": ""}),
+            patch("dispatcher.github_pr._MAX_COMMENT_PAGES", 1 if failure == "page-limit" else 2),
+            patch("dispatcher.github_pr.subprocess.run", side_effect=fake_run),
+        ):
+            assert fetch_pr_conversation_comments(repo_path=tmp_path, pr_url=PR) is None
+            assert fetch_pr_conversation_comments(
+                repo_path=tmp_path, pr_url=PR, require_complete=False
+            ) == first_page
+
     def test_review_fetch_sees_conversation_comments_beyond_the_first_page(
         self, tmp_path
     ):
@@ -1152,6 +1175,7 @@ class TestArbitrationCycle:
         real_review_fetch=False,
         graphql_data: dict | None = None,
         review_api: dict[str, list | None] | None = None,
+        review_timeout_page: int | None = None,
         before_view=None,
         before_conversation=None,
         rename_proof: subprocess.CompletedProcess | None = None,
@@ -1220,7 +1244,9 @@ class TestArbitrationCycle:
                     payload = review_api["reviews"]
                     if payload is not None:
                         page = int(endpoint.rsplit("&page=", 1)[1])
-                        payload = payload[(page - 1) * 100 : page * 100]
+                        payload = None if page == review_timeout_page else payload[
+                            (page - 1) * 100 : page * 100
+                        ]
                 elif "/issues/9/comments" in endpoint:
                     payload = review_api["issues"]
                 else:
@@ -2930,6 +2956,81 @@ class TestArbitrationCycle:
             recorded = _task_comments(legacy_db, task_id)
             assert recorded[:-1] == [body] * 3
             assert new_body in recorded[-1]
+
+    @pytest.mark.parametrize("arbitration", [False, True], ids=["ordinary", "arbitration"])
+    def test_later_rest_review_timeout_keeps_confirmed_alias(self, db_path, arbitration):
+        task_id = "t-review-partial-pages"
+        old_body = "Already mirrored feedback."
+        new_body = "Please fix the race in refresh()."
+        old_review = {
+            "id": "PRR_kwDO_old",
+            "author": {"login": ALLOWED},
+            "authorAssociation": "OWNER",
+            "body": old_body,
+            "state": "COMMENTED",
+        }
+        if arbitration:
+            self._seed_parked_with_request(db_path, task_id)
+        else:
+            _seed(db_path, task_id, {"blocked_reason_type": "human-gate"})
+        meta = _meta(db_path, task_id)
+        meta["processed_review_comment_ids"] = ["review_6106567554"]
+        _update_task(db_path, task_id, status="blocked", assignee="human", meta=meta)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, 1)",
+                (task_id, ALLOWED, old_body),
+            )
+
+        rest_review = {
+            "id": 6106567554,
+            "node_id": old_review["id"],
+            "user": {"login": ALLOWED},
+            "author_association": "OWNER",
+            "body": old_body,
+            "state": "COMMENTED",
+        }
+        first_poll = self._run(
+            db_path,
+            [],
+            review_decision="",
+            real_review_fetch=True,
+            graphql_data={"reviews": [old_review]},
+            review_api=dict(inline=[], reviews=[rest_review, *([{}] * 99)], issues=[]),
+            review_timeout_page=2,
+        )
+        assert [
+            cmd[2].rsplit("&page=", 1)[1]
+            for cmd in first_poll.gh_calls
+            if cmd[:2] == ["gh", "api"] and "/pulls/9/reviews?" in cmd[2]
+        ] == ["1", "2"]
+        first_poll.spawn.assert_not_called()
+        assert _meta(db_path, task_id).get("review_comment_id_aliases") == {
+            "review_6106567554": "review_PRR_kwDO_old",
+        }
+        assert _task_comments(db_path, task_id) == [old_body]
+
+        result = self._run(
+            db_path,
+            [],
+            review_decision="",
+            real_review_fetch=True,
+            cycles=2,
+            graphql_data={
+                "reviews": [{**old_review, "id": "PRR_kwDO_new", "body": new_body}, old_review]
+            },
+            review_api=dict(inline=[], reviews=None, issues=[]),
+        )
+        row = _row(db_path, task_id)
+        if arbitration:
+            assert (row["status"], row["assignee"]) == ("blocked", "human")
+            result.spawn.assert_not_called()
+        else:
+            assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+            result.spawn.assert_called_once()
+        old_mirror, new_mirror = _task_comments(db_path, task_id)
+        assert old_mirror == old_body
+        assert new_body in new_mirror
 
     @pytest.mark.parametrize(
         "status, requested_at_ago",

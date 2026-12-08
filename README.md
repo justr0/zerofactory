@@ -137,7 +137,8 @@ GitHub review feedback is mirrored by record ID, not by text. The dispatcher
 remembers confirmed REST/GraphQL ID pairs. A new GraphQL-only record waits only
 if a previously mirrored numeric ID of the same type still lacks a confirmed
 node ID; once the IDs are paired, partial REST responses do not hold up new
-feedback.
+feedback. Mirroring keeps successfully read pages when a later page fails;
+arbitration verdicts still require a complete conversation read.
 
 ### Standalone dashboard and external worker adapter
 
