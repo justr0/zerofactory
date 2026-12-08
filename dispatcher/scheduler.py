@@ -78,13 +78,17 @@ from .git_ops import git_subprocess_env
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
+    _cleanup_worker_process_state,
     _identity_is_valid,
     _kernel_boot_id,
     _windows_boot_identity,
+    _worker_process_group_gone,
     WorkerTeardownUnconfirmed,
     database_path_for_connection,
     get_worker_process_identity,
-    is_pid_alive,
+    is_pid_alive as is_pid_alive,
+    is_process_group_alive,
+    is_signal_safe_target,
 )
 from .reaper import _legacy_pid_evidence_agrees
 from .worker_spawner import WorkerSpawnRejected
@@ -357,7 +361,12 @@ def _has_unresolved_worker_evidence(
     )
 
 
-def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
+def _occupies_llm_worker_slot(
+    row: sqlite3.Row,
+    db_path: Path | None,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
+) -> bool:
     running = row["status"] == "running"
     if (
         running
@@ -371,9 +380,17 @@ def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError):
         return False
+    if not isinstance(meta, dict):
+        return False
+    if (
+        previous_worker_pending is not None
+        and row["status"] in ("todo", "triage")
+        and meta.get("last_recovered_at") is not None
+        and previous_worker_pending(row, meta)
+    ):
+        return True
     return (
-        isinstance(meta, dict)
-        and (running or bool(meta.get("reviewer_handoff_pending")))
+        (running or bool(meta.get("reviewer_handoff_pending")))
         # Quarantines are counted separately by execution.
         and _has_unresolved_worker_evidence(
             row, meta, db_path, include_quarantine=False
@@ -385,15 +402,18 @@ def _count_running_agent_tasks(
     cursor: sqlite3.Cursor,
     excluded_task_ids: set[str] | frozenset[str] = frozenset(),
     db_path: Path | None = None,
+    *,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
 ) -> int:
     """Count running agent stages and unresolved workers outside those stages."""
     rows = cursor.execute(
         "SELECT id, status, assignee, pr_url, metadata, worker_pid "
-        "FROM tasks WHERE status IN ('running', 'blocked', 'todo')"
+        "FROM tasks WHERE status IN ('running', 'blocked', 'todo', 'triage')"
     ).fetchall()
 
     return sum(
-        _occupies_llm_worker_slot(row, db_path)
+        _occupies_llm_worker_slot(row, db_path, previous_worker_pending)
         for row in rows
         if str(row["id"]) not in excluded_task_ids
     )
@@ -930,6 +950,8 @@ def _attach_spawned_worker(
     session_id,
     process_identity,
     now,
+    *,
+    recovered_only=False,
 ):
     _ensure_superseded_worker_stop_table(cursor)
     conn.commit()
@@ -939,11 +961,24 @@ def _attach_spawned_worker(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
         )
         row = cursor.fetchone()
-        if not _spawn_claim_matches(row, assignee, execution_id):
+        recovered = _recovered_spawn_matches(row, execution_id)
+        if not recovered and (
+            recovered_only or not _spawn_claim_matches(row, assignee, execution_id)
+        ):
             conn.rollback()
             return False
 
         meta = json.loads(row["metadata"] or "{}")
+        if recovered:
+            # Preserve process evidence, not authority to finish the old claim.
+            meta.pop("recovered_worker_execution_id", None)
+            meta.pop("worker_execution_id", None)
+            pending_stop = meta.get("superseded_worker_stop_pending")
+            if (
+                isinstance(pending_stop, dict)
+                and pending_stop.get("worker_execution_id") == execution_id
+            ):
+                meta.pop("superseded_worker_stop_pending", None)
         sessions = meta.get("sessions")
         if not isinstance(sessions, list):
             sessions = []
@@ -985,7 +1020,7 @@ def _attach_spawned_worker(
         try:
             cursor.execute(
                 "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ?, "
-                "updated_at = ? WHERE id = ? AND status = 'running' "
+                "updated_at = ? WHERE id = ? AND status IS ? "
                 "AND assignee IS ? AND metadata IS ?",
                 (
                     pid,
@@ -993,6 +1028,7 @@ def _attach_spawned_worker(
                     json.dumps(meta),
                     now,
                     task_id,
+                    row["status"],
                     row["assignee"],
                     row["metadata"],
                 ),
@@ -1000,12 +1036,13 @@ def _attach_spawned_worker(
         except sqlite3.OperationalError:
             cursor.execute(
                 "UPDATE tasks SET metadata = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'running' AND assignee IS ? "
+                "WHERE id = ? AND status IS ? AND assignee IS ? "
                 "AND metadata IS ?",
                 (
                     json.dumps(meta),
                     now,
                     task_id,
+                    row["status"],
                     row["assignee"],
                     row["metadata"],
                 ),
@@ -1015,8 +1052,8 @@ def _attach_spawned_worker(
             return False
         cursor.execute(
             "DELETE FROM superseded_worker_stops "
-            "WHERE task_id = ? AND worker_execution_id = ? AND state = 'reserved'",
-            (task_id, execution_id),
+            "WHERE task_id = ? AND worker_execution_id = ? AND (state = 'reserved' OR ?)",
+            (task_id, execution_id, recovered),
         )
         conn.commit()
         return True
@@ -1955,6 +1992,24 @@ def _retry_superseded_worker_stops(
         db_scope, task_id, _execution_key = key
         if db_scope != db_identity:
             continue
+        row = cursor.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if _recovered_spawn_matches(row, execution_id):
+            if is_signal_safe_target(pid) and _attach_spawned_worker(
+                cursor.connection,
+                cursor,
+                task_id,
+                original_assignee,
+                execution_id,
+                pid,
+                None,
+                worker_identity,
+                now,
+                recovered_only=True,
+            ):
+                _superseded_worker_quarantine.pop(key, None)
+            continue  # Recover does not authorize stopping this execution.
         stopped = (task_id, execution_id) in stopped_executions
         if not stopped and (
             not isinstance(worker_identity, dict)
@@ -2121,6 +2176,78 @@ def _quarantine_superseded_worker(
         execution_id,
         assignee,
         now,
+    )
+
+
+def _previous_worker_group_is_alive(
+    task_id: str, metadata: dict[str, Any], worker_pid: int | None, db_path: Path
+) -> bool:
+    """Reap local children and defer unless all previous worker groups are gone."""
+    metadata_pid = metadata.get("worker_pid")
+    if any(
+        pid is not None and not is_signal_safe_target(pid)
+        for pid in (metadata_pid, worker_pid)
+    ):
+        return True
+    if (
+        metadata_pid is not None
+        and worker_pid is not None
+        and metadata_pid != worker_pid
+    ):
+        return True
+    pid = metadata_pid if metadata_pid is not None else worker_pid
+    raw_identity = metadata.get("worker_process_identity")
+    if pid is None and isinstance(raw_identity, dict):
+        pid = raw_identity.get("pid")
+
+    def group_pending(proc, pid, raw_identity):
+        if raw_identity is not None:
+            identity = _validated_spawn_worker_identity(pid, raw_identity, db_path)
+            if identity is None or not _worker_process_group_gone(proc, pid, identity):
+                return True
+            return not _cleanup_worker_process_state(
+                task_id, pid, db_path=db_path, identity=identity
+            )
+        if pid is None:
+            return proc is not None
+        if not is_signal_safe_target(pid) or is_process_group_alive(pid):
+            return True
+        if proc is not None:
+            if _active_workers.get(task_id) is not proc:
+                return True
+            _active_workers.pop(task_id, None)
+        return False
+
+    proc = _active_workers.get(task_id)
+    if proc is not None:
+        if _active_worker_db_identity(proc) not in (None, db_path.resolve()):
+            return True
+        handle_pid = getattr(proc, "pid", None)
+        if not is_signal_safe_target(handle_pid) or proc.poll() is None:
+            return True
+        registered_identity = get_worker_process_identity(task_id, db_path=db_path)
+        if pid is not None and handle_pid != pid:
+            if group_pending(proc, handle_pid, registered_identity):
+                return True
+            proc = None
+        else:
+            pid = handle_pid
+            if raw_identity is None:
+                raw_identity = registered_identity
+    return group_pending(proc, pid, raw_identity)
+
+
+def _recovered_spawn_matches(row, execution_id: str | None) -> bool:
+    """Check whether Recover re-queued this exact in-flight spawn."""
+    if not execution_id or row is None or row["status"] not in ("todo", "triage"):
+        return False
+    try:
+        recovered_meta = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(recovered_meta, dict)
+        and recovered_meta.get("recovered_worker_execution_id") == execution_id
     )
 
 
@@ -2480,6 +2607,17 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                     cursor, now, db_path
                 )
                 quarantined_task_ids = _quarantined_task_ids(db_path)
+                checked_previous_workers: dict[tuple[str, str, int | None], bool] = {}
+
+                def previous_worker_pending(row, meta):
+                    task_id = str(row["id"])
+                    pid = row["worker_pid"] if "worker_pid" in row.keys() else None
+                    snapshot = (task_id, row["metadata"], pid)
+                    if snapshot not in checked_previous_workers:
+                        checked_previous_workers[snapshot] = (
+                            _previous_worker_group_is_alive(task_id, meta, pid, db_path)
+                        )
+                    return checked_previous_workers[snapshot]
 
                 # 0. Load global settings
                 try:
@@ -2622,6 +2760,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         cursor,
                         excluded_task_ids=workerless_handoffs,
                         db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
                     ),
                     db_path=db_path,
                 )
@@ -2864,9 +3003,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "blocking parent dependencies are not all done; will dispatch next cycle",
                             )
                             continue
-                        proc = _active_workers.get(task_id)
-                        if proc is not None and proc.poll() is None:
-                            continue
                         try:
                             cand_meta = json.loads(row["metadata"] or "{}")
                         except (TypeError, ValueError):
@@ -2884,6 +3020,14 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         ):
                             continue  # Only the PR conflict handler owns this attempt.
                         if _pending_review_builder_route(row, cand_meta) is not None:
+                            continue
+                        if previous_worker_pending(row, cand_meta):
+                            log_step_state(
+                                "dispatch",
+                                task_id,
+                                "deferred",
+                                "previous worker process group is not confirmed gone",
+                            )
                             continue
                         assignee = normalize_assignee(row["assignee"] or "zf-builder")
                         if (
@@ -2935,14 +3079,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 f"triage worker concurrency cap (1) reached ({running_triage_workers} active); will dispatch next cycle",
                             )
                             continue
-                        cand_sessions = cand_meta.get("sessions")
-                        if isinstance(cand_sessions, list) and any(
-                            isinstance(s, dict) and s.get("status") == "ongoing"
-                            for s in cand_sessions
-                        ):
-                            cand_pid = cand_meta.get("worker_pid")
-                            if cand_pid and is_pid_alive(int(cand_pid)):
-                                continue
                         title = row["title"] or ""
                         description = row["description"] or ""
                         priority = row["priority"] or "P2"
@@ -3115,6 +3251,26 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                             )
                                             continue
 
+                        # Snapshot the same row whose previous worker we checked.
+                        if (
+                            meta.get("last_recovered_at") is not None
+                            or meta.get("worker_pid") is not None
+                            or (
+                                "worker_pid" in row.keys()
+                                and row["worker_pid"] is not None
+                            )
+                        ):
+                            _disp._mark_task_session_ended(meta, now, "lost")
+                            for key in (
+                                "worker_pid",
+                                "worker_process_identity",
+                                "session_id",
+                                "started_at",
+                                "spawning_at",
+                                "recovered_worker_execution_id",
+                            ):
+                                meta.pop(key, None)
+
                         # Atomic claim to prevent double-dispatch across processes
                         task_orig_status = (
                             str(row["status"]) if "status" in row.keys() else "todo"
@@ -3142,10 +3298,15 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         meta["worker_execution_id"] = execution_id
 
                         where, expected = _review_poll_snapshot(row)
+                        clear_worker_columns = "".join(
+                            f", {column} = NULL"
+                            for column in ("worker_pid", "started_at")
+                            if column in row.keys()
+                        )
                         cursor.execute(
                             f"""
                             UPDATE tasks
-                            SET status = ?, updated_at = ?, metadata = ?
+                            SET status = ?, updated_at = ?, metadata = ?{clear_worker_columns}
                             WHERE {where}
                             AND NOT EXISTS (
                                 SELECT 1 FROM task_links tl
@@ -3787,6 +3948,13 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "waiting for the reaper to process the worker outcome",
                             )
                             continue
+                        if (
+                            status in ("todo", "triage")
+                            and isinstance(meta, dict)
+                            and meta.get("last_recovered_at") is not None
+                            and previous_worker_pending(row, meta)
+                        ):
+                            continue  # PR reconciliation must not stop the recovered worker.
                         # An interrupted checkout refresh can leave a replacement
                         # on disk before its path is published. Recover its fence
                         # before discovery attempts to repair the task row.
@@ -4240,7 +4408,11 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 # 4. Capacity-driven / Idle Improvement Scanner Check
                 _disp.reap_active_scanners(db_path=db_path)
                 llm_workers = _disp._global_llm_occupancy(
-                    _count_running_agent_tasks(cursor, db_path=db_path),
+                    _count_running_agent_tasks(
+                        cursor,
+                        db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
+                    ),
                     db_path=db_path,
                 )
                 scanner_pending_handoff_workers = (

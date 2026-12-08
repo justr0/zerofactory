@@ -3,6 +3,8 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,9 +96,12 @@ class TestTaskRecovery(unittest.TestCase):
         )
         self.assertTrue(moved["ok"])
         with sqlite3.connect(str(self.db_path)) as conn:
-            assert conn.execute(
-                "SELECT blocked_reason FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()[0] == "Operator pause"
+            assert (
+                conn.execute(
+                    "SELECT blocked_reason FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()[0]
+                == "Operator pause"
+            )
 
         # 2. Recover as zf-orchestrator
         res = recover_task(
@@ -249,9 +254,7 @@ class TestTaskRecovery(unittest.TestCase):
                 patch("dispatcher.reaper._cleanup_reaped_worker"),
             ):
                 self.assertEqual(
-                    reap_active_workers(
-                        conn.cursor(), now=77890, db_path=self.db_path
-                    ),
+                    reap_active_workers(conn.cursor(), now=77890, db_path=self.db_path),
                     0,
                 )
 
@@ -267,9 +270,7 @@ class TestTaskRecovery(unittest.TestCase):
                 "Keep the recovery guidance",
             )
             self.assertEqual(saved_metadata["recovered_by"], "user")
-            self.assertEqual(
-                saved_metadata["worker_execution_id"], execution_id
-            )
+            self.assertEqual(saved_metadata["worker_execution_id"], execution_id)
         finally:
             conn.close()
 
@@ -337,6 +338,244 @@ class TestTaskRecovery(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "todo")
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "Persisted Linux worker identity required"
+    )
+    def test_recovered_tracked_child_exit_is_reaped_before_redispatch(self):
+        """Recover revokes PR handoff teardown while keeping the live worker's slot."""
+        import dispatcher
+        from dispatcher import scheduler
+        from dispatcher.config import _active_workers
+        from dispatcher.process_manager import (
+            _register_active_worker,
+            _worker_identity_for_process,
+        )
+
+        task_id = create_task(
+            TaskCreate(
+                title="Re-dispatch after recovered worker exits",
+                priority="P0",
+                board_slug="test-board",
+                status="running",
+            )
+        )["id"]
+        queued_id = create_task(
+            TaskCreate(
+                title="Another queued task",
+                board_slug="test-board",
+                status="todo",
+                priority="P3",
+            )
+        )["id"]
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert worker.stdin is not None
+        self.addCleanup(worker.wait, timeout=5)
+        self.addCleanup(worker.stdin.close)
+        identity = _worker_identity_for_process(worker, self.db_path, "a" * 32)
+        self.assertIsNotNone(identity)
+        pr_url = "https://github.com/example/test/pull/1"
+        evidence = {
+            "worker_pid": worker.pid,
+            "worker_execution_id": "old-execution",
+            "worker_process_identity": identity,
+            "sessions": [{"session_id": "old-session", "status": "ongoing"}],
+        }
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('max_concurrent_llm_workers', '1', 1)"
+            )
+            conn.execute(
+                "UPDATE tasks SET worker_pid = ?, metadata = ?, workspace_path = ?, pr_url = ? WHERE id = ?",
+                (
+                    worker.pid,
+                    json.dumps(
+                        {
+                            **evidence,
+                            "awaiting_pr": True,
+                            "reviewer_handoff_pending": True,
+                            "reviewer_handoff_worker_stop_unconfirmed": True,
+                            "last_reviewer_handoff_error": "retry builder teardown",
+                            "review_cap_reached": True,
+                            "review_round": 2,
+                        }
+                    ),
+                    str(workspace),
+                    pr_url,
+                    task_id,
+                ),
+            )
+            conn.commit()
+        spawn = MagicMock(return_value=(9292, "replacement-session"))
+
+        with (
+            patch.dict(os.environ),
+            patch.dict(_active_workers),
+            patch.multiple(
+                dispatcher,
+                get_dispatcher_lock_path=lambda: workspace / "dispatcher.lock",
+                spawn_agent_worker=spawn,
+                reap_active_workers=MagicMock(return_value=0),
+                reap_active_scanners=MagicMock(),
+                clean_stale_git_locks=MagicMock(return_value=0),
+                resolve_task_repo_path=MagicMock(return_value=workspace),
+                check_unresolved_conflicts_safe=MagicMock(return_value=(True, [], "")),
+            ),
+            patch.multiple(
+                scheduler,
+                _safe_task_workspace_path=MagicMock(return_value=str(workspace)),
+                _poll_pr_and_route_review=MagicMock(return_value=False),
+            ),
+            patch.object(
+                dispatcher, "pull_and_merge_main", return_value=(True, [], "")
+            ) as merge,
+            patch.object(
+                dispatcher, "stop_task_worker", return_value=False
+            ) as mock_stop,
+        ):
+            os.environ.pop("ZEROFACTORY_SKIP_GIT", None)
+            self.assertTrue(
+                _register_active_worker(task_id, worker, self.db_path, identity)
+            )
+            with patch("dispatcher.process_manager.os.killpg") as killpg:
+                recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
+                killpg.assert_not_called()
+            self.assertEqual(recovered["status"], "todo")
+            self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+            mock_stop.assert_not_called()
+            spawn.assert_not_called()
+            merge.assert_not_called()
+            self.assertIsNone(worker.poll())
+            with sqlite3.connect(str(self.db_path)) as conn:
+                status, pid, url, raw_meta = conn.execute(
+                    "SELECT status, worker_pid, pr_url, metadata FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+            self.assertEqual((status, pid, url), ("todo", worker.pid, pr_url))
+            saved = json.loads(raw_meta)
+            self.assertIsInstance(saved.pop("last_recovered_at"), int)
+            self.assertEqual(saved, {**evidence, "recovered_by": "user"})
+            worker.stdin.close()
+            os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
+            self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+            self.assertNotIn(task_id, _active_workers)
+
+        spawn.assert_called_once()
+        merge.assert_called_once()
+        mock_stop.assert_not_called()
+        self.assertEqual(worker.returncode, 0)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            rows = conn.execute("SELECT id, status, worker_pid FROM tasks").fetchall()
+        self.assertCountEqual(
+            rows, [(task_id, "running", 9292), (queued_id, "todo", None)]
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_recover_during_spawn_defers_without_stopping_or_duplicate_launch(self):
+        """Public Recover during startup preserves the worker for liveness deferral."""
+        saved_meta = self._assert_recover_during_spawn(attachment_fails=False)
+        self.assertEqual(saved_meta["session_id"], "inflight-session")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_recover_during_spawn_survives_attachment_retry(self):
+        saved_meta = self._assert_recover_during_spawn(attachment_fails=True)
+        self.assertNotIn("session_id", saved_meta)
+
+    def _assert_recover_during_spawn(self, *, attachment_fails):
+        import dispatcher
+        from dispatcher import scheduler
+        from dispatcher.config import _active_workers
+
+        task_id = create_task(
+            TaskCreate(
+                title="Recover during worker startup",
+                board_slug="test-board",
+                status="todo",
+            )
+        )["id"]
+        workspace = self.db_path.parent / "startup-worktree"
+        workspace.mkdir(exist_ok=True)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+                (str(workspace), task_id),
+            )
+        workers = []
+        spawn_calls = []
+
+        def spawn(*args, **kwargs):
+            spawn_calls.append(args)
+            worker = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            workers.append(worker)
+            _active_workers[task_id] = worker
+            for _ in range(2):  # A repeated Recover must not revoke the first deferral.
+                recovered = recover_task(task_id, TaskRecoverRequest(actor="user"))
+                self.assertEqual(recovered["status"], "todo")
+            return worker.pid, "inflight-session"
+
+        attach = scheduler._attach_spawned_worker
+
+        def attach_worker(*args, **kwargs):
+            if attachment_fails and not kwargs.get("recovered_only"):
+                raise sqlite3.OperationalError("attachment failed")
+            return attach(*args, **kwargs)
+
+        try:
+            with (
+                patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": "1"}),
+                patch.dict(_active_workers, {}, clear=True),
+                patch.object(
+                    dispatcher,
+                    "get_dispatcher_lock_path",
+                    return_value=self.db_path.parent / "dispatcher.lock",
+                ),
+                patch.object(dispatcher, "setup_worktree", return_value=str(workspace)),
+                patch.object(dispatcher, "spawn_agent_worker", side_effect=spawn),
+                patch.object(dispatcher, "reap_active_workers", return_value=0),
+                patch.object(dispatcher, "reap_active_scanners"),
+                patch.object(dispatcher, "clean_stale_git_locks", return_value=0),
+                patch.object(dispatcher, "stop_task_worker") as mock_stop,
+                patch.object(
+                    scheduler, "_attach_spawned_worker", side_effect=attach_worker
+                ),
+            ):
+                for _ in range(3):
+                    self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+
+            self.assertEqual(len(spawn_calls), 1)
+            mock_stop.assert_not_called()
+            self.assertIsNone(workers[0].poll())
+            with sqlite3.connect(str(self.db_path)) as conn:
+                row = conn.execute(
+                    "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                self.assertIsNone(
+                    conn.execute(
+                        "SELECT 1 FROM superseded_worker_stops WHERE task_id = ?",
+                        (task_id,),
+                    ).fetchone()
+                )
+            self.assertEqual(row[0], "todo")
+            self.assertEqual(row[1], workers[0].pid)
+            saved_meta = json.loads(row[2])
+            self.assertEqual(saved_meta["sessions"][-1]["status"], "ongoing")
+            self.assertNotIn("recovered_worker_execution_id", saved_meta)
+            self.assertNotIn("worker_execution_id", saved_meta)
+            return saved_meta
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.terminate()
+                worker.wait(timeout=5)
 
     @patch("subprocess.run")
     def test_report_task_bug_duplicate_detection(self, mock_run):
