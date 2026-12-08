@@ -347,7 +347,11 @@ class TestTaskRecovery(unittest.TestCase):
     def test_recover_between_handoff_snapshot_and_stop(self):
         self.assertEqual(self._recovered_child_redispatch(race=True), 1)
 
-    def _recovered_child_redispatch(self, *, race):
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker identity required")
+    def test_recover_during_pr_create_no_diff(self):
+        self.assertEqual(self._recovered_child_redispatch(race=True, no_diff=True), 0)
+
+    def _recovered_child_redispatch(self, *, race, no_diff=False):
         """Recover revokes PR handoff teardown while keeping the live worker's slot."""
         import dispatcher
         from dispatcher import scheduler
@@ -383,7 +387,7 @@ class TestTaskRecovery(unittest.TestCase):
         self.addCleanup(worker.stdin.close)
         identity = _worker_identity_for_process(worker, self.db_path, "a" * 32)
         self.assertIsNotNone(identity)
-        pr_url = "https://github.com/example/test/pull/1"
+        pr_url = "" if no_diff else "https://github.com/example/test/pull/1"
         evidence = {
             "worker_pid": worker.pid,
             "worker_execution_id": "old-execution",
@@ -403,7 +407,7 @@ class TestTaskRecovery(unittest.TestCase):
                         {
                             **evidence,
                             "awaiting_pr": True,
-                            "reviewer_handoff_pending": True,
+                            "reviewer_handoff_pending": not no_diff,
                             "reviewer_handoff_worker_stop_unconfirmed": True,
                             "last_reviewer_handoff_error": "retry builder teardown",
                             "review_cap_reached": True,
@@ -430,6 +434,14 @@ class TestTaskRecovery(unittest.TestCase):
             recover()
             return stop_evidence(row, meta)
 
+        def git_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "create"]:
+                recover()
+                raise subprocess.CalledProcessError(1, cmd, stderr="No commits between")
+            return subprocess.CompletedProcess(
+                cmd, int(cmd[:3] == ["gh", "pr", "view"]), "", ""
+            )
+
         with (
             patch.dict(os.environ),
             patch.dict(_active_workers),
@@ -442,12 +454,17 @@ class TestTaskRecovery(unittest.TestCase):
                 clean_stale_git_locks=MagicMock(return_value=0),
                 resolve_task_repo_path=MagicMock(return_value=workspace),
                 check_unresolved_conflicts_safe=MagicMock(return_value=(True, [], "")),
+                get_git_dir=MagicMock(return_value=None),
+                get_status_files=MagicMock(return_value=([], [])),
+                run_deterministic_precommit=MagicMock(return_value=(True, "", 0)),
+                run_deterministic_slop_gate=MagicMock(return_value=(True, "", 0)),
             ),
             patch.multiple(
                 scheduler,
                 _safe_task_workspace_path=MagicMock(return_value=str(workspace)),
                 _poll_pr_and_route_review=MagicMock(return_value=False),
             ),
+            patch.object(scheduler, "_remove_packaging_worktrees") as remove,
             patch.object(
                 dispatcher, "pull_and_merge_main", return_value=(True, [], "")
             ) as merge,
@@ -455,7 +472,9 @@ class TestTaskRecovery(unittest.TestCase):
                 dispatcher, "stop_task_worker", wraps=dispatcher.stop_task_worker
             ) as mock_stop,
             patch.object(
-                scheduler, "_worker_stop_evidence", side_effect=recover_after_snapshot
+                scheduler,
+                "_worker_stop_evidence",
+                side_effect=stop_evidence if no_diff else recover_after_snapshot,
             ) as snapshot,
             patch(
                 "dispatcher.process_manager.terminate_worker_process", return_value=False
@@ -467,18 +486,26 @@ class TestTaskRecovery(unittest.TestCase):
             )
             if not race:
                 recover()
-            self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+            if no_diff:
+                with patch.object(scheduler.subprocess, "run", side_effect=git_run):
+                    self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
+            else:
+                self.assertTrue(scheduler.run_dispatch_cycle(self.db_path)["ok"])
             terminate.assert_not_called()
             mock_stop.assert_not_called()
+            remove.assert_not_called()
             spawn.assert_not_called()
-            merge.assert_not_called()
+            self.assertEqual(merge.call_count, int(no_diff))
+            merge.reset_mock()
             self.assertIsNone(worker.poll())
             with sqlite3.connect(str(self.db_path)) as conn:
-                status, pid, url, raw_meta = conn.execute(
-                    "SELECT status, worker_pid, pr_url, metadata FROM tasks WHERE id = ?",
+                status, pid, url, raw_meta, path = conn.execute(
+                    "SELECT status, worker_pid, pr_url, metadata, workspace_path FROM tasks WHERE id = ?",
                     (task_id,),
                 ).fetchone()
-            self.assertEqual((status, pid, url), ("todo", worker.pid, pr_url))
+            self.assertEqual(
+                (status, pid, url, path), ("todo", worker.pid, pr_url, str(workspace))
+            )
             saved = json.loads(raw_meta)
             self.assertIsInstance(saved.pop("last_recovered_at"), int)
             self.assertEqual(saved, {**evidence, "recovered_by": "user"})
@@ -496,7 +523,7 @@ class TestTaskRecovery(unittest.TestCase):
         self.assertCountEqual(
             rows, [(task_id, "running", 9292), (queued_id, "todo", None)]
         )
-        return snapshot.call_count
+        return (remove if no_diff else snapshot).call_count
 
     @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
     def test_recover_during_spawn_defers_without_stopping_or_duplicate_launch(self):

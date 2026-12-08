@@ -9676,7 +9676,7 @@ def _stop_worker_for_cleanup(
 
 
 def _worker_stop_evidence(
-    row: sqlite3.Row, meta: dict[str, Any]
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Extract persisted stop evidence without consulting process liveness."""
     identity = meta.get("worker_process_identity")
@@ -9704,7 +9704,9 @@ def _worker_stop_evidence(
     return (pid if type(pid) is int and pid > 1 else None), identity
 
 
-def _has_detached_worker_fields(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
+def _has_detached_worker_fields(
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> bool:
     return (
         row["worker_pid"] is None
         and meta.get("worker_pid") is None
@@ -9720,7 +9722,10 @@ def _has_detached_worker_fields(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
 
 
 def _has_finished_builder_session(
-    row: sqlite3.Row, meta: dict[str, Any], *, allow_timed_out: bool = False
+    row: sqlite3.Row | dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    allow_timed_out: bool = False,
 ) -> bool:
     """Require reaper session history and no evidence of a current worker."""
     if not _has_detached_worker_fields(row, meta):
@@ -9750,7 +9755,9 @@ def _has_finished_builder_session(
     )
 
 
-def _has_confirmed_reaped_builder(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
+def _has_confirmed_reaped_builder(
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> bool:
     """Recognize a packaging worker whose teardown the reaper confirmed."""
     if meta.get("reviewer_handoff_worker_stop_unconfirmed") is True:
         return False
@@ -9888,7 +9895,7 @@ def _stop_task_worker_and_clear_evidence(
     phase: str,
     db_path: Path,
     now: int,
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
 ) -> tuple[bool, dict[str, Any] | None]:
     """Stop under the writer lock only while the observed handoff still owns the row."""
     try:
@@ -10713,53 +10720,18 @@ def _package_and_open_pr(
             # killed mid-run rather than the task being genuinely satisfied.
             # Retry the builder once; a second empty pass completes as a no-op.
             phantom = int((meta or {}).get("no_commit_retries") or 0)
-            if phantom < 1:
-                _log.warning(
-                    "Task %s packaged with zero commits (worker likely signal-interrupted); retrying builder",
-                    task_id,
-                )
-            else:
-                steps.end("skip", "no commits between branch and main")
-                _log.info(
-                    "Task %s has no commits between main and branch after retry; completing task without PR.",
-                    task_id,
-                )
-            current = cursor.execute(
-                "SELECT status, assignee, metadata, worker_pid, started_at "
-                "FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if current is None:
-                steps.end("skip", "task disappeared before confirmed worker stop")
-                return False
             try:
-                current_meta = json.loads(current["metadata"] or "{}")
+                original_meta = json.loads(row["metadata"] or "{}")
             except (TypeError, ValueError):
-                current_meta = {}
+                original_meta = {}
             confirmed_reaped = isinstance(
-                current_meta, dict
-            ) and _has_confirmed_reaped_builder(current, current_meta)
+                original_meta, dict
+            ) and _has_confirmed_reaped_builder(row, original_meta)
+            # Both paths must lock the original packaging snapshot. A fresh
+            # row can retain worker evidence after Recover revokes stop authority.
             if confirmed_reaped:
-                # The reaper proved this builder session exited; retain the
-                # exact row snapshot and CAS it before reusing that proof.
-                cleared_meta = current_meta
-                cursor.execute(
-                    "UPDATE tasks SET updated_at = ? WHERE id = ? AND status = ? "
-                    "AND assignee IS ? AND metadata IS ? AND worker_pid IS ? "
-                    "AND started_at IS ?",
-                    (
-                        now,
-                        task_id,
-                        current["status"],
-                        current["assignee"],
-                        current["metadata"],
-                        current["worker_pid"],
-                        current["started_at"],
-                    ),
-                )
-                stopped = cursor.rowcount == 1
-                if not stopped:
-                    cleared_meta = None
+                stopped = _lock_packaging_snapshot(cursor, row) is not None
+                cleared_meta = original_meta
             else:
                 phase = (
                     "package.no_commit_retry"
@@ -10772,7 +10744,7 @@ def _package_and_open_pr(
                     phase,
                     db_path,
                     now,
-                    current,
+                    row,
                 )
             if not stopped or cleared_meta is None:
                 steps.end(
@@ -10795,8 +10767,8 @@ def _package_and_open_pr(
                 persisted_meta = None
             if (
                 stopped_row is None
-                or stopped_row["status"] != current["status"]
-                or stopped_row["assignee"] != current["assignee"]
+                or stopped_row["status"] != row["status"]
+                or stopped_row["assignee"] != row["assignee"]
                 or not isinstance(persisted_meta, dict)
                 or persisted_meta != cleared_meta
                 or _has_unresolved_worker_evidence(stopped_row, persisted_meta, db_path)
@@ -10809,7 +10781,7 @@ def _package_and_open_pr(
             meta.clear()
             meta.update(persisted_meta)
             meta.pop("legacy_packaging_worker_detached", None)
-            if confirmed_reaped and current["status"] == "blocked":
+            if confirmed_reaped and row["status"] == "blocked":
                 meta.pop("blocked_reason", None)
                 meta.pop("blocked_reason_type", None)
                 meta.pop("awaiting_pr", None)
@@ -10856,6 +10828,7 @@ def _package_and_open_pr(
                 "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'completed_no_diff', 'No commits between branch and main; task marked done', ?)",
                 (task_id, now),
             )
+            steps.end("skip", "no commits between branch and main after retry")
             return False
         steps.end("fail", f"git command failed: {err_msg[:200]}")
         _log.warning("Task %s commit/PR command failed: %s", task_id, err_msg)
