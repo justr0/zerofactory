@@ -53,7 +53,7 @@ UVICORN_VERSION="0.40.0"
 # Packaging commits the worktree after this gate. Do not sweep unrelated
 # baseline formatting into the task branch.
 format_task_changes() (
-  local base tmp_dir path source file entry status i
+  local base tmp_dir index path source file entry status i
   local -a files=() baseline_paths=() format_files=()
   base=$(git rev-parse --verify --end-of-options "${ZEROFACTORY_PRECOMMIT_BASE:?}^{commit}")
   if [ "$base" != "$ZEROFACTORY_PRECOMMIT_BASE" ]; then
@@ -62,9 +62,20 @@ format_task_changes() (
   fi
   tmp_dir=$(mktemp -d)
   trap 'rm -rf -- "$tmp_dir"' EXIT
+  git ls-files --others --exclude-standard -z > "$tmp_dir/paths"
+  index=$(git rev-parse --git-path index)
+  if [[ -s "$tmp_dir/paths" ]]; then
+    # Include ordinary mv destinations in the worktree diff without staging them
+    # in the real index. Intent-to-add lets diff read their current contents.
+    # Preserve the index timestamp so Git can detect racily clean entries.
+    cp -p -- "$index" "$tmp_dir/index"
+    index="$tmp_dir/index"
+    GIT_INDEX_FILE="$index" git --literal-pathspecs -c core.splitIndex=false \
+      add --intent-to-add --pathspec-from-file="$tmp_dir/paths" --pathspec-file-nul
+  fi
   # Detect renames before filtering destinations; the source may not end in .py.
-  git diff --name-status --find-renames --diff-filter=ACMRT -z "$base" -- > "$tmp_dir/changes"
-  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' > "$tmp_dir/paths"
+  GIT_INDEX_FILE="$index" git --no-optional-locks diff --name-status --find-renames \
+    --diff-filter=ACMRT -z "$base" -- > "$tmp_dir/changes"
   while IFS= read -r -d '' status; do
     IFS= read -r -d '' source || exit 1
     path=$source
@@ -81,12 +92,7 @@ format_task_changes() (
         ;;
     esac
   done < "$tmp_dir/changes"
-  while IFS= read -r -d '' path; do
-    if [[ -f "$path" && ! -L "$path" ]]; then
-      files+=("./$path")
-      baseline_paths+=("$path")
-    fi
-  done < "$tmp_dir/paths"
+
   if ((${#files[@]} == 0)); then
     exit 0
   fi

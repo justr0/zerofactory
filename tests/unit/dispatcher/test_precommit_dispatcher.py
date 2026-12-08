@@ -179,7 +179,10 @@ def test_packaging_precommit_formats_only_task_python(
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
-def test_packaging_precommit_preserves_drifted_rename(git_repo: Path, format_gate):
+@pytest.mark.parametrize("staged", [True, False], ids=["git-mv", "plain-mv"])
+def test_packaging_precommit_preserves_drifted_rename(
+    git_repo: Path, format_gate, staged: bool
+):
     old = "old name\n.py" if os.name == "posix" else "old name.py"
     new = "-new name\n.py" if os.name == "posix" else "-new name.py"
     contents = b"value=  0\n"
@@ -188,17 +191,28 @@ def test_packaging_precommit_preserves_drifted_rename(git_repo: Path, format_gat
     _git(git_repo, "add", ".")
     _git(git_repo, "commit", "-m", "Release baseline")
     _git(git_repo, "branch", "release")
-    _git(git_repo, "mv", "--", old, new)
+    if staged:
+        _git(git_repo, "mv", "--", old, new)
+    else:
+        (git_repo / old).rename(git_repo / new)
     diff_args = ("diff", "--find-renames", "--binary", "release")
     before = _git(git_repo, *diff_args).stdout
-    assert "similarity index 100%" in before
+    assert ("similarity index 100%" in before) == staged
+    index_path = _git(git_repo, "rev-parse", "--git-path", "index").stdout.rstrip("\n")
+    index = git_repo / index_path
+    index_before = index.read_bytes()
     format_gate(git_repo)
 
     passed, out, code = run_deterministic_precommit(git_repo, target_branch="release")
 
     assert passed and code == 0, out
     assert (git_repo / new).read_bytes() == contents
+    assert index.read_bytes() == index_before
     assert _git(git_repo, *diff_args).stdout == before
+    if not staged:
+        _git(git_repo, "add", "-A", "--", old, new)
+    staged_diff = ("diff", "--cached", "--find-renames", "--name-status", "-z", "release")
+    assert _git(git_repo, *staged_diff).stdout == f"R100\0{old}\0{new}\0"
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
