@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from dashboard.plugin_api import get_db_conn
 from dispatcher.worktree import (
     _handle_precommit_failure,
@@ -71,6 +73,240 @@ def test_precommit_script_rejects_extra_arguments():
     assert result.returncode != 0
     assert "Usage:" in result.stderr
     assert "▶ Zero Factory precommit:" not in result.stdout
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+@pytest.fixture
+def format_gate(monkeypatch):
+    def install(repo: Path, *, ruff_must_not_run: bool = False) -> Path:
+        zf_dir = repo / ".zerofactory"
+        zf_dir.mkdir()
+        source = Path(__file__).resolve().parents[3] / ".zerofactory" / "precommit.sh"
+        format_script = zf_dir / "format-script.sh"
+        shutil.copyfile(source, format_script)
+        wrapper = "#!/usr/bin/env bash\n"
+        if ruff_must_not_run:
+            wrapper += "ruff() { touch -- ruff-ran; return 1; }\nexport -f ruff\n"
+        # Use the real format phase without launching build and tests.
+        wrapper += 'exec "$BASH" "$(dirname "$0")/format-script.sh" format\n'
+        (zf_dir / "precommit.sh").write_text(wrapper, encoding="utf-8", newline="\n")
+        monkeypatch.delenv("ZEROFACTORY_SKIP_PRECOMMIT", raising=False)
+        return format_script
+
+    return install
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
+@pytest.mark.parametrize(
+    ("target_branch", "target_ref"),
+    [
+        ("release", "refs/remotes/origin/release"),
+        ("release", "refs/heads/release"),
+        ("release-alias", "refs/remotes/origin/release"),
+        (None, "refs/remotes/origin/release"),
+    ],
+    ids=["remote", "local", "remote-alias", "default-branch"],
+)
+def test_packaging_precommit_formats_only_task_python(
+    git_repo: Path, monkeypatch, format_gate, target_branch: str | None, target_ref: str
+):
+    def git(*args: str):
+        _git(git_repo, *args)
+
+    git("branch", "-m", "task/format")
+    baseline = git_repo / "baseline.py"
+    dirty = git_repo / "dirty.py"
+    staged = git_repo / "staged.pyi"
+    baseline.write_text("value=  0\n", encoding="utf-8")
+    for path in (dirty, staged):
+        path.write_text("value = 0\n", encoding="utf-8")
+    (git_repo / "ruff.toml").touch()
+    git("add", ".")
+    git("commit", "-m", "Release baseline")
+    git("update-ref", target_ref, "HEAD")
+    if target_branch is None:
+        git("symbolic-ref", "refs/remotes/origin/HEAD", target_ref)
+    elif target_branch == "release-alias":
+        git("symbolic-ref", "refs/remotes/origin/release-alias", target_ref)
+
+    filename = "-task file\nname.py" if os.name == "posix" else "-task file.py"
+    committed = git_repo / filename
+    committed.write_text("value=  1\n", encoding="utf-8")
+    git("add", "--", filename)
+    git("commit", "-m", "Task Python change")
+    # Using HEAD~1 for a valid target would miss the committed Python file.
+    git("commit", "--allow-empty", "-m", "Later task commit")
+    dirty.write_text("value=  1\n", encoding="utf-8")
+    staged.write_text("value: int=  1\n", encoding="utf-8")
+    git("add", "staged.pyi")
+    untracked = git_repo / "untracked file.py"
+    untracked.write_text("value=  1\n", encoding="utf-8")
+
+    format_script = format_gate(git_repo)
+
+    passed, out, code = run_deterministic_precommit(
+        git_repo, target_branch=target_branch
+    )
+
+    assert passed and code == 0, out
+    for path in (committed, dirty, untracked):
+        assert path.read_text(encoding="utf-8") == "value = 1\n", path
+    assert staged.read_text(encoding="utf-8") == "value: int = 1\n"
+    assert baseline.read_text(encoding="utf-8") == "value=  0\n"
+
+    monkeypatch.delenv("ZEROFACTORY_PRECOMMIT", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_PRECOMMIT_BASE", raising=False)
+    subprocess.run(_bash_invocation(format_script, "format"), check=True, timeout=10)
+    assert baseline.read_text(encoding="utf-8") == "value = 0\n"
+
+
+@pytest.fixture
+def resolved_packaging_merge(git_repo: Path) -> Path:
+    _git(git_repo, "config", "core.autocrlf", "false")
+    shared = git_repo / "shared.py"
+    shared.write_bytes(b"value = 0\n")
+    (git_repo / "ruff.toml").touch()
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "Shared baseline")
+
+    checkout = git_repo.parent / "task_checkout"
+    _git(git_repo, "worktree", "add", "-b", "task/format", str(checkout))
+    _git(git_repo, "switch", "-c", "release")
+    shared.write_bytes(b"value = 1\n")
+    (git_repo / "target_only.py").write_bytes(b"value=  1\n")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "Incoming target changes")
+    _git(git_repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+
+    (checkout / "shared.py").write_bytes(b"value = 2\n")
+    (checkout / "task_only.py").write_bytes(b"value=  2\n")
+    _git(checkout, "add", ".")
+    _git(checkout, "commit", "-m", "Task changes")
+    merge = _git(checkout, "merge", "refs/remotes/origin/release", check=False)
+    assert merge.returncode == 1, merge.stdout + merge.stderr
+    assert _git(checkout, "ls-files", "--unmerged").stdout
+    (checkout / "shared.py").write_bytes(b"value=  3\n")
+    _git(checkout, "add", "shared.py")
+    assert not _git(checkout, "ls-files", "--unmerged").stdout
+    return checkout
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires Ruff on PATH")
+def test_packaging_precommit_uses_resolved_merge_target(
+    resolved_packaging_merge: Path, format_gate
+):
+    checkout = resolved_packaging_merge
+    head = _git(checkout, "rev-parse", "HEAD").stdout
+    target = _git(checkout, "rev-parse", "refs/remotes/origin/release").stdout
+    assert _git(checkout, "rev-parse", "MERGE_HEAD").stdout == target != head
+    format_gate(checkout)
+
+    passed, out, code = run_deterministic_precommit(checkout, target_branch="release")
+
+    assert passed and code == 0, out
+    assert (checkout / "target_only.py").read_bytes() == b"value=  1\n"
+    assert (checkout / "task_only.py").read_text(encoding="utf-8") == "value = 2\n"
+    assert (checkout / "shared.py").read_text(encoding="utf-8") == "value = 3\n"
+    assert _git(checkout, "rev-parse", "HEAD", "MERGE_HEAD").stdout == head + target
+
+
+@pytest.mark.parametrize("state", ["ambiguous", "invalid", "mismatched"])
+def test_packaging_precommit_rejects_unverified_merge_head(
+    resolved_packaging_merge: Path, format_gate, state: str
+):
+    checkout = resolved_packaging_merge
+    marker = Path(
+        _git(
+            checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"
+        ).stdout.strip()
+    )
+    head = _git(checkout, "rev-parse", "HEAD").stdout.encode("ascii")
+    if state == "ambiguous":
+        marker.write_bytes(marker.read_bytes() + head)
+    elif state == "invalid":
+        marker.write_bytes(b"not-an-object-id\n")
+    else:
+        marker.write_bytes(head)
+    format_gate(checkout, ruff_must_not_run=True)
+
+    passed, out, code = run_deterministic_precommit(checkout, target_branch="release")
+
+    assert not passed and code == 1, out
+    assert "MERGE_HEAD does not identify a single merge" in out
+    assert not (checkout / "ruff-ran").exists()
+    assert (checkout / "target_only.py").read_bytes() == b"value=  1\n"
+    assert (checkout / "task_only.py").read_bytes() == b"value=  2\n"
+    assert (checkout / "shared.py").read_bytes() == b"value=  3\n"
+
+
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        ("missing", "Missing precommit target branch: release"),
+        ("unrelated", "has no common ancestor with HEAD"),
+        ("broken-remote", "git show-ref"),
+        ("dangling-remote", "git show-ref"),
+        ("dangling-default", "git show-ref"),
+        ("malformed-remote", "git for-each-ref"),
+    ],
+)
+def test_packaging_precommit_rejects_unverified_target(
+    git_repo: Path, format_gate, monkeypatch, state: str, error: str
+):
+    task = git_repo / "task.py"
+    task.write_bytes(b"value=  2\n")
+    _git(git_repo, "add", "task.py")
+    _git(git_repo, "commit", "-m", "Task change")
+    if state == "unrelated":
+        target = _git(
+            git_repo, "commit-tree", "HEAD^{tree}", "-m", "Unrelated history"
+        ).stdout.strip()
+        _git(git_repo, "update-ref", "refs/remotes/origin/release", target)
+    elif state == "dangling-remote":
+        _git(git_repo, "branch", "release", "HEAD~1")
+        _git(
+            git_repo,
+            "symbolic-ref",
+            "refs/remotes/origin/release",
+            "refs/remotes/origin/missing",
+        )
+    elif state == "dangling-default":
+        _git(git_repo, "branch", "-m", "task/format")
+        _git(git_repo, "branch", "main", "HEAD~1")
+        _git(
+            git_repo,
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        )
+    elif state in ("broken-remote", "malformed-remote"):
+        _git(git_repo, "branch", "release", "HEAD~1")
+        ref = git_repo / ".git" / "refs" / "remotes" / "origin" / "release"
+        ref.parent.mkdir(parents=True)
+        oid = _git(git_repo, "rev-parse", "HEAD").stdout.strip()
+        ref.write_bytes(
+            b"1" * len(oid) + b"\n" if state == "broken-remote" else b"not a ref\n"
+        )
+    format_gate(git_repo, ruff_must_not_run=True)
+    monkeypatch.setenv("ZEROFACTORY_PRECOMMIT_BASE", "HEAD~1")
+
+    target_branch = None if state == "dangling-default" else "release"
+    passed, out, code = run_deterministic_precommit(git_repo, target_branch=target_branch)
+
+    assert not passed and code == 1, out
+    assert error in out
+    assert not (git_repo / "ruff-ran").exists()
+    assert task.read_bytes() == b"value=  2\n"
 
 
 def test_run_precommit_missing_script(tmp_path: Path):

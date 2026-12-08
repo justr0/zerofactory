@@ -9,13 +9,15 @@ import re
 import sqlite3
 import subprocess
 import time
-from contextlib import ExitStack, closing
+import uuid
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 
 from .config import (
-    _active_workers,
+    _active_workers as _active_workers,
     _d,
     _log,
+    _paths,
     StepTracker,
     get_db_path,
     load_settings,
@@ -23,38 +25,165 @@ from .config import (
     resolve_profile_state_db,
 )
 from .process_manager import (
+    IS_WINDOWS,
+    _WORKER_GROUP_TOKEN_ENV,
+    WorkerTeardownUnconfirmed,
+    _close_windows_job_for_process,
+    _register_active_worker,
+    _spawn_windows_job_process,
+    _worker_identity_for_process,
     build_shell_wrapper,
-    cleanup_process_artifacts,
     terminate_process_group,
+    terminate_unidentified_spawned_process,
+    terminate_worker_process,
+    worker_identity_capture_supported,
 )
-from .worker_handoff import with_execution_token
 from . import review_cap_arbitration as _cap_arb
 
-try:
+if __package__ == "dispatcher":
     from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
-except ImportError:  # package-mode import without plugin root on sys.path
+else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
+from .worker_handoff import with_execution_token
 
 
-def _task_comments_context(task_id: str, role: str, heading: str) -> str:
-    """Format prior task discussion for triage prompt context."""
+class WorkerSpawnRejected(RuntimeError):
+    """A worker spawn was safely rejected, before or after process creation."""
+
+
+class _WorkerExecFailed(OSError):
+    """The wrapper explicitly reported that the worker executable did not start."""
+
+
+def _stop_owned_spawned_process(
+    proc: subprocess.Popen, token: str, db_path: str | Path
+) -> bool:
+    """Stop and confirm absence of the just-spawned owned process tree."""
+    return terminate_unidentified_spawned_process(proc, token=token, db_path=db_path)
+
+
+_TRIAGE_DISCUSSION_MAX_COMMENTS = 50
+_TRIAGE_DISCUSSION_MAX_CHARS = 16_000
+_TRIAGE_COMMENT_MAX_CHARS = 4_000
+_TRIAGE_AUTHOR_MAX_CHARS = 256
+
+
+def _task_comments_context(
+    task_id: str,
+    role: str,
+    heading: str,
+    db_path: str | Path | None = None,
+    *,
+    bounded: bool,
+    task_meta: dict,
+) -> str:
+    """Format full triage history or a bounded EGM excerpt with exact context."""
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        db_path = Path(db_path or get_db_path())
         if not db_path.exists():
             return ""
         with closing(sqlite3.connect(str(db_path))) as conn, conn:
             conn.row_factory = sqlite3.Row
+            if not bounded:
+                rows = conn.execute(
+                    "SELECT author, body, created_at FROM task_comments "
+                    "WHERE task_id = ? ORDER BY created_at ASC",
+                    (task_id,),
+                )
+                comment_blocks = [
+                    f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
+                    for idx, row in enumerate(rows, 1)
+                ]
+                if not comment_blocks:
+                    return ""
+                return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
+            conn.execute("BEGIN")
+            revision_id = task_meta.get("spec_revision_comment_id")
+            pinned_ids = dict.fromkeys(
+                (revision_id, *task_meta.get("egm_revision_clarification_ids", ()))
+            )
+            pinned_ids.pop(None, None)
+            exact = {}
+            if pinned_ids:
+                exact = {
+                    row["id"]: row
+                    for row in conn.execute(
+                        "SELECT id, author, body FROM task_comments "
+                        "WHERE task_id = ? AND id IN (SELECT value FROM json_each(?))",
+                        (task_id, json.dumps(list(pinned_ids))),
+                    )
+                }
+
+            # The task/created_at index (with implicit id) supports a reverse
+            # index walk. Bound individual projections as well as the row count.
             rows = conn.execute(
-                "SELECT author, body, created_at FROM task_comments "
-                "WHERE task_id = ? ORDER BY created_at ASC",
-                (task_id,),
-            ).fetchall()
-        if not rows:
+                "SELECT substr(author, 1, ?) AS author, substr(body, 1, ?) AS body "
+                "FROM task_comments WHERE task_id = ? "
+                "AND id NOT IN (SELECT value FROM json_each(?)) "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (
+                    _TRIAGE_AUTHOR_MAX_CHARS + 1,
+                    _TRIAGE_COMMENT_MAX_CHARS + 1,
+                    task_id,
+                    json.dumps(list(exact)),
+                    _TRIAGE_DISCUSSION_MAX_COMMENTS + 1,
+                ),
+            )
+            recent = []
+            remaining = _TRIAGE_DISCUSSION_MAX_CHARS
+            max_number = len(exact) + _TRIAGE_DISCUSSION_MAX_COMMENTS
+            incomplete = False
+            for idx, row in enumerate(rows):
+                author, body = row["author"], row["body"]
+                if (
+                    len(author) > _TRIAGE_AUTHOR_MAX_CHARS
+                    or len(body) > _TRIAGE_COMMENT_MAX_CHARS
+                ):
+                    incomplete = True
+                    author = author[:_TRIAGE_AUTHOR_MAX_CHARS]
+                    body = body[:_TRIAGE_COMMENT_MAX_CHARS]
+                remaining -= (
+                    len(f"### Comment #{max_number} (by @{author}):\n") + len(body) + 2
+                )
+                if idx == _TRIAGE_DISCUSSION_MAX_COMMENTS or remaining < 0:
+                    incomplete = True
+                    break
+                recent.append((author, body))
+
+        comment_blocks = []
+        for comment_id in pinned_ids:
+            if (row := exact.get(comment_id)) is None:
+                continue
+            label = (
+                " — Latest accepted human revision feedback"
+                if comment_id == revision_id
+                else ""
+            )
+            comment_blocks.append(
+                f"### Comment #{len(comment_blocks) + 1} (by @{row['author']}){label}:\n{row['body']}"
+            )
+        comment_blocks.extend(
+            f"### Comment #{idx} (by @{author}):\n{body}"
+            for idx, (author, body) in enumerate(
+                reversed(recent), len(comment_blocks) + 1
+            )
+        )
+        if incomplete:
+            comment_blocks.append("[Some discussion was omitted or truncated.]")
+            # Preserve decisions recorded before EGM question bindings existed.
+            interview_reply = task_meta.get("last_interview_reply")
+            if "egm_revision_clarification_ids" not in task_meta and isinstance(
+                interview_reply, dict
+            ):
+                selection = interview_reply.get("selection")
+                notes = interview_reply.get("notes")
+                if isinstance(selection, str) and selection:
+                    reply = f"### Latest recorded human interview response:\n{selection[:2_000]}"
+                    if isinstance(notes, str) and notes:
+                        reply += f"\n\nAdditional notes:\n{notes[:2_000]}"
+                    comment_blocks.append(reply)
+        if not comment_blocks:
             return ""
-        comment_blocks = [
-            f"### Comment #{idx} (by @{row['author']}):\n{row['body']}"
-            for idx, row in enumerate(rows, 1)
-        ]
         return f"{heading}\n" + "\n\n".join(comment_blocks) + "\n\n"
     except Exception as exc:
         _log.debug(f"Could not inspect task_comments for {role} prompt: %s", exc)
@@ -71,17 +200,21 @@ def build_worker_command(
     executable = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
     if not executable:
         return None
+    raw_args = os.environ.get(
+        "ZEROFACTORY_WORKER_ARGS",
+        '["--prompt-file", "{prompt_file}"]',
+    )
     try:
-        args = json.loads(
-            os.environ.get(
-                "ZEROFACTORY_WORKER_ARGS",
-                '["--prompt-file", "{prompt_file}"]',
-            )
-        )
-    except json.JSONDecodeError as exc:
-        raise ValueError("ZEROFACTORY_WORKER_ARGS must be valid JSON") from exc
+        args = json.loads(raw_args)
+    except (ValueError, RecursionError) as exc:
+        raise OSError(
+            errno.EINVAL, "ZEROFACTORY_WORKER_ARGS must be valid JSON"
+        ) from exc
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        raise ValueError("ZEROFACTORY_WORKER_ARGS must be a JSON array of strings")
+        raise OSError(
+            errno.EINVAL,
+            "ZEROFACTORY_WORKER_ARGS must be a JSON array of strings",
+        )
     placeholders = {
         # ``{prompt}`` remains a legacy alias, but prompt text is never embedded
         # in argv. Both names now resolve to the UTF-8 prompt file path.
@@ -91,7 +224,7 @@ def build_worker_command(
         "workspace": workspace,
         "role": role,
     }
-    return [
+    command = [
         executable,
         *(
             re.sub(
@@ -102,16 +235,53 @@ def build_worker_command(
             for arg in args
         ),
     ]
+    if any("\0" in arg for arg in command):
+        raise OSError(
+            errno.EINVAL,
+            "External worker command arguments cannot contain NUL bytes",
+        )
+    try:
+        for arg in command:
+            os.fsencode(arg)
+    except UnicodeEncodeError as exc:
+        raise OSError(
+            errno.EINVAL,
+            "External worker command arguments cannot be encoded by the platform",
+        ) from exc
+    return command
 
 
-def _write_prompt_file(prompt_path: Path, prompt: str) -> None:
+def _write_prompt_file(prompt_path: Path, payload: bytes) -> None:
     try:
         prompt_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(prompt_fd, "w", encoding="utf-8") as prompt_file:
-            prompt_file.write(prompt)
+        with os.fdopen(prompt_fd, "wb") as prompt_file:
+            prompt_file.write(payload)
     except OSError as exc:
         raise OSError(errno.EIO, str(exc)) from exc
+
+
+def _spawn_size_metrics(
+    argv: list[str], env: dict[str, str]
+) -> tuple[int, int, int, int, int, int]:
+    """Return size-only exec diagnostics without exposing arguments or env values."""
+    argv_sizes = [len(os.fsencode(arg)) for arg in argv]
+    env_sizes = [len(os.fsencode(f"{key}={value}")) for key, value in env.items()]
+    return (
+        len(argv_sizes),
+        sum(argv_sizes),
+        max(argv_sizes, default=0),
+        len(env_sizes),
+        sum(env_sizes),
+        max(env_sizes, default=0),
+    )
+
+
+def _cleanup_failed_spawn_artifacts(exit_prefix: Path) -> None:
+    """Remove only this launch's artifacts once no worker can still use them."""
+    for suffix in (".prompt", ".spawn", ".spawn.tmp", ".exit", ".exit.tmp"):
+        with suppress(OSError):
+            Path(f"{exit_prefix}{suffix}").unlink(missing_ok=True)
 
 
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
@@ -148,19 +318,29 @@ def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
     else:
         raise OSError(errno.EIO, "Timed out waiting for worker launch status")
 
-    if isinstance(status, dict) and "errno" in status:
-        error_number = status.get("errno")
-        message = str(status.get("error") or "worker executable could not be launched")
-        if not isinstance(error_number, int):
-            error_number = errno.EIO
-        proc.wait(timeout=5)
-        raise OSError(error_number, message)
+    if isinstance(status, dict) and (
+        status.keys() == {"started", "errno", "error"}
+        and status["started"] is False
+        and type(status["errno"]) is int
+        and status["errno"] > 0
+        and isinstance(status["error"], str)
+        and status["error"]
+    ):
+        raise _WorkerExecFailed(status["errno"], status["error"])
+    if (
+        not isinstance(status, dict)
+        or status.keys() != {"started"}
+        or status["started"] is not True
+    ):
+        raise OSError(errno.EIO, "Worker wrapper reported an invalid launch status")
 
 
-def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def build_minimal_child_env(
+    extra: dict[str, str] | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, str]:
     """Build a minimal whitelisted environment for spawned Hermes child processes."""
-    from paths import get_hermes_home
-
     env: dict[str, str] = {}
     for key in (
         "PATH",
@@ -186,12 +366,18 @@ def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, st
     for key, val in os.environ.items():
         if key.startswith("ZEROFACTORY_"):
             env[key] = val
-    env["HERMES_HOME"] = str(get_hermes_home())
+    if (snapshot := _paths._dispatch_paths.get()) is not None:
+        env["ZEROFACTORY_WORKSPACES_DIR"] = str(snapshot.workspaces)
+        if snapshot.lock_override is None:
+            env.pop("ZEROFACTORY_LOCK_PATH", None)
+        else:
+            env["ZEROFACTORY_LOCK_PATH"] = str(snapshot.lock_override)
+    env["HERMES_HOME"] = str(_paths.get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
-        if db_path.exists():
-            env["ZEROFACTORY_DB"] = str(db_path)
+        selected_db = Path(db_path or get_db_path()).expanduser().resolve()
+        if db_path is not None or snapshot is not None or selected_db.exists():
+            env["ZEROFACTORY_DB"] = str(selected_db)
     except Exception:
         pass
     if extra:
@@ -199,12 +385,14 @@ def build_minimal_child_env(extra: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
-def is_unattended_approvals_enabled() -> bool:
+def is_unattended_approvals_enabled(
+    db_path: str | Path | None = None,
+) -> bool:
     """Return True only when allow_unattended_approvals is explicitly enabled in settings."""
     try:
-        db_path = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
-        if db_path.exists():
-            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn, conn:
+        selected_db = Path(db_path or get_db_path())
+        if selected_db.exists():
+            with closing(sqlite3.connect(str(selected_db), timeout=5.0)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 return bool(
                     load_settings(conn).get("allow_unattended_approvals", False)
@@ -225,6 +413,7 @@ def spawn_agent_worker(
     board_slug: str | None = None,
     metadata: str | None = None,
     repo_alias: str | None = None,
+    db_path: str | Path | None = None,
 ) -> tuple[int | None, str | None]:
     """Spawn an isolated hermes worker subprocess for the assigned specialist agent."""
     steps = StepTracker(task_id)
@@ -232,6 +421,16 @@ def spawn_agent_worker(
     if os.environ.get("ZEROFACTORY_SKIP_WORKER_SPAWN"):
         steps.end("skip", "ZEROFACTORY_SKIP_WORKER_SPAWN enabled")
         return None, None
+    if not worker_identity_capture_supported():
+        message = (
+            "managed worker identity capture is unavailable "
+            "(unsupported platform or unverifiable procfs namespace)"
+        )
+        steps.end("fail", message)
+        _log.error("Refusing to spawn worker for task %s: %s", task_id, message)
+        raise WorkerSpawnRejected(message)
+
+    effective_db_path = Path(db_path or get_db_path()).expanduser().resolve()
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
@@ -261,7 +460,7 @@ def spawn_agent_worker(
 
     if repo_alias is None:
         try:
-            _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+            _db = effective_db_path
             if _db.exists():
                 with closing(sqlite3.connect(str(_db), timeout=2.0)) as _c, _c:
                     _c.row_factory = sqlite3.Row
@@ -276,21 +475,23 @@ def spawn_agent_worker(
     repo_header = f"Repository: {repo_alias}\n" if repo_alias else ""
     task_context = f"Task: {title}\nDescription: {description or ''}\nRepository: {repo_alias or ''}"
     memories_digest = _d().digest_board_memories_context(
-        board_slug, task_context=task_context
+        board_slug, task_context=task_context, db_path=str(effective_db_path)
     )
     memories_block = f"{memories_digest}\n\n" if memories_digest else ""
 
     arch_digest = _d().digest_board_architecture_context(
-        board_slug, current_repo_alias=repo_alias
+        board_slug, current_repo_alias=repo_alias, db_path=str(effective_db_path)
     )
     arch_block = f"{arch_digest}\n\n" if arch_digest else ""
 
-    deps_digest = _d().digest_parent_and_peer_tasks_context(task_id)
+    deps_digest = _d().digest_parent_and_peer_tasks_context(
+        task_id, db_path=str(effective_db_path)
+    )
     deps_block = f"{deps_digest}\n\n" if deps_digest else ""
 
     automerge_enabled = False
     try:
-        _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+        _db = effective_db_path
         if _db.exists():
             with closing(sqlite3.connect(str(_db), timeout=2.0)) as _c, _c:
                 _c.row_factory = sqlite3.Row
@@ -332,12 +533,11 @@ def spawn_agent_worker(
     if assignee == "zf-reviewer":
         target_branch = ""
         if board_slug:
+            uri = f"{effective_db_path.as_uri()}?mode=ro"
             try:
-                try:
-                    from ..dashboard.plugin_api import get_db_conn
-                except (ImportError, ValueError):
-                    from dashboard.plugin_api import get_db_conn
-                with get_db_conn() as conn:
+                with closing(sqlite3.connect(uri, timeout=2, uri=True)) as conn:
+                    # Use the worker's selected database, not the dashboard's
+                    # ambient database or import-time initialization.
                     row = None
                     if repo_alias:
                         row = conn.execute(
@@ -351,7 +551,7 @@ def spawn_agent_worker(
                         ).fetchone()
                     if row and row[0]:
                         target_branch = str(row[0]).strip()
-            except Exception:
+            except sqlite3.Error:
                 pass
         current_review_round = (
             int(task_meta.get("review_round", task_meta.get("commit_review_count", 0)))
@@ -420,12 +620,6 @@ def spawn_agent_worker(
             f"7. Provide a clear review summary.\n"
         )
     elif assignee == "zf-orchestrator":
-        task_comments_context = _task_comments_context(
-            task_id,
-            "orchestrator",
-            "### 💬 Previous Discussion & Human Responses:",
-        )
-
         openwiki_info = ""
         wiki_dir = Path(workdir) / "openwiki"
         if wiki_dir.exists() and wiki_dir.is_dir():
@@ -433,40 +627,58 @@ def spawn_agent_worker(
             if wiki_files:
                 openwiki_info = f"Documentation substrate available in openwiki/: {', '.join(sorted(wiki_files))}\n\n"
 
-        target_repos_val = task_meta.get("target_repos") or []
         is_recovery = task_meta.get("triage_phase") == "recovery"
-        is_egm = bool(
-            task_meta.get("egm")
-            or task_meta.get("triage_phase") == "elephant_drafting"
-            or (isinstance(target_repos_val, list) and len(target_repos_val) > 1)
-            or task_meta.get("category") == "epic"
+        is_egm_drafting = not is_recovery and _paths.should_draft_egm(task_meta)
+        task_comments_context = _task_comments_context(
+            task_id,
+            "orchestrator",
+            "### 💬 Previous Discussion & Human Responses:",
+            db_path=effective_db_path,
+            bounded=is_egm_drafting,
+            task_meta=task_meta,
         )
 
         if is_recovery:
             failure_info = json.dumps(task_meta.get("last_worker_failure") or {})
             precommit_err = str(task_meta.get("last_precommit_error") or "None")
-            blocked_rsn = str(task_meta.get("blocked_reason") or "Unknown failure")
+            failure_summary = str(
+                task_meta.get("blocked_reason")
+                or task_meta.get("failure_summary")
+                or "Unknown failure"
+            )
             goal_instructions = (
                 f"Your goal as Orchestrator (Autonomous Stuck-Task Recovery & Bug Reporting Protocol):\n"
                 f"Task {task_id} failed repeatedly during execution and was routed to you for one autonomous recovery check.\n"
-                f"- Failure Summary: {blocked_rsn}\n"
+                f"- Failure Summary: {failure_summary}\n"
                 f"- Last Worker Failure: {failure_info}\n"
                 f"- Last Precommit Error:\n{precommit_err}\n\n"
                 f"Diagnose the root cause and execute EXACTLY ONE of the following CLI actions before exiting:\n"
-                f"1. RECOVERABLE PROJECT CODE / TEST FAILURE:\n"
-                f"   If zf-builder can fix this with concrete diagnostic guidance:\n"
-                f'   hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
-                f"2. ZERO FACTORY INTERNAL PLATFORM BUG:\n"
+                + (
+                    "This task has a pending EGM specification. Do not run Recover; only a human can resume drafting or auditing.\n"
+                    if task_meta.get("egm") and not task_meta.get("approved_at")
+                    else f'For a recoverable project failure: hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
+                )
+                + f"ZERO FACTORY INTERNAL PLATFORM BUG:\n"
                 f"   If the failure was caused by a defect in Zero Factory itself (dispatcher, worktree, CLI, state machine):\n"
                 f'   hermes zerofactory report-bug --task {task_id} --title "<bug summary>" --root-cause "<diagnosis>"\n'
-                f"3. EXTERNAL / INFRASTRUCTURE BLOCKER REQUIRING HUMAN:\n"
+                f"OTHER FAILURE REQUIRING HUMAN (include your findings):\n"
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
                 f'   hermes zerofactory block {task_id} --reason "<clear explanation for the human operator>"\n'
             )
-        elif is_egm:
+        elif is_egm_drafting:
+            prior_draft = (
+                task_meta.get("specification")
+                if task_meta.get("revision_count")
+                else None
+            )
             goal_instructions = (
-                f"Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
-                f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
+                "Your goal as Orchestrator (Sequential EGM Triage - Elephant Drafting Protocol):\n"
+                + (
+                    f"### Prior draft to revise:\n{prior_draft}\n\n"
+                    if prior_draft
+                    else ""
+                )
+                + f"You are the Elephant architect in the Sequential Elephant-Goldfish Model (EGM) triage pipeline.\n"
                 f"Your job is to deeply investigate the codebase, resolve ambiguities, and draft an airtight, minimal technical specification.\n"
                 f"Zero Factory adheres to 'stateless workers, stateful substrate': all decisions must be recorded in durable documentation (openwiki/, memory, and task metadata) so downstream workers operate without ambiguity.\n\n"
                 f"1. GROUND IN DOCUMENTATION & REPOSITORY PATTERNS:\n"
@@ -475,18 +687,11 @@ def spawn_agent_worker(
                 f"2. EVALUATE HUMAN INPUT & AMBIGUITY (GRILL-WITH-DOCS GATE):\n"
                 f"   - Check the discussion comments above for any prior questions and human responses.\n"
                 f"   - If there are unresolved architectural choices, design trade-offs, scope ambiguities, or missing acceptance criteria:\n"
-                f"     * Formulate a structured interview question with clear, mutually exclusive options (Option A, Option B, etc.).\n"
-                f"     * Format your comment EXACTLY with this structure so the UI renders interactive selection buttons for the human:\n"
-                f"       ### 🎯 Grill-with-Docs: Decision Required\n"
-                f"       **Question:** <Clear, targeted question>\n"
-                f"       - [ ] **Option A:** <Details, trade-offs, pros/cons>\n"
-                f"       - [ ] **Option B:** <Details, trade-offs, pros/cons>\n"
-                f"       - [ ] **Option C:** <Details, trade-offs, pros/cons>\n"
-                f"       **Documentation Context:** <Citations to openwiki/ or codebase patterns>\n\n"
-                f"     * Post the question to the task discussion:\n"
-                f'       hermes zerofactory comment {task_id} "<formatted interview question>"\n'
-                f"     * Keep the task in Triage awaiting human reply (assign to human so the dashboard displays the interview options and the dispatcher pauses re-dispatch until answered):\n"
-                f"       hermes zerofactory move {task_id} triage --assignee human\n"
+                f'     * Run hermes zerofactory comment {task_id} "<question and optional choices>" --interview-question --author zf-orchestrator\n'
+                f"       Pass the dispatch token as `--execution-id` to this comment, too.\n"
+                f"       Put a clear, targeted question alone on the first line (no heading or label). On later lines, optionally add clear, mutually exclusive choices as `- [ ] **Option A:** Details`, etc., and `**Documentation Context:**` with relevant citations.\n"
+                f"     * Only after the comment succeeds, request the human interview:\n"
+                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator\n"
                 f"     * Finish your turn cleanly (DO NOT proceed with spec drafting until answered).\n\n"
                 f"3. DRAFT TECHNICAL SPECIFICATION & COMMIT TO SUBSTRATE:\n"
                 f"   - If all requirements are clear, draft a comprehensive technical specification including:\n"
@@ -496,7 +701,7 @@ def spawn_agent_worker(
                 f"     * Step-by-step implementation plan\n"
                 f"     * Concrete, testable acceptance criteria\n"
                 f"     * YAGNI & Ponytail justification\n"
-                f"   - Record the finalized specification:\n"
+                f"   - Save the finalized specification on this run, even if it matches the prior draft:\n"
                 f'     hermes zerofactory update {task_id} --specification "<full specification markdown>"\n'
                 f"   - Record any new conventions or architectural decisions into board memory:\n"
                 f'     hermes zerofactory memory add --board {board_slug or "default"} "<rule or decision>" --category decision\n'
@@ -573,6 +778,9 @@ def spawn_agent_worker(
             task_id,
             "goldfish",
             "### 💬 Previous Discussion & Revision History:",
+            db_path=effective_db_path,
+            bounded=True,
+            task_meta=task_meta,
         )
 
         goal_instructions = (
@@ -593,12 +801,12 @@ def spawn_agent_worker(
             f"   - 🔴 **Blocker**: Critical flaws, missing contracts, or severe over-engineering that must be revised.\n"
             f"   - 🟡 **Major**: Notable design concerns or testing gaps that should be addressed.\n"
             f"   - 🟢 **Nit**: Minor suggestions or style preferences.\n"
-            f"2. Conclude with an unambiguous recommendation:\n"
-            f"   - `### SPEC AUDIT: APPROVED` (if no Blockers exist)\n"
-            f"   - `### SPEC AUDIT: REVISION REQUESTED` (if one or more Blockers exist)\n"
-            f"3. Post your audit report directly to the task discussion:\n"
-            f'   hermes zerofactory comment {task_id} "<audit report markdown>"\n'
-            f"4. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
+            f"2. Post one audit report with an explicit recommendation. Put your findings in the comment body; no verdict heading is required.\n"
+            f"   If no Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict approved\n'
+            f"   If one or more Blockers exist:\n"
+            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict revision-requested\n'
+            f"3. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
         )
 
         prompt = (
@@ -647,52 +855,14 @@ def spawn_agent_worker(
             else ""
         )
 
-        if has_conflict:
-            if conflict_check_verified and Path(workdir).exists():
-                conflicted_files = _files
-            elif not conflict_check_verified:
-                conflicted_files = []  # unverifiable -> fall back to marker scan / git status
-            else:
-                conflicted_files = []
-            file_list_str = (
-                "\n".join(f"- {f}" for f in conflicted_files)
-                if conflicted_files
-                else "- (Unverifiable or no unmerged files; check `git status` for unmerged files)"
-            )
-            prompt = (
-                f"Task ID: {task_id}\n"
-                f"Title: {title}\n"
-                f"Priority: {priority}\n"
-                f"Assigned Role: {assignee}\n"
-                f"{repo_header}"
-                f"\n"
-                f"Description:\n{description or 'No description provided.'}\n\n"
-                f"Workspace: {workdir}\n"
-                f"Git Branch: {branch_name or 'main'}\n\n"
-                f"{memories_block}"
-                f"{arch_block}"
-                f"{deps_block}"
-                f"{automerge_builder_block}"
-                f"🚨 CRITICAL: MERGE CONFLICT DETECTED WITH MAIN BRANCH\n"
-                f"The latest changes from the main branch conflict with this task branch.\n"
-                f"Conflicted files:\n{file_list_str}\n\n"
-                f"Your goal as Builder (Conflict Resolution):\n"
-                f"1. Inspect each conflicted file in {workdir}.\n"
-                f"2. Resolve all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), reconciling incoming changes with your task implementation.\n"
-                f"3. Ensure NO conflict markers remain in any files.\n"
-                f"4. Apply targeted edits (search/replace or localized chunk edits) rather than rewriting entire files to conserve tokens.\n"
-                f"5. Run the repository test suites and linters to verify everything compiles and passes cleanly.\n"
-                f"6. Hand off for re-review (marks work finished; the dispatcher re-commits, pushes, and syncs the PR):\n"
-                f"   hermes zerofactory move {task_id} done\n\n"
-                f"NOTE: Do NOT run git commands (git add/commit/push). The factory dispatcher automatically verifies clean conflict resolution and commits with 'fix(merge): resolve merge conflicts with main' upon handoff.\n"
-            )
-        else:
-            # Check if there are review comments for this task in task_comments
-            review_comments_prompt = ""
-            is_precommit_fail = False
-            _rev_rows: list = []
+        review_comments_prompt = ""
+        is_precommit_fail = False
+        _rev_rows: list = []
+        # The poll already imported the accepted feedback before routing the
+        # conflict. Read it from task_comments just as an ordinary builder does.
+        if not has_conflict or task_meta.get("conflict_review_feedback"):
             try:
-                _db = Path(os.environ.get("ZEROFACTORY_DB") or get_db_path())
+                _db = effective_db_path
                 if _db.exists():
                     with closing(sqlite3.connect(str(_db))) as _c, _c:
                         _c.row_factory = sqlite3.Row
@@ -747,6 +917,47 @@ def spawn_agent_worker(
             except Exception as e:
                 _log.debug("Could not inspect task_comments for worker prompt: %s", e)
 
+        if has_conflict:
+            if conflict_check_verified and Path(workdir).exists():
+                conflicted_files = _files
+            elif not conflict_check_verified:
+                conflicted_files = []  # unverifiable -> fall back to marker scan / git status
+            else:
+                conflicted_files = []
+            file_list_str = (
+                "\n".join(f"- {f}" for f in conflicted_files)
+                if conflicted_files
+                else "- (Unverifiable or no unmerged files; check `git status` for unmerged files)"
+            )
+            prompt = (
+                f"Task ID: {task_id}\n"
+                f"Title: {title}\n"
+                f"Priority: {priority}\n"
+                f"Assigned Role: {assignee}\n"
+                f"{repo_header}"
+                f"\n"
+                f"Description:\n{description or 'No description provided.'}\n\n"
+                f"Workspace: {workdir}\n"
+                f"Git Branch: {branch_name or 'main'}\n\n"
+                f"{memories_block}"
+                f"{arch_block}"
+                f"{deps_block}"
+                f"{automerge_builder_block}"
+                f"🚨 CRITICAL: MERGE CONFLICT DETECTED WITH MAIN BRANCH\n"
+                f"The latest changes from the main branch conflict with this task branch.\n"
+                f"Conflicted files:\n{file_list_str}\n\n"
+                f"{review_comments_prompt}"
+                f"Your goal as Builder (Conflict Resolution):\n"
+                f"1. Inspect each conflicted file in {workdir}.\n"
+                f"2. Resolve all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), reconciling incoming changes with your task implementation.\n"
+                f"3. Ensure NO conflict markers remain in any files.\n"
+                f"4. Apply targeted edits (search/replace or localized chunk edits) rather than rewriting entire files to conserve tokens.\n"
+                f"5. Run the repository test suites and linters to verify everything compiles and passes cleanly.\n"
+                f"6. Hand off for re-review (marks work finished; the dispatcher re-commits, pushes, and syncs the PR):\n"
+                f"   hermes zerofactory move {task_id} done\n\n"
+                f"NOTE: Do NOT run git commands (git add/commit/push). The factory dispatcher automatically verifies clean conflict resolution and commits with 'fix(merge): resolve merge conflicts with main' upon handoff.\n"
+            )
+        else:
             # Arbitration fix round: the accepted FIX verdict is the whole brief
             # for this one pass. Prior review comments the arbiter did not
             # repeat were deferred and must not be re-addressed here.
@@ -850,8 +1061,6 @@ def spawn_agent_worker(
                 f"{goal_instructions}"
             )
 
-    from paths import get_hermes_home
-
     try:
         execution_id = json.loads(metadata or "{}").get("worker_execution_id")
     except (AttributeError, TypeError, ValueError):
@@ -862,39 +1071,44 @@ def spawn_agent_worker(
     # prompt, so an earlier token.
     prompt = with_execution_token(prompt, execution_id)
 
-    log_dir = get_hermes_home() / "logs"
+    group_token = uuid.uuid4().hex
+    log_dir = _paths.get_hermes_home() / "logs"
     log_file_path = log_dir / f"worker_{task_id}.log"
-    prompt_file_path = log_dir / f"worker_{task_id}.prompt"
-    prompt_bytes = len(prompt.encode("utf-8"))
+    exit_prefix = log_dir / f"worker_{task_id}.{group_token}"
+    prompt_file_path = Path(f"{exit_prefix}.prompt")
+    spawn_status_path = Path(f"{exit_prefix}.spawn")
+    prompt_payload = prompt.encode("utf-8")
+    prompt_bytes = len(prompt_payload)
 
     env = build_minimal_child_env(
         {
             "HERMES_KANBAN_STOP_NUDGE": "0",
             "HERMES_KANBAN_WORKSPACE": str(workdir),
             "TERMINAL_CWD": str(workdir),
+            _WORKER_GROUP_TOKEN_ENV: group_token,
             **({} if worker_command else {"HERMES_PROFILE": assignee}),
-        }
+        },
+        db_path=effective_db_path,
     )
     env.pop("ZEROFACTORY_WORKER_EXECUTION_ID", None)
     if execution_id:
         env["ZEROFACTORY_WORKER_EXECUTION_ID"] = str(execution_id)
 
     proc = None
+    spawn_argv: list[str] | None = None
+    identity = None
+    session_id = None
     try:
-        cleanup_process_artifacts(task_id)
-        _write_prompt_file(prompt_file_path, prompt)
-
+        _write_prompt_file(prompt_file_path, prompt_payload)
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         if cmd is None:
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
-            if is_unattended_approvals_enabled():
+            if is_unattended_approvals_enabled(effective_db_path):
                 cmd.extend(["--yolo", "--accept-hooks"])
-            cmd.extend(["--cli", "chat", "--query-file", str(prompt_file_path)])
+            cmd.extend(["--cli", "chat", "--query-file", "-"])
 
-        exit_prefix = log_dir / f"worker_{task_id}"
-        wrapped_cmd = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
-        spawn_status_path = Path(f"{exit_prefix}.spawn")
+        spawn_argv = build_shell_wrapper(cmd, exit_prefix, report_launch=True)
 
         with ExitStack() as streams:
             try:
@@ -907,23 +1121,103 @@ def spawn_agent_worker(
             except Exception:
                 pass
             spawn_time = time.time()
-            proc = subprocess.Popen(
-                wrapped_cmd,
-                cwd=str(workdir),
-                stdin=prompt_f,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                env=env,
+            popen_kwargs = {
+                "cwd": str(workdir),
+                # File-backed stdin lets the worker read at its own pace after
+                # exec, without delaying acknowledgment or PID registration.
+                "stdin": prompt_f,
+                "stdout": log_f,
+                "stderr": subprocess.STDOUT,
+                "env": env,
                 **detached_popen_kwargs(),
-            )
+            }
+            if IS_WINDOWS:
+                proc = _spawn_windows_job_process(
+                    spawn_argv,
+                    token=group_token,
+                    db_path=effective_db_path,
+                    **popen_kwargs,
+                )
+            else:
+                proc = subprocess.Popen(spawn_argv, **popen_kwargs)
+        proc._zerofactory_worker_execution_id = execution_id
+        proc._zerofactory_worker_db_path = str(effective_db_path)
+        identity = _worker_identity_for_process(proc, effective_db_path, group_token)
         try:
             _wait_for_worker_launch(spawn_status_path, proc)
-        except Exception:
-            terminate_process_group(None, proc.pid, grace=1)
-            proc.wait(timeout=5)
-            proc = None
+            if identity is None:
+                raise WorkerSpawnRejected(
+                    f"Could not capture managed identity for worker task {task_id}; "
+                    "refusing to register it"
+                )
+        except Exception as launch_error:
+            if isinstance(launch_error, _WorkerExecFailed):
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    # A definitive negative acknowledgment plus reaping our
+                    # exact wrapper proves absence without a racy group census.
+                    _close_windows_job_for_process(proc, wait_for_guardian=True)
+                    proc = None
+                    raise
+            if identity is None:
+                # Reap a possible zombie before the guarded group census.
+                proc.poll()
+                if not _stop_owned_spawned_process(
+                    proc, group_token, effective_db_path
+                ):
+                    raise WorkerTeardownUnconfirmed(
+                        f"Could not confirm teardown of identity-unknown worker for task {task_id}",
+                        task_id=task_id,
+                        pid=proc.pid,
+                        identity=None,
+                        db_path=effective_db_path,
+                        session_id=None,
+                    ) from launch_error
+                proc = None
+            # This child is not registered yet; don't mark it as deliberately stopped.
+            elif terminate_process_group(proc, proc.pid, grace=1, identity=identity):
+                proc.wait(timeout=5)
+                proc = None
             raise
-        _active_workers[task_id] = proc
+        if not _register_active_worker(
+            task_id, proc, effective_db_path, identity=identity
+        ):
+            try:
+                stopped = terminate_worker_process(
+                    proc,
+                    proc.pid,
+                    task_id=task_id,
+                    db_path=effective_db_path,
+                    identity=identity,
+                    execution_id=execution_id,
+                )
+            except WorkerTeardownUnconfirmed:
+                raise
+            except Exception as exc:
+                raise WorkerTeardownUnconfirmed(
+                    f"Could not safely tear down unregistered worker for task {task_id}",
+                    task_id=task_id,
+                    pid=proc.pid,
+                    identity=identity,
+                    db_path=effective_db_path,
+                    session_id=None,
+                ) from exc
+            if not stopped:
+                raise WorkerTeardownUnconfirmed(
+                    f"Could not confirm teardown of unregistered worker for task {task_id}",
+                    task_id=task_id,
+                    pid=proc.pid,
+                    identity=identity,
+                    db_path=effective_db_path,
+                    session_id=None,
+                )
+            proc = None
+            raise WorkerSpawnRejected(
+                f"Refusing to replace the existing worker handle for {task_id}"
+            )
         _log.info(
             "Spawned %s worker for task %s (PID: %d, cwd: %s)",
             assignee,
@@ -932,26 +1226,32 @@ def spawn_agent_worker(
             workdir,
         )
 
-        # Detect session_id from profile's state.db (only if started around this spawn).
-        # Resolution goes through the shared helper so the dispatcher and the
-        # dashboard agree on which state.db a profile owns.
-        session_id = None
-        state_db_path = (
-            None
-            if worker_command
-            else getattr(_d(), "resolve_profile_state_db", resolve_profile_state_db)(
-                assignee
+        # Session discovery is best-effort metadata; failure must not hide or
+        # discard the already registered child PID and identity.
+        resolved_state = None
+        state_db_uri = None
+        try:
+            if not worker_command:
+                state_db_path = getattr(
+                    _d(), "resolve_profile_state_db", resolve_profile_state_db
+                )(assignee)
+                if state_db_path is not None and state_db_path.exists():
+                    resolved_state = state_db_path.resolve()
+                    state_db_uri = resolved_state.as_uri() + "?mode=ro"
+        except Exception as discovery_error:
+            _log.warning(
+                "Could not discover profile session for spawned worker %s (PID %s): %s",
+                task_id,
+                proc.pid,
+                discovery_error,
             )
-        )
-        if state_db_path is not None and state_db_path.exists():
-            resolved_state = state_db_path.resolve()
-            uri = resolved_state.as_uri() + "?mode=ro"
+        if state_db_uri is not None:
             # Poll up to 3 seconds for Hermes to initialize and record its session
             poll_attempts = 1 if os.environ.get("ZEROFACTORY_SKIP_WORKER_SPAWN") else 6
             for _ in range(poll_attempts):
                 try:
                     try:
-                        s_conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                        s_conn = sqlite3.connect(state_db_uri, uri=True, timeout=2.0)
                     except Exception:
                         s_conn = sqlite3.connect(str(resolved_state), timeout=2.0)
                     with closing(s_conn) as s_conn:
@@ -983,13 +1283,71 @@ def spawn_agent_worker(
 
         steps.end("ok", f"pid={proc.pid} session={session_id or 'auto'}")
         return proc.pid, session_id
+    except WorkerTeardownUnconfirmed as e:
+        child = getattr(e, "process", None)
+        if proc is None and child is not None:
+            proc = child
+            proc._zerofactory_worker_execution_id = execution_id
+            proc._zerofactory_worker_db_path = str(effective_db_path)
+            child_identity = e.identity
+            if not _register_active_worker(
+                task_id,
+                child,
+                effective_db_path,
+                identity=child_identity,
+            ):
+                _log.error(
+                    "Could not register unconfirmed Windows child for task %s; "
+                    "preserving its durable quarantine evidence",
+                    task_id,
+                )
+            e.pid = getattr(child, "pid", e.pid)
+            e.worker_pid = e.pid
+            e.task_id = task_id
+            e.db_path = str(effective_db_path)
+            e.session_id = session_id
+        steps.end("error", f"{type(e).__name__}: {e}")
+        _log.error(
+            "Worker teardown is unconfirmed for task %s (PID %s): %s",
+            task_id,
+            e.pid,
+            e,
+        )
+        raise
+    except WorkerSpawnRejected as e:
+        if proc is None:
+            _cleanup_failed_spawn_artifacts(exit_prefix)
+        steps.end("error", f"{type(e).__name__}: {e}")
+        _log.warning("Worker spawn rejected for task %s: %s", task_id, e)
+        raise
     except Exception as e:
         steps.end("error", f"{type(e).__name__}: {e}")
         if proc is None:
+            _cleanup_failed_spawn_artifacts(exit_prefix)
+        if isinstance(e, OSError) and e.errno == errno.E2BIG and spawn_argv is not None:
             try:
-                prompt_file_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                (
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                ) = _spawn_size_metrics(spawn_argv, env)
+            except Exception:
+                _log.error("Worker E2BIG size diagnostics unavailable")
+            else:
+                _log.error(
+                    "Worker E2BIG size diagnostics: argv_count=%d "
+                    "argv_bytes=%d argv_max_bytes=%d env_count=%d "
+                    "env_bytes=%d env_max_entry_bytes=%d",
+                    argv_count,
+                    argv_bytes,
+                    argv_max_bytes,
+                    env_count,
+                    env_bytes,
+                    env_max_bytes,
+                )
         if isinstance(e, OSError) and e.errno in (
             errno.E2BIG,
             errno.EINVAL,
@@ -1012,4 +1370,11 @@ def spawn_agent_worker(
             )
         if proc is None:
             raise
-        return None, None
+        raise WorkerTeardownUnconfirmed(
+            f"Worker {task_id} was spawned but its state could not be resolved: {e}",
+            task_id=task_id,
+            pid=proc.pid,
+            identity=identity if isinstance(identity, dict) else None,
+            db_path=effective_db_path,
+            session_id=session_id,
+        ) from e

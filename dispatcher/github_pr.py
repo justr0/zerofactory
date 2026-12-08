@@ -22,6 +22,70 @@ def extract_gh_repo_info(pr_url: str) -> tuple[str, str, int] | None:
     return match.group(1), match.group(2), int(match.group(3))
 
 
+def _terminal_branch_unused(
+    owner: str, repo: str, repo_id: str, ref: str, head: str, repo_path: Path,
+) -> bool | None:
+    """True if unused at the leased OID, False if retired, None if inconclusive."""
+    # Scope to the head ref: a replacement PR can use the very same head SHA.
+    query = """
+        query($owner: String!, $repo: String!, $ref: String!) {
+          repository(owner: $owner, name: $repo, followRenames: false) {
+            id
+            nameWithOwner
+            ref(qualifiedName: $ref) {
+              name
+              prefix
+              target { oid }
+              associatedPullRequests(first: 1, states: [OPEN]) {
+                totalCount
+                pageInfo { hasNextPage }
+              }
+            }
+          }
+        }
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "api", "graphql", "--hostname", "github.com", "-f", f"query={query}",
+             "-f", f"owner={owner}", "-f", f"repo={repo}", "-f", f"ref={ref}"],
+            cwd=repo_path, capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            return None
+        response = json.loads(result.stdout)
+        if "errors" in response:
+            return None
+        repository = response["data"]["repository"]
+        name = repository["nameWithOwner"]
+        if not isinstance(name, str) or name.lower() != f"{owner}/{repo}":
+            return None
+        observed_id = repository["id"]
+        if not isinstance(observed_id, str) or not observed_id.strip():
+            return None
+        if observed_id != repo_id:
+            return False
+        branch = repository["ref"]
+        if branch is None:
+            return False
+        if branch["prefix"] != "refs/heads/" or branch["name"] != ref.removeprefix("refs/heads/"):
+            return None
+        oid = branch["target"]["oid"]
+        if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+            return None
+        if oid != head:
+            return False
+        prs = branch["associatedPullRequests"]
+        count = prs["totalCount"]
+        has_next = prs["pageInfo"]["hasNextPage"]
+        if type(count) is not int or count < 0 or type(has_next) is not bool:
+            return None
+        if count > 0:
+            return False
+        return None if has_next else True
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
 _COMMENT_PAGE_SIZE = 100
 # Bounds a pathological thread; also ends the loop if a stub keeps returning
 # full pages.
@@ -679,15 +743,19 @@ def is_task_automerge_enabled(
         return bool(board.get("automerge", False))
     return False
 
+_AUTOMERGE_QUEUED = "Auto-merge enabled for GitHub CI completion"
+
 
 def attempt_pr_automerge(
     pr_url: str,
     repo_path: Path,
+    *,
+    expected_head: str | None = None,
 ) -> tuple[bool, str]:
     """Execute GitHub auto-merge using the GitHub CLI (gh).
 
-    Attempts squash merge with delete-branch. If status checks or reviews are required/pending,
-    attempts `--auto --squash` so GitHub handles merging when CI passes.
+    Attempts a squash merge. If status checks or reviews are pending, asks
+    GitHub to merge when ready. The terminal scheduler handles branch cleanup.
 
     Returns (success: bool, message: str).
     """
@@ -696,17 +764,31 @@ def attempt_pr_automerge(
 
     if not pr_url:
         return False, "No PR URL available to merge"
+    if expected_head is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_head):
+        return False, "Invalid approved PR head"
+    head_match = ["--match-head-commit", expected_head] if expected_head is not None else []
 
     # 1. Attempt immediate squash merge
     res = subprocess.run(
-        ["gh", "pr", "merge", pr_url, "--squash", "--delete-branch"],
+        ["gh", "pr", "merge", pr_url, "--squash", *head_match],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
         timeout=30,
     )
     if res.returncode == 0:
-        return True, "Squash merged successfully"
+        # Merge-queue repositories can accept an immediate command without
+        # actually merging. The task and its branch must stay live until then.
+        try:
+            view = subprocess.run(
+                ["gh", "pr", "view", pr_url, "--json", "state"],
+                cwd=str(repo_path), capture_output=True, text=True, timeout=10,
+            )
+            if view.returncode == 0 and json.loads(view.stdout).get("state") == "MERGED":
+                return True, "Squash merged successfully"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return True, _AUTOMERGE_QUEUED
 
     err = (res.stderr or "").strip()
 
@@ -717,14 +799,14 @@ def attempt_pr_automerge(
         for kw in ("status check", "required", "behind", "in progress", "pending")
     ):
         res_auto = subprocess.run(
-            ["gh", "pr", "merge", pr_url, "--auto", "--squash", "--delete-branch"],
+            ["gh", "pr", "merge", pr_url, "--auto", "--squash", *head_match],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
             timeout=30,
         )
         if res_auto.returncode == 0:
-            return True, "Auto-merge enabled for GitHub CI completion"
+            return True, _AUTOMERGE_QUEUED
         err = (res_auto.stderr or "").strip() or err
 
     return False, err or "gh pr merge returned non-zero exit code"

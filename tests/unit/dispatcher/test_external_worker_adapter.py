@@ -1,3 +1,4 @@
+import errno
 import json
 import subprocess
 import sys
@@ -96,11 +97,22 @@ def test_external_worker_argv_survives_shell_wrapper(tmp_path, monkeypatch):
     assert (tmp_path / "worker.exit").read_text() == "0"
 
 
-def test_external_worker_command_rejects_invalid_args(monkeypatch):
+@pytest.mark.parametrize(
+    ("worker_args", "message"),
+    [
+        ("{}", "JSON array"),
+        ("not-json", "valid JSON"),
+        (json.dumps(["\0"]), "NUL bytes"),
+    ],
+)
+def test_external_worker_command_rejects_invalid_args(
+    monkeypatch, worker_args, message
+):
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", "omp")
-    monkeypatch.setenv("ZEROFACTORY_WORKER_ARGS", "{}")
-    with pytest.raises(ValueError, match="JSON array"):
+    monkeypatch.setenv("ZEROFACTORY_WORKER_ARGS", worker_args)
+    with pytest.raises(OSError, match=message) as exc_info:
         build_worker_command("task", "/repo", "zf-builder", "/tmp/prompt.txt")
+    assert exc_info.value.errno == errno.EINVAL
 
 
 def test_standalone_dashboard_exposes_ui_and_task_api():

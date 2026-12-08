@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI
@@ -14,7 +16,7 @@ from fastapi.testclient import TestClient
 
 import dispatcher
 import profile_manager
-from dispatcher import fcntl
+from dispatcher import fcntl, process_manager
 from dashboard.plugin_api import (
     BoardCreate,
     TaskCreate,
@@ -25,6 +27,7 @@ from dashboard.plugin_api import (
     router,
 )
 from tests.conftest import force_rmtree
+from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
 
 
 class TestConcurrencyAndResilienceE2E(unittest.TestCase):
@@ -96,10 +99,11 @@ class TestConcurrencyAndResilienceE2E(unittest.TestCase):
     def test_02_board_max_concurrent_running_enforcement(self):
         """Dispatcher strictly respects board max_concurrent_running cap."""
         create_board(BoardCreate(git_url="https://github.com/example/cap.git"))
-        self.client.patch(
+        response = self.client.patch(
             "/api/plugins/zerofactory/boards/example-cap",
             json={"max_concurrent_running": 2},
         )
+        self.assertEqual(response.status_code, 200, response.text)
 
         # Create 4 tasks in todo
         for i in range(1, 5):
@@ -112,9 +116,31 @@ class TestConcurrencyAndResilienceE2E(unittest.TestCase):
                 )
             )
 
-        # Run dispatch cycle
-        res = dispatcher.run_dispatch_cycle(self.db_path)
-        self.assertTrue(res["ok"])
+        pids = iter(range(424242, 424246))
+
+        def spawn(task_id, *_args, metadata, db_path, **_kwargs):
+            pid = next(pids)
+            proc = SimpleNamespace(
+                pid=pid,
+                poll=lambda: None,
+                _zerofactory_worker_execution_id=json.loads(metadata)[
+                    "worker_execution_id"
+                ],
+            )
+            identity = mock_worker_identity(pid, db_path, f"{pid:032x}")
+            assert process_manager._register_active_worker(
+                task_id, proc, db_path, identity=identity
+            )
+            return pid, f"session-{pid}"
+
+        with (
+            patch.dict(os.environ, {"ZEROFACTORY_SKIP_GIT": "1"}),
+            patch.dict(process_manager._active_workers, clear=True),
+            patch.object(dispatcher, "spawn_agent_worker", side_effect=spawn) as worker,
+        ):
+            res = dispatcher.run_dispatch_cycle(self.db_path)
+            self.assertTrue(res["ok"])
+            self.assertEqual(worker.call_count, 2)
 
         # Exactly 2 should be running, 2 remain in todo
         running_tasks = list_tasks(board="example-cap", status="running")["tasks"]
@@ -169,15 +195,17 @@ class TestConcurrencyAndResilienceE2E(unittest.TestCase):
         self.assertEqual(st["langfuse_public_key"], "pk-lf-test-e2e")
         self.assertEqual(st["langfuse_capture_mode"], "metadata")
 
-        # 2. Test endpoint validation
-        test_res = self.client.post(
-            "/api/plugins/zerofactory/settings/langfuse/test",
-            json={
-                "base_url": "https://cloud.langfuse.com",
-                "public_key": "invalid_key_prefix",
-                "secret_key": "sk-lf-123",
-            },
-        )
+        # A reachable health endpoint lets this exercise key validation offline.
+        with patch("dashboard.routes.settings.urllib.request.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.status = 200
+            test_res = self.client.post(
+                "/api/plugins/zerofactory/settings/langfuse/test",
+                json={
+                    "base_url": "https://cloud.langfuse.com",
+                    "public_key": "invalid_key_prefix",
+                    "secret_key": "sk-lf-123",
+                },
+            )
         self.assertEqual(test_res.status_code, 200)
         self.assertFalse(test_res.json()["ok"])
         self.assertIn("Invalid key format", test_res.json()["error"])

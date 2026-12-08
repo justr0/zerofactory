@@ -108,11 +108,31 @@ The dispatcher is opt-in (disabled by default on plugin load). Start it explicit
 ```bash
 hermes zerofactory start
 ```
+
+Run dispatch from the default Hermes profile, not a `zf-*` profile (including
+auxiliary profiles such as `zf-gatekeeper`). If the dashboard itself is running
+under a `zf-*` profile, `POST /dispatch/run` skips the shared board without
+changing tasks and returns `skipped: true` with reason `dispatcher_disabled`.
+
 Workers run with normal profile approval settings by default (`allow_unattended_approvals: false`). Start the Hermes Gateway or dashboard in another terminal:
 ```bash
 hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
+
+Board cards and task details in both dashboards show the same pipeline status,
+reason, and suggested next action. The Running lane does not prove that a
+worker is active, and an approval or auto-merge policy does not prove a PR is
+ready. Expired worker or packaging activity becomes unconfirmed; expired merge
+observations fall back to **Check PR**. Verify the current PR on GitHub.
+
+Task detail's **Discussion & Activity** shows the total stored comment count and
+opens with the newest 99 comments, displayed oldest first. Use **Load older
+comments** to prepend earlier pages without losing the latest messages. The
+task-detail and comments GET APIs cap each page at 99 and return a cursor for
+older comments; [see the API flow](docs/FLOWS.md#dashboard-discussion-and-interview-reads).
+Grill-with-Docs questions and replies are loaded separately, even when they are
+older than the discussion page. No comments are removed.
 
 ### Standalone dashboard and external worker adapter
 
@@ -130,7 +150,7 @@ GitHub issue sync is POST-only (`/boards/{slug}/sync-gh-issues`); the legacy GET
 form is no longer available.
 
 Workers default to Hermes. Prompts are written to a private UTF-8 file under
-`$HERMES_HOME/logs/worker_<task_id>.prompt` and supplied on stdin; Hermes reads
+`$HERMES_HOME/logs/worker_<task_id>.<group_token>.prompt` and supplied on stdin; Hermes reads
 the file with `--query-file`, so prompt size is not constrained by command-line
 argument limits. To use an external foreground worker, set
 `ZEROFACTORY_WORKER_COMMAND` to its executable and `ZEROFACTORY_WORKER_ARGS` to a
@@ -204,7 +224,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 
 | UI Column | Purpose | Stages (`task.stage`) |
 |---|---|---|
-| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by urgency) | `awaiting_merge` (PR ready to merge) ➔ `spec_approval` ➔ `interview` ➔ `blocked` ➔ `triage` |
+| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by urgency) | `awaiting_merge` (check PR on GitHub) ➔ `spec_approval` ➔ `interview` ➔ `blocked` ➔ `triage` |
 | **`Todo`** | AI execution queue waiting for concurrency slots | `grill` (`zf-orchestrator`), `spec_draft` (`zf-orchestrator`), `spec_audit` (`zf-goldfish`), `building` (`zf-builder`), `review` (`zf-reviewer`), `recovery` (`zf-orchestrator`) |
 | **`Running`** | Active AI worker sessions & deterministic packaging | `grill`, `spec_draft`, `spec_audit`, `building`, `packaging` (precommit & PR, 0 LLM tokens), `review`, `recovery` |
 | **`Done`** | Terminal completed & merged tasks | `done` |
@@ -242,7 +262,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 2. **Sequential EGM Triage Pipeline (`spec_draft` ➔ `spec_audit` ➔ `spec_approval`)**:
    - **Elephant Drafting (`zf-orchestrator`)**: Drafts an end-to-end technical specification, system contracts, **Existing Code to Reuse** inventory, **Do Not Touch / Non-Goals** negative scope, and acceptance criteria. Pauses in `Human` (`interview`) if operator clarification is needed.
    - **Goldfish Spec Audit (`zf-goldfish`)**: Performs an adversarial, zero-context review enforcing the Ponytail 7-Rung Ladder of Laziness, reuse/negative-scope boundaries, and concrete testability criteria.
-   - **Human Release Gate (`spec_approval`)**: A human operator approves the spec via web UI or CLI (`hermes zerofactory approve <task_id>`), promoting single-repo tasks directly to `Todo` (`building`, `zf-builder`) or atomically decomposing multi-repo epics into sibling sub-tasks. Rejecting a spec (`reject`) or requesting changes on a PR automatically records the human feedback as a deduplicated `rejected_path` board memory so future runs avoid repeating the same mistake.
+   - **Human Release Gate (`spec_approval`)**: Approve the audited spec in the dashboard or with `hermes zerofactory approve <task_id>` to release implementation (use `approve --split` for an EGM split). Or request another revision with feedback in the dashboard or with `hermes zerofactory reject <task_id> --feedback "…"`. Every accepted request is recorded in the discussion and increments the visible human revision count. There is no fixed cap on operator requests: each returns to `zf-orchestrator` and goes through another Goldfish audit before the next human decision. Worker retry and PR review limits are separate and unchanged. Recover on a parked, unapproved EGM task resumes drafting or auditing, not building. Spec rejections and human PR change requests also feed deduplicated `rejected_path` board memory.
 3. **Autonomous Execution (`Running`)**: The dispatcher validates dependencies, enforces valid `(status, assignee)` invariants (`resolve_status_assignee()`), provisions an isolated Git worktree, and launches the stage's owning agent.
    - **Global LLM capacity**: Settings → Global Max Concurrent LLM Workers caps agent-running tasks and in-flight improvement scanners across all boards. Deterministic `packaging` (`running` + `awaiting_pr`) consumes no LLM slot, but still counts toward Max Active Tasks (task WIP) and per-board running limits. For example, with a cap of 3, two agent-running tasks and one scanner leave no slot for further tasks or scanners. No-Agent queue checks do not consume LLM capacity.
    - Each dispatch gets a unique worker execution identity, written as a two-line header at the top of the worker prompt (and exported to the worker process as `ZEROFACTORY_WORKER_EXECUTION_ID`, which a Hermes session's shell commands do not inherit). Agent `move running` / `move done` reports require that current identity and matching task ownership; assignment-role equality alone is insufficient, and the API serializes this ownership check with dispatcher claims/recovery. Late or untracked workers cannot claim or complete a task. The CLI resolves the identity in this order: `--execution-id`, then `ZEROFACTORY_WORKER_EXECUTION_ID`, then the newest dispatch header in the reporting agent's own session transcript (`HERMES_SESSION_ID`, read from the agent profile's `state.db` — never another profile's or the global one). A worker whose session holds a stale dispatch must pass `--execution-id` explicitly. Missing or stale identity is recorded as `move_rejected` (`Completion ignored: no matching dispatcher-tracked worker execution`).
@@ -256,6 +276,9 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
    - **1-Attempt Guardrail & Escalation**: Autonomous orchestrator recovery is strictly capped at **1 attempt** per task. If a recovered task exhausts retries a second time, it moves directly to `Human` (`blocked`).
 6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`). Recovery requeues without signaling a live worker group; dispatch waits for a validated previous worker process group to exit, then clears stale worker/session markers before respawning.
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required).
+
+`PATCH /tasks/{id}` rejects the `blocked_reason` and `blocked_reason_type` metadata fields (HTTP 400). To change the reason, use `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
+Read previous reasons in the dashboard under **Activities → Timeline**.
 
 ---
 

@@ -71,6 +71,53 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Pipeline Status
+
+Task list, detail and session reads expose `pipeline_status`: `key`, `label`,
+`reason`, `next_action`, `activity`, `active_session_id`, and `valid_until`.
+For timed snapshots, subtract server `observed_at` from `valid_until` (Unix
+seconds), then subtract monotonic time elapsed since request start. Both
+dashboards stop claiming active work or merge readiness after expiry, even
+when refresh fails. Task rows and batched SQLite facts share a snapshot; the
+projection makes no live GitHub request.
+
+Only a matching `active_session_id` marks a session ongoing. Fresh
+`activity: "worker"` with `worker_execution_id` exposes Stop; dispatcher
+packaging does not. `POST /tasks/{task_id}/stop` accepts that ID as optional
+`expected_execution_id`. A stale or unconfirmed execution returns 409 without
+stopping it; refresh before retrying. Omission retains legacy behavior.
+Existing lanes, session history and auto-merge badges do not prove activity
+or merge readiness; **Check PR** asks the operator to verify GitHub state.
+
+### Dashboard Discussion and Interview Reads
+
+The embedded and standalone dashboards share the same task router.
+`GET /tasks/{task_id}` returns the newest comment page inside `task`.
+`GET /tasks/{task_id}/comments` returns that page at the top level or seeks strictly
+older when given both `before_created_at` and `before_id`. Both GETs default
+`limit` to 99 and clamp larger positive integers to 99; invalid limits or
+partial/invalid cursor pairs return 422.
+
+Pages are ordered by `(created_at DESC, id DESC)`. `comment_count` counts all
+stored comments for the task, and `next_cursor` is the last returned row's
+`{created_at, id}` when another page exists, otherwise `null`. The modal shows
+the total and reverses each page for chronological display. **Load older
+comments** prepends to the loaded history; comments inserted ahead of the cursor
+appear after reopening or refreshing task details, not while paging backwards.
+Session polling does not reset the discussion.
+
+`GET /tasks/{task_id}/interview` returns `{ok, question, reply, active_interview,
+question_id}` independently of discussion pagination, without changing comments.
+It selects the latest Grill-with-Docs question and earliest matching reply, or
+the metadata fallback when neither a question comment nor a recorded reply
+exists. Absent fields are `null`.
+
+`question_id` (`interview_question_id` in details and session status) is the
+comment ID or an opaque `metadata:` token while awaiting input, otherwise
+`null`. Send it with `POST /tasks/{task_id}/interview-reply` to reject stale
+answers with 409 and no changes; refresh and review before retrying. Omission
+retains legacy behavior.
+
 ---
 
 ## 2. Board & Task Model
@@ -428,6 +475,14 @@ flowchart LR
   (`POST /tasks/{id}/reject`) and human GitHub `CHANGES_REQUESTED` review comments automatically
   persist a deduplicated `rejected_path` memory into `board_memories` + Mem0 so future runs on
   the board avoid repeating rejected approaches.
+
+### Human-requested EGM revisions
+
+At an open `spec_approval` gate, an operator can approve (including EGM splits) or request another revision. `POST /tasks/{id}/reject` trims and records the feedback in a task comment, increments `revision_count`, and queues Elephant drafting. Elephant sees the prior draft; both Elephant and Goldfish see the full accepted feedback before a limited excerpt of recent discussion. This does not shorten the discussion shown to the operator.
+
+Elephant must save a nonblank spec, even if unchanged, before Goldfish can audit it. If Elephant needs clarification, it must post a fresh question before handing the task back; the operator’s reply resumes the revision with its prior draft and feedback. Missing worker output uses the existing retry budget. Goldfish opens the next human gate, but its recommendation never starts another revision on its own. Stop parks a pending spec; an operator can Recover to resume drafting or auditing without releasing implementation. Worker retries, autonomous recovery limits, and PR review caps are independent of the uncapped human count.
+
+Each audit opens a new `spec_approval_gate_id`. Approve and reject accept an optional `expected_spec_approval_gate_id`: omit it to act on the gate open at write time, or send the displayed ID (`null` only for a legacy gate with no ID). Stale decisions fail with HTTP 409. Repository targets and spec text cannot change under an audit or open gate; park and redraft to change the scope. An EGM split requires explicit linked targets from the audited task, not the board's current repository list.
 
 ---
 

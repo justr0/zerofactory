@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import ExitStack
 import json
 import shutil
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 import pytest
 from fastapi import FastAPI
@@ -47,9 +48,7 @@ def _start_http_bridge(
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length > 0 else b""
             headers = {
-                k: v
-                for k, v in self.headers.items()
-                if k.lower() not in ("host", "content-length")
+                k: v for k, v in self.headers.items() if k.lower() != "content-length"
             }
             resp = client.request(
                 self.command, self.path, content=body, headers=headers
@@ -129,8 +128,9 @@ def _build_test_app() -> FastAPI:
       hooks: window.React,
       fetchJSON: async function(url, opts) {
         const res = await fetch(url, opts || {});
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.error || "HTTP " + res.status);
+        return data;
       },
       utils: {}
     };
@@ -289,6 +289,1088 @@ def test_board_creation_git_slug_fallbacks_playwright(tmp_path, monkeypatch):
         thread.join(timeout=5)
 
 
+def test_spec_revision_dialog_rejects_superseded_gate_playwright(
+    make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    title = "Spec with an open revision dialog"
+    task_id = make_dashboard_task(title, status="triage", assignee="human")
+    metadata = {
+        "triage_phase": "human_approval",
+        "specification": "Audited draft",
+        "revision_count": 2,
+    }
+
+    def open_gate(gate_id):
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            **metadata,
+                            "spec_approval_gate_id": gate_id,
+                            "specification": f"Draft for {gate_id}",
+                        }
+                    ),
+                    task_id,
+                ),
+            )
+
+    open_gate("first-audit")
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    path = f"{task_path}/reject"
+    interview_path = f"{task_path}/interview"
+    page.goto(url)
+    card = f'[role="button"][aria-label$="{title}"]'
+    with _expect_response(page, interview_path):
+        page.locator(card).click()
+    revision = page.get_by_role("button", name="Request Revision")
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Split into Todo")).to_have_count(0)
+    revision.click()
+    open_gate("second-audit")  # A rerun replaces the gate without incrementing history.
+    feedback = page.get_by_placeholder(
+        "Describe what needs to change in the specification..."
+    )
+    send = page.get_by_role("button", name="Send Revision Feedback")
+    feedback.fill("Clarify the accepted input.")
+    with (
+        _expect_response(page, path, "POST") as stale,
+        _expect_response(page, interview_path),
+    ):
+        send.click()
+    assert stale.value.status == 409
+    assert (
+        stale.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "first-audit"
+    )
+    expect(page.get_by_text("Revision request failed:", exact=False)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    expect(page.get_by_text("Human revisions: 2", exact=True)).to_be_visible()
+    revision.click()
+    feedback.fill("Clarify the updated input.")
+    with (
+        _expect_response(page, path, "POST") as accepted,
+        _expect_response(page, interview_path) as interview,
+    ):
+        send.click()
+    assert accepted.value.status == 200
+    assert (
+        accepted.value.request.post_data_json["expected_spec_approval_gate_id"]
+        == "second-audit"
+    )
+    expect(page.get_by_text("Human revisions: 3", exact=True)).to_be_visible()
+    expect(page.get_by_text("Draft for second-audit", exact=True)).to_be_visible()
+    # Give the interview panel a render after its refreshed read finishes.
+    interview.value.finished()
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame("
+        "() => requestAnimationFrame(resolve)))"
+    )
+    dialog = page.get_by_role("dialog")
+    for action in ("Grill Me", "Run EGM Spec"):
+        expect(dialog.get_by_role("button", name=action)).to_have_count(0)
+
+    dialog.get_by_role("button", name="Close dialog").click()
+    todo = page.get_by_role("heading", name="Todo", exact=True)
+    todo_card = todo.locator("xpath=../../..").locator(card)
+    human = page.get_by_role("heading", name="Human", exact=True)
+    with _expect_response(page, f"{task_path}/move", "POST") as moved:
+        todo_card.drag_to(human)
+    assert moved.value.status == 409
+    expect(page.get_by_text("Failed to move task:", exact=False)).to_be_visible()
+    expect(todo_card).to_be_visible()
+    task = page.request.get(urljoin(page.url, task_path)).json()["task"]
+    assert task["metadata"] == accepted.value.json()["metadata"]
+    feedback_id = task["metadata"]["spec_revision_comment_id"]
+    comments = {row["id"]: row["body"] for row in task["comments"]}
+    assert comments[feedback_id].endswith("Clarify the updated input.")
+
+
+def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    title = "Task with long discussion"
+    task_id = make_dashboard_task(title)
+    insert = "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)"
+    question = "Grill-with-Docs: Decision Required\n**Question:** Which strategy?"
+    reply = "[Grill-with-Docs Human Response] Option A: Stable keys"
+    with get_db_conn() as conn, conn:
+        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
+        conn.executemany(
+            insert,
+            [
+                (1, task_id, "zf-orchestrator", question, 100),
+                (2, task_id, "human", reply, 100),
+                *(
+                    (i, task_id, "zf-builder", "Repeated note", 100 + i // 4)
+                    for i in range(3, 221)
+                ),
+            ],
+        )
+
+    dialog = _open_paused_dashboard(page, url)
+    card = page.locator(f'[role="button"][aria-label$="{title}"]')
+    card.click()
+    text = dialog.get_by_text
+    close = dialog.get_by_role("button", name="Close dialog")
+    older = dialog.get_by_role("button", name="Load older comments")
+    rows = dialog.locator("[data-comment-id]")
+
+    def assert_ids(expected):
+        expect(rows).to_have_count(len(expected))
+        ids = rows.evaluate_all("rows => rows.map(row => +row.dataset.commentId)")
+        assert ids == expected
+
+    expect(text("Discussion & Activity (220)")).to_be_visible()
+    expect(text("Which strategy?", exact=True)).to_be_visible()
+    expect(text("Decision Recorded", exact=True)).to_be_visible()
+    expect(text(reply)).to_be_visible()
+    assert_ids(list(range(122, 221)))
+
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            insert,
+            [
+                (221, task_id, "user", "Newest insert", 156),
+                (222, task_id, "user", "Tied insert", 130),
+            ],
+        )
+
+    older_route = f"**/tasks/{task_id}/comments?before_created_at=*"
+    page.route(older_route, lambda route: route.fulfill(status=503), times=1)
+    older.click()
+    expect(page.get_by_text("Failed to load older comments")).to_be_visible()
+    expect(older).to_be_enabled()
+    assert_ids(list(range(122, 221)))
+
+    older.click()
+    assert_ids(list(range(23, 221)))
+    older.click()
+    assert_ids(list(range(1, 221)))
+    expect(older).to_have_count(0)
+    expect(text("Discussion & Activity (222)")).to_be_visible()
+    # The same poll must expose new lifecycle controls without reloading discussion.
+    approve = dialog.get_by_role("button", name="Approve Spec")
+    expect(approve).to_have_count(0)
+    metadata = {
+        "triage_phase": "human_approval",
+        "awaiting_approval": True,
+        "specification": "Retain stable keys across imports.",
+    }
+    triage_update = "UPDATE tasks SET status = 'triage', assignee = 'human', metadata = ? WHERE id = ?"
+    with get_db_conn() as conn, conn:
+        conn.execute(triage_update, (json.dumps(metadata), task_id))
+    page.clock.fast_forward(8000)
+    expect(approve).to_be_visible()
+    expect(dialog.get_by_role("button", name="Request Revision")).to_be_visible()
+    expect(text(metadata["specification"], exact=True)).to_be_visible()
+    expect(text("Discussion & Activity (222)")).to_be_visible()
+    expect(older).to_have_count(0)
+    assert_ids(list(range(1, 221)))
+
+    close.click()
+    card.click()
+    expect(text("Discussion & Activity (222)")).to_be_visible()
+    assert_ids([222, *range(124, 222)])
+
+    def hold_older_page():
+        held = _hold_response(page, older_route, older.click)
+        expect(older).to_be_disabled()
+        return held
+
+    # Hold an older response across closing and reopening the modal.
+    held = hold_older_page()
+    # Reopen on a newly pending interview, then answer it in the modal.
+    with get_db_conn() as conn, conn:
+        conn.execute(triage_update, (json.dumps({"awaiting_interview": True}), task_id))
+        conn.execute(
+            insert,
+            (
+                223,
+                task_id,
+                "zf-orchestrator",
+                question + "\n- **Option A:** New keys",
+                int(time.time()),
+            ),
+        )
+    close.click()
+    card.click()
+    expect(text("Discussion & Activity (223)")).to_be_visible()
+    _release_response(page, held)
+    expect(text("Awaiting Human Input", exact=True)).to_be_visible()
+    assert_ids([*range(124, 222), 223])
+
+    # Hold another page during the reply-triggered detail reload.
+    held = hold_older_page()
+    dialog.get_by_role("button", name="Choose Option A").click()
+    expect(text("Discussion & Activity (224)")).to_be_visible()
+    expect(text("Decision Recorded", exact=True)).to_be_visible()
+    expect(older).to_be_enabled()
+    _release_response(page, held)
+    assert_ids([*range(125, 222), 223, 224])
+
+
+@pytest.fixture(params=["embedded", "standalone"])
+def playwright_dashboard(request):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    if request.param == "standalone":
+        from dashboard.standalone import app
+
+    else:
+        if not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
+            pytest.skip("React UMD assets not found in node_modules")
+        app = _build_test_app()
+
+    httpd, thread, port = _start_http_bridge(app)
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=_find_chromium_executable()
+            )
+            yield browser.new_page(), sync_api.expect, f"http://127.0.0.1:{port}/"
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def make_dashboard_task(api_client, default_board):
+    def create(title, **fields):
+        response = api_client.post(
+            "/api/plugins/zerofactory/tasks",
+            json={"title": title, "board_slug": default_board, **fields},
+        )
+        return response.raise_for_status().json()["id"]
+
+    return create
+
+
+def _expect_response(page, path, method="GET", *, status=None):
+    return page.expect_response(
+        lambda response: (
+            response.request.method == method
+            and urlparse(response.url).path == path
+            and (status is None or response.status == status)
+        )
+    )
+
+
+def _hold_response(page, pattern, trigger):
+    held = []
+    page.route(pattern, lambda route: held.append(route), times=1)
+    with page.expect_request(pattern):
+        trigger()
+    deadline = time.monotonic() + 5
+    while not held and time.monotonic() < deadline:
+        page.wait_for_timeout(10)
+    assert held, f"No route intercepted for {pattern}"
+    return held[0], held[0].fetch()
+
+
+def _release_response(page, held):
+    route, response = held
+    with page.expect_event("requestfinished", lambda req: req == route.request):
+        route.fulfill(response=response)
+    page.clock.run_for(100)
+
+
+def _post_comment(api_client, path, body, author="user"):
+    return api_client.post(
+        f"{path}/comments", json={"author": author, "body": body}
+    ).raise_for_status()
+
+
+def _open_paused_dashboard(page, url, at=None):
+    at = at or datetime.now(timezone.utc) + timedelta(seconds=1)
+    page.clock.install(time=at - timedelta(seconds=1))
+    page.clock.pause_at(at)
+    page.goto(url)
+    return page.get_by_role("dialog")
+
+
+@pytest.mark.parametrize("action", ["manual", "watchdog", "start"])
+def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, action):
+    page, expect, url = playwright_dashboard
+    if action == "start":
+        page.route(
+            "**/setup/status",
+            lambda route: route.fulfill(json={"ok": True, "profiles_ready": True}),
+        )
+    dialog = _open_paused_dashboard(page, url)
+    if action == "manual":
+        endpoint = "dispatch/run"
+        trigger = page.get_by_title(
+            "Trigger a single Zero Factory Dispatcher Cycle now"
+        )
+        summary = success = (
+            "Dispatch cycle complete: 0 unblocked, 0 promoted, 0 dispatched, "
+            "0 reaped, 0 PRs, 0 scans."
+        )
+    elif action == "watchdog":
+        job = "zero-factory-task-queue-check"
+        endpoint = f"cron/{job}/run"
+        page.get_by_title(
+            "Configure built-in Cron schedules and periodic automation"
+        ).click()
+        dialog.get_by_placeholder("Search jobs by name or ID...").fill(job)
+        trigger = dialog.get_by_title("Run this job immediately")
+        summary = "Dispatched cycle: 0 reaped, 0 dispatched"
+        success = "Job completed successfully (running)"
+    else:
+        endpoint = "dispatch/start"
+        trigger = page.get_by_title(
+            "Start the continuous background dispatcher loop (30s interval)"
+        )
+
+    path = f"/api/plugins/zerofactory/{endpoint}"
+    toast = page.get_by_role("status")
+    restart = "Hermes home changed; restart the process before dispatching."
+
+    def respond(payload, status=200):
+        page.route(
+            f"**{path}",
+            lambda route: route.fulfill(status=status, json=payload),
+            times=1,
+        )
+        with _expect_response(page, path, "POST", status=status):
+            trigger.click()
+        expect(trigger).to_be_enabled()
+
+    respond({"detail": restart}, 409)
+    expect(page.get_by_role("alert")).to_contain_text(restart)
+    expect(toast).not_to_be_visible()
+    if action == "start":
+        return
+
+    for reason, message in {
+        "dispatcher_disabled": "Dispatch skipped: use the default-profile dashboard to run the dispatcher.",
+        "concurrent_cycle_active": "Dispatch skipped: another cycle is already running.",
+        None: success,
+    }.items():
+        if reason:
+            payload = {"ok": True, "skipped": True, "reason": reason}
+            if action == "watchdog":
+                payload["message"] = f"Dispatch skipped: {reason}"
+        else:
+            payload = {"ok": True, "message": summary}
+        respond(payload)
+        expect(toast).to_have_text(message)
+        expect(toast).to_be_visible()
+        if reason:
+            expect(page.get_by_text(success, exact=True)).not_to_be_visible()
+
+
+def test_task_pr_url_poll_preserves_draft_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
+
+    initial, unedited, concurrent, draft, other = (
+        f"https://github.com/example/repo/pull/{number}" for number in range(1, 6)
+    )
+
+    task_id = make_dashboard_task("Task with editable PR", pr_url=initial)
+    other_id = make_dashboard_task("Task with a different PR", pr_url=other)
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+
+    dialog = _open_paused_dashboard(page, url)
+    field = dialog.get_by_placeholder("e.g. https://github.com/owner/repo/pull/123")
+    server_link = dialog.get_by_role("link", name="Open Link")
+
+    def update_server_url(pr_url):
+        api_client.patch(task_path, json={"pr_url": pr_url}).raise_for_status()
+        page.clock.fast_forward(8_000)
+        expect(server_link).to_have_attribute("href", pr_url)
+
+    page.get_by_role("button", name=f"Open task {task_id}:").click()
+    expect(field).to_have_value(initial)
+    update_server_url(unedited)
+    expect(field).to_have_value(unedited)
+
+    field.fill(draft)
+    update_server_url(concurrent)
+    expect(field).to_be_focused()
+    expect(field).to_have_value(draft)
+    with _expect_response(page, task_path, "PATCH") as saved:
+        field.press("Enter")
+    assert saved.value.ok
+    expect(server_link).to_have_attribute("href", draft)
+
+    field.fill(initial)
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    page.get_by_role("button", name=f"Open task {other_id}:").click()
+    expect(field).to_have_value(other)
+
+
+def test_open_task_polls_linked_blockers_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+
+    base = "/api/plugins/zerofactory/tasks"
+    child_title, parent_title = "Queued dependent task", "Prerequisite task"
+
+    queued = {"status": "todo", "assignee": "zf-builder"}
+    child_id = make_dashboard_task(child_title, **queued)
+    parent_id = make_dashboard_task(parent_title, **queued)
+    dependency_path = f"{base}/{child_id}/dependencies"
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            [(child_id, "human", f"Discussion note {i}", i) for i in range(100)],
+        )
+
+    dialog = _open_paused_dashboard(page, url)
+    page.get_by_role("button", name=f"Open task {child_id}:").click()
+
+    status = dialog.locator("[data-pipeline-status]")
+    upstream_heading = dialog.get_by_text("Upstream Dependencies:", exact=True)
+    upstream = upstream_heading.locator("..")
+    parent = upstream.get_by_text(parent_title, exact=True)
+    oldest_comment = dialog.get_by_text("Discussion note 0", exact=True)
+    draft = dialog.get_by_placeholder("Write a note or comment...")
+    draft_text = "Keep this discussion draft while links change."
+
+    queued_label = "Queued for implementation"
+    expect(status).to_contain_text(queued_label)
+    expect(upstream_heading).to_have_count(0)
+    expect(oldest_comment).to_have_count(0)
+    dialog.get_by_role("button", name="Load older comments").click()
+    expect(oldest_comment).to_be_visible()
+    draft.fill(draft_text)
+
+    api_client.post(
+        dependency_path, json={"parent_id": parent_id, "link_type": "blocks"}
+    ).raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(status).to_contain_text("Waiting on dependencies")
+    expect(status).to_contain_text("Inspect the linked blocking tasks.")
+    expect(parent).to_be_visible()
+    expect(upstream.get_by_text(f"#{parent_id}", exact=True)).to_be_visible()
+    expect(upstream.get_by_text("🔴 Blocks", exact=True)).to_be_visible()
+
+    api_client.post(
+        f"{base}/{parent_id}/move", json={"status": "done", "actor": "user"}
+    ).raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(status).to_contain_text(queued_label)
+    expect(parent).to_be_visible()
+    expect(upstream.get_by_text("done", exact=True)).to_be_visible()
+
+    api_client.delete(f"{dependency_path}/{parent_id}").raise_for_status()
+    page.clock.fast_forward(8_000)
+    expect(upstream_heading).to_have_count(0)
+    expect(status).to_contain_text(queued_label)
+    expect(oldest_comment).to_be_visible()
+    expect(draft).to_have_value(draft_text)
+
+
+def test_pipeline_status_on_cards_and_details(
+    api_client,
+    default_board,
+    make_dashboard_task,
+    initialized_db,
+    playwright_dashboard,
+    monkeypatch,
+    request,
+):
+    from dashboard import pipeline_status
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks
+    from dispatcher import pipeline_observation
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    page, expect, url = playwright_dashboard
+
+    now = int(time.time())
+    server_now = now
+    monkeypatch.setattr(pipeline_status, "time", lambda: server_now)
+    base = "/api/plugins/zerofactory/tasks"
+    first_pr, second_pr, third_pr = (
+        f"https://github.com/example/repo/pull/{i}" for i in (1, 2, 3)
+    )
+
+    worker, stale, packaging = map(
+        make_dashboard_task,
+        ("Verified worker", "Unverified worker", "Dispatcher packaging"),
+    )
+    parked = make_dashboard_task(
+        "Approved PR",
+        status="blocked",
+        assignee="human",
+        pr_url=first_pr,
+        metadata={"blocked_reason_type": "approved"},
+    )
+    execution = "execution-1"
+    session = dict(session_id="session-1", status="ongoing", pid=12345, started_at=now)
+    with get_db_conn() as conn, conn:
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.executemany(
+            "UPDATE tasks SET status='running', assignee='zf-builder', worker_pid=12345, started_at=?, metadata=? WHERE id=?",
+            [
+                (
+                    now,
+                    json.dumps({"sessions": [session], "worker_execution_id": token}),
+                    task_id,
+                )
+                for task_id, token in (
+                    (worker, execution),
+                    (stale, "unconfirmed-execution"),
+                )
+            ],
+        )
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
+
+    def begin_packaging(task_id):
+        # Simulate dispatcher handoff after exit; the task API doesn't write
+        # worker lifecycle columns or publish dispatcher packaging evidence.
+        with get_db_conn() as conn:
+            conn.execute(
+                "UPDATE tasks SET status='running', assignee='zf-builder', worker_pid=NULL, started_at=NULL, metadata=? WHERE id=?",
+                ('{"awaiting_pr": true}', task_id),
+            )
+            conn.commit()
+            task_row = conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            finish = pipeline_observation.begin_packaging(
+                task_row, initialized_db, conn
+            )
+        assert finish is not None
+        request.addfinalizer(finish)
+
+    begin_packaging(packaging)
+    fence = pipeline_observation.begin_pr_observation(row, initialized_db)
+    assert fence is not None
+    pipeline_observation.publish_pr_observation(
+        parked,
+        initialized_db,
+        fence,
+        {
+            "result": "manual",
+            "pr": ["example", "repo", 1],
+            "node": "PR_test",
+            "head": "a" * 40,
+            "observed": now - pipeline_status.PR_OBSERVATION_TTL + 9,
+        },
+    )
+    # The legacy progress data claims both sessions are live, but only one has proof.
+    monkeypatch.setattr(
+        pipeline_status,
+        "worker_active",
+        lambda task, db: task["id"] == worker and task["worker_pid"] == session["pid"],
+    )
+    progress = {"has_session": True, "is_alive": True, "sessions": [session]}
+    monkeypatch.setattr(
+        tasks, "resolve_task_session_progress", lambda *a, **kw: progress
+    )
+
+    browser_now = datetime.fromtimestamp(now - 300, timezone.utc)
+    dialog = _open_paused_dashboard(page, url, at=browser_now)
+    assert page.evaluate("Date.now()") == (now - 300) * 1000
+
+    def card(task):
+        return page.get_by_role("button", name=f"Open task {task}:")
+
+    def stop(scope):
+        return scope.get_by_role("button", name="Stop current task worker")
+
+    def fail_polls(ms, *paths):
+        page.route(
+            lambda url: urlparse(url).path in paths,
+            lambda route: route.fulfill(status=503),
+        )
+        with ExitStack() as waits:
+            for path in paths:
+                waits.enter_context(_expect_response(page, path, status=503))
+            page.clock.fast_forward(ms)
+
+    status = "[data-pipeline-status]"
+    detail_status = dialog.locator(status)
+    close = dialog.get_by_role("button", name="Close dialog")
+    ongoing = dialog.get_by_text("Ongoing Execution", exact=False)
+    packaging_label = "Packaging in progress"
+    parked_status = card(parked).locator(status)
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    card(parked).click()
+    expect(detail_status).to_contain_text("Verify the PR on GitHub")
+    parked_path = f"{base}/{parked}"
+    # Cached PR evidence must expire even while all refreshes fail.
+    fail_polls(8000, base, parked_path, f"{parked_path}/session")
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    expect(detail_status).to_contain_text("Verify the PR on GitHub")
+    page.clock.fast_forward(2000)
+    server_now += 10
+    expect(detail_status).to_contain_text("Check the PR on GitHub.")
+    expect(parked_status).to_contain_text("Check PR")
+    close.click()
+
+    for task, card_label, detail_label in (
+        (stale, "No active worker confirmed", "Inspect the task activity."),
+        (packaging, packaging_label, packaging_label),
+    ):
+        expect(card(task).locator(status)).to_contain_text(card_label)
+        expect(stop(card(task))).to_have_count(0)
+        card(task).click()
+        expect(detail_status).to_contain_text(detail_label)
+        expect(ongoing).to_have_count(0)
+        expect(stop(dialog)).to_have_count(0)
+        close.click()
+
+    expect(stop(card(worker))).to_be_visible()
+    expect(stop(card(worker)).get_by_text("⏹", exact=True)).to_be_visible()
+    expect(stop(card(worker))).to_have_attribute("title", "Stop current task worker")
+    card(worker).get_by_role("heading", name="Verified worker").click()
+    expect(stop(dialog)).to_be_visible()
+    expect(stop(dialog).get_by_text("⏹", exact=True)).to_be_visible()
+    expect(stop(dialog)).to_have_attribute("title", "Stop current task worker")
+    expect(ongoing).to_be_visible()
+    worker_path = f"{base}/{worker}"
+    fail_polls(3500, worker_path, f"{worker_path}/session")
+    expect(stop(dialog)).to_be_visible()
+    page.clock.fast_forward(pipeline_status.RUNTIME_TTL * 1000 - 2500)
+    expect(detail_status).to_contain_text("Status unconfirmed")
+    expect(ongoing).to_have_count(0)
+    expect(stop(dialog)).to_have_count(0)
+    expect(detail_status.get_by_text("⏹", exact=True)).to_have_count(0)
+    close.click()
+    for task in (worker, packaging):
+        expect(card(task).locator(status)).to_contain_text("Status unconfirmed")
+    expect(stop(card(worker))).to_have_count(0)
+    expect(card(worker).locator(status).get_by_text("⏹", exact=True)).to_have_count(0)
+
+    page.unroute_all()
+    server_now = now
+    page.reload()
+    stop(card(worker)).click()
+    confirm = page.get_by_role("dialog", name="Stop AI Session")
+    expect(confirm).to_be_visible()
+    begin_packaging(worker)
+    before = api_client.get(worker_path).raise_for_status().json()["task"]
+    unchanged = ("status", "stage", "worker_pid", "metadata", "activity")
+    assert tuple(before[key] for key in unchanged[:3]) == ("running", "packaging", None)
+
+    def hold_poll():
+        return _hold_response(page, f"**{base}", lambda: page.clock.fast_forward(8000))
+
+    def expect_pr(number, pr_url):
+        expect(
+            card(parked).get_by_role("link", name=f"PR #{number}")
+        ).to_have_attribute("href", pr_url)
+        expect(parked_status).to_contain_text("Check PR")
+
+    # Hold the real PR #1 payload until after the next poll renders PR #2.
+    expect(parked_status).to_contain_text("Waiting for Merge")
+    old = hold_poll()
+    api_client.patch(parked_path, json={"pr_url": second_pr}).raise_for_status()
+    page.clock.fast_forward(8000)
+    expect_pr(2, second_pr)
+    _release_response(page, old)
+    expect_pr(2, second_pr)
+
+    # Confirmation must send the execution it opened for, not the refreshed projection.
+    expect(card(worker).locator(status)).to_contain_text(packaging_label)
+    with _expect_response(page, f"{worker_path}/stop", "POST") as rejected:
+        confirm.get_by_role("button", name="Stop Session").click()
+    conflict = rejected.value
+    query = dict(parse_qsl(urlparse(conflict.url).query))
+    assert query["expected_execution_id"] == execution
+    assert conflict.status == 409
+    after = api_client.get(worker_path).raise_for_status().json()["task"]
+    assert all(after[key] == before[key] for key in unchanged)
+
+    departed = hold_poll()
+    api_client.patch(parked_path, json={"pr_url": third_pr}).raise_for_status()
+    selector = page.locator('button[aria-haspopup="listbox"]')
+    selector.click()
+    page.get_by_text(default_board, exact=True).click()
+    expect_pr(3, third_pr)
+    selector.click()
+    # Return to the same board scope without applying its fresh load yet.
+    _hold_response(page, f"**{base}", page.get_by_text("All Boards", exact=True).click)
+    _release_response(page, departed)
+    expect_pr(3, third_pr)
+
+
+def test_recover_pending_egm_only_when_parked_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    from dashboard.db import get_db_conn
+
+    page, expect, url = playwright_dashboard
+    running = make_dashboard_task("Running EGM specification")
+    parked = make_dashboard_task("Parked EGM specification")
+    non_egm = make_dashboard_task("Running interview preparation")
+    draft = json.dumps({"egm": True, "triage_phase": "elephant_drafting"})
+    with get_db_conn() as conn, conn:
+        conn.executemany(
+            "UPDATE tasks SET status = ?, assignee = ?, metadata = ? WHERE id = ?",
+            [
+                ("running", "zf-orchestrator", draft, running),
+                ("blocked", "human", draft, parked),
+                ("running", "zf-orchestrator", "{}", non_egm),
+            ],
+        )
+
+    base = "/api/plugins/zerofactory/tasks"
+    dialog = _open_paused_dashboard(page, url)
+    recover = dialog.get_by_role("button", name="Recover Task")
+    close = dialog.get_by_role("button", name="Close dialog")
+
+    def open_task(task_id, title, *, status, spec_required):
+        with _expect_response(page, f"{base}/{task_id}", status=200) as loaded:
+            page.get_by_role("button", name=f"Open task {task_id}:").click()
+        task = loaded.value.json()["task"]
+        assert task["status"] == status
+        assert task["spec_approval_required"] is spec_required
+        expect(dialog.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+    open_task(
+        running, "Running EGM specification", status="running", spec_required=True
+    )
+    expect(recover).to_have_count(0)
+    close.click()
+
+    open_task(
+        non_egm, "Running interview preparation", status="running", spec_required=False
+    )
+    expect(recover).to_be_enabled()
+    close.click()
+
+    open_task(parked, "Parked EGM specification", status="blocked", spec_required=True)
+    expect(recover).to_be_visible()
+    parked_path = f"{base}/{parked}"
+    with _expect_response(page, f"{parked_path}/recover", "POST") as recovered:
+        recover.click()
+    assert recovered.value.ok, recovered.value.text()
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Spec drafting queued"
+    )
+
+    task = api_client.get(parked_path).raise_for_status().json()["task"]
+    assert (task["status"], task["assignee"], task["stage"]) == (
+        "triage",
+        "zf-orchestrator",
+        "spec_draft",
+    )
+    assert task["spec_approval_required"] is True
+    assert task["metadata"]["triage_phase"] == "elephant_drafting"
+
+
+def test_interview_read_failure_retries_without_dispatching_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
+
+    tasks_path = "/api/plugins/zerofactory/tasks"
+    pending_title = "Triage with a pending design decision"
+    empty_title = "Triage with no interview"
+    approval_title = "Specification approval with an answered interview"
+
+    def create(title, **metadata):
+        task_id = make_dashboard_task(
+            title, status="triage", assignee="human", metadata=metadata
+        )
+        return f"{tasks_path}/{task_id}"
+
+    task_path = create(pending_title, awaiting_interview=True)
+    create(empty_title)
+    from dashboard.db import get_db_conn
+
+    approval_path = create(approval_title)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ?",
+            (
+                json.dumps(
+                    {
+                        "triage_phase": "human_approval",
+                        "specification": "Use stable keys in the public API.",
+                    }
+                ),
+                approval_path.rsplit("/", 1)[1],
+            ),
+        )
+    interview_path = f"{task_path}/interview"
+    question = "Which key format should we use?"
+    body = (
+        "Grill-with-Docs: Decision Required\n"
+        f"**Question:** {question}\n"
+        "- **Option A:** Stable keys\n"
+        "- **Option B:** Generated keys"
+    )
+    _post_comment(api_client, task_path, body, "zf-orchestrator")
+    discussion_note = (
+        "[Grill-with-Docs Human Response] is just the label; "
+        "it does not mean Option A was selected."
+    )
+    for comment in (
+        discussion_note,
+        "🎯 **[Grill-with-Docs Human Response]**\n"
+        "**Selection:** \u00a0\nUse stable keys as a note only.",
+        "[Grill-with-Docs Human Response] Selection:\u2028Stable keys",
+    ):
+        _post_comment(api_client, task_path, comment)
+    historical_answer = "Prior interview answer: choose stable keys."
+    _post_comment(api_client, approval_path, body, "zf-orchestrator")
+    _post_comment(api_client, approval_path, historical_answer, "human")
+
+    writes = []
+
+    def record_task_write(request):
+        path = urlparse(request.url).path
+        if request.method not in ("GET", "HEAD", "OPTIONS") and any(
+            path == target or path.startswith(f"{target}/")
+            for target in (task_path, approval_path)
+        ):
+            writes.append(path)
+
+    page.on("request", record_task_write)
+    page.route(f"**{interview_path}", lambda route: route.fulfill(status=503), times=1)
+    page.goto(url)
+    with _expect_response(page, interview_path) as failed:
+        page.locator(f'[role="button"][aria-label$="{pending_title}"]').click()
+    assert failed.value.status == 503
+
+    dialog = page.get_by_role("dialog")
+    alert = dialog.get_by_role("alert")
+    retry = dialog.get_by_role("button", name="Retry", exact=True)
+    grill = dialog.get_by_role("button", name="Grill Me")
+    egm = dialog.get_by_role("button", name="Run EGM Spec")
+    rerun = dialog.get_by_role("button", name="Re-run Triage")
+    option_a = dialog.get_by_role("button", name="Choose Option A")
+    option_b = dialog.get_by_role("button", name="Choose Option B")
+
+    def expect_no_dispatch_actions():
+        for button in (grill, egm, rerun):
+            expect(button).to_have_count(0)
+        assert not writes
+
+    expect(alert).to_be_visible()
+    expect(alert).to_contain_text("Could not load the interview.")
+    expect(option_a).to_have_count(0)
+    expect_no_dispatch_actions()
+
+    with _expect_response(page, interview_path) as recovered:
+        retry.click()
+    assert recovered.value.status == 200
+    pair = recovered.value.json()
+    assert pair["question"]["body"] == body
+    assert pair["reply"] is None
+    expect(dialog.get_by_text("Awaiting Human Input", exact=True)).to_be_visible()
+    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+    expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Decision Recorded", exact=True)).to_have_count(0)
+    for option in (option_a, option_b):
+        expect(option).to_be_visible()
+        expect(option).to_be_enabled()
+    expect(alert).to_have_count(0)
+    expect_no_dispatch_actions()
+
+    close = dialog.get_by_role("button", name="Close dialog")
+    close.click()
+    page.locator(f'[role="button"][aria-label$="{empty_title}"]').click()
+    expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
+    expect(grill).to_be_enabled()
+    expect(egm).to_be_enabled()
+    expect(alert).to_have_count(0)
+
+    close.click()
+    page.locator(f'[role="button"][aria-label$="{approval_title}"]').click()
+    expect(dialog.get_by_role("button", name="Approve Spec")).to_be_enabled()
+    expect(dialog.get_by_text("Decision Recorded", exact=True)).to_be_visible()
+    answer = dialog.get_by_text(historical_answer, exact=True)
+    expect(answer).to_have_count(2)  # Interview panel and original discussion.
+    expect(answer.first).to_be_visible()
+    expect_no_dispatch_actions()
+
+
+def test_open_task_refreshes_interview_playwright(
+    api_client, make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
+    title = "Task with a live design interview"
+    task_id = make_dashboard_task(title, status="triage", assignee="human")
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    reply_path = f"{task_path}/interview-reply"
+    discussion_note = "Keep existing integrations working."
+    _post_comment(api_client, task_path, discussion_note)
+
+    def publish_question(question, option_a, option_b):
+        body = (
+            "Grill-with-Docs: Decision Required\n"
+            f"**Question:** {question}\n"
+            f"- **Option A:** {option_a}\n"
+            f"- **Option B:** {option_b}"
+        )
+        return _post_comment(api_client, task_path, body, "zf-orchestrator").json()[
+            "id"
+        ]
+
+    def mark_interview_pending():
+        api_client.patch(
+            task_path,
+            json={"assignee": "human", "metadata": {"awaiting_interview": True}},
+        ).raise_for_status()
+
+    def read_task():
+        return api_client.get(task_path).raise_for_status().json()["task"]
+
+    dialog = _open_paused_dashboard(page, url)
+    page.locator(f'[role="button"][aria-label$="{title}"]').click()
+    choose_a = dialog.get_by_role("button", name="Choose Option A")
+    expect(dialog.get_by_text("Triage Action Required")).to_be_visible()
+    expect(choose_a).to_have_count(0)
+    draft = dialog.get_by_placeholder("Write a note or comment...")
+    draft_text = "Check the migration plan with customers."
+    draft.fill(draft_text)
+
+    first_question = "Which key format should we use?"
+    publish_question(first_question, "Stable keys", "Generated keys")
+    mark_interview_pending()
+    page.clock.fast_forward(9_000)
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Answer the interview."
+    )
+    expect(dialog.get_by_text(first_question, exact=True)).to_be_visible()
+    expect(choose_a).to_be_visible()
+    expect(choose_a).to_be_enabled()
+
+    # Another operator can answer and the orchestrator can reach its next
+    # interview before the open dashboard sees the intervening triage state.
+    api_client.post(
+        reply_path, json={"selection": "Option A: Stable keys", "advance": False}
+    ).raise_for_status()
+    next_question = "How should existing keys migrate?"
+    publish_question(next_question, "Migrate on read", "Migrate in batches")
+    mark_interview_pending()
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(next_question, exact=True)).to_be_visible()
+    expect(dialog.get_by_text(first_question, exact=True)).to_have_count(0)
+    expect(choose_a).to_be_visible()
+    expect(choose_a).to_be_enabled()
+
+    # A clarification can replace an unanswered question without
+    # changing the stage or the last recorded reply.
+    before_replacement = read_task()
+    replacement = "Which keys should we migrate first?"
+    replacement_id = publish_question(
+        replacement, "Active keys first", "Oldest keys first"
+    )
+    after_replacement = read_task()
+    assert before_replacement["stage"] == after_replacement["stage"] == "interview"
+    assert (
+        before_replacement["metadata"]["last_interview_reply"]
+        == after_replacement["metadata"]["last_interview_reply"]
+    )
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(replacement, exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Active keys first", exact=True)).to_be_visible()
+    expect(dialog.get_by_text(next_question, exact=True)).to_have_count(0)
+    expect(choose_a).to_be_enabled()
+    expect(draft).to_have_value(draft_text)
+
+    # Leave the clock paused: submit the rendered choice before the
+    # next poll can learn about another replacement.
+    latest_question = "When should the migration begin?"
+    publish_question(latest_question, "On Monday", "After the release")
+    before_click = read_task()
+    with _expect_response(page, reply_path, "POST") as rejected:
+        choose_a.click()
+    assert rejected.value.status == 409
+    data = rejected.value.request.post_data_json
+    assert data["question_id"] == replacement_id
+    assert data["selection"] == "Option A: Active keys first"
+    expect(dialog.get_by_text(latest_question, exact=True)).to_be_visible()
+    expect(dialog.get_by_text("On Monday", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Active keys first", exact=True)).to_have_count(0)
+    expect(choose_a).to_be_enabled()
+    after_click = read_task()
+    for key in ("comments", "stage", "assignee", "metadata"):
+        assert after_click[key] == before_click[key]
+    expect(dialog.get_by_text(discussion_note, exact=True)).to_be_visible()
+    expect(draft).to_have_value(draft_text)
+
+
+@pytest.mark.parametrize("poll_sees_b", [False, True], ids=["skipped-B", "saw-B"])
+def test_metadata_only_interview_accepts_custom_answer_playwright(
+    api_client, make_dashboard_task, playwright_dashboard, poll_sees_b
+):
+    page, expect, url = playwright_dashboard
+    question, replacement = "Choose a migration date", "Choose a rollback date"
+    active_interview = {"question": question, "options": []}
+    task_id = make_dashboard_task(
+        "Metadata-only pending interview",
+        status="triage",
+        assignee="human",
+        metadata={"awaiting_interview": True, "active_interview": active_interview},
+    )
+    task_path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    reply_path = f"{task_path}/interview-reply"
+    posts = []
+
+    def record_reply(request):
+        if request.method == "POST" and urlparse(request.url).path == reply_path:
+            posts.append(request.post_data_json.get("question_id"))
+
+    page.on("request", record_reply)
+    dialog = _open_paused_dashboard(page, url)
+    with _expect_response(page, f"{task_path}/interview") as loaded:
+        page.get_by_role("button", name=f"Open task {task_id}:").click()
+    pair = loaded.value.json()
+    assert (pair["question"], pair["active_interview"]) == (None, active_interview)
+    question_id = pair["question_id"]
+    assert isinstance(question_id, str) and question_id.startswith("metadata:")
+    draft = dialog.get_by_placeholder("Type your custom decision")
+    submit = dialog.get_by_role("button", name="Submit Custom Answer")
+    link = dialog.get_by_role("link", name="Open Link")
+    answer = "After the release"
+
+    def replace_question(text, **fields):
+        metadata = {"active_interview": {**active_interview, "question": text}}
+        api_client.patch(
+            task_path, json={"metadata": metadata, **fields}
+        ).raise_for_status()
+
+    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+    draft.fill(answer)
+    pr_url = "https://github.com/example/repo/pull/1"
+    replace_question(replacement, pr_url=pr_url)
+    with _expect_response(page, reply_path, "POST") as rejected:
+        submit.click()
+    assert rejected.value.status == 409
+    replacement_text = dialog.get_by_text(replacement, exact=True)
+    expect(replacement_text).to_be_visible()
+    expect(link).to_have_count(0)
+    expect(draft).to_have_value(answer)
+    if poll_sees_b:
+        page.clock.fast_forward(9_000)
+        # Wait for the dialog to apply the poll, even if B is already visible.
+        expect(link).to_have_attribute("href", pr_url)
+        expect(replacement_text).to_be_visible()
+
+    replace_question(question)
+    page.clock.fast_forward(9_000)
+    expect(dialog.get_by_text(question, exact=True)).to_be_visible()
+    expect(draft).to_have_value(answer)
+    with _expect_response(page, reply_path, "POST") as submitted:
+        submit.click()
+    assert submitted.value.status == 200
+    assert posts == [question_id, question_id]
+    recorded = api_client.get(task_path).raise_for_status().json()["task"]["metadata"]
+    assert recorded["last_interview_reply"]["selection"] == f"Custom / Other: {answer}"
+
+
 def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeypatch):
     sync_api = pytest.importorskip("playwright.sync_api")
     if not (REACT_UMD.is_file() and REACT_DOM_UMD.is_file()):
@@ -402,7 +1484,7 @@ def test_task_detail_metadata_formats_and_fallbacks_playwright(tmp_path, monkeyp
                 task_card.click()
                 dialog = page.get_by_role("dialog")
                 dialog.wait_for(timeout=10000)
-                badge = dialog.get_by_title("Auto-Merge Active")
+                badge = dialog.get_by_title("Auto-merge policy (not merge readiness)")
                 banner = dialog.get_by_text("Zero Factory Defect Tracked on GitHub")
                 assert badge.count() == int(has_badge), case_name
                 assert banner.count() == int(has_defect_banner), (

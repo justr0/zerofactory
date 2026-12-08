@@ -46,18 +46,12 @@ def isolated_env() -> Iterator[dict]:
 
 @pytest.fixture(autouse=True)
 def _hermetic_dispatcher_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep dispatcher lock state out of the real ``~/.hermes``.
-
-    The dispatcher lock file lives at ``ZEROFACTORY_LOCK_PATH`` (default: the
-    Hermes home) and stop markers are written beside it.  Tests that reach
-    those code paths must not touch - or leave files in - the operator's real
-    home.  Tests about the lock itself override this with their own path.
-    """
+    """Keep dispatcher locks and shared stop markers out of the real Hermes home."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv(
         "ZEROFACTORY_LOCK_PATH", str(tmp_path / "zerofactory_dispatcher.lock")
     )
     monkeypatch.setenv("OPENWIKI_CONFIG_DIR", str(tmp_path / "openwiki-config"))
-
 
 @pytest.fixture(autouse=True)
 def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,6 +65,14 @@ def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     override this with ``monkeypatch.delenv``/``setenv`` of their own.
     """
     monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "zerofactory_default.db"))
+    # A disposable database is still the configured board for these tests.
+    # Only tests that intentionally exercise worker dispatch should set identity.
+    for key in (
+        "HERMES_PROFILE",
+        "HERMES_KANBAN_TASK",
+        "ZEROFACTORY_WORKER_EXECUTION_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 # ``Path.home()`` and ``expanduser("~")`` read ``HOME`` on POSIX but ``USERPROFILE``

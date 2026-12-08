@@ -192,6 +192,9 @@
 .pointer-events-none {
   pointer-events: none;
 }
+.visible {
+  visibility: visible;
+}
 .absolute {
   position: absolute;
 }
@@ -644,6 +647,9 @@
 }
 .flex-wrap {
   flex-wrap: wrap;
+}
+.place-items-center {
+  place-items: center;
 }
 .items-center {
   align-items: center;
@@ -1149,6 +1155,12 @@
   border-color: color-mix(in srgb, oklch(63.7% 0.237 25.331) 30%, transparent);
   @supports (color: color-mix(in lab, red, red)) {
     border-color: color-mix(in oklab, var(--color-red-500) 30%, transparent);
+  }
+}
+.border-red-500\/40 {
+  border-color: color-mix(in srgb, oklch(63.7% 0.237 25.331) 40%, transparent);
+  @supports (color: color-mix(in lab, red, red)) {
+    border-color: color-mix(in oklab, var(--color-red-500) 40%, transparent);
   }
 }
 .border-rose-300 {
@@ -1787,12 +1799,6 @@
     background-color: color-mix(in oklab, var(--color-purple-950) 60%, transparent);
   }
 }
-.bg-purple-950\/70 {
-  background-color: color-mix(in srgb, oklch(29.1% 0.149 302.717) 70%, transparent);
-  @supports (color: color-mix(in lab, red, red)) {
-    background-color: color-mix(in oklab, var(--color-purple-950) 70%, transparent);
-  }
-}
 .bg-purple-950\/80 {
   background-color: color-mix(in srgb, oklch(29.1% 0.149 302.717) 80%, transparent);
   @supports (color: color-mix(in lab, red, red)) {
@@ -1924,9 +1930,6 @@
   @supports (color: color-mix(in lab, red, red)) {
     background-color: color-mix(in oklab, var(--color-sky-950) 90%, transparent);
   }
-}
-.bg-slate-400 {
-  background-color: var(--color-slate-400);
 }
 .bg-slate-500 {
   background-color: var(--color-slate-500);
@@ -3320,8 +3323,27 @@
 .active\:bg-slate-800:active {
   background-color: var(--color-slate-800);
 }
+.enabled\:cursor-pointer:enabled {
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .enabled\:hover\:border-rose-800\/60:enabled:hover {
+    border-color: color-mix(in srgb, oklch(45.5% 0.188 13.697) 60%, transparent);
+  }
+  @supports (color: color-mix(in lab, red, red)) {
+    .enabled\:hover\:border-rose-800\/60:enabled:hover {
+      border-color: color-mix(in oklab, var(--color-rose-800) 60%, transparent);
+    }
+  }
+  .enabled\:hover\:bg-rose-900:enabled:hover {
+    background-color: var(--color-rose-900);
+  }
+}
 .disabled\:cursor-not-allowed:disabled {
   cursor: not-allowed;
+}
+.disabled\:cursor-wait:disabled {
+  cursor: wait;
 }
 .disabled\:opacity-40:disabled {
   opacity: 40%;
