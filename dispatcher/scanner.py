@@ -148,9 +148,7 @@ def _linux_scanner_scope_unit(token: str) -> str:
     return f"{_SCANNER_SCOPE_PREFIX}{token}.scope"
 
 
-def _linux_scanner_scope_command(
-    token: str, command: list[str]
-) -> list[str] | None:
+def _linux_scanner_scope_command(token: str, command: list[str]) -> list[str] | None:
     runner = shutil.which("systemd-run")
     if not _linux_scanner_scope_platform() or runner is None:
         return None
@@ -183,6 +181,7 @@ def _linux_scanner_scope_command(
         *command,
     ]
 
+
 def _linux_scanner_scope_environment(env: Mapping[str, str]) -> dict[str, str]:
     """Preserve the caller's user-manager address for the scope runner."""
     scoped_env = dict(env)
@@ -195,7 +194,6 @@ def _linux_scanner_scope_environment(env: Mapping[str, str]) -> dict[str, str]:
         if value is not None:
             scoped_env[key] = value
     return scoped_env
-
 
 
 def _query_linux_scanner_scope(token: str) -> tuple[str, str] | None:
@@ -419,8 +417,6 @@ def _stop_linux_scanner_scope(
         time.sleep(0.025)
 
 
-
-
 def _scanner_pid_file_path(logs_dir: Path, slug: str, database: Path) -> Path:
     database = _scanner_database(database)
     database_id = hashlib.sha256(str(database).encode("utf-8")).hexdigest()[:32]
@@ -450,7 +446,9 @@ def _scanner_cooldown_key(slug: str, database: str | Path) -> tuple[str, str]:
 def _scanner_identity_matches_database(
     identity: Mapping[str, Any] | None, database: Path
 ) -> bool:
-    if not isinstance(identity, Mapping) or not isinstance(identity.get("db_path"), str):
+    if not isinstance(identity, Mapping) or not isinstance(
+        identity.get("db_path"), str
+    ):
         return True
     try:
         return _scanner_database(identity["db_path"]) == database
@@ -468,7 +466,9 @@ def _scanner_registry_items(database: Path):
                 continue
         elif isinstance(key, str):
             slug = key
-            identity = vars(proc).get(_WORKER_IDENTITY_ATTR) if proc is not None else None
+            identity = (
+                vars(proc).get(_WORKER_IDENTITY_ATTR) if proc is not None else None
+            )
             if not _scanner_identity_matches_database(identity, database):
                 continue
         else:
@@ -551,8 +551,11 @@ def _scanner_windows_job_tree_active(token: str, database: Path) -> bool:
         return True
     return windows_job_tree_active(token, database)
 
+
 def _scanner_database(db_path: str | Path | None = None) -> Path:
-    return Path(db_path if db_path is not None else get_db_path()).expanduser().resolve()
+    return (
+        Path(db_path if db_path is not None else get_db_path()).expanduser().resolve()
+    )
 
 
 def _valid_scanner_job_token(token: Any) -> bool:
@@ -581,9 +584,20 @@ def _scanner_procfs_view_is_complete(proc: Path) -> bool:
             or prefix_pid != str(os.getpid()).encode()
             or not command.startswith(b"(")
             or len(stat_fields) < 20
-            or stat_fields[0] not in {
-                b"R", b"S", b"D", b"Z", b"T", b"t", b"X", b"x",
-                b"K", b"W", b"P", b"I",
+            or stat_fields[0]
+            not in {
+                b"R",
+                b"S",
+                b"D",
+                b"Z",
+                b"T",
+                b"t",
+                b"X",
+                b"x",
+                b"K",
+                b"W",
+                b"P",
+                b"I",
             }
         ):
             return False
@@ -592,9 +606,7 @@ def _scanner_procfs_view_is_complete(proc: Path) -> bool:
     if own_pid != os.getpid():
         return False
     nspid_lines = [
-        line.split()[1:]
-        for line in status.splitlines()
-        if line.startswith("NSpid:")
+        line.split()[1:] for line in status.splitlines() if line.startswith("NSpid:")
     ]
     if (
         len(nspid_lines) != 1
@@ -653,8 +665,6 @@ def _scanner_original_session_state(pid: int) -> str:
     # reparented after the scanner leader exits. Scanners do not currently run
     # in a dedicated cgroup, so a complete procfs view still cannot prove absence.
     return "unknown"
-
-
 
 
 def _identityless_scanner_tree_state(
@@ -758,8 +768,6 @@ def _scanner_tree_state(
         # Pre-scope Linux records may still have setsid() descendants.
         return "unknown"
     return state
-
-
 
 
 @dataclass(frozen=True)
@@ -883,7 +891,9 @@ def _retire_local_scanner(
             proc, job_token=local.token, db_path=database
         )
     except Exception as exc:
-        _log.warning("Could not release local scanner resources for '%s': %s", slug, exc)
+        _log.warning(
+            "Could not release local scanner resources for '%s': %s", slug, exc
+        )
     finally:
         with _scanner_registry_lock:
             if released:
@@ -897,9 +907,7 @@ def _retire_local_scanner(
     return released
 
 
-def get_active_scanner_pids(
-    *, db_path: str | Path | None = None
-) -> dict[str, int]:
+def get_active_scanner_pids(*, db_path: str | Path | None = None) -> dict[str, int]:
     """Return active scanner PIDs for this database, keyed by board slug."""
     database = _scanner_database(db_path)
     active: dict[str, int] = {}
@@ -984,8 +992,13 @@ def _get_active_pid_from_file(
             if state != "gone":
                 # Keep a Windows guard on disk until the reaper releases its
                 # resources, even if the exact local handle proves root exit.
-                if matches_local and IS_WINDOWS and (
-                    _scanner_local_tree_state(local_proc, local, slug, database) == "gone"
+                if (
+                    matches_local
+                    and IS_WINDOWS
+                    and (
+                        _scanner_local_tree_state(local_proc, local, slug, database)
+                        == "gone"
+                    )
                 ):
                     return None
                 return record.pid
@@ -1009,8 +1022,13 @@ def _get_active_pid_from_file(
             scope_managed=record.scope_managed,
         )
         if state != "gone":
-            if matches_local and IS_WINDOWS and (
-                _scanner_local_tree_state(local_proc, local, slug, database) == "gone"
+            if (
+                matches_local
+                and IS_WINDOWS
+                and (
+                    _scanner_local_tree_state(local_proc, local, slug, database)
+                    == "gone"
+                )
             ):
                 return None
             return record.pid
@@ -1167,7 +1185,6 @@ def _update_scanner_pid_file(
     return True
 
 
-
 def _parse_scanner_pid_record(raw: str) -> _ScannerPidRecord:
     """Parse a record, preserving malformed and contradictory ownership as unknown."""
     content = raw.strip()
@@ -1279,7 +1296,8 @@ def _reclaim_prior_boot_scanner_reservation(
         not record.is_reservation
         or record.job_token is None
         or (IS_WINDOWS and record.scope_managed)
-        or pid_file != _scanner_pid_file_path(get_hermes_home() / "logs", slug, database)
+        or pid_file
+        != _scanner_pid_file_path(get_hermes_home() / "logs", slug, database)
     ):
         return False
     try:
@@ -1292,7 +1310,9 @@ def _reclaim_prior_boot_scanner_reservation(
                 return False
             boot_id = record.boot_id
             if IS_WINDOWS and boot_id is None:
-                boot_id = _historical_windows_scanner_boot_id(record.job_token, database)
+                boot_id = _historical_windows_scanner_boot_id(
+                    record.job_token, database
+                )
             pattern = _WINDOWS_BOOT_ID_PATTERN if IS_WINDOWS else _LINUX_BOOT_ID_PATTERN
             if (
                 boot_id is None
@@ -1327,9 +1347,12 @@ def _unlink_scanner_pid_file(
             return True
     except OSError:
         return False
+
+
 def _legacy_pid_is_confirmed_absent(pid: int) -> bool:
     """Bare legacy PIDs prove absence only when their original session is empty."""
     return _scanner_original_session_state(pid) == "gone"
+
 
 def _unlink_legacy_scanner_pid_file(
     pid_file: Path, expected_record: _ScannerPidRecord
@@ -1351,10 +1374,7 @@ def _unlink_legacy_scanner_pid_file(
         return False
 
 
-
-def kill_board_scanner(
-    board_slug: str, *, db_path: str | Path | None = None
-) -> bool:
+def kill_board_scanner(board_slug: str, *, db_path: str | Path | None = None) -> bool:
     """Stop a scanner only when its DB-scoped process tree is identifiable."""
     database = _scanner_database(db_path)
     proc = _scanner_local_process(board_slug, database)
@@ -1389,7 +1409,8 @@ def kill_board_scanner(
         if proc is not None and not _scanner_record_matches_local(record, local):
             local_unconfirmed = (
                 local is None
-                or _scanner_local_tree_state(proc, local, board_slug, database) != "gone"
+                or _scanner_local_tree_state(proc, local, board_slug, database)
+                != "gone"
                 or not _retire_local_scanner(proc, local, board_slug, database)
             )
             # Regardless of the old tree's state, its handle is not evidence
@@ -1475,16 +1496,16 @@ def kill_board_scanner(
                 board_slug,
             )
             return False
-    if proc is not None and not _retire_local_scanner(proc, local, board_slug, database):
+    if proc is not None and not _retire_local_scanner(
+        proc, local, board_slug, database
+    ):
         return False
     if _unlink_scanner_pid_file(pid_file, record):
         cleanup_process_artifacts(f"scanner_{board_slug}")
     return True
 
 
-def reap_active_scanners(
-    *, db_path: str | Path | None = None
-) -> int:
+def reap_active_scanners(*, db_path: str | Path | None = None) -> int:
     """Reap scanner records only after confirming the complete tree is gone."""
     database = _scanner_database(db_path)
     reaped = 0
@@ -1551,15 +1572,16 @@ def reap_active_scanners(
             continue
         proc = _scanner_local_process(slug, database)
         local = _scanner_local_launch(proc, database) if proc is not None else None
-        if (
-            _scanner_record_matches_local(record, local)
-            or _scanner_reservation_matches_local(record, local)
-        ):
+        if _scanner_record_matches_local(
+            record, local
+        ) or _scanner_reservation_matches_local(record, local):
             # A matching local launch still owns its record until the local
             # reaper has also released its process resources.
             continue
         if record.pid is None:
-            if _reclaim_prior_boot_scanner_reservation(pid_file, record, slug, database):
+            if _reclaim_prior_boot_scanner_reservation(
+                pid_file, record, slug, database
+            ):
                 reaped += 1
             continue
         if record.identity is None:
@@ -1603,13 +1625,12 @@ def reap_active_scanners(
     return reaped
 
 
-
-
 def _global_llm_occupancy(
     running_agent_tasks: int, *, db_path: str | Path | None = None
 ) -> int:
     """Agent-running tasks and active scanners currently using LLM capacity."""
     return running_agent_tasks + len(get_active_scanner_pids(db_path=db_path))
+
 
 def get_scanner_cron_config(
     board_slug: str,
@@ -1766,9 +1787,7 @@ def spawn_board_scanner(
         exit_file.unlink(missing_ok=True)
     wrapped_cmd = build_shell_wrapper(cmd, exit_file)
     scope_command = (
-        _linux_scanner_scope_command(job_token, wrapped_cmd)
-        if scope_managed
-        else None
+        _linux_scanner_scope_command(job_token, wrapped_cmd) if scope_managed else None
     )
     if scope_managed and scope_command is None:
         _log.warning(
@@ -1791,9 +1810,7 @@ def spawn_board_scanner(
         },
         db_path=database,
     )
-    launch_env = (
-        _linux_scanner_scope_environment(env) if scope_managed else env
-    )
+    launch_env = _linux_scanner_scope_environment(env) if scope_managed else env
 
     workdir = str(repo_path)
 
@@ -1811,9 +1828,7 @@ def spawn_board_scanner(
     proc = None
     try:
         with open(log_file_path, "ab") as log_f:
-            if scope_managed and not _linux_scanner_scope_manager_available(
-                launch_env
-            ):
+            if scope_managed and not _linux_scanner_scope_manager_available(launch_env):
                 _log.warning(
                     "Skipping idle scanner for board '%s': systemd user manager "
                     "is unavailable",
@@ -1861,11 +1876,7 @@ def spawn_board_scanner(
                 ):
                     pid = None
                 else:
-                    pid = (
-                        error_pid
-                        if is_signal_safe_target(error_pid)
-                        else proc_pid
-                    )
+                    pid = error_pid if is_signal_safe_target(error_pid) else proc_pid
                 identity = exc.identity
                 if not (
                     isinstance(identity, Mapping)
@@ -1922,19 +1933,15 @@ def spawn_board_scanner(
         ):
             if scope_managed:
                 try:
-                    stopped = (
-                        _linux_scanner_scope_tree_state(
-                            proc,
-                            getattr(proc, "pid", None),
-                            job_token=job_token,
-                            db_path=database,
-                            identity=None,
-                            scope_managed=True,
-                        )
-                        == "gone"
-                        or _stop_linux_scanner_scope(
-                            proc, proc.pid, job_token, database, None
-                        )
+                    stopped = _linux_scanner_scope_tree_state(
+                        proc,
+                        getattr(proc, "pid", None),
+                        job_token=job_token,
+                        db_path=database,
+                        identity=None,
+                        scope_managed=True,
+                    ) == "gone" or _stop_linux_scanner_scope(
+                        proc, proc.pid, job_token, database, None
                     )
                 except Exception:
                     stopped = False

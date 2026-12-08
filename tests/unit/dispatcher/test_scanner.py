@@ -52,6 +52,7 @@ def _pid_identity(pid, slug, database, *, token=None):
         "pid_namespace": [0, 0],
     }
 
+
 def _capture_test_identity(
     proc, *, job_token, db_path, scope_managed=False, slug="board-a"
 ):
@@ -66,19 +67,14 @@ def _record_pid(pid_file):
     return None if record is None else record.pid
 
 
-
 def test_conflicting_scanner_identity_and_job_tokens_are_not_used_for_recovery(
     tmp_path, monkeypatch
 ):
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
     identity_token = uuid.uuid4().hex
     job_token = uuid.uuid4().hex
-    identity = _pid_identity(
-        515155, "board-a", database, token=identity_token
-    )
+    identity = _pid_identity(515155, "board-a", database, token=identity_token)
     pid_file.parent.mkdir(parents=True)
     pid_file.write_text(
         json.dumps(
@@ -108,7 +104,6 @@ def test_conflicting_scanner_identity_and_job_tokens_are_not_used_for_recovery(
     assert pid_file.exists()
     job_active.assert_not_called()
     group_state.assert_not_called()
-
 
 
 def test_get_scanner_cron_config_falls_back_for_invalid_numeric_settings():
@@ -187,9 +182,7 @@ def test_bad_scanner_record_retains_only_unknown_board_occupancy(
 
 def test_scanner_pid_file_replace_failure_preserves_previous_record(tmp_path):
     database = tmp_path / "state.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
     new_identity = _pid_identity(424245, "board-a", database)
     _write_pid_record(pid_file, 424244, slug="board-a", database=database)
     previous_contents = pid_file.read_text()
@@ -217,19 +210,16 @@ def test_identityless_scanner_record_is_removed_only_after_tree_is_gone(
             scanner, "_identityless_scanner_tree_state", return_value="unknown"
         ),
     ):
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": 424246
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": 424246}
     assert pid_file.exists()
 
     with (
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-        patch.object(
-            scanner, "_identityless_scanner_tree_state", return_value="gone"
-        ),
+        patch.object(scanner, "_identityless_scanner_tree_state", return_value="gone"),
     ):
         assert scanner.get_active_scanner_pids(db_path=database) == {}
     assert not pid_file.exists()
+
 
 def test_identityless_windows_scanner_guard_requires_local_root_exit_evidence(
     tmp_path, monkeypatch
@@ -238,16 +228,12 @@ def test_identityless_windows_scanner_guard_requires_local_root_exit_evidence(
     pid_file = scanner._scanner_pid_file_path(
         tmp_path / "logs", "windows-board", database
     )
-    scanner._write_scanner_pid_file(
-        pid_file, 424247, job_token=uuid.uuid4().hex
-    )
+    scanner._write_scanner_pid_file(pid_file, 424247, job_token=uuid.uuid4().hex)
     monkeypatch.setattr(scanner, "_active_scanners", {})
     monkeypatch.setattr(scanner, "IS_WINDOWS", True)
     with (
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-        patch.object(
-            scanner, "_scanner_windows_job_tree_active", return_value=False
-        ),
+        patch.object(scanner, "_scanner_windows_job_tree_active", return_value=False),
     ):
         assert scanner.get_active_scanner_pids(db_path=database) == {
             "windows-board": 424247
@@ -274,9 +260,7 @@ def test_unassigned_windows_scanner_root_stays_guarded_without_pinned_exit(
         "token": token,
         "job_membership_confirmed": False,
     }
-    scanner._write_scanner_pid_file(
-        pid_file, pid, identity, job_token=token
-    )
+    scanner._write_scanner_pid_file(pid_file, pid, identity, job_token=token)
     monkeypatch.setattr(scanner, "_active_scanners", {})
 
     with (
@@ -323,9 +307,7 @@ def test_unassigned_windows_scanner_root_needs_stable_pinned_exit_before_removal
         "token": token,
         "job_membership_confirmed": False,
     }
-    scanner._write_scanner_pid_file(
-        pid_file, pid, identity, job_token=token
-    )
+    scanner._write_scanner_pid_file(pid_file, pid, identity, job_token=token)
     monkeypatch.setattr(scanner, "_active_scanners", {})
 
     with (
@@ -376,9 +358,7 @@ def test_unassigned_windows_scanner_root_retries_with_retained_pinned_handle(
     setattr(proc, scanner._WORKER_IDENTITY_ATTR, identity)
     registry_key = scanner._scanner_registry_key("windows-board", database)
     monkeypatch.setattr(scanner, "_active_scanners", {registry_key: proc})
-    scanner._write_scanner_pid_file(
-        pid_file, pid, identity, job_token=token
-    )
+    scanner._write_scanner_pid_file(pid_file, pid, identity, job_token=token)
 
     def pinned_exit(candidate, expected_creation_time):
         assert candidate is proc
@@ -482,14 +462,15 @@ def test_legacy_root_pid_records_remain_shared_without_tree_boundary(
     monkeypatch.setattr(scanner, "IS_WINDOWS", False)
     monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(scanner, "_active_scanners", {})
-    with patch.object(scanner, "_scanner_original_session_state", return_value="unknown"):
+    with patch.object(
+        scanner, "_scanner_original_session_state", return_value="unknown"
+    ):
         active_one = scanner.get_active_scanner_pids(db_path=database_one)
         active_two = scanner.get_active_scanner_pids(db_path=database_two)
 
     assert active_one == {"board-a": 424242}
     assert active_two == {"board-a": 424242}
     assert pid_file.exists()
-
 
 
 def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
@@ -520,7 +501,9 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
             patch.object(
                 scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
             ),
-            patch.object(scanner, "capture_scanner_process_identity", return_value=False),
+            patch.object(
+                scanner, "capture_scanner_process_identity", return_value=False
+            ),
             patch.object(
                 scanner, "_linux_scanner_scope_tree_state", return_value="unknown"
             ),
@@ -532,7 +515,9 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
             ),
             patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
         ):
-            assert scanner.spawn_board_scanner(board, tmp_path, db_path=database) is None
+            assert (
+                scanner.spawn_board_scanner(board, tmp_path, db_path=database) is None
+            )
             record = scanner._read_scanner_pid_file(pid_file)
             assert record is not None
             token = record.job_token
@@ -551,9 +536,10 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
             with patch.object(
                 scanner, "_identityless_scanner_tree_state", return_value="unknown"
             ):
-                assert scanner.spawn_board_scanner(
-                    board, tmp_path, db_path=database
-                ) is None
+                assert (
+                    scanner.spawn_board_scanner(board, tmp_path, db_path=database)
+                    is None
+                )
 
             with (
                 patch.object(
@@ -574,7 +560,6 @@ def test_failed_scanner_identity_capture_keeps_guard_until_tree_cleanup(
         popen.assert_called_once()
     finally:
         _active_scanners.pop(registry_key, None)
-
 
 
 def test_same_slug_scanner_settings_and_cooldowns_are_database_scoped(
@@ -601,12 +586,8 @@ def test_same_slug_scanner_settings_and_cooldowns_are_database_scoped(
     key_one = scanner._scanner_cooldown_key("same-board", database_one)
     key_two = scanner._scanner_cooldown_key("same-board", database_two)
     with patch.dict(scanner._last_idle_scan_times, {key_one: 101, key_two: 202}):
-        config_one = scanner.get_scanner_cron_config(
-            "same-board", db_path=database_one
-        )
-        config_two = scanner.get_scanner_cron_config(
-            "same-board", db_path=database_two
-        )
+        config_one = scanner.get_scanner_cron_config("same-board", db_path=database_one)
+        config_two = scanner.get_scanner_cron_config("same-board", db_path=database_two)
 
     assert config_one["scan_on_idle"] is True
     assert config_two["scan_on_idle"] is True
@@ -630,6 +611,7 @@ def test_same_slug_scanner_settings_and_cooldowns_are_database_scoped(
     ):
         assert scanner._global_llm_occupancy(1, db_path=database_one) == 2
         assert scanner._global_llm_occupancy(1, db_path=database_two) == 1
+
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs scanner identity")
 def test_get_active_scanner_pids_retains_reused_live_pid(tmp_path):
@@ -680,9 +662,10 @@ def test_kill_board_scanner_preserves_legacy_pid_record(tmp_path):
         patch.object(scanner, "terminate_scanner_process") as stop,
         patch.object(scanner, "scanner_process_tree_state") as state,
     ):
-        assert scanner.kill_board_scanner(
-            "board-a", db_path=tmp_path / "shared.sqlite"
-        ) is False
+        assert (
+            scanner.kill_board_scanner("board-a", db_path=tmp_path / "shared.sqlite")
+            is False
+        )
 
     stop.assert_not_called()
     state.assert_not_called()
@@ -726,7 +709,9 @@ def test_kill_board_scanner_removes_guard_after_tree_stop_is_confirmed(tmp_path)
     with (
         patch.object(scanner, "IS_WINDOWS", False),
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-        patch.object(scanner, "_scanner_full_tree_absence_unprovable", return_value=False),
+        patch.object(
+            scanner, "_scanner_full_tree_absence_unprovable", return_value=False
+        ),
         patch.object(scanner, "scanner_process_tree_state", return_value="owned"),
         patch.object(scanner, "terminate_scanner_process", return_value=True) as stop,
         patch.object(scanner, "cleanup_process_artifacts") as cleanup,
@@ -760,7 +745,6 @@ def test_linux_group_stop_retains_guard_without_full_tree_proof(tmp_path):
     assert pid_file.exists()
 
 
-
 def test_local_scanner_update_failure_keeps_recoverable_launch_reservation(
     tmp_path, monkeypatch
 ):
@@ -787,7 +771,9 @@ def test_local_scanner_update_failure_keeps_recoverable_launch_reservation(
         patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
         patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
         patch.object(scanner, "sync_repo_main"),
-        patch.object(scanner, "_linux_scanner_scope_manager_available", return_value=True),
+        patch.object(
+            scanner, "_linux_scanner_scope_manager_available", return_value=True
+        ),
         patch.object(
             scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
         ),
@@ -807,7 +793,9 @@ def test_local_scanner_update_failure_keeps_recoverable_launch_reservation(
         ) as update,
         patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
     ):
-        assert scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        assert (
+            scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        )
         update.assert_called_once()
         assert scanner._active_scanners[registry_key] is proc
         reservation = scanner._read_scanner_pid_file(pid_file)
@@ -819,7 +807,9 @@ def test_local_scanner_update_failure_keeps_recoverable_launch_reservation(
 
         # A new dispatcher has only the durable guard, not the local handle.
         scanner._active_scanners.pop(registry_key)
-        assert scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        assert (
+            scanner.spawn_board_scanner(board_slug, tmp_path, db_path=database) is None
+        )
         popen.assert_called_once()
         assert scanner._read_scanner_pid_file(pid_file) == reservation
 
@@ -844,9 +834,7 @@ def test_kill_board_scanner_retains_guard_and_suppresses_spawn_when_stop_is_unce
     ):
         assert scanner.kill_board_scanner("board-a", db_path=database) is False
         assert pid_file.exists()
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": 424242
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": 424242}
 
         with (
             patch.dict(
@@ -864,7 +852,10 @@ def test_kill_board_scanner_retains_guard_and_suppresses_spawn_when_stop_is_unce
             ) as config,
             patch.object(scanner.subprocess, "Popen") as popen,
         ):
-            assert scanner.spawn_board_scanner("board-a", tmp_path, db_path=database) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         config.assert_not_called()
     stop.assert_called_once()
@@ -950,6 +941,7 @@ def test_kill_board_scanner_stops_windows_job_before_removing_guard(tmp_path):
     assert not pid_file.exists()
     cleanup.assert_called_once_with("scanner_board-a")
 
+
 def test_failed_local_windows_stop_retains_duplicate_guard(tmp_path):
     proc = MagicMock(pid=424242)
     proc.poll.return_value = None
@@ -1013,9 +1005,8 @@ def test_windows_active_scanner_guard_survives_wrapper_exit(tmp_path):
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
         patch.object(scanner, "scanner_process_tree_state", return_value="owned"),
     ):
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": 424242
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": 424242}
+
 
 def test_unreadable_pid_record_blocks_stop_and_spawn(tmp_path, monkeypatch):
     """Lock failures preserve the PID record and fail closed for spawning."""
@@ -1068,7 +1059,9 @@ def test_kill_board_scanner_cleans_pid_after_tree_is_confirmed_gone(tmp_path):
     with (
         patch.object(scanner, "IS_WINDOWS", False),
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
-        patch.object(scanner, "_scanner_full_tree_absence_unprovable", return_value=False),
+        patch.object(
+            scanner, "_scanner_full_tree_absence_unprovable", return_value=False
+        ),
         patch.object(scanner, "scanner_process_tree_state", return_value="owned"),
         patch.object(scanner, "terminate_scanner_process", return_value=True) as stop,
         patch.object(scanner, "cleanup_process_artifacts") as cleanup,
@@ -1097,7 +1090,9 @@ def test_kill_board_scanner_does_not_remove_replacement_pid_record(tmp_path):
         patch.object(scanner, "IS_WINDOWS", False),
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
         patch.object(scanner, "scanner_process_tree_state", return_value="owned"),
-        patch.object(scanner, "_scanner_full_tree_absence_unprovable", return_value=False),
+        patch.object(
+            scanner, "_scanner_full_tree_absence_unprovable", return_value=False
+        ),
         patch.object(
             scanner,
             "terminate_scanner_process",
@@ -1107,9 +1102,7 @@ def test_kill_board_scanner_does_not_remove_replacement_pid_record(tmp_path):
     ):
         assert scanner.kill_board_scanner("board-a", db_path=database) is True
         assert _record_pid(pid_file) == 515151
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": 515151
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": 515151}
         cleanup.assert_not_called()
 
 
@@ -1158,8 +1151,6 @@ def test_get_active_scanner_pids_keeps_owned_live_scanner(tmp_path):
     assert pid_file.exists()
 
 
-
-
 def test_spawn_board_scanner_uses_explicit_database_for_windows_job_guard(
     tmp_path,
 ):
@@ -1183,7 +1174,9 @@ def test_spawn_board_scanner_uses_explicit_database_for_windows_job_guard(
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "sync_repo_main"),
             patch.object(
@@ -1234,7 +1227,9 @@ def test_first_windows_scanner_launch_succeeds_without_job_or_marker(tmp_path):
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "sync_repo_main"),
             patch.object(
@@ -1328,7 +1323,9 @@ def test_spawn_board_scanner_ignores_reused_pid_file(
                 side_effect=_capture_test_identity,
             ) as capture,
             patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
-            patch.object(scanner, "_wait_for_linux_scanner_scope", return_value="active"),
+            patch.object(
+                scanner, "_wait_for_linux_scanner_scope", return_value="active"
+            ),
         ):
             pid = scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
 
@@ -1377,7 +1374,9 @@ def test_spawn_board_scanner_reads_approvals_from_explicit_database(
                     "ZEROFACTORY_SKIP_SCANNER_SPAWN": "",
                 },
             ),
-            patch("dispatcher.worker_spawner.get_db_path", return_value=default_database),
+            patch(
+                "dispatcher.worker_spawner.get_db_path", return_value=default_database
+            ),
             patch.object(scanner, "get_hermes_home", return_value=tmp_path),
             patch.object(
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
@@ -1387,18 +1386,23 @@ def test_spawn_board_scanner_reads_approvals_from_explicit_database(
             patch.object(
                 scanner, "_linux_scanner_scope_manager_available", return_value=True
             ),
-            patch.object(scanner, "build_shell_wrapper", side_effect=lambda cmd, *_: cmd),
+            patch.object(
+                scanner, "build_shell_wrapper", side_effect=lambda cmd, *_: cmd
+            ),
             patch.object(
                 scanner,
                 "capture_scanner_process_identity",
                 side_effect=_capture_test_identity,
             ),
             patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
-            patch.object(scanner, "_wait_for_linux_scanner_scope", return_value="active"),
+            patch.object(
+                scanner, "_wait_for_linux_scanner_scope", return_value="active"
+            ),
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) == proc.pid
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                == proc.pid
+            )
 
         command = popen.call_args.args[0]
         assert "--yolo" in command
@@ -1438,15 +1442,13 @@ def test_spawn_board_scanner_quotes_target_board_in_generated_prompt(
     assert pid == proc.pid
     command = spawn.call_args.args[0]
     prompt = command[command.index("-q") + 1]
-    create_prefix = "hermes zerofactory create "
-    create_example = next(
-        part for part in prompt.split("`") if part.startswith(create_prefix)
+    create_prefix = 'hermes zerofactory create "<title>" '
+    queue_options = next(
+        part.removeprefix(create_prefix)
+        for part in prompt.split("`")
+        if part.startswith(create_prefix)
     )
-    assert shlex.split(create_example) == [
-        "hermes",
-        "zerofactory",
-        "create",
-        "<title>",
+    assert shlex.split(queue_options) == [
         "--board",
         board_slug,
         "--status",
@@ -1537,8 +1539,10 @@ def test_prior_boot_scanner_reservation_releases_capacity_once(
 @pytest.mark.parametrize(
     ("recorded_boot", "current_boot"),
     [
-        ("01234567-89ab-cdef-0123-456789abcdef",
-         "01234567-89ab-cdef-0123-456789abcdef"),
+        (
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ),
         ("01234567-89ab-cdef-0123-456789abcdef", None),
         ("01234567-89ab-cdef-0123-456789abcdef", "malformed"),
         (None, "01234567-89ab-cdef-0123-456789abcdef"),
@@ -1603,12 +1607,17 @@ def test_prior_boot_scanner_reaper_does_not_unlink_changed_reservation(
             )
         else:
             assert scanner._unlink_scanner_pid_file(path, reservation)
-            assert scanner._reserve_scanner_launch(
-                path, replacement_token, scope_managed=True
-            ) is not None
+            assert (
+                scanner._reserve_scanner_launch(
+                    path, replacement_token, scope_managed=True
+                )
+                is not None
+            )
         return observed
 
-    with patch.object(scanner, "_read_scanner_pid_file", side_effect=replace_after_read):
+    with patch.object(
+        scanner, "_read_scanner_pid_file", side_effect=replace_after_read
+    ):
         assert scanner.reap_active_scanners(db_path=database) == 0
     remaining = original_read(pid_file)
     assert remaining is not None
@@ -1683,7 +1692,9 @@ def test_scanner_pid_and_registry_occupancy_are_database_scoped(tmp_path):
         _active_scanners.clear()
 
     alias_database = tmp_path / "nested" / ".." / "database-one.sqlite"
-    assert scanner._scanner_pid_file_path(logs_dir, "board-a", alias_database) == pid_file
+    assert (
+        scanner._scanner_pid_file_path(logs_dir, "board-a", alias_database) == pid_file
+    )
     assert scanner._scanner_registry_key("board-a", alias_database) == registry_key
 
 
@@ -1701,17 +1712,14 @@ def test_spawn_board_scanner_rechecks_pid_replaced_during_stale_cleanup(
 
     def replace_stale_record(path, expected_record):
         nonlocal cleanup_raced
-        if (
-            path == pid_file
-            and expected_record.pid == 424242
-            and not cleanup_raced
-        ):
+        if path == pid_file and expected_record.pid == 424242 and not cleanup_raced:
             cleanup_raced = True
             scanner._write_scanner_pid_file(
                 path, 515151, _pid_identity(515151, "board-a", database)
             )
             return False
         return original_unlink(path, expected_record)
+
     original_unlink = scanner._unlink_scanner_pid_file
     try:
         with (
@@ -1752,9 +1760,7 @@ def test_spawn_board_scanner_closes_log_when_popen_raises(tmp_path, monkeypatch)
     _active_scanners.clear()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
 
     try:
         with (
@@ -1785,9 +1791,7 @@ def test_spawn_board_scanner_closes_log_when_popen_raises(tmp_path, monkeypatch)
                 side_effect=FileNotFoundError("systemd-run missing"),
             ) as mock_popen,
         ):
-            pid = scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            )
+            pid = scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
 
         assert pid is None
         mock_popen.assert_called_once()
@@ -1962,9 +1966,7 @@ def test_passive_windows_reaper_closes_local_job_after_guardian_completion(
                 "dispatcher.process_manager._windows_job_done_marker_confirmed",
                 return_value=True,
             ),
-            patch(
-                "dispatcher.process_manager._windows_close_handle"
-            ) as close_handle,
+            patch("dispatcher.process_manager._windows_close_handle") as close_handle,
             patch.object(
                 scanner,
                 "get_process_exit_code",
@@ -2033,9 +2035,12 @@ def test_concurrent_windows_occupancy_retires_a_replaced_handle_once(
 
     with (
         patch.object(scanner, "_scanner_tree_state", side_effect=tree_state),
-        patch.object(process_manager, "windows_job_tree_gone", return_value=True)
-        as job_gone,
-        patch.object(process_manager, "_windows_job_done_marker_confirmed", return_value=True),
+        patch.object(
+            process_manager, "windows_job_tree_gone", return_value=True
+        ) as job_gone,
+        patch.object(
+            process_manager, "_windows_job_done_marker_confirmed", return_value=True
+        ),
         patch.object(process_manager, "_windows_close_handle") as close,
         patch.object(scanner, "cleanup_process_artifacts") as cleanup,
         ThreadPoolExecutor(max_workers=2) as callers,
@@ -2123,7 +2128,9 @@ def test_windows_stop_and_status_close_the_same_local_job_only_once(
         ) as open_job,
         patch.object(process_manager, "_windows_job_active_processes", return_value=0),
         patch.object(process_manager, "windows_job_tree_gone", return_value=True),
-        patch.object(process_manager, "_windows_job_done_marker_confirmed", return_value=True),
+        patch.object(
+            process_manager, "_windows_job_done_marker_confirmed", return_value=True
+        ),
         patch.object(process_manager, "_windows_close_handle") as close,
         patch.object(scanner, "cleanup_process_artifacts") as cleanup,
         ThreadPoolExecutor(max_workers=2) as callers,
@@ -2140,7 +2147,10 @@ def test_windows_stop_and_status_close_the_same_local_job_only_once(
             let_stop_finish.set()
             # Status owns local retirement, so stop cannot claim record cleanup.
             assert stop.result(timeout=5) is False
-            assert [call.args[0] for call in close.call_args_list] == [0x1234, named_job]
+            assert [call.args[0] for call in close.call_args_list] == [
+                0x1234,
+                named_job,
+            ]
         finally:
             let_stop_finish.set()
             let_status_finish.set()
@@ -2242,9 +2252,9 @@ def test_scanner_launch_fails_closed_when_reservation_cannot_be_persisted(
         ) as reserve,
         patch.object(scanner.subprocess, "Popen") as popen,
     ):
-        assert scanner.spawn_board_scanner(
-            "board-a", tmp_path, db_path=database
-        ) is None
+        assert (
+            scanner.spawn_board_scanner("board-a", tmp_path, db_path=database) is None
+        )
 
     reserve.assert_called_once()
     popen.assert_not_called()
@@ -2271,7 +2281,9 @@ def test_scanner_launch_uses_a_fresh_job_token_for_each_launch(tmp_path, monkeyp
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "sync_repo_main"),
             patch.object(
@@ -2283,12 +2295,14 @@ def test_scanner_launch_uses_a_fresh_job_token_for_each_launch(tmp_path, monkeyp
                 side_effect=_capture_test_identity,
             ) as capture,
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database_one
-            ) == proc_one.pid
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database_two
-            ) == proc_two.pid
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database_one)
+                == proc_one.pid
+            )
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database_two)
+                == proc_two.pid
+            )
 
         token_one = capture.call_args_list[0].kwargs["job_token"]
         token_two = capture.call_args_list[1].kwargs["job_token"]
@@ -2302,9 +2316,7 @@ def test_scanner_launch_uses_a_fresh_job_token_for_each_launch(tmp_path, monkeyp
             (database_two, token_two, proc_two),
         ):
             record = scanner._read_scanner_pid_file(
-                scanner._scanner_pid_file_path(
-                    tmp_path / "logs", "board-a", database
-                )
+                scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
             )
             assert record is not None
             assert record.pid == proc.pid
@@ -2344,19 +2356,13 @@ def test_scanner_procfs_validation_rejects_incomplete_views(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs scanner identity")
-def test_scanner_procfs_validation_rejects_malformed_self_stat(
-    tmp_path, monkeypatch
-):
+def test_scanner_procfs_validation_rejects_malformed_self_stat(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
     self_dir = proc / "self"
     self_dir.mkdir(parents=True)
-    (self_dir / "stat").write_text(
-        f"{os.getpid()} (scanner-test) S 1 1 1\n"
-    )
+    (self_dir / "stat").write_text(f"{os.getpid()} (scanner-test) S 1 1 1\n")
     (self_dir / "status").write_text(f"NSpid:\t{os.getpid()}\n")
-    (self_dir / "mountinfo").write_text(
-        "1 0 0:1 / /proc rw - proc proc rw\n"
-    )
+    (self_dir / "mountinfo").write_text("1 0 0:1 / /proc rw - proc proc rw\n")
     monkeypatch.setattr(scanner, "_PROC_ROOT", proc)
     monkeypatch.setattr(scanner, "IS_WINDOWS", False)
 
@@ -2393,15 +2399,11 @@ def test_linux_session_absence_does_not_clear_identity_scanner_record(
     database = tmp_path / "shared.sqlite"
     pid = 424242
     pid_file = scanner._scanner_pid_file_path(logs_dir, "board-a", database)
-    _write_pid_record(
-        pid_file, pid, slug="board-a", database=database
-    )
+    _write_pid_record(pid_file, pid, slug="board-a", database=database)
     monkeypatch.setattr(scanner, "get_hermes_home", lambda: tmp_path)
 
     with patch.object(scanner, "scanner_process_tree_state", return_value="gone"):
-        assert scanner.get_active_scanner_pids(db_path=database) == {
-            "board-a": pid
-        }
+        assert scanner.get_active_scanner_pids(db_path=database) == {"board-a": pid}
     assert pid_file.exists()
 
 
@@ -2465,9 +2467,7 @@ def test_reaper_polls_local_scanner_before_tree_evaluation(tmp_path):
 
     _active_scanners.clear()
     database = tmp_path / "shared.sqlite"
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "pass"], start_new_session=True
-    )
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     registry_key = scanner._scanner_registry_key("board-a", database)
     proc._zerofactory_worker_process_identity = _pid_identity(
         proc.pid, "board-a", database
@@ -2509,6 +2509,7 @@ def test_reaper_polls_local_scanner_before_tree_evaluation(tmp_path):
         proc.wait(timeout=5)
         _active_scanners.pop(registry_key, None)
 
+
 def test_reaper_preserves_malformed_utf8_record_and_reaps_unrelated_scanner(
     tmp_path,
 ):
@@ -2519,9 +2520,7 @@ def test_reaper_preserves_malformed_utf8_record_and_reaps_unrelated_scanner(
     unrelated = scanner._scanner_pid_file_path(logs_dir, "unrelated-board", database)
     malformed.parent.mkdir(parents=True, exist_ok=True)
     malformed.write_bytes(b"\xff\xfe")
-    _write_pid_record(
-        unrelated, 515151, slug="unrelated-board", database=database
-    )
+    _write_pid_record(unrelated, 515151, slug="unrelated-board", database=database)
 
     with (
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
@@ -2541,6 +2540,7 @@ def test_reaper_preserves_malformed_utf8_record_and_reaps_unrelated_scanner(
     assert malformed.exists()
     assert not unrelated.exists()
 
+
 def _require_linux_scanner_scope_support():
     if not scanner._linux_scanner_scope_platform():
         pytest.skip("Linux systemd user scopes are unavailable on this platform")
@@ -2552,7 +2552,9 @@ def _require_linux_scanner_scope_support():
         [sys.executable, "-c", "import time; time.sleep(0.05)"],
     )
     if command is None:
-        pytest.skip("Unable to detect systemd-run support for literal scanner arguments")
+        pytest.skip(
+            "Unable to detect systemd-run support for literal scanner arguments"
+        )
     try:
         result = subprocess.run(
             command,
@@ -2604,14 +2606,14 @@ def test_linux_scanner_scope_reaps_two_successive_real_runs(tmp_path, monkeypatc
                 return_value={"scan_on_idle": True},
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value=sys.executable),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_shell_wrapper", side_effect=wrapped_command),
             patch.object(scanner, "sync_repo_main"),
         ):
             for run_number in (1, 2):
-                pid = scanner.spawn_board_scanner(
-                    "board-a", tmp_path, db_path=database
-                )
+                pid = scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
                 assert pid is not None
                 proc = _active_scanners[
                     scanner._scanner_registry_key("board-a", database)
@@ -2732,14 +2734,17 @@ def test_linux_scanner_scope_contains_escaped_setsid_descendant(tmp_path):
             time.sleep(0.01)
         assert exited(leader_pid), "scanner leader did not exit"
         assert scanner._query_linux_scanner_scope(token) == ("loaded", "active")
-        assert scanner._scanner_tree_state(
-            proc,
-            proc.pid,
-            job_token=token,
-            db_path=database,
-            identity=identity,
-            scope_managed=True,
-        ) == "unknown"
+        assert (
+            scanner._scanner_tree_state(
+                proc,
+                proc.pid,
+                job_token=token,
+                db_path=database,
+                identity=identity,
+                scope_managed=True,
+            )
+            == "unknown"
+        )
 
         assert scanner._stop_linux_scanner_scope(
             proc, proc.pid, token, database, identity
@@ -2753,22 +2758,23 @@ def test_linux_scanner_scope_contains_escaped_setsid_descendant(tmp_path):
         while not exited(child_pid) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert exited(child_pid), "setsid descendant survived scope stop"
-        assert scanner._scanner_tree_state(
-            proc,
-            proc.pid,
-            job_token=token,
-            db_path=database,
-            identity=identity,
-            scope_managed=True,
-        ) == "gone"
+        assert (
+            scanner._scanner_tree_state(
+                proc,
+                proc.pid,
+                job_token=token,
+                db_path=database,
+                identity=identity,
+                scope_managed=True,
+            )
+            == "gone"
+        )
     finally:
         release_leader.touch()
         release_child.touch()
         if proc.poll() is None:
             identity = vars(proc).get(scanner._WORKER_IDENTITY_ATTR)
-            scanner._stop_linux_scanner_scope(
-                proc, proc.pid, token, database, identity
-            )
+            scanner._stop_linux_scanner_scope(proc, proc.pid, token, database, identity)
             proc.wait(timeout=10)
 
 
@@ -2914,7 +2920,9 @@ def test_linux_scope_cleanup_requires_runner_and_manager_evidence(
             }.get(runner),
         ) as open_pidfd,
         patch.object(scanner.select, "poll", return_value=poller),
-        patch.object(scanner, "_procfs_mount_allows_complete_census", return_value=False),
+        patch.object(
+            scanner, "_procfs_mount_allows_complete_census", return_value=False
+        ),
         patch.object(scanner.os, "close") as close_pidfd,
         patch.object(
             scanner, "_query_linux_scanner_scope", return_value=scope_status
@@ -2982,11 +2990,13 @@ def test_linux_scope_resolves_reused_runner_pid(
         patch.object(scanner.select, "poll", return_value=poller),
         patch.object(scanner.os, "close") as close,
         patch.object(
-            scanner, "_procfs_mount_allows_complete_census",
+            scanner,
+            "_procfs_mount_allows_complete_census",
             return_value=stat_view != "restricted",
         ),
         patch.object(
-            scanner, "_proc_stat_identity",
+            scanner,
+            "_proc_stat_identity",
             return_value={
                 "same-start": (identity["start_time"], pid, pid),
                 "missing": None,
@@ -2995,6 +3005,7 @@ def test_linux_scope_resolves_reused_runner_pid(
         patch.object(scanner, "_query_linux_scanner_scope") as query,
         patch.object(scanner, "cleanup_process_artifacts"),
     ):
+
         def scope_status_after_exit(token):
             assert token == identity["token"]
             if stat_view == "reused":
@@ -3078,8 +3089,9 @@ def test_linux_scope_resolves_dashboard_replacement_independently(
         return ("not-found", "inactive") if state == "gone" else ("loaded", "active")
 
     with (
-        patch.object(scanner.os, "pidfd_open", create=True, side_effect=ProcessLookupError)
-        as pidfd,
+        patch.object(
+            scanner.os, "pidfd_open", create=True, side_effect=ProcessLookupError
+        ) as pidfd,
         patch.object(scanner, "_query_linux_scanner_scope", side_effect=query_scope),
         patch.object(scanner, "_stop_linux_scanner_scope", return_value=True) as stop,
         patch.object(scanner, "terminate_scanner_process") as signal,
@@ -3115,7 +3127,11 @@ def test_linux_scope_resolves_dashboard_replacement_independently(
         else:
             assert scanner._read_scanner_pid_file(pid_file) == original
         expected_pid = (
-            new_pid if not replacement_gone else old_pid if old_state != "gone" else None
+            new_pid
+            if not replacement_gone
+            else old_pid
+            if old_state != "gone"
+            else None
         )
         assert scanner.get_active_scanner_pids(db_path=database) == (
             {} if expected_pid is None else {board: expected_pid}
@@ -3208,9 +3224,7 @@ def test_linux_scope_stop_retries_until_runner_is_confirmed_gone(
         ),
         patch.object(scanner.time, "sleep"),
     ):
-        assert scanner._stop_linux_scanner_scope(
-            proc, proc.pid, token, database, None
-        )
+        assert scanner._stop_linux_scanner_scope(proc, proc.pid, token, database, None)
 
     assert commands == [stop_command, stop_command]
 
@@ -3223,9 +3237,9 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
     fake_bin.mkdir()
     fake_runner = fake_bin / "systemd-run"
     fake_runner.write_text(
-        '#!/bin/sh\n'
+        "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "systemd 254"; exit 0; fi\n'
-        'exit 1\n',
+        "exit 1\n",
         encoding="utf-8",
     )
     fake_runner.chmod(0o755)
@@ -3235,8 +3249,7 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
     marker = tmp_path / "payload-started"
     payload = tmp_path / "must_not_start.py"
     payload.write_text(
-        "import pathlib,sys\n"
-        "pathlib.Path(sys.argv[1]).write_text('started')\n",
+        "import pathlib,sys\npathlib.Path(sys.argv[1]).write_text('started')\n",
         encoding="utf-8",
     )
     database = tmp_path / "shared.sqlite"
@@ -3250,7 +3263,9 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
                 return_value={"scan_on_idle": True},
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value=sys.executable),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(
                 scanner,
                 "build_shell_wrapper",
@@ -3266,16 +3281,19 @@ def test_linux_scope_setup_failure_never_starts_scanner_payload(tmp_path, monkey
             ),
             patch.object(scanner, "sync_repo_main"),
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         pid_file = scanner._scanner_pid_file_path(
             tmp_path / "logs", "board-a", database
         )
         assert not marker.exists()
         assert not pid_file.exists()
-        assert scanner._scanner_registry_key("board-a", database) not in _active_scanners
+        assert (
+            scanner._scanner_registry_key("board-a", database) not in _active_scanners
+        )
     finally:
         _active_scanners.clear()
 
@@ -3307,7 +3325,9 @@ def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
         return process_manager._PROC_STAT_UNKNOWN
 
     monkeypatch.setattr(Path, "read_bytes", read_proc)
-    monkeypatch.setattr(process_manager, "_proc_self_resolves_to_pid", lambda _pid: True)
+    monkeypatch.setattr(
+        process_manager, "_proc_self_resolves_to_pid", lambda _pid: True
+    )
     monkeypatch.setattr(process_manager, "_proc_stat_identity", runner_stat)
     monkeypatch.setattr(process_manager, "_pid_namespace_identity", lambda _pid: (1, 2))
     boot_id = "01234567-89ab-cdef-0123-456789abcdef"
@@ -3316,8 +3336,12 @@ def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
     assert not process_manager.worker_identity_capture_supported()
 
     with (
-        patch.object(scanner, "_linux_scanner_scope_tools_available", return_value=True),
-        patch.object(scanner, "_linux_scanner_scope_manager_available", return_value=True),
+        patch.object(
+            scanner, "_linux_scanner_scope_tools_available", return_value=True
+        ),
+        patch.object(
+            scanner, "_linux_scanner_scope_manager_available", return_value=True
+        ),
         patch.object(
             scanner, "_linux_scanner_scope_command", return_value=["systemd-run"]
         ),
@@ -3329,7 +3353,9 @@ def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
         patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
         patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
         patch.object(scanner, "build_minimal_child_env", return_value={}),
-        patch.object(scanner, "get_exit_file_path", return_value=tmp_path / "scanner.exit"),
+        patch.object(
+            scanner, "get_exit_file_path", return_value=tmp_path / "scanner.exit"
+        ),
         patch.object(scanner, "sync_repo_main"),
         patch.object(
             scanner, "_query_linux_scanner_scope", return_value=("loaded", "active")
@@ -3337,9 +3363,10 @@ def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
         patch.object(scanner, "_stop_linux_scanner_scope") as stop,
         patch.object(scanner.subprocess, "Popen", return_value=proc) as popen,
     ):
-        assert scanner.spawn_board_scanner(
-            "board-a", tmp_path, db_path=database
-        ) == proc.pid
+        assert (
+            scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+            == proc.pid
+        )
 
     pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
     record = scanner._read_scanner_pid_file(pid_file)
@@ -3373,6 +3400,7 @@ def test_linux_scanner_scope_launch_and_restart_recovery_with_hidepid(
         patch.object(scanner, "cleanup_process_artifacts"),
         patch.object(scanner, "_query_linux_scanner_scope") as scope_query,
     ):
+
         def inactive_scope(token):
             assert token == record.job_token
             open_pidfd.assert_called_once_with(proc.pid)
@@ -3405,9 +3433,7 @@ def test_linux_scope_completion_does_not_unlink_replacement_reservation(
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", "")
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
     proc = MagicMock(pid=616161)
     replacement_token = uuid.uuid4().hex
 
@@ -3424,7 +3450,9 @@ def test_linux_scope_completion_does_not_unlink_replacement_reservation(
     try:
         with (
             patch.object(scanner, "_linux_scanner_scope_platform", return_value=True),
-            patch.object(scanner, "_linux_scanner_scope_tools_available", return_value=True),
+            patch.object(
+                scanner, "_linux_scanner_scope_tools_available", return_value=True
+            ),
             patch.object(
                 scanner, "_linux_scanner_scope_manager_available", return_value=True
             ),
@@ -3437,11 +3465,15 @@ def test_linux_scope_completion_does_not_unlink_replacement_reservation(
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "build_shell_wrapper", return_value=["scanner"]),
             patch.object(scanner, "sync_repo_main"),
-            patch.object(scanner, "_tag_linux_scanner_scope_process", return_value=True),
+            patch.object(
+                scanner, "_tag_linux_scanner_scope_process", return_value=True
+            ),
             patch.object(
                 scanner,
                 "capture_scanner_process_identity",
@@ -3455,9 +3487,10 @@ def test_linux_scope_completion_does_not_unlink_replacement_reservation(
             patch.object(scanner, "release_scanner_process_resources"),
             patch.object(scanner.subprocess, "Popen", return_value=proc),
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         remaining = scanner._read_scanner_pid_file(pid_file)
         assert remaining is not None
@@ -3476,14 +3509,14 @@ def test_linux_unavailable_user_manager_does_not_reserve_scanner_capacity(
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", "")
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
 
     try:
         with (
             patch.object(scanner, "_linux_scanner_scope_platform", return_value=True),
-            patch.object(scanner, "_linux_scanner_scope_tools_available", return_value=True),
+            patch.object(
+                scanner, "_linux_scanner_scope_tools_available", return_value=True
+            ),
             patch.object(
                 scanner, "_linux_scanner_scope_manager_available", return_value=False
             ) as manager_available,
@@ -3496,22 +3529,27 @@ def test_linux_unavailable_user_manager_does_not_reserve_scanner_capacity(
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "build_shell_wrapper", return_value=["scanner"]),
             patch.object(scanner, "sync_repo_main"),
             patch.object(scanner, "_reserve_scanner_launch") as reserve,
             patch.object(scanner.subprocess, "Popen") as popen,
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         manager_available.assert_called_once()
         reserve.assert_not_called()
         popen.assert_not_called()
         assert not pid_file.exists()
-        assert scanner._scanner_registry_key("board-a", database) not in _active_scanners
+        assert (
+            scanner._scanner_registry_key("board-a", database) not in _active_scanners
+        )
     finally:
         _active_scanners.clear()
 
@@ -3522,14 +3560,14 @@ def test_linux_scope_start_error_keeps_reservation_fail_closed(tmp_path, monkeyp
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", "")
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
 
     try:
         with (
             patch.object(scanner, "_linux_scanner_scope_platform", return_value=True),
-            patch.object(scanner, "_linux_scanner_scope_tools_available", return_value=True),
+            patch.object(
+                scanner, "_linux_scanner_scope_tools_available", return_value=True
+            ),
             patch.object(
                 scanner, "_linux_scanner_scope_manager_available", return_value=True
             ),
@@ -3542,7 +3580,9 @@ def test_linux_scope_start_error_keeps_reservation_fail_closed(tmp_path, monkeyp
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "build_shell_wrapper", return_value=["scanner"]),
             patch.object(scanner, "sync_repo_main"),
@@ -3550,9 +3590,10 @@ def test_linux_scope_start_error_keeps_reservation_fail_closed(tmp_path, monkeyp
                 scanner.subprocess, "Popen", side_effect=OSError("launch uncertain")
             ),
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         retained = scanner._read_scanner_pid_file(pid_file)
         assert retained is not None
@@ -3595,15 +3636,20 @@ def test_windows_scanner_persists_unconfirmed_spawn_child_evidence(
                 scanner, "get_scanner_cron_config", return_value={"scan_on_idle": True}
             ),
             patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
-            patch.object(scanner, "is_unattended_approvals_enabled", return_value=False),
+            patch.object(
+                scanner, "is_unattended_approvals_enabled", return_value=False
+            ),
             patch.object(scanner, "build_minimal_child_env", return_value={}),
             patch.object(scanner, "build_shell_wrapper", return_value=["scanner"]),
             patch.object(scanner, "sync_repo_main"),
-            patch.object(scanner, "_spawn_windows_job_process", side_effect=raise_unconfirmed),
+            patch.object(
+                scanner, "_spawn_windows_job_process", side_effect=raise_unconfirmed
+            ),
         ):
-            assert scanner.spawn_board_scanner(
-                "board-a", tmp_path, db_path=database
-            ) is None
+            assert (
+                scanner.spawn_board_scanner("board-a", tmp_path, db_path=database)
+                is None
+            )
 
         pid_file = scanner._scanner_pid_file_path(
             tmp_path / "logs", "board-a", database
@@ -3615,12 +3661,15 @@ def test_windows_scanner_persists_unconfirmed_spawn_child_evidence(
             child, process_manager._WORKER_JOB_TOKEN_ATTR
         )
         assert record.identity == vars(child)[scanner._WORKER_IDENTITY_ATTR]
-        assert _active_scanners[
-            scanner._scanner_registry_key("board-a", database)
-        ] is child
+        assert (
+            _active_scanners[scanner._scanner_registry_key("board-a", database)]
+            is child
+        )
         assert getattr(child, process_manager._WORKER_JOB_HANDLE_ATTR) is job_handle
     finally:
         _active_scanners.clear()
+
+
 def test_unidentified_windows_scanner_reaper_uses_local_job_token_after_file_removal(
     tmp_path, monkeypatch
 ):
@@ -3643,7 +3692,9 @@ def test_unidentified_windows_scanner_reaper_uses_local_job_token_after_file_rem
         patch.object(scanner, "IS_WINDOWS", True),
         patch.object(scanner, "get_hermes_home", return_value=tmp_path),
         patch.object(scanner, "_scanner_windows_job_tree_active", return_value=False),
-        patch.object(scanner, "release_scanner_process_resources", return_value=True) as release,
+        patch.object(
+            scanner, "release_scanner_process_resources", return_value=True
+        ) as release,
         patch.object(scanner, "cleanup_process_artifacts"),
         patch.object(scanner, "get_process_exit_code", return_value=(True, 0)),
     ):
@@ -3655,9 +3706,7 @@ def test_unidentified_windows_scanner_reaper_uses_local_job_token_after_file_rem
         assert scanner.get_active_scanner_pids(db_path=database) == {}
         assert scanner.reap_active_scanners(db_path=database) == 1
 
-    release.assert_called_once_with(
-        proc, job_token=token, db_path=database.resolve()
-    )
+    release.assert_called_once_with(proc, job_token=token, db_path=database.resolve())
     assert registry == {}
 
 
@@ -3667,9 +3716,7 @@ def test_windows_boot_identity_failure_releases_no_child_reservation(
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", "")
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
     monkeypatch.setattr(scanner, "_active_scanners", {})
 
     with (
@@ -3690,9 +3737,9 @@ def test_windows_boot_identity_failure_releases_no_child_reservation(
             side_effect=OSError("Could not capture Windows boot identity"),
         ) as spawn,
     ):
-        assert scanner.spawn_board_scanner(
-            "board-a", tmp_path, db_path=database
-        ) is None
+        assert (
+            scanner.spawn_board_scanner("board-a", tmp_path, db_path=database) is None
+        )
 
     spawn.assert_called_once()
     assert not pid_file.exists()
@@ -3704,9 +3751,7 @@ def test_spawn_board_scanner_rejects_uncontained_platform_before_reservation(
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "")
     monkeypatch.setenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", "")
     database = tmp_path / "shared.sqlite"
-    pid_file = scanner._scanner_pid_file_path(
-        tmp_path / "logs", "board-a", database
-    )
+    pid_file = scanner._scanner_pid_file_path(tmp_path / "logs", "board-a", database)
 
     with (
         patch.object(scanner, "IS_WINDOWS", False),
@@ -3715,9 +3760,9 @@ def test_spawn_board_scanner_rejects_uncontained_platform_before_reservation(
         patch.object(scanner.subprocess, "Popen") as spawn,
     ):
         assert not scanner._scanner_containment_platform_supported()
-        assert scanner.spawn_board_scanner(
-            "board-a", tmp_path, db_path=database
-        ) is None
+        assert (
+            scanner.spawn_board_scanner("board-a", tmp_path, db_path=database) is None
+        )
 
     spawn.assert_not_called()
     assert not pid_file.exists()
