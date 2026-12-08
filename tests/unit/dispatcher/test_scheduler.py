@@ -434,9 +434,29 @@ def test_qualified_dispatch_lifecycle(
                     pkg = sys.modules[prefix] = ModuleType(prefix)
                     pkg.__path__ = [str(root)]
                     sys.modules["dispatcher"] = ModuleType("dispatcher")
+                    sys.modules["paths"] = ModuleType("paths")
+                    sys.modules["settings"] = ModuleType("settings")
+                    sys.path.insert(0, str(root))
+                    flat_wincompat = import_module("zf_wincompat")
+                    sys.path.pop(0)
                     cycle = import_module(scheduler_name).run_dispatch_cycle
                     dispatcher = reload(import_module(f"{prefix}.dispatcher"))
                     worker = import_module(f"{prefix}.dispatcher.worker_spawner")
+                    # These helpers can be imported as flat modules by standalone
+                    # entry points before Hermes loads the qualified plugin.
+                    owned_wincompat = import_module(f"{prefix}.zf_wincompat")
+                    manager = import_module(f"{prefix}.dispatcher.process_manager")
+                    scanner = import_module(f"{prefix}.dispatcher.scanner")
+                    assert owned_wincompat is not flat_wincompat
+                    assert manager._win_pid_alive is owned_wincompat.is_pid_alive
+                    assert manager._win_flock is owned_wincompat.flock
+                    for module in (scanner, worker):
+                        assert module.detached_popen_kwargs is owned_wincompat.detached_popen_kwargs
+                        assert module.resolve_hermes_bin is owned_wincompat.resolve_hermes_bin
+                    if os.name == "nt":
+                        scheduler = import_module(scheduler_name)
+                        assert dispatcher.fcntl is scheduler.fcntl is scanner.fcntl is owned_wincompat
+                        assert manager._marker_flock is owned_wincompat.flock
                     worker.worker_identity_capture_supported = lambda: True
                     dispatcher.digest_board_memories_context = lambda *args, **kwargs: ""
                     os.environ["ZEROFACTORY_SKIP_GIT"] = "1"
@@ -594,6 +614,9 @@ def test_qualified_dispatch_lifecycle(
             "zf-reviewer",
             None,
         )
+        with closing(sqlite3.connect(db_path)) as conn:
+            actions = [action for _, action, _, _ in _task_activity(conn, "review")]
+        assert "worker_recovered" in actions
     elif scenario in ("repoint", "start"):
         assert set(alternate.glob("zerofactory*")) == {alternate_db}
         assert alternate_db.read_bytes() == alternate_before
