@@ -753,18 +753,21 @@ var ZeroFactoryDashboard = (function(exports) {
 		const shown = usePipelineStatus(task);
 		const executionId = shown.worker_execution_id;
 		const style = STAGE_META[task.stage] || STAGE_META.triage;
+		const stopLabel = stopping ? "Stopping current task worker…" : "Stop current task worker";
 		return React.createElement("div", {
 			className: "p-1.5 rounded-md border text-xs space-y-1 " + style.badgeClass,
 			"data-pipeline-status": shown.key
 		}, React.createElement("div", { className: "flex items-center justify-between gap-2" }, React.createElement("span", { className: "font-semibold" }, style.icon + " " + shown.label), shown.activity === "worker" && executionId && React.createElement("button", {
 			type: "button",
 			disabled: stopping,
-			className: "px-1 rounded border cursor-pointer",
+			"aria-label": stopLabel,
+			title: stopLabel,
+			className: "grid h-5 w-6 shrink-0 place-items-center rounded border border-rose-800/70 bg-rose-950/70 text-[10px] font-semibold leading-none text-rose-300 shadow-xs transition-colors enabled:cursor-pointer enabled:hover:border-rose-800/60 enabled:hover:bg-rose-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:cursor-wait disabled:opacity-50",
 			onClick: (e) => {
 				e.stopPropagation();
 				onStop(task.id, executionId);
 			}
-		}, stopping ? "Stopping…" : "Stop current task worker")), shown.reason && React.createElement("p", { className: "break-words" }, shown.reason), shown.next_action && React.createElement("p", null, shown.next_action));
+		}, React.createElement("span", { "aria-hidden": true }, stopping ? "..." : "⏹"))), shown.reason && React.createElement("p", { className: "break-words" }, shown.reason), shown.next_action && React.createElement("p", null, shown.next_action));
 	}
 	//#endregion
 	//#region dashboard/src/components/KanbanBoard.jsx
