@@ -289,13 +289,18 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
      of a builder.
    - **`changes-requested` verdict (`blocked_reason_type`), `reviewDecision == CHANGES_REQUESTED`, or actionable PR review comments (`is_actionable_review_comment`)** → record comments (memory
      auto-extraction runs here), increment cumulative `review_round` across PR rework commits,
-     remove worktree, clear `blocked_reason` / `blocked_reason_type`, route back to builder on Round 1: `todo` + `assignee=<PR author>` + review-comment
+     refresh the worktree when needed, clear `blocked_reason` / `blocked_reason_type`, route back to builder on Round 1: `todo` + `assignee=<PR author>` + review-comment
      prompt block. Actionable review feedback from reviewers/humans overrides any prior `approved` status and unparks tasks back to `todo`. A standing
      `reviewDecision == CHANGES_REQUESTED` is fresh feedback everywhere except on an approval park (`blocked_reason_type == approved`): there the
      reviewer has already answered the fix commit, and GitHub keeps reporting the decision until the account that requested changes dismisses or
      re-reviews, so the park holds until a new review or comment (an unprocessed comment id) arrives. The dispatcher's own arbitration requests and
      arbiter verdicts are protocol, never feedback: they are not copied onto the task and do not re-queue a builder. When `review_round >= ZEROFACTORY_MAX_REVIEW_ROUNDS` (default **2**)
      → escalate: `blocked` + `assignee=human` + `review_cap_reached` (short-circuiting idempotently on subsequent poll cycles until recovered).
+
+     On a review-feedback checkout refresh, the dispatcher confirms worker teardown and rechecks the accepted open PR and head under the checkout fence before retiring the pinned checkouts. Only known ignored directories in the primary (`.pytest_cache`, `.ruff_cache`, `node_modules` at its root, and `__pycache__` at any depth) can be moved aside. Tracked edits, untracked files, other ignored files, unsafe index flags, unverified checkout ownership, or a failed PR check defer refresh; sibling checkouts must be clean. The dispatcher checks the PR again before routing the builder.
+
+     Archives live outside the task worktree at `<workspaces-root>/<board>/review-refresh-artifacts/<task_id>-<batch>/`. The root defaults to `~/.zerofactory/workspaces` and can be set with `ZEROFACTORY_WORKSPACES_DIR`. The dispatcher logs the exact path. If a move fails midway, already moved data stays in its original batch; a later eligible poll retries remaining moves against the same pinned inventory in a new batch. Look for all batches with the task ID prefix, inspect or copy out anything needed, and delete only those batches manually once the handoff is settled and the data is no longer needed.
+
      With arbitration on (`ZEROFACTORY_REVIEW_CAP_ARBITRATION`, default **0**: off, and the cap parks the task for a human as before; `1` enables it and needs a `zf-gatekeeper` profile)
      the cap also posts exactly one `[AI:zf-dispatcher] ARBITRATION REQUEST` conversation comment on the PR —
      carrying the request key `arbitration:<task_id>:<full_head_sha>:<attempt>` and the full head SHA — and parks the task

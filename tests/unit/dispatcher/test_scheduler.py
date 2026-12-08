@@ -4645,7 +4645,20 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             return remove(cmd, *args, **kwargs)
         if not cmd or cmd[0] != "gh":
             return git_run(cmd, *args, **kwargs)
-        pr_views.append(cmd)
+        with closing(sqlite3.connect(db_path, timeout=0)) as observer:
+            has_fence_table = observer.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'zf_checkout_fences'"
+            ).fetchone()
+            verifying_refresh = (
+                has_fence_table
+                and observer.execute(
+                    "SELECT 1 FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            )
+        if verifying_refresh:
+            assert cmd[3] == polled_pr_url
+        else:
+            pr_views.append(cmd)
         if outcome == "saved-pr-fallback" and cmd[3] == f"task/{task_id}":
             return subprocess.CompletedProcess(cmd, 1, stdout="")
         if poll.get("unreadable"):

@@ -296,7 +296,7 @@ Zero Factory implements a **Session-per-Handoff (Stateless Workers, Stateful Sub
    - The dispatcher pre-digests the git diff and commit log in Python, then launches `hermes -p zf-reviewer ...`, creating a **brand new session** under `~/.hermes/profiles/zf-reviewer/state.db`.
 3. **Changes Requested (`zf-reviewer` ➔ `zf-builder`)**:
    - When the reviewer requests changes on GitHub, the dispatcher imports comments into the SQLite `task_comments` table.
-   - The reviewer worker is stopped, and the ticket routes back to `zf-builder`.
+   - When the checkout needs refreshing, the dispatcher confirms reviewer teardown and rechecks the open PR and reviewed head. Unknown changes or unsafe checkout state defer the refresh. Known ignored caches in the primary checkout are retained in `~/.zerofactory/workspaces/<board>/review-refresh-artifacts/<task_id>-<batch>/` by default. The dispatcher logs each batch; operators can inspect it and remove it manually once no longer needed. [See retry and cleanup details](docs/FLOWS.md#step-3--completion--pr-handling).
    - A **brand new session** is spawned for `zf-builder` with an injected prompt block (`🚨 CRITICAL: PULL REQUEST REVIEW COMMENTS TO ADDRESS`), allowing the builder to immediately address the feedback on the live worktree without the cognitive overhead of previous turns.
 
 ### Architectural Trade-offs: Session-per-Handoff vs. Single-Session-per-Agent-per-Task
