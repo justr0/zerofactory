@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple, cast
 
 _WORKER_IDENTITY_ATTR = "_zerofactory_worker_process_identity"
 _WORKER_GROUP_TOKEN_ENV = "ZEROFACTORY_WORKER_GROUP_TOKEN"
@@ -2405,6 +2405,23 @@ def is_pid_alive(pid: int | None) -> bool:
     except Exception:
         pass
 
+    return True
+
+
+def is_process_group_alive(pgid: object) -> bool:
+    """Check for a live worker process group without signaling the group."""
+    if not is_signal_safe_target(pgid):
+        return False
+    pgid = cast(int, pgid)
+    if IS_WINDOWS:
+        return is_pid_alive(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        # An inaccessible group is not evidence that the previous worker is gone.
+        return True
     return True
 
 

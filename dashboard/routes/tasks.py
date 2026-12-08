@@ -206,6 +206,7 @@ _TASK_INTENT_METADATA = frozenset(
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
+        "recovered_worker_execution_id",
         "review_approval_requires_head",
         "review_cap_arbitration",
         "review_cap_checkout",
@@ -389,7 +390,9 @@ def _worker_cleanup_confirms_execution(
     return False
 
 
-def _task_quarantined_worker_execution_ids(cursor: Any, task_id: str) -> list[Any]:
+def _task_quarantined_worker_execution_ids(
+    cursor: Any, task_id: str, *, include_unpublished_reservations: bool = True
+) -> list[Any]:
     """List each task-scoped durable stop for exact resolution."""
     table = cursor.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -397,9 +400,14 @@ def _task_quarantined_worker_execution_ids(cursor: Any, task_id: str) -> list[An
     ).fetchone()
     if table is None:
         return []
+    reservation_filter = (
+        ""
+        if include_unpublished_reservations
+        else " AND NOT (state = 'reserved' AND pid = 0)"
+    )
     rows = cursor.execute(
         "SELECT worker_execution_id FROM superseded_worker_stops "
-        "WHERE task_id = ? ORDER BY created_at DESC, rowid DESC",
+        f"WHERE task_id = ?{reservation_filter} ORDER BY created_at DESC, rowid DESC",
         (task_id,),
     ).fetchall()
     return [row[0] for row in rows]
@@ -4234,6 +4242,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             )
 
         execution_id = meta.get("worker_execution_id")
+        spawn_in_flight = (
+            task.get("status") == "running" and meta.get("spawning_at") is not None
+        )
         if (
             isinstance(execution_id, str)
             and execution_id
@@ -4247,7 +4258,11 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                     )
                 )
                 or execution_id
-                in _task_quarantined_worker_execution_ids(cursor, task_id)
+                in _task_quarantined_worker_execution_ids(
+                    cursor,
+                    task_id,
+                    include_unpublished_reservations=not spawn_in_flight,
+                )
             )
         ):
             raise HTTPException(
@@ -4380,11 +4395,23 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         ) and not _task_quarantined_worker_execution_ids(cursor, task_id):
             for key in _DETACHED_LEGACY_HANDOFF_KEYS:
                 meta.pop(key, None)
-        meta.pop("awaiting_pr", None)
+        # Retire packaging's authority to stop the previous builder. Keep the
+        # worker evidence so dispatch can wait for its group to exit.
+        for key in (
+            "awaiting_pr",
+            "reviewer_handoff_pending",
+            "reviewer_handoff_worker_stop_unconfirmed",
+            "last_reviewer_handoff_error",
+        ):
+            meta.pop(key, None)
         meta.pop("operator_pr_hold", None)
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor
+        if spawn_in_flight and isinstance(execution_id, str) and execution_id:
+            meta["recovered_worker_execution_id"] = execution_id
+            meta.pop("worker_execution_id", None)
+            meta.pop("spawning_at", None)
 
         target_status = "todo"
         assignee = "zf-builder"

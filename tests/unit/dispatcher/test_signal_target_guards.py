@@ -16,6 +16,7 @@ import pytest
 from dispatcher.process_manager import (
     ProcessGroupSignalSentUnconfirmed,
     WorkerTeardownUnconfirmed,
+    is_process_group_alive,
     is_signal_safe_target,
     stop_task_worker,
     terminate_process_group,
@@ -46,6 +47,14 @@ def test_terminate_process_group_refuses_unsafe_placeholder_pids():
     mock_kill.assert_not_called()
 
 
+def test_process_group_liveness_refuses_unsafe_pgid_targets():
+    """The liveness gate never probes broadcast-class process groups."""
+    with patch("dispatcher.process_manager.os.killpg", create=True) as mock_killpg:
+        for pgid in (None, 0, 1, -1, True, "7171"):
+            assert is_process_group_alive(pgid) is False, pgid
+    mock_killpg.assert_not_called()
+
+
 def test_terminate_process_group_refuses_pgid_one_identity():
     """A persisted PGID of one is rejected before any signal target is formed."""
     mock_proc = MagicMock()
@@ -64,9 +73,7 @@ def test_terminate_process_group_refuses_pgid_one_identity():
         patch("dispatcher.process_manager._signal_owned_group") as signal_members,
         patch("dispatcher.process_manager.os.killpg", create=True) as mock_killpg,
     ):
-        assert terminate_process_group(
-            mock_proc, 4242, identity=identity
-        ) is False
+        assert terminate_process_group(mock_proc, 4242, identity=identity) is False
     signal_members.assert_not_called()
     mock_killpg.assert_not_called()
 
@@ -95,7 +102,8 @@ def test_terminate_process_group_signals_only_verified_members():
             return_value=("owned", members, 7171),
         ),
         patch(
-            "dispatcher.process_manager._pidfd_signal_verified_member", return_value=True
+            "dispatcher.process_manager._pidfd_signal_verified_member",
+            return_value=True,
         ) as signal_member,
         patch(
             "dispatcher.process_manager._wait_for_worker_group_gone",
@@ -104,15 +112,17 @@ def test_terminate_process_group_signals_only_verified_members():
         patch("dispatcher.process_manager.os.killpg", create=True) as mock_killpg,
         patch("dispatcher.process_manager.os.kill") as mock_kill,
     ):
-        assert terminate_process_group(
-            mock_proc, 7171, grace=0.05, identity=identity
-        ) is True
+        assert (
+            terminate_process_group(mock_proc, 7171, grace=0.05, identity=identity)
+            is True
+        )
 
     assert [entry.args for entry in signal_member.call_args_list] == [
         (identity, *member, signal.SIGTERM) for member in members
     ]
     mock_killpg.assert_not_called()
     mock_kill.assert_not_called()
+
 
 def test_partial_group_signaling_is_reported_as_unconfirmed():
     identity = {
@@ -151,7 +161,6 @@ def test_partial_group_signaling_is_reported_as_unconfirmed():
     assert signal_started == [True]
 
 
-
 def _cursor_with_worker_pid(worker_pid, metadata):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -186,7 +195,6 @@ def test_stop_task_worker_defers_unsafe_recorded_pids_from_db():
         mock_killpg.assert_not_called()
         mock_kill.assert_not_called()
         mock_cleanup.assert_not_called()
-
 
 
 def test_kill_board_scanner_refuses_placeholder_pid(tmp_path):
