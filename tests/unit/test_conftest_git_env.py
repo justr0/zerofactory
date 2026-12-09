@@ -9,6 +9,7 @@ variables that make git ignore ``cwd``.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,10 +24,22 @@ def leaked_git_environment(tmp_path_factory: pytest.TempPathFactory) -> Iterator
     Module scope so this is instantiated before the function-scoped autouse
     ``_hermetic_git_env`` fixture: the export lands in the environment first,
     and the per-test strip is what protects the git steps in the test below.
+    Being higher-scoped, this fixture cannot lean on that per-test guard (it
+    does not exist yet), so its own ``git init`` passes an explicit ``env=``
+    with the leaked keys scrubbed.
     """
     target = tmp_path_factory.mktemp("leak_target_repo")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    }
     subprocess.run(
-        ["git", "init", "-b", "main"], cwd=str(target), check=True, capture_output=True
+        ["git", "init", "-b", "main"],
+        cwd=str(target),
+        check=True,
+        capture_output=True,
+        env=env,
     )
     checkout = tmp_path_factory.mktemp("leak_checkout")
     with pytest.MonkeyPatch.context() as mp:
