@@ -16,6 +16,10 @@ import subprocess
 from unittest.mock import patch
 
 from dispatcher import fetch_pr_review_comments, format_task_comment_body
+from tests.unit.dispatcher.test_reviewer_prompt import (
+    mock_native_worker,
+    prompt_from_native_worker,
+)
 
 
 def _gh_api_response(payload):
@@ -140,22 +144,13 @@ class TestBuilderPromptInstructsCommentReplies:
             )
 
         with (
-            patch("subprocess.Popen") as mock_popen,
-            patch.object(
-                dispatcher, "resolve_profile_state_db", return_value=tmp_path / "s.db"
-            ),
+            mock_native_worker(db, pid=42) as mock_popen,
             patch.object(
                 dispatcher,
                 "check_unresolved_conflicts_safe",
                 return_value=(True, [], ""),
             ),
-            patch.dict(os.environ, {"ZEROFACTORY_DB": str(db)}, clear=False),
         ):
-            os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
-            mock_proc = mock_popen.return_value
-            mock_proc.pid = 42
-            mock_proc.poll.return_value = None
-
             pid, _ = spawn_agent_worker(
                 task_id="t1",
                 title="My Task",
@@ -166,7 +161,7 @@ class TestBuilderPromptInstructsCommentReplies:
                 branch_name="task/t1",
             )
             assert pid == 42
-            prompt = mock_popen.call_args[0][0][-1]
+            prompt = prompt_from_native_worker(mock_popen)
             assert "REPLY" in prompt.upper() or "reply to" in prompt.lower()
             assert "comments/<comment_id>/replies" in prompt
             # AI attribution line must survive the prompt.

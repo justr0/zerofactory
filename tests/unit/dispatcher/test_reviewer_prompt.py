@@ -5,12 +5,78 @@ A reviewer worker must be able to resolve every round statement on the PR from t
 send the task back to the builder when a human has to authorise the merge.
 """
 
+import os
 import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from dispatcher import process_manager, worker_spawner
 from dispatcher.worker_spawner import spawn_agent_worker
+
+
+def mock_worker_identity(pid: int, db_path: Path, token: str) -> dict:
+    return {
+        "version": process_manager._WORKER_IDENTITY_VERSION,
+        "db_path": str(db_path.resolve()),
+        "pid": pid,
+        "pgid": pid,
+        "start_time": 7,
+        "boot_id": "test-boot",
+        "pid_namespace": [1, 7],
+        "token": token,
+    }
+
+
+@contextmanager
+def mock_native_worker(db_path: Path, *, pid: int = 1234):
+    """Use real prompt construction, transport and registration with a mock child."""
+    proc = MagicMock(pid=pid)
+    proc.poll.return_value = None
+    prompts = []
+    proc.delivered_prompts = prompts
+
+    def capture_prompt(_argv, *, stdin, **_kwargs):
+        prompts.append(stdin.read())
+        return proc
+
+    with (
+        patch.dict(
+            os.environ,
+            {
+                "ZEROFACTORY_DB": str(db_path),
+                "HERMES_HOME": str(db_path.parent / "hermes"),
+            },
+        ),
+        patch.dict(process_manager._active_workers, clear=True),
+        # The temporary workspace has no Git context; keep its probe out of Popen.
+        patch("dispatcher.digest_reviewer_git_context", return_value=""),
+        patch("subprocess.Popen", return_value=proc, side_effect=capture_prompt) as popen,
+        patch.object(worker_spawner, "IS_WINDOWS", False),
+        patch.object(worker_spawner, "_wait_for_worker_launch"),
+        patch.object(
+            worker_spawner, "worker_identity_capture_supported", return_value=True
+        ),
+        patch.object(
+            worker_spawner,
+            "_worker_identity_for_process",
+            side_effect=lambda proc, db, token: mock_worker_identity(proc.pid, db, token),
+        ),
+        patch("dispatcher.resolve_profile_state_db", return_value=None),
+    ):
+        os.environ.pop("ZEROFACTORY_SKIP_WORKER_SPAWN", None)
+        os.environ.pop("ZEROFACTORY_WORKER_COMMAND", None)
+        yield popen
+
+
+def prompt_from_native_worker(popen) -> str:
+    popen.assert_called_once()
+    argv = popen.call_args.args[0]
+    assert argv[argv.index("--query-file") + 1] == "-"
+    (prompt,) = popen.return_value.delivered_prompts
+    return prompt.decode()
 
 
 def _reviewer_prompt(
@@ -29,8 +95,6 @@ def _reviewer_prompt(
     conn.commit()
     conn.close()
 
-    monkeypatch.setenv("ZEROFACTORY_DB", str(db_file))
-    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
     if max_rounds is None:
         monkeypatch.delenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", raising=False)
@@ -38,16 +102,11 @@ def _reviewer_prompt(
         monkeypatch.setenv("ZEROFACTORY_MAX_REVIEW_ROUNDS", str(max_rounds))
 
     with (
-        patch("subprocess.Popen") as mock_popen,
-        patch("dispatcher.worker_spawner.resolve_profile_state_db", return_value=None),
+        mock_native_worker(db_file) as mock_popen,
         patch(
             "dispatcher.check_unresolved_conflicts_safe", return_value=(True, [], "")
         ),
     ):
-        mock_proc = MagicMock()
-        mock_proc.pid = 1234
-        mock_proc.poll.return_value = None
-        mock_popen.return_value = mock_proc
         spawn_agent_worker(
             task_id="t1",
             title="Fix bug",
@@ -59,8 +118,7 @@ def _reviewer_prompt(
             board_slug="test-board",
             metadata=__import__("json").dumps(metadata or {}),
         )
-    cmd = mock_popen.call_args[0][0]
-    return cmd[cmd.index("-q") + 1]
+    return prompt_from_native_worker(mock_popen)
 
 
 def test_header_is_the_only_round_count(tmp_path, monkeypatch):

@@ -45,10 +45,10 @@ import logging
 import os
 
 if os.name == "nt":
-    try:
+    if __package__ == "dispatcher":
         import zf_wincompat as fcntl
-    except ImportError:
-        from .. import zf_wincompat as fcntl  # type: ignore
+    else:
+        from .. import zf_wincompat as fcntl
 else:
     import fcntl
 import re
