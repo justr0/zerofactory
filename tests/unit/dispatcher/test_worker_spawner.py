@@ -1021,6 +1021,15 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
             prompt_file_path = Path(f"{exit_prefix}.prompt")
             prompt = prompt_file_path.read_text(encoding="utf-8")
             assert _prompt_from_spawn(launch) == prompt
+            approval_path = worker_spawner.approval_binding_path("zf-mine", token)
+            assert (
+                approval_path.read_bytes()
+                == worker_spawner.approval_binding_payload(
+                    "zf-reviewer", tmp_ws, db_path.resolve(), prompt
+                )
+            )
+            if os.name == "posix":
+                assert approval_path.stat().st_mode & 0o077 == 0
             mock_build_command.assert_called_once_with(
                 "zf-mine", str(tmp_ws), "zf-reviewer", prompt_file_path
             )

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 from dispatcher import approval_notices
+from dispatcher.worker_handoff import with_execution_token
+from dispatcher.worker_spawner import _write_prompt_file
 
 TASK = "t-a1b2c3d4"
 EXECUTION = "a1" * 16
@@ -18,6 +20,7 @@ REQUESTED = "worker_approval_requested"
 RESOLVED = "worker_approval_resolved"
 UNAVAILABLE = "worker_approval_unavailable"
 PRIVATE = "private-repository-marker"
+PROFILE = "zf-builder"
 NO_CHANNEL = (
     "BLOCKED: write to protected agent-instruction file(s) "
     "(AGENTS.md) requires approval but no interactive "
@@ -38,6 +41,9 @@ def _approval(target="AGENTS.md", **overrides):
         "pattern_key": "protected_instruction_file",
         "pattern_keys": ["protected_instruction_file"],
         "session_key": f"cli:{PRIVATE}",
+        "session_id": PRIVATE,
+        "tool_call_id": "call-1",
+        "turn_id": "turn-1",
         "surface": "cli",
         **overrides,
     }
@@ -98,7 +104,33 @@ def _update_worker(path, execution, status="running"):
 
 
 @pytest.fixture
-def active_task(initialized_db, monkeypatch):
+def worker_profile(tmp_path, monkeypatch):
+    home = tmp_path / "hermes" / "profiles" / PROFILE
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with closing(sqlite3.connect(home / "state.db")) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT);"
+            "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT);"
+        )
+    return home
+
+
+def _bind_session(home, database, execution=EXECUTION, session=PRIVATE):
+    workspace = home.parent.parent
+    prompt = with_execution_token(f"Task ID: {TASK}\nDescription: {PRIVATE}", execution)
+    binding = approval_notices.approval_binding_path(TASK, execution)
+    _write_prompt_file(
+        binding,
+        approval_notices.approval_binding_payload(PROFILE, workspace, database, prompt),
+    )
+    with closing(sqlite3.connect(home / "state.db")) as conn, conn:
+        conn.execute("INSERT INTO sessions VALUES (?, ?)", (session, str(workspace)))
+        conn.execute("INSERT INTO messages VALUES (?, 'user', ?)", (session, prompt))
+
+
+@pytest.fixture
+def active_task(initialized_db, worker_profile):
     with closing(sqlite3.connect(initialized_db)) as conn, conn:
         conn.execute(
             "INSERT INTO boards (slug, created_at, updated_at) VALUES ('board', 1, 1)"
@@ -109,7 +141,7 @@ def active_task(initialized_db, monkeypatch):
             "VALUES (?, 'board', 'Worker task', 'running', 'zf-builder', 4242, 2, ?, 1, 2)",
             (TASK, json.dumps({"worker_execution_id": EXECUTION})),
         )
-    monkeypatch.setenv(EXECUTION_ENV, EXECUTION)
+    _bind_session(worker_profile, initialized_db)
     return initialized_db
 
 
@@ -178,22 +210,66 @@ def test_interactive_request_and_response_are_observed_once(
     assert _state(active_task) == before
 
 
-def test_requests_are_distinct_per_target_and_execution(
-    active_task, observer, monkeypatch
-):
-    hooks, toasts = observer
+def test_requests_are_distinct_per_target(active_task, observer):
+    hooks, _ = observer
     request = hooks["pre_approval_request"]
-    request(**_approval("AGENTS.md"))
-    request(**_approval("SOUL.md"))
-    _update_worker(active_task, REPLACEMENT)
-    monkeypatch.setenv(EXECUTION_ENV, REPLACEMENT)
-    request(**_approval("AGENTS.md"))
+    for _ in range(2):
+        request(**_approval("AGENTS.md, SOUL.md"))
+    assert _activity(active_task) == [(TASK, REQUESTED)] * 2
+    assert [body.split(":")[0] for _, body in _comments(active_task)] == [
+        "Protected write (AGENTS.md)",
+        "Protected write (SOUL.md)",
+    ]
 
+
+@pytest.mark.parametrize("gateway_execution", [None, REPLACEMENT])
+def test_shared_gateway_routes_two_live_sessions_to_their_own_boards(
+    active_task, observer, worker_profile, monkeypatch, gateway_execution
+):
+    hooks, _ = observer
+    wrong_board = active_task.with_name("other-board.db")
+    with (
+        closing(sqlite3.connect(active_task)) as src,
+        closing(sqlite3.connect(wrong_board)) as dst,
+    ):
+        src.backup(dst)
+    _update_worker(wrong_board, REPLACEMENT)
+    _bind_session(worker_profile, wrong_board, REPLACEMENT, "other-session")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(wrong_board))
+    if gateway_execution is not None:
+        monkeypatch.setenv(EXECUTION_ENV, gateway_execution)
+
+    request, response = hooks["pre_approval_request"], hooks["post_approval_response"]
+    first = _approval("SOUL.md")
+    second = _approval("SOUL.md", session_id="other-session")
+    before = _state(active_task), _state(wrong_board)
+    request(**first)
+    request(**second)
+    response(**second, choice="timeout")
+    response(**first, choice="deny")
+    for db, outcome in ((active_task, "denied"), (wrong_board, "timed out")):
+        assert _activity(db) == [(TASK, REQUESTED), (TASK, RESOLVED)]
+        assert outcome in _comments(db)[-1][1]
+    assert (_state(active_task), _state(wrong_board)) == before
+
+
+def test_new_operations_on_same_target_are_not_replays(active_task, observer):
+    hooks, toasts = observer
+    for payload, choice in (
+        (_approval("SOUL.md"), "deny"),
+        (_approval("SOUL.md", tool_call_id="call-2"), "timeout"),
+        (_approval("SOUL.md", turn_id="turn-2"), "cancelled"),
+    ):
+        for _ in range(2):
+            hooks["pre_approval_request"](**payload)
+            hooks["post_approval_response"](**payload, choice=choice)
     _assert_notices(
-        active_task,
-        toasts,
-        [(REQUESTED, "AGENTS.md"), (REQUESTED, "SOUL.md"), (REQUESTED, "AGENTS.md")],
+        active_task, toasts, [(REQUESTED, "SOUL.md"), (RESOLVED, "SOUL.md")] * 3
     )
+    for (_, body), outcome in zip(
+        _comments(active_task)[1::2], ("denied", "timed out", "cancelled"), strict=True
+    ):
+        assert outcome in body
 
 
 @pytest.mark.parametrize("tool_name", ["patch", "write_file"])
@@ -255,48 +331,81 @@ def test_unrelated_approval_and_untrusted_tool_output_are_ignored(
 
 
 @pytest.mark.parametrize(
-    ("environment_execution", "stored_execution", "status"),
+    ("session_id", "stored_execution", "status"),
     [
         (None, EXECUTION, "running"),
-        (REPLACEMENT, EXECUTION, "running"),
-        (f"{EXECUTION}\n", f"{EXECUTION}\n", "running"),
-        (EXECUTION, EXECUTION, "todo"),
+        (PRIVATE, REPLACEMENT, "running"),
+        ("unknown-session", EXECUTION, "running"),
+        (PRIVATE, EXECUTION, "todo"),
     ],
-    ids=["missing", "stale", "not-whole-token", "no-longer-running"],
+    ids=["missing-session", "stale", "unknown-session", "no-longer-running"],
 )
 def test_hooks_ignore_non_current_worker_identity(
-    active_task, observer, monkeypatch, environment_execution, stored_execution, status
+    active_task, observer, monkeypatch, session_id, stored_execution, status
 ):
     hooks, toasts = observer
     _update_worker(active_task, stored_execution, status)
     before = _state(active_task)
-    if environment_execution is None:
-        monkeypatch.delenv(EXECUTION_ENV)
-    else:
-        monkeypatch.setenv(EXECUTION_ENV, environment_execution)
+    monkeypatch.setenv(EXECUTION_ENV, stored_execution)
 
-    assert hooks["pre_approval_request"](**_approval()) is None
-    assert hooks["post_approval_response"](**_approval(), choice="once") is None
-    assert hooks["post_tool_call"](**_tool_call("patch", {"error": NO_CHANNEL})) is None
+    assert hooks["pre_approval_request"](**_approval(session_id=session_id)) is None
+    assert (
+        hooks["post_approval_response"](
+            **_approval(session_id=session_id), choice="once"
+        )
+        is None
+    )
+    payload = _tool_call("patch", {"error": NO_CHANNEL}) | {"session_id": session_id}
+    assert hooks["post_tool_call"](**payload) is None
 
     _assert_notices(active_task, toasts, [])
     assert _state(active_task) == before
 
 
-def test_hooks_do_not_create_the_configured_database(
-    active_task, observer, monkeypatch
-):
+def test_hooks_do_not_create_the_bound_database(active_task, observer):
     hooks, toasts = observer
     missing = active_task.with_name("missing.db")
-    monkeypatch.setenv("ZEROFACTORY_DB", str(missing))
+    active_task.rename(missing)
 
     assert hooks["pre_approval_request"](**_approval()) is None
     assert hooks["post_approval_response"](**_approval(), choice="once") is None
     assert hooks["post_tool_call"](**_tool_call("patch", {"error": NO_CHANNEL})) is None
-    assert not missing.exists()
+    assert not active_task.exists()
     assert toasts == []
-    assert _activity(active_task) == []
-    assert _comments(active_task) == []
+    assert _activity(missing) == []
+    assert _comments(missing) == []
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["later-header", "no-binding", "cwd", "assignee", "packaging"]
+)
+def test_unbound_or_inactive_sessions_do_not_publish(
+    active_task, observer, worker_profile, mismatch
+):
+    with (
+        closing(sqlite3.connect(worker_profile / "state.db")) as state,
+        state,
+        closing(sqlite3.connect(active_task)) as board,
+        board,
+    ):
+        if mismatch == "later-header":
+            state.execute(
+                "INSERT INTO messages(rowid, session_id, role, content) VALUES (0, ?, 'user', 'Not a dispatch')",
+                (PRIVATE,),
+            )
+        elif mismatch == "no-binding":
+            approval_notices.approval_binding_path(TASK, EXECUTION).unlink()
+        elif mismatch == "cwd":
+            state.execute("UPDATE sessions SET cwd = ?", (str(worker_profile),))
+        elif mismatch == "assignee":
+            board.execute("UPDATE tasks SET assignee = 'zf-reviewer'")
+        else:
+            board.execute(
+                "UPDATE tasks SET metadata = json_set(metadata, '$.awaiting_pr', 1)"
+            )
+    hooks, toasts = observer
+    assert hooks["pre_approval_request"](**_approval()) is None
+    _assert_notices(active_task, toasts, [])
 
 
 def test_desktop_delivery_failure_does_not_undo_notice(
@@ -319,4 +428,19 @@ def test_desktop_delivery_failure_does_not_undo_notice(
     [(toast_task, message)] = attempts
     assert comment_task == toast_task == TASK
     assert "AGENTS.md" in body and "AGENTS.md" in message
+    assert _state(active_task) == before
+
+
+def test_activity_failure_rolls_back_comment_and_suppresses_toast(
+    active_task, observer
+):
+    with closing(sqlite3.connect(active_task)) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER reject_notice BEFORE INSERT ON task_activity "
+            "BEGIN SELECT RAISE(ABORT, 'activity unavailable'); END"
+        )
+    hooks, toasts = observer
+    before = _state(active_task)
+    assert hooks["pre_approval_request"](**_approval()) is None
+    _assert_notices(active_task, toasts, [])
     assert _state(active_task) == before

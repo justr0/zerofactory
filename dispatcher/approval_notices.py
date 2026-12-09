@@ -12,14 +12,13 @@ import subprocess
 import sys
 import time
 from contextlib import closing, suppress
-from functools import wraps
 from pathlib import Path
+from typing import TypeGuard
 from unicodedata import normalize
 
 from .config import _paths
-from .worker_handoff import EXECUTION_ID_ENV
+from .worker_handoff import token_from_prompt
 
-_EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
 _NOTICE_TASK_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _PROTECTED_KEY = "protected_instruction_file"
 _KNOWN_BASENAMES = {
@@ -84,10 +83,108 @@ def _target_labels(targets: str):
             yield target if target != basename else label, label
 
 
-def _record(execution_id: str, stage: str, targets: str, outcome: str) -> None:
-    requested = _paths.get_zerofactory_db_path()
-    db = requested.resolve()
-    _paths.validate_zerofactory_db_path(requested, resolved_db=db)
+def approval_binding_path(task_id: str, group_token: str) -> Path:
+    # The dispatcher and worker profile can have different homes.
+    shared = _paths.get_zerofactory_stop_marker_root().parent
+    return shared / "logs" / f"worker_{task_id}.{group_token}.approval"
+
+
+def approval_binding_payload(
+    profile: str, workdir: Path, db: Path, prompt: str
+) -> bytes:
+    return json.dumps(
+        [profile, str(workdir.resolve()), str(db), _prompt_digest(prompt)]
+    ).encode()
+
+
+def _prompt_digest(prompt: str) -> str:
+    return hashlib.sha256(prompt.strip().encode()).hexdigest()
+
+
+def _session_binding(session_id: str) -> tuple[str, str, str, Path] | None:
+    profile = _paths.get_active_profile()
+    if not profile or not _paths.is_zerofactory_profile(profile):
+        return None
+    # Hermes persists the inbound prompt before running its tools. Only the
+    # session's first user message can match a dispatcher launch; later turns
+    # and gateway process environment carry no authority for this observer.
+    state = _paths.get_hermes_home() / "state.db"
+    with closing(
+        sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=0.15)
+    ) as conn:
+        row = conn.execute(
+            "SELECT m.content, s.cwd FROM messages m JOIN sessions s ON s.id = m.session_id "
+            "WHERE m.session_id = ? AND m.role = 'user' ORDER BY m.rowid LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    prompt, cwd = row
+    execution_id = token_from_prompt(prompt)
+    if not execution_id or not isinstance(prompt, str) or not cwd:
+        return None
+    lines = prompt.split("\n", 4)
+    if len(lines) < 4 or not lines[3].startswith("Task ID: "):
+        return None
+    task_id = lines[3].removeprefix("Task ID: ")
+    if not _NOTICE_TASK_ID.fullmatch(task_id):
+        return None
+    digest = _prompt_digest(prompt)
+    cwd = str(Path(cwd).resolve())
+    match = None
+    locator = approval_binding_path(task_id, "*")
+    for path in locator.parent.glob(locator.name):
+        with suppress(OSError, TypeError, ValueError):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or (
+                os.name == "posix"
+                and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+            ):
+                continue
+            owner, workspace, database, fingerprint = json.loads(path.read_bytes())
+            if (owner, workspace, fingerprint) != (profile, cwd, digest):
+                continue
+            db = Path(database)
+            if not db.is_absolute() or db != db.resolve():
+                continue
+            _paths.validate_zerofactory_db_path(db, resolved_db=db)
+            if match is not None:
+                return None
+            match = (task_id, profile, execution_id, db)
+    return match
+
+
+def _has_operation_ids(
+    ids: tuple[object, object, object],
+) -> TypeGuard[tuple[str, str, str]]:
+    return all(isinstance(value, str) and value for value in ids)
+
+
+def _record(
+    stage: str, targets: str, outcome: str, correlation: dict[str, object]
+) -> None:
+    operation = (
+        correlation.get("session_id"),
+        correlation.get("turn_id"),
+        correlation.get("tool_call_id"),
+    )
+    if not _has_operation_ids(operation):
+        return
+    # A notice must never disrupt the native approval or tool lifecycle.
+    with suppress(Exception):
+        binding = _session_binding(operation[0])
+        if binding is not None:
+            _publish(binding, operation, stage, targets, outcome)
+
+
+def _publish(
+    binding: tuple[str, str, str, Path],
+    operation: tuple[str, str, str],
+    stage: str,
+    targets: str,
+    outcome: str,
+) -> None:
+    task_id, profile, execution_id, db = binding
     # No normal dashboard connection here: that can create the board and wait
     # for a busy writer. This observer is opportunistic and never initializes it.
     with closing(
@@ -95,15 +192,16 @@ def _record(execution_id: str, stage: str, targets: str, outcome: str) -> None:
     ) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT id FROM tasks WHERE status = 'running' AND "
-                "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, "
-                "'$.worker_execution_id') = ? LIMIT 2",
-                (execution_id,),
-            ).fetchall()
-            if len(rows) != 1:
+            row = conn.execute(
+                "SELECT CASE WHEN json_valid(metadata) THEN metadata END FROM tasks "
+                "WHERE id = ? AND assignee = ? AND status = 'running'",
+                (task_id, profile),
+            ).fetchone()
+            metadata = json.loads((row and row[0]) or "{}")
+            if metadata.get("worker_execution_id") != execution_id or metadata.get(
+                "awaiting_pr"
+            ):
                 return
-            (task_id,) = rows[0]
             now = int(time.time())
             action = f"worker_approval_{stage}"
             published = []
@@ -112,7 +210,7 @@ def _record(execution_id: str, stage: str, targets: str, outcome: str) -> None:
                 # The comment survives activity retention. Keep only an opaque
                 # dedupe reference, never the execution token or the raw path.
                 ref = hashlib.sha256(
-                    f"{execution_id}:{action}:{target}".encode("utf-8", "surrogatepass")
+                    json.dumps([execution_id, *operation, action, target]).encode()
                 ).hexdigest()[:24]
                 marker = f"\n\nNotice ref: {ref}"
                 inserted = conn.execute(
@@ -131,22 +229,9 @@ def _record(execution_id: str, stage: str, targets: str, outcome: str) -> None:
                 )
                 published.append(message)
 
-    if _NOTICE_TASK_ID.fullmatch(task_id):
-        for message in published:
-            with suppress(OSError, subprocess.SubprocessError):
-                _notify_desktop(task_id, message)
-
-
-def _observer(callback):
-    @wraps(callback)
-    def observe(**payload) -> None:
-        execution_id = os.environ.get(EXECUTION_ID_ENV)
-        if execution_id is not None and _EXECUTION_ID.fullmatch(execution_id):
-            # A notice must never disrupt the native approval or tool lifecycle.
-            with suppress(Exception):
-                callback(execution_id, **payload)
-
-    return observe
+    for message in published:
+        with suppress(OSError, subprocess.SubprocessError):
+            _notify_desktop(task_id, message)
 
 
 def _command_targets(command: object) -> str:
@@ -159,30 +244,23 @@ def _command_targets(command: object) -> str:
     return ""
 
 
-@_observer
-def _pre_approval_request(
-    execution_id: str, /, *, pattern_key=None, command=None, **_
-) -> None:
+def _pre_approval_request(*, pattern_key=None, command=None, **correlation) -> None:
     if pattern_key == _PROTECTED_KEY:
-        _record(execution_id, "requested", _command_targets(command), _REQUEST)
+        _record("requested", _command_targets(command), _REQUEST, correlation)
 
 
-@_observer
 def _post_approval_response(
-    execution_id: str, /, *, pattern_key=None, command=None, choice=None, **_
+    *, pattern_key=None, command=None, choice=None, **correlation
 ) -> None:
     if pattern_key != _PROTECTED_KEY:
         return
     if choice == "notify_failed":
-        _record(execution_id, "unavailable", _command_targets(command), _UNAVAILABLE)
+        _record("unavailable", _command_targets(command), _UNAVAILABLE, correlation)
     elif isinstance(choice, str) and (outcome := _RESOLUTIONS.get(choice)):
-        _record(execution_id, "resolved", _command_targets(command), outcome)
+        _record("resolved", _command_targets(command), outcome, correlation)
 
 
-@_observer
-def _post_tool_call(
-    execution_id: str, /, *, tool_name=None, result=None, status=None, **_
-) -> None:
+def _post_tool_call(*, tool_name=None, result=None, status=None, **correlation) -> None:
     if tool_name not in ("patch", "write_file") or status not in (
         None,
         "error",
@@ -190,7 +268,10 @@ def _post_tool_call(
     ):
         return
     if isinstance(result, str):
-        result = json.loads(result)
+        try:
+            result = json.loads(result)
+        except (ValueError, RecursionError):
+            return
     if not isinstance(result, dict) or result.keys() != {"error"}:
         return
     error = result["error"]
@@ -203,7 +284,7 @@ def _post_tool_call(
         # Do not accept an entire nested result, log excerpt or multiline text
         # as the target embedded inside the guard's error envelope.
         if targets and not any(c in targets for c in "\r\n\x00"):
-            _record(execution_id, "unavailable", targets, _UNAVAILABLE)
+            _record("unavailable", targets, _UNAVAILABLE, correlation)
 
 
 def register_approval_notices(ctx) -> None:
