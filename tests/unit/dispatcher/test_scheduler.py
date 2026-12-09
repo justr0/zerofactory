@@ -7001,7 +7001,11 @@ def test_packaging_passes_repo_target_to_precommit_slop_and_merge(tmp_path: Path
             workspace, target_branch="release"
         )
         dispatcher.run_deterministic_slop_gate.assert_called_once_with(
-            workspace, target_branch="release", spec_text="", skip_untested_check=False
+            workspace,
+            target_branch="release",
+            spec_text="",
+            skip_untested_check=False,
+            db_path=db_path,
         )
         dispatcher.pull_and_merge_main.assert_called_once_with(
             workspace, tmp_path, default_branch="release"

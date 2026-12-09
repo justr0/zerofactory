@@ -427,6 +427,11 @@ class SettingsUpdate(BaseModel):
         ge=1,
         description="Max concurrent task and scanner LLM workers across all boards",
     )
+    max_diff_lines: int | None = Field(
+        default=None,
+        ge=0,
+        description="Net-LOC diff budget for the deterministic slop gate (default 800, 0 disables; ZEROFACTORY_MAX_DIFF_LINES env overrides)",
+    )
     activity_retention_days: int | None = Field(
         default=None,
         ge=1,

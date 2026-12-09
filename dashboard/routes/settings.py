@@ -73,6 +73,11 @@ def update_settings(req: SettingsUpdate):
                 "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('max_concurrent_llm_workers', ?, ?)",
                 (str(req.max_concurrent_llm_workers), now),
             )
+        if req.max_diff_lines is not None:
+            cursor.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('max_diff_lines', ?, ?)",
+                (str(max(0, int(req.max_diff_lines))), now),
+            )
         if req.activity_retention_days is not None:
             val = str(max(1, int(req.activity_retention_days)))
             cursor.execute(

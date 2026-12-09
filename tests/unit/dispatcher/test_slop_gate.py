@@ -1,6 +1,7 @@
 """Unit tests for dispatcher/slop_gate.py: deterministic anti-slop gate and Diff Hygiene Scorecard."""
 
 import ast
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -17,8 +18,40 @@ from dispatcher.slop_gate import (
     extract_do_not_touch_patterns,
     is_dependency_file,
     is_test_file,
+    resolve_max_diff_lines,
     run_deterministic_slop_gate,
 )
+
+
+def _settings_db(tmp_path: Path, value: str | None) -> str:
+    """Create a minimal kanban DB whose settings table holds one diff-budget row."""
+    db = tmp_path / "settings.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "CREATE TABLE settings ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+        )
+        if value is not None:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES"
+                " ('max_diff_lines', ?, 0)",
+                (value,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return str(db)
+
+
+def _commit_all(repo: Path) -> None:
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feature"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
 
 
 def _init_repo(
@@ -172,10 +205,97 @@ def test_slop_gate_optional_diff_budget(tmp_path: Path, monkeypatch):
     assert DEFAULT_MAX_DIFF_LINES == 800
     (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(805)) + "\n")
     passed_default, msg_default, _ = run_deterministic_slop_gate(
-        repo, target_branch="main", skip_untested_check=True
+        repo,
+        target_branch="main",
+        skip_untested_check=True,
+        db_path=str(tmp_path / "absent_settings.db"),
     )
     assert passed_default is False
     assert "[diff_budget_exceeded]" in msg_default
+
+
+def test_diff_budget_setting_cap_respected(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("ZEROFACTORY_MAX_DIFF_LINES", raising=False)
+    repo = _init_repo(tmp_path)
+    db = _settings_db(tmp_path, "2000")
+    assert resolve_max_diff_lines(db) == (2000, "settings")
+    (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1200)) + "\n")
+    _commit_all(repo)
+
+    passed, _, code = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True, db_path=db
+    )
+    assert passed is True
+    assert code == 0
+
+    scorecard = build_diff_hygiene_scorecard(
+        repo, target_branch="main", skip_untested_check=True, db_path=db
+    )
+    assert "2000" in scorecard
+    assert "source: settings" in scorecard
+
+
+def test_diff_budget_setting_exceeded_names_cap_and_source(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("ZEROFACTORY_MAX_DIFF_LINES", raising=False)
+    repo = _init_repo(tmp_path)
+    db = _settings_db(tmp_path, "500")
+    (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(600)) + "\n")
+
+    passed, msg, code = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True, db_path=db
+    )
+    assert passed is False
+    assert code == 1
+    assert "[diff_budget_exceeded]" in msg
+    assert "cap 500" in msg
+    assert "source: settings" in msg
+
+
+def test_diff_budget_env_var_overrides_setting(tmp_path: Path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    db = _settings_db(tmp_path, "500")
+    monkeypatch.setenv("ZEROFACTORY_MAX_DIFF_LINES", "30")
+    assert resolve_max_diff_lines(db) == (30, "environment")
+    (repo / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(40)) + "\n")
+    _commit_all(repo)
+
+    passed, msg, code = run_deterministic_slop_gate(
+        repo, target_branch="main", skip_untested_check=True, db_path=db
+    )
+    assert passed is False
+    assert code == 1
+    assert "[diff_budget_exceeded]" in msg
+    assert "cap 30" in msg
+    assert "source: environment" in msg
+
+    scorecard = build_diff_hygiene_scorecard(
+        repo, target_branch="main", skip_untested_check=True, db_path=db
+    )
+    assert "net cap `30`" in scorecard
+    assert "source: environment" in scorecard
+
+
+def test_diff_budget_invalid_or_missing_setting_falls_back_to_default(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ZEROFACTORY_MAX_DIFF_LINES", raising=False)
+    big = "\n".join(f"x_{i} = {i}" for i in range(805)) + "\n"
+    for subdir, value in (("missing", None), ("invalid", "abc")):
+        base = tmp_path / subdir
+        base.mkdir()
+        repo = _init_repo(base)
+        db = _settings_db(base, value)
+        assert resolve_max_diff_lines(db) == (DEFAULT_MAX_DIFF_LINES, "default")
+        (repo / "big.py").write_text(big)
+
+        passed, msg, code = run_deterministic_slop_gate(
+            repo, target_branch="main", skip_untested_check=True, db_path=db
+        )
+        assert passed is False, f"value={value!r}"
+        assert code == 1, f"value={value!r}"
+        assert "[diff_budget_exceeded]" in msg, f"value={value!r}"
+        assert "cap 800" in msg, f"value={value!r}"
+        assert "source: default" in msg, f"value={value!r}"
 
 
 def test_slop_gate_do_not_touch_violation(tmp_path: Path):

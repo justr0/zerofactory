@@ -4099,7 +4099,17 @@ var ZeroFactoryDashboard = (function(exports) {
 				...settingsForm,
 				max_concurrent_llm_workers: e.target.value
 			})
-		}), React.createElement("p", { className: "text-[11px] text-slate-400 m-0 leading-relaxed" }, "Caps task workers and improvement scans combined across all boards; per-board limits and task WIP still apply. Default: 10.")), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-300 tracking-wide" }, "Task Timeout (Seconds)"), React.createElement("input", {
+		}), React.createElement("p", { className: "text-[11px] text-slate-400 m-0 leading-relaxed" }, "Caps task workers and improvement scans combined across all boards; per-board limits and task WIP still apply. Default: 10.")), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-300 tracking-wide" }, "Slop Gate Diff Budget (Net Lines)"), React.createElement("input", {
+			type: "number",
+			min: 0,
+			step: 1,
+			className: "w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors",
+			value: settingsForm.max_diff_lines ?? 800,
+			onChange: (e) => setSettingsForm({
+				...settingsForm,
+				max_diff_lines: e.target.value
+			})
+		}), React.createElement("p", { className: "text-[11px] text-slate-400 m-0 leading-relaxed" }, "Net-LOC cap the deterministic anti-slop gate enforces on PR diffs. 0 disables the budget; an explicitly set ZEROFACTORY_MAX_DIFF_LINES environment variable still overrides this. Default: 800.")), React.createElement("div", { className: "space-y-1.5" }, React.createElement("label", { className: "block text-xs font-semibold text-slate-300 tracking-wide" }, "Task Timeout (Seconds)"), React.createElement("input", {
 			type: "number",
 			min: 60,
 			step: 60,
@@ -4726,6 +4736,7 @@ var ZeroFactoryDashboard = (function(exports) {
 		const [settingsForm, setSettingsForm] = useState({
 			max_active_tasks: 10,
 			max_concurrent_llm_workers: 10,
+			max_diff_lines: 800,
 			done_archive_days: 7,
 			task_timeout_seconds: 3600,
 			inactivity_timeout_seconds: 900,
@@ -4897,6 +4908,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					setSettingsForm({
 						max_active_tasks: data.settings.max_active_tasks ?? 10,
 						max_concurrent_llm_workers: data.settings.max_concurrent_llm_workers ?? 10,
+						max_diff_lines: data.settings.max_diff_lines ?? 800,
 						done_archive_days: data.settings.done_archive_days ?? 7,
 						task_timeout_seconds: data.settings.task_timeout_seconds ?? 3600,
 						inactivity_timeout_seconds: data.settings.inactivity_timeout_seconds ?? 900,
@@ -4929,6 +4941,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				const payload = {
 					max_active_tasks: Math.max(1, parseInt(settingsForm.max_active_tasks, 10) || 10),
 					max_concurrent_llm_workers: Math.max(1, parseInt(settingsForm.max_concurrent_llm_workers, 10) || 10),
+					max_diff_lines: Math.max(0, Number.isNaN(parseInt(settingsForm.max_diff_lines, 10)) ? 800 : parseInt(settingsForm.max_diff_lines, 10)),
 					done_archive_days: Math.max(0, Number.isNaN(parseInt(settingsForm.done_archive_days, 10)) ? 7 : parseInt(settingsForm.done_archive_days, 10)),
 					task_timeout_seconds: Math.max(1, parseInt(settingsForm.task_timeout_seconds, 10) || 3600),
 					inactivity_timeout_seconds: Math.max(1, parseInt(settingsForm.inactivity_timeout_seconds, 10) || 900),
@@ -4958,6 +4971,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					setSettingsForm({
 						max_active_tasks: res.settings.max_active_tasks ?? 10,
 						max_concurrent_llm_workers: res.settings.max_concurrent_llm_workers ?? 10,
+						max_diff_lines: res.settings.max_diff_lines ?? 800,
 						done_archive_days: res.settings.done_archive_days ?? 7,
 						task_timeout_seconds: res.settings.task_timeout_seconds ?? 3600,
 						inactivity_timeout_seconds: res.settings.inactivity_timeout_seconds ?? 900,
