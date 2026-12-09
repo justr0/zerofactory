@@ -6743,6 +6743,19 @@ _ANSWER_LOG_SECTIONS = {
     )
     + "tool output\n"
     + _answer_block("Completed the handoff.\nZF_WORKER_STATUS: COMPLETE\n"),
+    # External ZEROFACTORY_WORKER_COMMAND adapters write plain stdout with no
+    # Hermes answer frame; their marker is read from the last non-empty line
+    # of the current execution.
+    "adapter_complete": "Ran precommit: 2999 passed.\nZF_WORKER_STATUS: COMPLETE\n",
+    "adapter_blocked": (
+        "Board handoff failed: hermes: 'zerofactory' is not a `hermes` command.\n"
+        "ZF_WORKER_STATUS: BLOCKED - adapter blocked on human approval\n"
+    ),
+    # An unframed COMPLETE followed by prose is not final; the last non-empty
+    # line decides.
+    "adapter_complete_then_prose": (
+        "ZF_WORKER_STATUS: COMPLETE\nBlocked pending human approval.\n"
+    ),
 }
 
 
@@ -6755,14 +6768,18 @@ _ANSWER_LOG_SECTIONS = {
         "stale",
         "echo_complete_then_prose",
         "blocked_then_complete",
+        "adapter_complete",
+        "adapter_blocked",
+        "adapter_complete_then_prose",
     ],
 )
 def test_builder_exit0_only_uses_the_current_dispatch_status(
     tmp_path: Path, monkeypatch, final_status: str
 ):
     """A builder's machine-readable final status must come from its final
-    assistant response, never from progress or tool output echoed earlier in
-    the same run."""
+    assistant response, or from the last non-empty line for unframed
+    external-adapter output, never from progress or tool output echoed
+    earlier in the same run."""
     import dispatcher.reaper as reaper_module
 
     now = 5000
@@ -6804,11 +6821,16 @@ def test_builder_exit0_only_uses_the_current_dispatch_status(
     metadata = json.loads(row["metadata"])
     assert "worker_execution_id" not in metadata
     assert "worker_process_identity" not in metadata
-    if final_status in {"complete", "blocked_then_complete"}:
+    if final_status in {"complete", "blocked_then_complete", "adapter_complete"}:
         assert (row["status"], row["assignee"]) == ("running", "zf-builder")
         assert metadata["awaiting_pr"] is True
         return
-    if final_status in {"prose", "stale", "echo_complete_then_prose"}:
+    if final_status in {
+        "prose",
+        "stale",
+        "echo_complete_then_prose",
+        "adapter_complete_then_prose",
+    }:
         assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
         assert "awaiting_pr" not in metadata
         assert (
@@ -6818,7 +6840,11 @@ def test_builder_exit0_only_uses_the_current_dispatch_status(
     assert (row["status"], row["assignee"]) == ("blocked", "human")
     assert metadata["blocked_reason_type"] == "human-gate"
     assert "awaiting_pr" not in metadata
+    expected_reason = {
+        "blocked": "protected file approval required",
+        "adapter_blocked": "adapter blocked on human approval",
+    }[final_status]
     comment = conn.execute(
         "SELECT body FROM task_comments WHERE task_id = 't-blocked-final'"
     ).fetchone()[0]
-    assert "protected file approval required" in comment
+    assert expected_reason in comment

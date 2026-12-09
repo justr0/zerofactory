@@ -1227,6 +1227,25 @@ def _final_response_lines(tail: str) -> list[str]:
     return body
 
 
+def _unframed_final_status(tail: str) -> tuple[str | None, str | None]:
+    """Exact-line verdict for unframed worker output (external adapters).
+
+    ZEROFACTORY_WORKER_COMMAND launches write plain stdout to the same worker
+    log without the Hermes answer frame. Their status is final only when it is
+    the last non-empty line of the current execution; anything else stays
+    "no verdict" and uses the failure budget.
+    """
+    lines = [stripped for line in tail.splitlines() if (stripped := line.strip())]
+    if not lines:
+        return None, None
+    last = lines[-1]
+    if last == "ZF_WORKER_STATUS: COMPLETE":
+        return "COMPLETE", None
+    if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", last):
+        return "BLOCKED", match.group(1)
+    return None, None
+
+
 def _builder_final_status(
     task_id: str, execution_id: str | None
 ) -> tuple[str | None, str | None]:
@@ -1261,7 +1280,13 @@ def _builder_final_status(
     except OSError:
         return None, None
 
-    for line in reversed(_final_response_lines(tail.decode("utf-8", errors="replace"))):
+    decoded = tail.decode("utf-8", errors="replace")
+    response_lines = _final_response_lines(decoded)
+    if not response_lines:
+        # External worker adapters produce no Hermes answer frame; honor their
+        # documented exact-line marker so exit 0 keeps its meaning.
+        return _unframed_final_status(decoded)
+    for line in reversed(response_lines):
         if line == "ZF_WORKER_STATUS: COMPLETE":
             return "COMPLETE", None
         if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", line):

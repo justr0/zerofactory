@@ -170,10 +170,15 @@ JSON argv array. Supported placeholders are `{prompt_file}`, `{prompt}`,
 as a legacy alias but now expands to the prompt file path, never the prompt text.
 The file is also available through the worker's stdin. For example, configure a
 worker that supports a prompt-file option with
-`ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]'`. The process exit
-status remains the completion signal and Zero Factory retains worktree, SQLite,
-timeout, reaping and recovery ownership; the adapter contract does not assume
-worker-specific session APIs.
+`ZEROFACTORY_WORKER_ARGS='["--prompt-file", "{prompt_file}"]'`. Exit status
+alone does not complete a builder task: the worker must end with
+`ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` (or
+record an accepted `move done` completion handoff). Adapter stdout has no
+Hermes answer frame, so its marker is read from the last non-empty line of the
+run's output; any other final line uses the worker failure budget, and a
+blocked marker parks the task for human review. Zero Factory retains worktree,
+SQLite, timeout, reaping and recovery ownership; the adapter contract does not
+assume worker-specific session APIs.
 
 ---
 
@@ -307,7 +312,7 @@ Zero Factory implements a **Session-per-Handoff (Stateless Workers, Stateful Sub
    - The dispatcher provisions an isolated Git worktree, writes the UTF-8 prompt to a private file, and executes `hermes -p zf-builder --cli chat --query-file -` with the file on stdin; prompt text is never placed in `argv`. External adapters receive `{prompt_file}` as the preferred path placeholder (`{prompt}` remains a path-valued compatibility alias). Hermes adds `--yolo --accept-hooks` only when `allow_unattended_approvals` is explicitly enabled in Settings. Actual OS launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, or ENOENT, including missing executables and shebang interpreters) count toward the three-attempt budget; the wrapper reports launch errno separately, so a worker that exits 126/127 is not misclassified. After three deterministic failures the task parks in Human / blocked. `hermes zerofactory recover <task_id>` clears that budget and restores the original stage and assignee; reviewer recovery on the same PR also preserves cumulative review counters.
    - Hermes initializes a dedicated session recorded in `~/.hermes/profiles/zf-builder/state.db` and tracked in task metadata (`metadata["sessions"]`).
    - Worker CLI commands are resolved from the selected Hermes profile's plugin configuration and `$HERMES_HOME/profiles/<profile>/plugins/zerofactory` link, not from a `.hermes/` directory in the task worktree. The dispatcher repairs profile plugin links before spawning workers; `hermes -p <profile> zerofactory list` can verify profile-specific resolution from any worktree.
-   - Packaging waits for the reaper to reconcile a tracked builder, even after the PID exits. Builders must record an accepted completion handoff or end with `ZF_WORKER_STATUS: COMPLETE` for their current execution; only a marker inside the final assistant response counts, never one echoed by earlier progress or tool output. Exit zero alone uses the worker failure budget. `ZF_WORKER_STATUS: BLOCKED - <reason>` parks the task for human review even on exit zero. The exhausted `no-commits` park also waits for a human decision, regardless of prerequisite status. The packaging gate defers a running task with unresolved worker evidence at the worktree-mutating entry, while the linked-PR poll stays reachable so an externally merged or closed PR still reconciles for an active worker.
+   - Packaging waits for the reaper to reconcile a tracked builder, even after the PID exits. Builders must record an accepted completion handoff or end with `ZF_WORKER_STATUS: COMPLETE` for their current execution; only a marker inside the final assistant response counts, never one echoed by earlier progress or tool output; unframed external-adapter output instead accepts the marker as the last non-empty line of the run. Exit zero alone uses the worker failure budget. `ZF_WORKER_STATUS: BLOCKED - <reason>` parks the task for human review even on exit zero. The exhausted `no-commits` park also waits for a human decision, regardless of prerequisite status. The packaging gate defers a running task with unresolved worker evidence at the worktree-mutating entry, while the linked-PR poll stays reachable so an externally merged or closed PR still reconciles for an active worker.
 2. **Review Handoff (`zf-reviewer`)**:
    - When implementation finishes, the dispatcher terminates the builder process (`SIGTERM`/`SIGKILL`), commits the branch, opens a GitHub Pull Request, and routes the ticket to `zf-reviewer`.
    - The dispatcher pre-digests the git diff and commit log in Python, then launches `hermes -p zf-reviewer ...`, creating a **brand new session** under `~/.hermes/profiles/zf-reviewer/state.db`.
