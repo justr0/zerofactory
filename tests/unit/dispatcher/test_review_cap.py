@@ -834,7 +834,8 @@ class TestReviewCapPerCommit:
             ),
         }
 
-        comments = [review]
+        # Duplicate API records for one GitHub comment must only be mirrored once.
+        comments = [review, dict(review)]
         removal_observations = []
         checkout_file = workspace / "original"
         checkout_file.write_text("unpublished work")
@@ -944,6 +945,11 @@ class TestReviewCapPerCommit:
             assert meta["review_round"] == 2
             assert meta["last_reviewed_commit"] == head_sha
             assert meta["commit_review_count"] == 2
+            (mirrored_count,) = conn.execute(
+                "SELECT COUNT(*) FROM task_comments WHERE task_id = ? AND author = 'zf-reviewer'",
+                (task_id,),
+            ).fetchone()
+            assert mirrored_count == 1
             assert history == [*seeded_history, ("dispatcher", cap_reason, removal_observations[0]["updated_at"])]
             if retry_removal:
                 assert _activity_actions(conn, task_id) == ["blocked", "review_cap_reached", "review_comment"]

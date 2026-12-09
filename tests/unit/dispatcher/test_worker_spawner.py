@@ -464,6 +464,134 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="MAX_ARG_STRLEN is Linux-specific")
+@pytest.mark.parametrize("assignee", ["zf-builder", "zf-reviewer"])
+def test_real_spawn_with_large_builder_comments_and_reviewer_digest_context(
+    tmp_path, monkeypatch, assignee
+):
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    max_arg_strlen = 32 * page_size
+    task_id = "large-review-context"
+    db_path = tmp_path / "kanban.db"
+    builder_comments = [
+        "Builder review comment one: " + "R" * (max_arg_strlen // 2),
+        "Builder review comment two: " + "S" * (max_arg_strlen // 2),
+    ]
+    reviewer_context = "Reviewer pre-digested diff context: " + "D" * (
+        max_arg_strlen + 1024
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE task_comments "
+            "(id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER)"
+        )
+        if assignee == "zf-builder":
+            conn.executemany(
+                "INSERT INTO task_comments VALUES (?, ?, 'zf-reviewer', ?, ?)",
+                [
+                    (index, task_id, body, index)
+                    for index, body in enumerate(builder_comments, 1)
+                ],
+            )
+    if assignee == "zf-builder":
+        assert all(
+            len(comment.encode("utf-8")) < max_arg_strlen
+            for comment in builder_comments
+        )
+        assert (
+            sum(len(comment.encode("utf-8")) for comment in builder_comments)
+            > max_arg_strlen
+        )
+
+    hermes_home = tmp_path / "hermes"
+    fake_hermes = tmp_path / "fake-hermes"
+    fake_hermes.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[sys.argv.index('--query-file') + 1] == '-'\n"
+        "print(len(sys.stdin.buffer.read()))\n",
+        encoding="utf-8",
+    )
+    fake_hermes.chmod(0o700)
+    digest = SimpleNamespace(
+        digest_board_memories_context=lambda *args, **kwargs: "",
+        digest_board_architecture_context=lambda *args, **kwargs: "",
+        digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        digest_reviewer_git_context=lambda *args, **kwargs: (
+            reviewer_context if assignee == "zf-reviewer" else ""
+        ),
+        check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
+    )
+    real_popen = subprocess.Popen
+    children = []
+
+    def recording_popen(cmd, **kwargs):
+        proc = real_popen(cmd, **kwargs)
+        children.append(proc)
+        return proc
+
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_COMMAND", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_WORKER_ARGS", raising=False)
+    with (
+        patch.object(worker_spawner, "_d", return_value=digest),
+        patch.object(
+            worker_spawner, "resolve_hermes_bin", return_value=str(fake_hermes)
+        ),
+        patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
+        patch.object(
+            worker_spawner, "is_unattended_approvals_enabled", return_value=False
+        ),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch.object(process_manager, "get_hermes_home", return_value=hermes_home),
+        patch.object(
+            worker_spawner.subprocess, "Popen", side_effect=recording_popen
+        ) as popen,
+        patch.dict(worker_spawner._active_workers),
+    ):
+        import dispatcher
+
+        with patch.object(
+            dispatcher, "check_unresolved_conflicts_safe", return_value=(True, [], "")
+        ):
+            pid, _ = spawn_agent_worker(
+                task_id=task_id,
+                title="Large review context",
+                description="Inspect the PR review diff"
+                if assignee == "zf-reviewer"
+                else "Address the review feedback",
+                priority="P1",
+                assignee=assignee,
+                workspace_path=str(tmp_path),
+                branch_name=f"task/{task_id}",
+            )
+
+        assert pid is not None
+        (proc,) = children
+        try:
+            assert proc.wait(timeout=10) == 0
+            prompt_path = Path(popen.call_args.kwargs["stdin"].name)
+            prompt = prompt_path.read_text(encoding="utf-8")
+            assert len(prompt.encode("utf-8")) > max_arg_strlen
+            expected_context = (
+                [reviewer_context] if assignee == "zf-reviewer" else builder_comments
+            )
+            assert all(context in prompt for context in expected_context)
+            assert all(
+                context not in arg
+                for context in expected_context
+                for arg in popen.call_args.args[0]
+            )
+            log_path = Path(popen.call_args.kwargs["stdout"].name)
+            assert str(len(prompt.encode("utf-8"))) in log_path.read_text().splitlines()
+        finally:
+            if proc.poll() is None:
+                process_manager.terminate_process_group(proc, proc.pid, grace=1)
+                proc.wait(timeout=5)
+
+
 def test_e2big_diagnostic_logs_sizes_without_argv_or_environment_values(
     tmp_path, monkeypatch
 ):
@@ -893,6 +1021,15 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
             prompt_file_path = Path(f"{exit_prefix}.prompt")
             prompt = prompt_file_path.read_text(encoding="utf-8")
             assert _prompt_from_spawn(launch) == prompt
+            approval_path = worker_spawner.approval_binding_path("zf-mine", token)
+            assert (
+                approval_path.read_bytes()
+                == worker_spawner.approval_binding_payload(
+                    "zf-reviewer", tmp_ws, db_path.resolve(), prompt
+                )
+            )
+            if os.name == "posix":
+                assert approval_path.stat().st_mode & 0o077 == 0
             mock_build_command.assert_called_once_with(
                 "zf-mine", str(tmp_ws), "zf-reviewer", prompt_file_path
             )
