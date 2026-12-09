@@ -4194,3 +4194,4 @@ def stop_task_worker(
             allow_stale_handle=True,
         )
     return True
+
