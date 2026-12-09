@@ -151,7 +151,9 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
         return res.stdout.strip()
 
     def _dispatch(self):
-        with patch.object(dispatcher, "spawn_agent_worker", side_effect=self._spawn_worker):
+        with patch.object(
+            dispatcher, "spawn_agent_worker", side_effect=self._spawn_worker
+        ):
             return dispatcher.run_dispatch_cycle(self.db_path)
 
     def _spawn_worker(self, task_id, *_args, metadata, db_path, **_kwargs):
@@ -339,7 +341,9 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
                 {
                     "id": "PRR_test_101",
                     "state": "APPROVED",
-                    "commit": {"oid": self._git(reviewer_checkout, "rev-parse", "HEAD")},
+                    "commit": {
+                        "oid": self._git(reviewer_checkout, "rev-parse", "HEAD")
+                    },
                 }
             ]
             self.assertTrue(self._dispatch()["ok"])
@@ -430,7 +434,9 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
             self.assertEqual(builder_task["status"], "running")
             worktree_path = Path(builder_task["workspace_path"])
             reviewed_head = pr["headRefOid"]
-            self.assertEqual(self._git(worktree_path, "rev-parse", "HEAD"), reviewed_head)
+            self.assertEqual(
+                self._git(worktree_path, "rev-parse", "HEAD"), reviewed_head
+            )
 
             (worktree_path / "cache.py").write_text(
                 "class Cache:\n    def get(self): return None\n"
@@ -560,7 +566,7 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
         self.assertEqual(get_task(t_child)["task"]["status"], "blocked")
 
         # Mark parent as done
-        closed = move_task(t_parent, TaskMove(status="done", actor="user"))
+        closed = move_task(t_parent, TaskMove(status="done", actor="user", no_pr=True))
         self.assertEqual(closed["status"], "done")
 
         # Next dispatch automatically unblocks child
@@ -600,7 +606,7 @@ class TestMultiAgentLifecycleE2E(unittest.TestCase):
         self.assertIsNone(proc.poll())
 
         # Human closes the task manually while the worktree still exists
-        move_task(task_id, TaskMove(status="done", actor="user"))
+        move_task(task_id, TaskMove(status="done", actor="user", no_pr=True))
         self.assertEqual(get_task(task_id)["task"]["status"], "done")
         self.assertEqual(proc.poll(), -15)
         self.assertNotIn(task_id, self.workers)

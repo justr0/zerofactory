@@ -1309,6 +1309,22 @@ export function ZeroFactoryKanbanApp() {
       return map;
     }, [filteredTasks]);
 
+    const requestTaskMove = async (task, status) => {
+      const noPr = status === "done" && !task.pr_url;
+      if (noPr && !await confirmAction({
+        title: "Close without a PR?",
+        message: "This marks the task Done without opening or merging a pull request.",
+        confirmLabel: "Close without PR",
+        variant: "danger"
+      })) return false;
+      await fetchJSON(API_BASE + "/tasks/" + task.id + "/move", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status, actor: "user", no_pr: noPr })
+      });
+      return true;
+    };
+
     // Drag & Drop Handlers
     const handleDragStart = (e, task) => {
       e.dataTransfer.setData("text/plain", task.id);
@@ -1336,19 +1352,10 @@ export function ZeroFactoryKanbanApp() {
 
       const current = tasks.find((t) => t.id === taskId);
       const currentCol = current ? (current.ui_column || current.status) : null;
-      if (current && currentCol === targetStatus) return;
-
-      // Optimistic update
-      setTasks((prev) =>
-        prev.map((t) => (t.id === taskId ? { ...t, ui_column: targetStatus, pipeline_status: null } : t))
-      );
+      if (!current || currentCol === targetStatus) return;
 
       try {
-        await fetchJSON(API_BASE + "/tasks/" + taskId + "/move", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: targetStatus, actor: "user" })
-        });
+        if (!await requestTaskMove(current, targetStatus)) return;
         showToast("Task " + taskId + " moved to " + targetStatus, "success");
         loadTasksAndStats();
       } catch (err) {
@@ -1362,11 +1369,7 @@ export function ZeroFactoryKanbanApp() {
       if (e) e.stopPropagation();
       const nextStatus = NEXT_STATUS_MAP[task.status] || "todo";
       try {
-        await fetchJSON(API_BASE + "/tasks/" + task.id + "/move", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: nextStatus, actor: "user" })
-        });
+        if (!await requestTaskMove(task, nextStatus)) return;
         showToast("Task " + task.id + " advanced to " + nextStatus, "success");
         loadTasksAndStats();
         if (selectedTask && selectedTask.id === task.id) {
@@ -2138,6 +2141,7 @@ export function ZeroFactoryKanbanApp() {
         handleAddCommentSubmit,
         loadTasksAndStats,
         loadTaskDetails: reloadSelectedTask,
+        requestTaskMove,
         showToast,
         selectedSessionIdx,
         setSelectedSessionIdx,

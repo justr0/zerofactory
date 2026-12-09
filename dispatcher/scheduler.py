@@ -2304,7 +2304,7 @@ def _recovered_spawn_matches(row, execution_id: str | None) -> bool:
 
 
 # Parks that wait on a person or the arbiter rather than on a parent task.
-_DECISION_WAIT_PARK_TYPES = frozenset({"approved", "human-gate", "stuck"})
+_DECISION_WAIT_PARK_TYPES = frozenset({"approved", "human-gate", "no-commits", "stuck"})
 
 
 def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
@@ -2312,8 +2312,7 @@ def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
 
     Step 1 releases a blocked child once its parents are done; a decision-wait
     park had its parents done before it was parked, so that is no release
-    signal. The review-cap park, an open fix round and the typed parks
-    ``approved``, ``human-gate`` and ``stuck`` all hold.
+    signal. The review-cap park, an open fix round and typed decision parks hold.
     """
     if status == "blocked" and str(assignee or "").strip().lower() == "human":
         return True
@@ -4383,6 +4382,29 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     task_id,
                                     "skip",
                                     f"permanently_blocked={bool(meta.get('permanently_blocked'))} last_failure={str(meta.get('last_worker_failure') or '')[:80]}",
+                                )
+                                continue
+
+                            # The reaper guard sits at this worktree-mutating
+                            # packaging entry, not before the linked-PR poll
+                            # above: a running reviewer or builder on an
+                            # existing PR must still reconcile an externally
+                            # merged or closed PR while its worker is active.
+                            # Recover deliberately leaves
+                            # reviewer_handoff_worker_stop_unconfirmed for
+                            # packaging to consume, so that state does not
+                            # defer here.
+                            if (
+                                status == "running"
+                                and meta.get("reviewer_handoff_worker_stop_unconfirmed")
+                                is not True
+                                and _has_unresolved_worker_evidence(row, meta, db_path)
+                            ):
+                                log_step_state(
+                                    "package",
+                                    task_id,
+                                    "deferred",
+                                    "waiting for the reaper to reconcile the active worker before packaging",
                                 )
                                 continue
 
@@ -9551,6 +9573,22 @@ def _park_packaging_task(
     )
 
 
+def _worker_log_tail(task_id: str, max_chars: int = 4000) -> str:
+    """Return a bounded tail of the worker log for blocked-task context."""
+    try:
+        import dispatcher as _disp
+
+        log_path = _disp._worker_log_path(task_id)
+        if not log_path.is_file():
+            return "(worker log unavailable)"
+        with log_path.open("rb") as log_file:
+            log_file.seek(max(0, log_path.stat().st_size - max_chars * 4))
+            output = log_file.read().decode("utf-8", errors="replace").strip()
+        return output[-max_chars:] or "(worker log was empty)"
+    except OSError as exc:
+        return f"(could not read worker log: {exc})"
+
+
 def _handle_packaging_failure(
     cursor: sqlite3.Cursor,
     row: sqlite3.Row | dict[str, Any],
@@ -10280,7 +10318,8 @@ def _package_and_open_pr(
 
     Returns True when a PR was opened/synced and the task was routed to the
     reviewer. On failure the task is left in place and the next cycle retries
-    idempotently. "No commits between" completes the task as done.
+    idempotently. A branch with no commits is retried once, then blocked for
+    human review rather than treated as successful completion.
     """
     _disp = _d()
 
@@ -10795,8 +10834,17 @@ def _package_and_open_pr(
             # Signal-interrupted workers exit 0 via the kanban handler
             # (#28181 path), so an empty branch can mean the worker was
             # killed mid-run rather than the task being genuinely satisfied.
-            # Retry the builder once; a second empty pass completes as a no-op.
-            phantom = int((meta or {}).get("no_commit_retries") or 0)
+            # Retry once, then preserve the checkout and let a human decide.
+            no_commit_retries = int(meta.get("no_commit_retries") or 0)
+            where, expected = _review_poll_snapshot(row)
+            current = cursor.execute(
+                "SELECT status, assignee, metadata, worker_pid, started_at "
+                f"FROM tasks WHERE {where}",
+                expected,
+            ).fetchone()
+            if current is None:
+                steps.end("skip", "task changed during packaging; preserving worktree")
+                return False
             try:
                 original_meta = json.loads(row["metadata"] or "{}")
             except (TypeError, ValueError):
@@ -10812,8 +10860,8 @@ def _package_and_open_pr(
             else:
                 phase = (
                     "package.no_commit_retry"
-                    if phantom < 1
-                    else "package.no_commit_done"
+                    if no_commit_retries < 1
+                    else "package.no_commit_blocked"
                 )
                 stopped, cleared_meta = _stop_task_worker_and_clear_evidence(
                     cursor,
@@ -10857,55 +10905,61 @@ def _package_and_open_pr(
                 return False
             meta.clear()
             meta.update(persisted_meta)
-            meta.pop("legacy_packaging_worker_detached", None)
-            if confirmed_reaped and row["status"] == "blocked":
-                meta.pop("blocked_reason", None)
-                meta.pop("blocked_reason_type", None)
-                meta.pop("awaiting_pr", None)
+            for key in (
+                "awaiting_pr",
+                "packaging_retries",
+                "last_packaging_error",
+                "legacy_packaging_worker_detached",
+                "reviewer_handoff_pending",
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "last_reviewer_handoff_error",
+            ):
+                meta.pop(key, None)
 
-            if phantom < 1:
+            if no_commit_retries < 1:
                 steps.end(
                     "fail", "no commits between branch and main; retrying builder"
                 )
-                meta["no_commit_retries"] = phantom + 1
-                if meta.get(
-                    "terminal_pr_cleanup"
-                ) is not False and not _legacy_review_checkout_retired(meta):
-                    _remove_packaging_worktrees(
-                        workspace_path, repo_path, board_slug, task_id
-                    )
+                meta["no_commit_retries"] = no_commit_retries + 1
+                meta.pop("blocked_reason", None)
+                meta.pop("blocked_reason_type", None)
                 cursor.execute(
-                    "UPDATE tasks SET workspace_path = NULL, status = 'todo', assignee = 'zf-builder', "
-                    "blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET status = 'todo', assignee = 'zf-builder', worker_pid = NULL, "
+                    "started_at = NULL, blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(meta), now, task_id),
                 )
                 cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_retry', 'Worker exited with no commits on the task branch (possible signal interruption); re-dispatching builder once before completing as no-op.', ?)",
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_retry', 'Worker exited with no commits on the task branch; re-dispatching builder once with packaging state cleared.', ?)",
                     (task_id, now),
                 )
                 conn.commit()
                 return False
-            if meta.get(
-                "terminal_pr_cleanup"
-            ) is not False and not _legacy_review_checkout_retired(meta):
-                _remove_packaging_worktrees(
-                    workspace_path, repo_path, board_slug, task_id
-                )
-            cursor.execute(
-                "UPDATE tasks SET workspace_path = NULL, status = 'done', "
-                "blocked_reason = NULL, metadata = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta), now, task_id),
+            steps.end("skip", "no commits between branch and main")
+            reason = "No commits between branch and main after the builder retry."
+            meta["blocked_reason"] = reason
+            meta["blocked_reason_type"] = "no-commits"
+
+            worker_output = _worker_log_tail(task_id)
+            comment = (
+                f"{reason} Task moved to blocked for human review; the worktree was retained.\n\n"
+                f"Last worker output:\n{worker_output}"
             )
-            if had_conflict:
-                cursor.execute(
-                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'conflict_resolved', 'Merge conflicts resolved cleanly with main branch', ?)",
-                    (task_id, now),
-                )
-            cursor.execute(
-                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'completed_no_diff', 'No commits between branch and main; task marked done', ?)",
-                (task_id, now),
+            _log.warning(
+                "Task %s blocked after retrying packaging with no commits", task_id
             )
-            steps.end("skip", "no commits between branch and main after retry")
+            cursor.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human', worker_pid = NULL, started_at = NULL, blocked_reason = ?, metadata = ?, updated_at = ? WHERE id = ?",
+                (reason, json.dumps(meta), now, task_id),
+            )
+            cursor.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'dispatcher', ?, ?)",
+                (task_id, comment, now),
+            )
+            cursor.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'no_commits_blocked', ?, ?)",
+                (task_id, reason, now),
+            )
+            conn.commit()
             return False
         steps.end("fail", f"git command failed: {err_msg[:200]}")
         _log.warning("Task %s commit/PR command failed: %s", task_id, err_msg)

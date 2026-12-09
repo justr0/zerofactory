@@ -1612,7 +1612,7 @@ def test_dispatcher_done_cleanup_cannot_be_rearmed(
         assert saved["terminal_pr_cleanup"] is False
         assert retirement_actors() == ["user"]
         finished = api_client.post(
-            f"{task_url}/move", json={"status": "done", "actor": "user"}
+            f"{task_url}/move", json={"status": "done", "actor": "user", "no_pr": True}
         )
         assert finished.status_code == 200, finished.text
         status, saved_pr, path, saved = saved_task()

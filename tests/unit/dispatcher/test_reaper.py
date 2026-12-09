@@ -1006,6 +1006,7 @@ def test_reap_active_workers_exit0_clears_worker_pid(
         {
             "worker_pid": 4242,
             "worker_execution_id": "exec-t-exit0",
+            "builder_completion_reported": "exec-t-exit0",
             "session_id": "sess-abc",
             "started_at": now - 100,
             "sessions": [
@@ -2453,6 +2454,7 @@ def test_reap_active_workers_exit0_clears_stale_failure_state(monkeypatch):
     meta = {
         "worker_pid": 4321,
         "worker_execution_id": "exec-t-clear-stale",
+        "builder_completion_reported": "exec-t-clear-stale",
         "session_id": "sess-ok",
         "started_at": now - 100,
         "sessions": [
@@ -3461,7 +3463,7 @@ def test_windows_identity_reaps_after_restart_and_consumes_residual_marker(
         "creation_time": 132456789012345678,
     }
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn, task_id, pid, now, {"worker_process_identity": identity, "builder_completion_reported": f"exec-{task_id}"}
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -4927,7 +4929,7 @@ def test_windows_identity_reads_its_token_scoped_exit_artifact(tmp_path, monkeyp
         "creation_time": 132456789012345678,
     }
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn, task_id, pid, now, {"worker_process_identity": identity, "builder_completion_reported": f"exec-{task_id}"}
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -5297,7 +5299,7 @@ def test_natural_exit_artifact_survives_descendant_cleanup_classification(
     db_path = tmp_path / "board.db"
     identity = _worker_identity(pid, db_path, "natural-exit-8451")
     _insert_live_reaper_task(
-        conn, task_id, pid, now, {"worker_process_identity": identity}
+        conn, task_id, pid, now, {"worker_process_identity": identity, "builder_completion_reported": f"exec-{task_id}"}
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     exit_path = get_exit_file_path(task_id, identity=identity, db_path=db_path)
@@ -6701,3 +6703,148 @@ def test_reaper_preserves_legacy_packaging_attachment_state(
         assert _count_running_agent_tasks(conn.cursor(), db_path=db_path) == occupancy
         assert json.loads(row["metadata"]) == metadata
         assert conn.execute("SELECT COUNT(*) FROM task_activity").fetchone()[0] == 0
+
+
+_FINAL_ANSWER_BAR = "─" * 40
+
+
+def _answer_block(body: str) -> str:
+    """Model the Hermes CLI answer framing: opening bar, label, body, bar."""
+    return f"{_FINAL_ANSWER_BAR}\n☤ Hermes\n{body}\n{_FINAL_ANSWER_BAR}\n"
+
+
+_ANSWER_LOG_SECTIONS = {
+    # A boxed tool-output echo is not the verdict; the final answer block's
+    # marker is the one that parks the task.
+    "blocked": "│ ZF_WORKER_STATUS: BLOCKED - stale echo │\n"
+    + _answer_block(
+        "Approval for the protected file timed out.\n"
+        "ZF_WORKER_STATUS: BLOCKED - protected file approval required\n"
+    ),
+    # Longer than the final-status window: the dispatch separator sits outside
+    # it and only the latest execution header can vouch.
+    "complete": "tool output\n" * 6000
+    + _answer_block("Implementation handed off.\nZF_WORKER_STATUS: COMPLETE\n"),
+    "prose": "hermes: 'zerofactory' is not a `hermes` command.\n"
+    + _answer_block("Blocked pending approval.\n"),
+    "stale": "",
+    # Regression (review round 2): an earlier COMPLETE in an earlier answer
+    # block is not final — the last response is blocked prose without a
+    # marker, so exit 0 must not infer completion.
+    "echo_complete_then_prose": _answer_block(
+        "Implementation looks done.\nZF_WORKER_STATUS: COMPLETE\n"
+    )
+    + "tool output\n"
+    + _answer_block("Blocked pending human approval.\n"),
+    # Regression (review round 2): an earlier BLOCKED marker must not leak
+    # through a later final outcome; the last response completes.
+    "blocked_then_complete": _answer_block(
+        "Approval timed out; retrying.\nZF_WORKER_STATUS: BLOCKED - approval timeout\n"
+    )
+    + "tool output\n"
+    + _answer_block("Completed the handoff.\nZF_WORKER_STATUS: COMPLETE\n"),
+    # External ZEROFACTORY_WORKER_COMMAND adapters write plain stdout with no
+    # Hermes answer frame; their marker is read from the last non-empty line
+    # of the current execution.
+    "adapter_complete": "Ran precommit: 2999 passed.\nZF_WORKER_STATUS: COMPLETE\n",
+    "adapter_blocked": (
+        "Board handoff failed: hermes: 'zerofactory' is not a `hermes` command.\n"
+        "ZF_WORKER_STATUS: BLOCKED - adapter blocked on human approval\n"
+    ),
+    # An unframed COMPLETE followed by prose is not final; the last non-empty
+    # line decides.
+    "adapter_complete_then_prose": (
+        "ZF_WORKER_STATUS: COMPLETE\nBlocked pending human approval.\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "final_status",
+    [
+        "blocked",
+        "complete",
+        "prose",
+        "stale",
+        "echo_complete_then_prose",
+        "blocked_then_complete",
+        "adapter_complete",
+        "adapter_blocked",
+        "adapter_complete_then_prose",
+    ],
+)
+def test_builder_exit0_only_uses_the_current_dispatch_status(
+    tmp_path: Path, monkeypatch, final_status: str
+):
+    """A builder's machine-readable final status must come from its final
+    assistant response, or from the last non-empty line for unframed
+    external-adapter output, never from progress or tool output echoed
+    earlier in the same run."""
+    import dispatcher.reaper as reaper_module
+
+    now = 5000
+    conn = _spawn_grace_conn(
+        "t-blocked-final",
+        {
+            "worker_pid": 4242,
+            "worker_execution_id": "exec-t-blocked-final",
+            "session_id": "sess-blocked",
+            "started_at": now - 60,
+            "sessions": [{"session_id": "sess-blocked", "status": "ongoing"}],
+        },
+        now,
+    )
+    log_path = tmp_path / "worker.log"
+    separator = reaper_module.WORKER_LOG_DISPATCH_SEPARATOR
+    log_path.write_text(
+        f"\n{separator} previous-execution\nZF_WORKER_STATUS: BLOCKED - old dispatch\n"
+        + ("" if final_status == "stale" else f"\n{separator} exec-t-blocked-final\n")
+        + _ANSWER_LOG_SECTIONS[final_status],
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reaper_module, "_worker_log_path", lambda _task_id: log_path)
+
+    proc = MagicMock()
+    proc.pid = 4242
+    proc.poll.return_value = 0
+    _, identity = _register_test_worker(conn, "t-blocked-final", proc)
+    _persist_worker_identity(conn, "t-blocked-final", identity)
+    try:
+        with patch("dispatcher.terminate_worker_process", return_value=True):
+            assert reap_active_workers(conn.cursor(), now=now) == 1
+    finally:
+        _active_workers.pop("t-blocked-final", None)
+
+    row = conn.execute(
+        "SELECT status, assignee, metadata FROM tasks WHERE id = 't-blocked-final'"
+    ).fetchone()
+    metadata = json.loads(row["metadata"])
+    assert "worker_execution_id" not in metadata
+    assert "worker_process_identity" not in metadata
+    if final_status in {"complete", "blocked_then_complete", "adapter_complete"}:
+        assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+        assert metadata["awaiting_pr"] is True
+        return
+    if final_status in {
+        "prose",
+        "stale",
+        "echo_complete_then_prose",
+        "adapter_complete_then_prose",
+    }:
+        assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+        assert "awaiting_pr" not in metadata
+        assert (
+            "without a completion handoff" in metadata["last_worker_failure"]["reason"]
+        )
+        return
+    assert (row["status"], row["assignee"]) == ("blocked", "human")
+    assert metadata["blocked_reason_type"] == "human-gate"
+    assert "awaiting_pr" not in metadata
+    expected_reason = {
+        "blocked": "protected file approval required",
+        "adapter_blocked": "adapter blocked on human approval",
+    }[final_status]
+    comment = conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = 't-blocked-final'"
+    ).fetchone()[0]
+    assert expected_reason in comment

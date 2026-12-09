@@ -45,7 +45,8 @@ def test_title_edit_cannot_revive_a_previous_completion_outcome(
             triaged = api_client.post(f"{endpoint}/triage")
             assert triaged.status_code == 200, triaged.text
             moved = api_client.post(
-                f"{endpoint}/move", json={"status": "done", "assignee": "zf-builder"}
+                f"{endpoint}/move",
+                json={"status": "done", "assignee": "zf-builder", "no_pr": True},
             )
             assert moved.status_code == 200, moved.text
         transition = moved.json()

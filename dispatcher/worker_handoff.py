@@ -29,6 +29,7 @@ from .config import _paths
 
 EXECUTION_ID_ENV = "ZEROFACTORY_WORKER_EXECUTION_ID"
 SESSION_ID_ENV = "HERMES_SESSION_ID"
+WORKER_LOG_DISPATCH_SEPARATOR = "--- Zero Factory worker dispatch ---"
 
 #: The instruction line of the two-line header every dispatched prompt starts with.
 #: Wire format shared with the transcript parser below: the line is matched verbatim,

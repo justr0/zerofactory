@@ -50,7 +50,7 @@ from tests.unit.dispatcher.test_reviewer_prompt import (
 def reap_mock_worker(
     db_path: Path, task_id: str, now: int, retcode: int | None = 0
 ) -> None:
-    """Reap an exited or lost worker with matching process evidence."""
+    """Reap a mock worker; a successful mock builder has reported completion."""
     with (
         sqlite3.connect(str(db_path)) as conn,
         patch.dict(_active_workers, clear=True),
@@ -62,11 +62,13 @@ def reap_mock_worker(
     ):
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            "SELECT assignee, metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
         meta = json.loads(row["metadata"])
         pid = meta["worker_pid"]
         execution_id = meta.setdefault("worker_execution_id", f"test-{task_id}") or None
+        if retcode == 0 and row["assignee"] == "zf-builder":
+            meta["builder_completion_reported"] = execution_id
         identity = mock_worker_identity(pid, db_path, f"{pid:032x}")
         meta["worker_process_identity"] = identity
         conn.execute(

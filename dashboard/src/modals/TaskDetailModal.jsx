@@ -26,6 +26,7 @@ export function TaskDetailModal(props) {
     handleAddCommentSubmit = handleAddComment,
     loadTasksAndStats,
     loadTaskDetails,
+    requestTaskMove,
     showToast = () => {},
     selectedSessionIdx = null,
     setSelectedSessionIdx = () => {},
@@ -359,13 +360,13 @@ export function TaskDetailModal(props) {
                         value: selectedTask.ui_column || (selectedTask.status === "triage" || selectedTask.status === "blocked" ? "human" : selectedTask.status),
                         onChange: async (e) => {
                           const newStatus = e.target.value;
-                          await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/move", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ status: newStatus })
-                          });
-                          loadTaskDetails(selectedTask.id);
-                          loadTasksAndStats();
+                          try {
+                            if (!await requestTaskMove(selectedTask, newStatus)) return;
+                            loadTaskDetails(selectedTask.id);
+                            loadTasksAndStats();
+                          } catch (err) {
+                            showToast("Failed to move task: " + err.message, "error");
+                          }
                         }
                       },
                       COLUMNS.map((c) => React.createElement("option", { key: c.id, value: c.id }, c.title))
