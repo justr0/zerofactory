@@ -1,0 +1,213 @@
+"""Revived worker sessions must not report to the board or hand the task off.
+
+A background-process notification can resume an ended session with a fresh turn
+budget after the dispatcher already retired its dispatch: the turn-cap exit was
+booked as ``worker_failed`` (and a retry or newer dispatch took over), yet
+nothing stopped the revived session from acting on the task. The board must
+refuse every report carrying a retired execution id, so a revival can never
+record a second verdict or handoff (zf-jz-4e962cf8, PR #156 incident).
+"""
+
+import json
+import os
+import uuid
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import dispatcher
+import dispatcher.process_manager as process_manager
+from dashboard.db import get_db_conn
+from dispatcher.config import _active_workers
+from dispatcher.reaper import reap_active_workers
+
+TASKS_URL = "/api/plugins/zerofactory/tasks"
+
+
+@pytest.fixture
+def create_task(api_client, default_board):
+    def create(title, **fields):
+        task_id = _post(
+            api_client, TASKS_URL, title=title, board_slug=default_board, **fields
+        )["id"]
+        return task_id, f"{TASKS_URL}/{task_id}"
+
+    return create
+
+
+def _post(api_client, url, **payload):
+    response = api_client.post(url, json=payload or None)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _persisted_task(task_id):
+    with get_db_conn() as conn:
+        return conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+
+def _persisted_activity(task_id):
+    with get_db_conn() as conn:
+        return conn.execute(
+            "SELECT action, actor, details FROM task_activity WHERE task_id = ? "
+            "ORDER BY id",
+            (task_id,),
+        ).fetchall()
+
+
+def _task_comments(task_id):
+    with get_db_conn() as conn:
+        return [
+            row["body"]
+            for row in conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ? ORDER BY id",
+                (task_id,),
+            ).fetchall()
+        ]
+
+
+def _worker_identity(pid: int) -> dict:
+    namespace = process_manager._pid_namespace_identity(os.getpid()) or (1, 2)
+    return {
+        "version": process_manager._WORKER_IDENTITY_VERSION,
+        "db_path": str(process_manager._effective_marker_db_path(None)),
+        "pid": pid,
+        "pgid": pid,
+        "start_time": 1,
+        "boot_id": process_manager._kernel_boot_id() or "test-boot",
+        "token": uuid.uuid4().hex,
+        "pid_namespace": list(namespace),
+    }
+
+
+def _attach_review_worker(task_id, execution_id, pid=7171):
+    """Persist a running review task owned by ``execution_id`` with a worker."""
+    identity = _worker_identity(pid)
+    metadata = {
+        "worker_execution_id": execution_id,
+        "worker_pid": pid,
+        "worker_process_identity": identity,
+    }
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-reviewer', "
+            "worker_pid = ?, started_at = ?, metadata = ? WHERE id = ?",
+            (pid, 1_800_000_000, json.dumps(metadata), task_id),
+        )
+    return identity
+
+
+@pytest.fixture
+def _synthetic_pid_namespace(monkeypatch):
+    """Make fake worker PIDs testable as absent in the current procfs view."""
+    namespace = process_manager._pid_namespace_identity(os.getpid()) or (1, 2)
+    monkeypatch.setattr(
+        process_manager, "_pid_namespace_identity", lambda _pid: namespace
+    )
+    monkeypatch.setattr(
+        dispatcher, "terminate_worker_process", lambda *_args, **_kwargs: True
+    )
+
+
+@pytest.fixture
+def _clean_worker_registry():
+    with patch.dict(_active_workers, clear=True):
+        yield
+
+
+def _reap_cap_exit(task_id, identity, pid=7171):
+    """Let the real reaper book a worker exit as a worker_failed retry."""
+    mock_proc = MagicMock()
+    mock_proc.pid = pid
+    mock_proc.poll.return_value = 1
+    _active_workers[task_id] = mock_proc
+    process_manager._set_active_worker_db_identity(mock_proc, None, identity)
+    with get_db_conn() as conn, conn:
+        return reap_active_workers(conn.cursor(), now=9_000)
+
+
+def test_revived_reviewer_after_worker_failed_cannot_report(
+    api_client, create_task, _synthetic_pid_namespace, _clean_worker_registry
+):
+    """A session revived after its turn-cap exit was booked as worker_failed
+    finds its dispatch retired: the board refuses its tracked-dispatch probe,
+    which is the gate that stops it before any GitHub or board write."""
+    task_id, url = create_task("Review reaped at the turn cap")
+    identity = _attach_review_worker(task_id, "exec-cap-1")
+
+    assert _reap_cap_exit(task_id, identity) == 1
+    row = _persisted_task(task_id)
+    assert row["status"] == "todo"
+    meta = json.loads(row["metadata"])
+    assert meta["worker_failure_retries"] == 1
+    assert "worker_failed" in [a["action"] for a in _persisted_activity(task_id)]
+
+    # The revived session probes the board exactly as the injected guard tells
+    # it to before its first GitHub write: the retired execution id is refused
+    # (the task is no longer running under that dispatch), so it must stop.
+    probe = _post(
+        api_client,
+        f"{url}/move",
+        status="running",
+        actor="zf-reviewer",
+        worker_execution_id="exec-cap-1",
+    )
+    assert probe["ignored"] is True
+    assert "no matching dispatcher-tracked worker execution" in probe["reason"]
+
+    row = _persisted_task(task_id)
+    assert row["status"] == "todo"
+    meta = json.loads(row["metadata"])
+    assert meta["worker_failure_retries"] == 1
+    assert not any("changes-requested" in body for body in _task_comments(task_id))
+    assert "move" not in [a["action"] for a in _persisted_activity(task_id)]
+
+
+def test_revived_reviewer_cannot_report_while_newer_dispatch_runs(
+    api_client, create_task
+):
+    """With a newer dispatch tracked on the running task, the revived session's
+    probe and verdict are refused and the board records no second handoff."""
+    task_id, url = create_task("Review superseded by attempt 3")
+    _attach_review_worker(task_id, "exec-attempt-3")
+
+    probe = _post(
+        api_client,
+        f"{url}/move",
+        status="running",
+        actor="zf-reviewer",
+        worker_execution_id="exec-attempt-2",
+    )
+    assert probe["ignored"] is True
+    assert "no matching dispatcher-tracked worker execution" in probe["reason"]
+
+    # Positive control: the tracked dispatch is accepted by the same probe.
+    tracked = _post(
+        api_client,
+        f"{url}/move",
+        status="running",
+        actor="zf-reviewer",
+        worker_execution_id="exec-attempt-3",
+    )
+    assert tracked.get("ignored") is not True
+
+    verdict = _post(
+        api_client,
+        f"{url}/move",
+        status="blocked",
+        actor="zf-reviewer",
+        reason="changes-requested",
+        worker_execution_id="exec-attempt-2",
+    )
+    assert verdict["ignored"] is True
+    assert (
+        "Worker block report ignored: no matching dispatcher-tracked worker execution"
+        in verdict["reason"]
+    )
+
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"]) == ("running", "zf-reviewer")
+    meta = json.loads(row["metadata"])
+    assert meta.get("blocked_reason_type") != "changes-requested"
+    assert not any("changes-requested" in body for body in _task_comments(task_id))
+    assert "move" not in [a["action"] for a in _persisted_activity(task_id)]

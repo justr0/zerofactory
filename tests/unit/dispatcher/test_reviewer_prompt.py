@@ -186,3 +186,17 @@ def test_exactly_one_verdict_line_per_outcome(tmp_path, monkeypatch):
         prompt.count("hermes zerofactory block t1 --reason") == 4
     )  # header + 3 outcomes
     assert prompt.count("record ONE verdict") == 1
+
+
+def test_github_writes_are_gated_on_a_tracked_dispatch_probe(tmp_path, monkeypatch):
+    """A late background-process notification can revive a retired session; the
+    prompt must make it probe the board before its first GitHub write so a
+    turn-cap revival can never post a duplicate or contradictory review."""
+    prompt = _reviewer_prompt(tmp_path, monkeypatch, automerge=False)
+    assert "CONFIRM YOUR DISPATCH IS STILL TRACKED BEFORE ANY GITHUB WRITE" in prompt
+    assert "worker_failed" in prompt
+    assert "hermes zerofactory move t1 running" in prompt
+    assert "no matching dispatcher-tracked worker execution" in prompt
+    # The guard is injected before the GitHub-write steps it protects.
+    guard_at = prompt.index("CONFIRM YOUR DISPATCH IS STILL TRACKED")
+    assert guard_at < prompt.index("4. Submit your review feedback on GitHub")
