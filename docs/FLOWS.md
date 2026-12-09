@@ -688,8 +688,8 @@ links, are preserved as configured.
 | Profile | Does | Never does | Config highlights |
 |---|---|---|---|
 | `zf-orchestrator` | triage, decomposition, grill-with-docs interviews, improvement scans | write/review code, mark tasks done | temp 0.0, 120 turns |
-| `zf-builder` | implementation, tests, conflict resolution, precommit fixes | git push/PR, review | temp 0.1, 90 turns, OpenWiki MCP |
-| `zf-reviewer` | themed PR review (≤2 rounds/PR), Ponytail gatekeeping, memory tips | merge, `--approve`, open PRs | temp 0.0, 60 turns |
+| `zf-builder` | implementation, tests, conflict resolution, precommit fixes | git push/PR, review | temp 0.1, 150 turns, OpenWiki MCP |
+| `zf-reviewer` | themed PR review (≤2 rounds/PR), Ponytail gatekeeping, memory tips | merge, `--approve`, open PRs | temp 0.0, 150 turns |
 
 All three share the **Ponytail Ladder of Laziness** (7 rungs: YAGNI → reuse → stdlib → native
 runtime → installed deps → simple functions → minimum viable diff) via bundled skills.
