@@ -610,6 +610,13 @@ def spawn_agent_worker(
             if automerge_enabled
             else f"run `hermes zerofactory block {task_id} --reason 'approved'` (the task will be assigned to human for review/merge, and the dispatcher will automatically move the task to 'done' once merged on GitHub; DO NOT mark done yourself)."
         )
+        reviewer_tracked_dispatch_block = (
+            "🚨 CRITICAL: CONFIRM YOUR DISPATCH IS STILL TRACKED BEFORE ANY GITHUB WRITE\n"
+            "A late background-process notification can revive this session with a fresh turn budget after the dispatcher already retired your dispatch (the turn-cap exit was counted as `worker_failed`, or a newer dispatch owns the task). The board would refuse the revived session's verdict, but a direct `gh` write would still land and create a duplicate or contradictory review.\n"
+            f"- Before `gh pr review`, `gh pr comment`, or any `gh api` write, run `hermes zerofactory move {task_id} running`. The CLI resolves your dispatch token from this session's dispatch header, and the board accepts the report only from the dispatcher-tracked execution.\n"
+            "- `Moved task ... to running` (exit 0) means you are still tracked; continue the review.\n"
+            "- Any refusal (non-zero exit, `Move ... was ignored`, `no matching dispatcher-tracked worker execution`, or an HTTP 409) means you are not the tracked dispatch (a 409 can also mean an operator PR hold or an EGM gate): do not write to GitHub, do not write to the board, and end the turn immediately.\n\n"
+        )
         prompt = (
             f"Task ID: {task_id}\n"
             f"Title: {title}\n"
@@ -626,6 +633,7 @@ def spawn_agent_worker(
             f"{deps_block}"
             f"{pre_digested_block}"
             f"{automerge_reviewer_block}"
+            f"{reviewer_tracked_dispatch_block}"
             f"Your goal as Reviewer:\n"
             f"1. Examine the Pull Request branch changes ({branch_name or 'main'}) for correctness, edge cases, test coverage, and security (review the pre-digested diff above).\n"
             f"2. Apply Ponytail Anti-Overengineering Review (7-Rung Ladder of Laziness) & Diff Hygiene Scorecard:\n"
