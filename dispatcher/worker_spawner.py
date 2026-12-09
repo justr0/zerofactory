@@ -614,7 +614,7 @@ def spawn_agent_worker(
             "A late background-process notification can revive this session with a fresh turn budget after the dispatcher already retired your dispatch (the turn-cap exit was counted as `worker_failed`, or a newer dispatch owns the task). The board would refuse the revived session's verdict, but a direct `gh` write would still land and create a duplicate or contradictory review.\n"
             f"- Before `gh pr review`, `gh pr comment`, or any `gh api` write, run `hermes zerofactory move {task_id} running`. The CLI resolves your dispatch token from this session's dispatch header, and the board accepts the report only from the dispatcher-tracked execution.\n"
             "- `Moved task ... to running` (exit 0) means you are still tracked; continue the review.\n"
-            "- Any refusal (non-zero exit, `Move ... was ignored`, `no matching dispatcher-tracked worker execution`, or an HTTP 409) means your dispatch was retired: do not write to GitHub, do not write to the board, and end the turn immediately.\n\n"
+            "- Any refusal (non-zero exit, `Move ... was ignored`, `no matching dispatcher-tracked worker execution`, or an HTTP 409) means you are not the tracked dispatch (a 409 can also mean an operator PR hold or an EGM gate): do not write to GitHub, do not write to the board, and end the turn immediately.\n\n"
         )
         prompt = (
             f"Task ID: {task_id}\n"

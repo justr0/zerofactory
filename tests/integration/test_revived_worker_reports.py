@@ -80,13 +80,14 @@ def _worker_identity(pid: int) -> dict:
     }
 
 
-def _attach_review_worker(task_id, execution_id, pid=7171):
+def _attach_review_worker(task_id, execution_id, pid=7171, extra_metadata=None):
     """Persist a running review task owned by ``execution_id`` with a worker."""
     identity = _worker_identity(pid)
     metadata = {
         "worker_execution_id": execution_id,
         "worker_pid": pid,
         "worker_process_identity": identity,
+        **(extra_metadata or {}),
     }
     with get_db_conn() as conn, conn:
         conn.execute(
@@ -130,8 +131,9 @@ def test_revived_reviewer_after_worker_failed_cannot_report(
     api_client, create_task, _synthetic_pid_namespace, _clean_worker_registry
 ):
     """A session revived after its turn-cap exit was booked as worker_failed
-    finds its dispatch retired: the board refuses its tracked-dispatch probe,
-    which is the gate that stops it before any GitHub or board write."""
+    finds its dispatch retired. The prompt's pre-write instruction is the gate
+    that stops it before any GitHub or board write; this test characterizes the
+    board refusal that instruction relies on."""
     task_id, url = create_task("Review reaped at the turn cap")
     identity = _attach_review_worker(task_id, "exec-cap-1")
 
@@ -181,7 +183,8 @@ def test_revived_reviewer_cannot_report_while_newer_dispatch_runs(
     assert probe["ignored"] is True
     assert "no matching dispatcher-tracked worker execution" in probe["reason"]
 
-    # Positive control: the tracked dispatch is accepted by the same probe.
+    # Positive control: the tracked dispatch is accepted by the same probe,
+    # which acknowledges ownership without rewriting the row.
     tracked = _post(
         api_client,
         f"{url}/move",
@@ -190,6 +193,7 @@ def test_revived_reviewer_cannot_report_while_newer_dispatch_runs(
         worker_execution_id="exec-attempt-3",
     )
     assert tracked.get("ignored") is not True
+    assert tracked.get("outcome") == "moved"
 
     verdict = _post(
         api_client,
@@ -211,3 +215,86 @@ def test_revived_reviewer_cannot_report_while_newer_dispatch_runs(
     assert meta.get("blocked_reason_type") != "changes-requested"
     assert not any("changes-requested" in body for body in _task_comments(task_id))
     assert "move" not in [a["action"] for a in _persisted_activity(task_id)]
+
+
+def test_tracked_reviewer_probe_preserves_task_metadata(api_client, create_task):
+    """An accepted same-status running report from the tracked dispatch is a
+    pure ownership acknowledgement: it must not rewrite the row, so the live
+    reviewer's failure budget and packaging state survive the probe."""
+    task_id, url = create_task("Probe is a pure ownership acknowledgement")
+    _attach_review_worker(
+        task_id,
+        "exec-attempt-3",
+        extra_metadata={
+            "worker_failure_retries": 2,
+            "last_worker_failure": {
+                "retcode": 0,
+                "failed_at": 1_800_000_000,
+                "reason": "agent.max_turns",
+            },
+            "awaiting_pr": True,
+            "reviewer_orphan_recovered": True,
+        },
+    )
+    before = _persisted_task(task_id)
+    actions_before = [a["action"] for a in _persisted_activity(task_id)]
+
+    probe = _post(
+        api_client,
+        f"{url}/move",
+        status="running",
+        actor="zf-reviewer",
+        worker_execution_id="exec-attempt-3",
+    )
+
+    assert probe["ok"] is True
+    assert probe["outcome"] == "moved"
+    assert probe.get("ignored") is not True
+    after = _persisted_task(task_id)
+    # No fresh-start rewrite: the row, metadata included, is untouched.
+    assert tuple(after) == tuple(before)
+    meta = json.loads(after["metadata"])
+    assert meta["worker_failure_retries"] == 2
+    assert meta["last_worker_failure"]["reason"] == "agent.max_turns"
+    assert meta["awaiting_pr"] is True
+    assert meta["worker_execution_id"] == "exec-attempt-3"
+    assert [a["action"] for a in _persisted_activity(task_id)] == actions_before
+
+
+def test_accepted_probe_does_not_reset_the_cap_exit_budget(
+    api_client, create_task, _synthetic_pid_namespace, _clean_worker_registry
+):
+    """After an accepted probe, a third consecutive cap exit must still book
+    3/3 and route the task to recovery, not restart the reviewer's budget."""
+    task_id, url = create_task("Probe keeps the 3-strike budget intact")
+    identity = _attach_review_worker(
+        task_id,
+        "exec-attempt-3",
+        extra_metadata={
+            "worker_failure_retries": 2,
+            "last_worker_failure": {
+                "retcode": 0,
+                "failed_at": 1_800_000_000,
+                "reason": "agent.max_turns",
+            },
+        },
+    )
+    probe = _post(
+        api_client,
+        f"{url}/move",
+        status="running",
+        actor="zf-reviewer",
+        worker_execution_id="exec-attempt-3",
+    )
+    assert probe.get("ignored") is not True
+
+    assert _reap_cap_exit(task_id, identity) == 1
+
+    row = _persisted_task(task_id)
+    meta = json.loads(row["metadata"])
+    assert meta["worker_failure_retries"] == 3
+    assert (row["status"], row["assignee"]) == ("todo", "zf-orchestrator")
+    assert meta["triage_phase"] == "recovery"
+    assert "worker_failed_permanently" in [
+        a["action"] for a in _persisted_activity(task_id)
+    ]

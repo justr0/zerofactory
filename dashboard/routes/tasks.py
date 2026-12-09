@@ -2659,6 +2659,36 @@ def move_task(
                 status_code=409,
                 detail="An operator must release the PR hold with Move to Todo or Recover.",
             )
+        # A tracked worker's same-status `running` report (the reviewer prompt's
+        # pre-GitHub-write dispatch probe) is a pure ownership acknowledgement:
+        # the row already runs under this execution id, and the transition path
+        # below would only erase state (`worker_failure_retries`,
+        # `last_worker_failure`, `awaiting_pr`), silently resetting the live
+        # worker's retry budget as if a fresh dispatch had started.
+        if (
+            req.status == "running"
+            and prev_status == "running"
+            and current_worker_report
+            and not pending_spec
+            and not req.assignee
+        ):
+            conn.commit()
+            log_step_end(
+                "move",
+                move_t0,
+                task_id,
+                "ok",
+                f"{prev_status} -> {prev_status} ownership acknowledged",
+                logger=_log,
+            )
+            return {
+                "ok": True,
+                "id": task_id,
+                "status": prev_status,
+                "prev_status": prev_status,
+                "reason": req.reason,
+                "outcome": "moved",
+            }
         if release_operator_pr_hold:
             meta.pop("operator_pr_hold")
             meta_updated = True
