@@ -1795,14 +1795,14 @@ var ZeroFactoryDashboard = (function(exports) {
 					color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100",
 					role: "Active AI & Packaging",
 					actor: "zf-* / dispatcher",
-					desc: "Active worker subprocesses inside isolated Git worktrees (grill, spec_draft, spec_audit, building, review, recovery) plus deterministic packaging (precommit & PR). Agent running/done reports require the current dispatch identity, not just the same assignee role. Workerless rows, including stalled awaiting_pr packaging, recover after the spawn grace; fresh packaging proceeds during it. Recovered reviewers remain pollable across no-verdict cycles without a redundant spawn until feedback is consumed or ownership changes."
+					desc: "Active worker subprocesses in isolated Git worktrees plus deterministic packaging (precommit & PR). Packaging waits for the reaper to reconcile the worker outcome. An exit code of zero alone is not a builder completion; the current execution must report completion. A no-commit result requeues the builder once, then waits for a human decision and shows the worker log tail in a comment. Workerless rows recover after the spawn grace; recovered reviewers stay eligible for PR polling without a redundant spawn."
 				},
 				{
 					step: "4. Done",
 					color: "bg-slate-900 border-violet-500/70 text-violet-200",
 					role: "Terminal Completed",
 					actor: "System (Closed)",
-					desc: "PR merged on GitHub or task closed terminally. Worktree pruned and background Mem0 repository memory extracted."
+					desc: "PR merged on GitHub or a human explicitly closes without a PR (--no-pr). Worktree pruned and background Mem0 repository memory extracted."
 				}
 			].map((col, idx) => React.createElement("div", {
 				key: idx,
@@ -2422,7 +2422,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					group: "Profile & System Setup",
 					cmds: [{
 						cmd: "hermes zerofactory setup",
-						desc: "Bootstrap or inspect zf-* profiles and script symlinks"
+						desc: "Bootstrap or inspect zf-* profiles and repair profile plugin links used by worker CLI commands"
 					}, {
 						cmd: "hermes zerofactory sync-profiles",
 						desc: "Refresh copied skills (changed files and tracked upstream removals) while preserving user files and live links; setup status reports stale copies and broken links"
@@ -2458,6 +2458,10 @@ var ZeroFactoryDashboard = (function(exports) {
 						{
 							cmd: "hermes zerofactory move <task_id> running",
 							desc: "Transition ticket status; agent running/done reports are bound to the current dispatch token, resolved from --execution-id, ZEROFACTORY_WORKER_EXECUTION_ID, or the agent session's dispatch header"
+						},
+						{
+							cmd: "hermes zerofactory move <task_id> done --no-pr",
+							desc: "Human-only closure without a pull request. Moving a PR-less task to Done in the dashboard also requires confirmation."
 						},
 						{
 							cmd: "hermes zerofactory recover <task_id> [--guidance \"...\"]",
@@ -3055,7 +3059,7 @@ var ZeroFactoryDashboard = (function(exports) {
 	//#endregion
 	//#region dashboard/src/modals/TaskDetailModal.jsx
 	function TaskDetailModal(props) {
-		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopProjectedWorker, stoppingSessionId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
+		const { selectedTask, closeTaskDetails, detailVersion, commentPageBusy, loadOlderComments, boards = [], handleUpdateTask, handleDeleteTask, handleRunAgent, handleStopProjectedWorker, stoppingSessionId, newCommentText, setNewCommentText, handleAddComment, handleAddCommentSubmit = handleAddComment, loadTasksAndStats, loadTaskDetails, requestTaskMove, showToast = () => {}, selectedSessionIdx = null, setSelectedSessionIdx = () => {}, refreshSessionProgress = () => {}, handleAdvanceTask = () => {}, tasks = [] } = props;
 		const pipeline = usePipelineStatus(selectedTask);
 		const liveSessionId = pipeline.activity === "worker" ? pipeline.active_session_id : null;
 		const [prUrlEdit, setPrUrlEdit] = React.useState(null);
@@ -3264,13 +3268,13 @@ var ZeroFactoryDashboard = (function(exports) {
 			value: selectedTask.ui_column || (selectedTask.status === "triage" || selectedTask.status === "blocked" ? "human" : selectedTask.status),
 			onChange: async (e) => {
 				const newStatus = e.target.value;
-				await fetchJSON(API_BASE + "/tasks/" + selectedTask.id + "/move", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ status: newStatus })
-				});
-				loadTaskDetails(selectedTask.id);
-				loadTasksAndStats();
+				try {
+					if (!await requestTaskMove(selectedTask, newStatus)) return;
+					loadTaskDetails(selectedTask.id);
+					loadTasksAndStats();
+				} catch (err) {
+					showToast("Failed to move task: " + err.message, "error");
+				}
 			}
 		}, COLUMNS.map((c) => React.createElement("option", {
 			key: c.id,
@@ -5936,6 +5940,25 @@ var ZeroFactoryDashboard = (function(exports) {
 			});
 			return map;
 		}, [filteredTasks]);
+		const requestTaskMove = async (task, status) => {
+			const noPr = status === "done" && !task.pr_url;
+			if (noPr && !await confirmAction({
+				title: "Close without a PR?",
+				message: "This marks the task Done without opening or merging a pull request.",
+				confirmLabel: "Close without PR",
+				variant: "danger"
+			})) return false;
+			await fetchJSON(API_BASE + "/tasks/" + task.id + "/move", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					status,
+					actor: "user",
+					no_pr: noPr
+				})
+			});
+			return true;
+		};
 		const handleDragStart = (e, task) => {
 			e.dataTransfer.setData("text/plain", task.id);
 			e.dataTransfer.effectAllowed = "move";
@@ -5956,21 +5979,9 @@ var ZeroFactoryDashboard = (function(exports) {
 			if (!taskId) return;
 			const current = tasks.find((t) => t.id === taskId);
 			const currentCol = current ? current.ui_column || current.status : null;
-			if (current && currentCol === targetStatus) return;
-			setTasks((prev) => prev.map((t) => t.id === taskId ? {
-				...t,
-				ui_column: targetStatus,
-				pipeline_status: null
-			} : t));
+			if (!current || currentCol === targetStatus) return;
 			try {
-				await fetchJSON(API_BASE + "/tasks/" + taskId + "/move", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						status: targetStatus,
-						actor: "user"
-					})
-				});
+				if (!await requestTaskMove(current, targetStatus)) return;
 				showToast("Task " + taskId + " moved to " + targetStatus, "success");
 				loadTasksAndStats();
 			} catch (err) {
@@ -5982,14 +5993,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			if (e) e.stopPropagation();
 			const nextStatus = NEXT_STATUS_MAP[task.status] || "todo";
 			try {
-				await fetchJSON(API_BASE + "/tasks/" + task.id + "/move", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						status: nextStatus,
-						actor: "user"
-					})
-				});
+				if (!await requestTaskMove(task, nextStatus)) return;
 				showToast("Task " + task.id + " advanced to " + nextStatus, "success");
 				loadTasksAndStats();
 				if (selectedTask && selectedTask.id === task.id) reloadSelectedTask(task.id);
@@ -6701,6 +6705,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			handleAddCommentSubmit,
 			loadTasksAndStats,
 			loadTaskDetails: reloadSelectedTask,
+			requestTaskMove,
 			showToast,
 			selectedSessionIdx,
 			setSelectedSessionIdx,

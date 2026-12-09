@@ -1,9 +1,11 @@
 """Unit tests for dispatcher/config.py step logging: paired STEP markers and rate-limited gate states."""
 
 import logging
+from types import SimpleNamespace
 
 from dispatcher.config import (
     StepTracker,
+    _STEP_STATE_LOG_INTERVAL,
     _step_state_last,
     log_step_end,
     log_step_start,
@@ -100,6 +102,10 @@ def test_log_step_state_dedupes_repeats_and_relogs_on_change(caplog, monkeypatch
 def test_log_step_state_relogs_after_interval(caplog, monkeypatch):
     """A persistent state re-reports at most once per interval (staleness heartbeat)."""
     _step_state_last.clear()
+    now = 1.0  # Exercise the same behavior immediately after boot.
+    monkeypatch.setattr(
+        "dispatcher.config.time", SimpleNamespace(monotonic=lambda: now)
+    )
     with caplog.at_level(logging.INFO, logger="zerofactory.kanban.dispatcher"):
         log_step_state("package", "t-3", "skip", "no candidate")
         log_step_state("package", "t-3", "skip", "no candidate")
@@ -107,10 +113,7 @@ def test_log_step_state_relogs_after_interval(caplog, monkeypatch):
             len([m for m in _messages(caplog) if m.startswith("STEP package |")]) == 1
         )
 
-        # simulate interval elapsed
-        key = "package:t-3"
-        sig, _ = _step_state_last[key]
-        monkeypatch.setitem(_step_state_last, key, (sig, 0.0))
+        now += _STEP_STATE_LOG_INTERVAL
         log_step_state("package", "t-3", "skip", "no candidate")
 
     assert len([m for m in _messages(caplog) if m.startswith("STEP package |")]) == 2

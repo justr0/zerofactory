@@ -2346,10 +2346,20 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     def metadata():
         return api_client.get(url).json()["task"]["metadata"]
 
-    _post(api_client, move_url, status="done", actor="user")
+    rejected = api_client.post(move_url, json={"status": "done", "actor": "user"})
+    assert rejected.status_code == 400
+    for actor in ("zf-builder", "dispatcher"):
+        rejected = api_client.post(
+            move_url, json={"status": "done", "actor": actor, "no_pr": True}
+        )
+        assert rejected.status_code == 400
+    closed = _post(api_client, move_url, status="done", actor="user", no_pr=True)
+    assert closed["status"] == "done"
     assert metadata().get("awaiting_pr") is None
+    assert metadata()["no_pr_decision"]["actor"] == "user"
     _post(api_client, move_url, status="todo", actor="user")
     assert metadata().get("awaiting_pr") is None
+    assert "no_pr_decision" not in metadata()
 
     # Give the builder an owned execution before reporting completion.
     terminate = attach_builder_execution(task_id, "execution-current")
@@ -2364,6 +2374,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     meta = metadata()
     assert meta.get("awaiting_pr") is True
     assert meta["worker_execution_id"] == "execution-current"
+    assert meta["builder_completion_reported"] == "execution-current"
     assert _persisted_task(task_id)["worker_pid"] == 4242
     terminate.assert_not_called()
 
@@ -2373,6 +2384,7 @@ def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     assert terminate.call_args.kwargs["execution_id"] == "execution-current"
     assert _persisted_task(task_id)["worker_pid"] is None
     assert "worker_execution_id" not in metadata()
+    assert "builder_completion_reported" not in metadata()
     assert "awaiting_pr" not in metadata()
 
     # A human close with an open PR marks it for archival until requeued.
@@ -2662,11 +2674,12 @@ def test_stale_agent_completion_cannot_clobber_parked_state(
     assert fix_res.json()["status"] == "running"
 
     # Terminal 'done' is also protected: a late completion cannot resurrect it.
-    terminal = _post(api_client, f"{url}/move", status="done", actor="user")
+    terminal = _post(api_client, f"{url}/move", status="done", actor="user", no_pr=True)
     assert terminal["status"] == "done"
     terminate.assert_called_once()
     assert terminate.call_args.kwargs["execution_id"] == "execution-fix"
     assert _persisted_task(task_id)["worker_pid"] is None
+
     late_res = api_client.post(
         f"/api/plugins/zerofactory/tasks/{task_id}/move",
         json={

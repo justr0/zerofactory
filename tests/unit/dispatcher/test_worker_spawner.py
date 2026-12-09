@@ -113,6 +113,8 @@ def _spawn_triage_prompt(
         digest_board_architecture_context=lambda *args, **kwargs: "",
         digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
     )
+    hermes_home = tmp_path / "hermes"
+
     with (
         patch.object(worker_spawner, "_d", return_value=digest),
         patch.object(worker_spawner, "resolve_profile_state_db", return_value=None),
@@ -128,7 +130,8 @@ def _spawn_triage_prompt(
             side_effect=lambda cmd, _prefix, **_kwargs: cmd,
         ),
         patch.object(worker_spawner._log, "debug") as debug_log,
-        patch("paths.get_hermes_home", return_value=tmp_path / "hermes"),
+        patch("paths.get_hermes_home", return_value=hermes_home),
+        patch("profile_manager.ensure_plugin_symlinks"),
         patch("subprocess.Popen") as mock_popen,
         patch.dict(os.environ, {"ZEROFACTORY_DB": str(db_path)}, clear=False),
         patch.dict(worker_spawner._active_workers),
@@ -444,6 +447,7 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
             assignee="zf-builder",
             workspace_path=str(tmp_path),
             branch_name="task/large-prompt",
+            metadata='{"worker_execution_id": "exec-large-prompt"}',
         )
 
         assert pid == 777
@@ -459,7 +463,13 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
         assert all("private-native-prompt" not in arg for arg in cmd)
         assert str(prompt_path) not in cmd
         assert large_description.encode("utf-8") in payload
+        assert b"ZF_WORKER_STATUS: BLOCKED - <brief reason>" in payload
         assert received["worker_stdin"].read() == payload
+        worker_log = hermes_home / "logs" / "worker_large-prompt.log"
+        assert (
+            f"{worker_spawner.WORKER_LOG_DISPATCH_SEPARATOR} exec-large-prompt"
+            in worker_log.read_text()
+        )
     if os.name == "posix":
         assert prompt_path.stat().st_mode & 0o777 == 0o600
 
@@ -980,6 +990,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
             ),
             patch.object(worker_spawner, "_wait_for_worker_launch"),
             patch("paths.get_hermes_home", return_value=hermes_home),
+            patch("profile_manager.ensure_plugin_symlinks"),
             patch("subprocess.Popen") as mock_popen,
             patch.object(
                 worker_spawner, "_spawn_windows_job_process"

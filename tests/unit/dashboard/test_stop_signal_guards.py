@@ -1540,7 +1540,7 @@ def test_move_to_done_preserves_unconfirmed_handoff_without_exact_target(
         patch.object(tasks_routes, "transition_task") as transition,
     ):
         result = tasks_routes.move_task(
-            task_id, TaskMove(status="done", actor="user")
+            task_id, TaskMove(status="done", actor="user", no_pr=True)
         )
 
     assert result["outcome"] == "unconfirmed"

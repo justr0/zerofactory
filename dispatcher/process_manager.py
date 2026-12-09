@@ -2390,11 +2390,11 @@ def is_pid_alive(pid: int | None) -> bool:
     except (ProcessLookupError, OSError, ValueError):
         return False
 
-    # If it is a direct child of the current process, non-blocking waitpid can also reap it
-    if hasattr(os, "WNOHANG"):
+    # Inspect direct children without stealing the exit status from Popen/reaper.
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
         try:
-            res_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if res_pid == pid:
+            result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if result is not None and result.si_pid == pid:
                 return False
         except (ChildProcessError, OSError):
             pass

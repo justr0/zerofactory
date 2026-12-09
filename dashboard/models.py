@@ -321,6 +321,7 @@ class TaskMove(BaseModel):
     reason: str | None = None
     assignee: str | None = None
     worker_execution_id: str | None = None
+    no_pr: bool = False
 
 
 class TaskTriageRequest(BaseModel):

@@ -45,7 +45,7 @@ if __package__ == "dispatcher":
 else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
 from .approval_notices import approval_binding_path, approval_binding_payload
-from .worker_handoff import with_execution_token
+from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR, with_execution_token
 
 
 class WorkerSpawnRejected(RuntimeError):
@@ -440,6 +440,26 @@ def spawn_agent_worker(
 
     assignee = normalize_assignee(assignee)
     worker_command = os.environ.get("ZEROFACTORY_WORKER_COMMAND")
+    plugin_link = (
+        _paths.get_hermes_profiles_root() / assignee / "plugins" / "zerofactory"
+    )
+    if not worker_command and plugin_link.is_symlink() and not plugin_link.exists():
+        try:
+            if __package__ == "dispatcher":
+                from profile_manager import ensure_plugin_symlinks
+            else:
+                from ..profile_manager import ensure_plugin_symlinks  # type: ignore
+
+            ensure_plugin_symlinks()
+            if not (plugin_link / "plugin.yaml").is_file():
+                raise RuntimeError(
+                    f"Zero Factory plugin is not available to {assignee} at {plugin_link}"
+                )
+        except Exception as exc:
+            steps.end("error", f"Hermes plugin resolution failed: {exc}")
+            raise RuntimeError(
+                f"Cannot launch {assignee}: repair its Hermes plugin link with `hermes zerofactory setup`"
+            ) from exc
 
     if assignee in ("zf-builder", "zf-reviewer") and not os.environ.get(
         "ZEROFACTORY_SKIP_GIT"
@@ -1075,6 +1095,17 @@ def spawn_agent_worker(
                 f"{goal_instructions}"
             )
 
+    if assignee == "zf-builder":
+        prompt += (
+            "\n\nBUILDER HANDOFF STATUS CONTRACT:\n"
+            "Hermes commands such as `hermes zerofactory move` resolve through the active "
+            "worker profile's configured plugin at `$HERMES_HOME/profiles/zf-builder/plugins/zerofactory`; "
+            "they do not load from a `.hermes/` directory in this task worktree. If any handoff "
+            "command fails, do not claim completion. End your final response with exactly one "
+            "machine-readable line: `ZF_WORKER_STATUS: BLOCKED - <brief reason>`. For a successful "
+            "implementation handoff, end with `ZF_WORKER_STATUS: COMPLETE`.\n"
+        )
+
     try:
         execution_id = json.loads(metadata or "{}").get("worker_execution_id")
     except (AttributeError, TypeError, ValueError):
@@ -1140,6 +1171,13 @@ def spawn_agent_worker(
             try:
                 log_f = streams.enter_context(open(log_file_path, "ab"))
                 prompt_f = streams.enter_context(prompt_file_path.open("rb"))
+                if assignee == "zf-builder" and execution_id:
+                    log_f.write(
+                        f"\n{WORKER_LOG_DISPATCH_SEPARATOR} {execution_id}\n".encode(
+                            "utf-8"
+                        )
+                    )
+                    log_f.flush()
             except OSError as exc:
                 raise OSError(errno.EIO, f"Worker stream setup failed: {exc}") from exc
             try:

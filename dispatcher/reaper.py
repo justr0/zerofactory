@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -39,6 +40,7 @@ from .process_manager import (
 )
 
 from .state_machine import transition_task
+from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR
 from .worktree import _PENDING_CHECKOUT_ADD
 
 
@@ -1182,6 +1184,116 @@ def _is_unattended_approval_failure(task_id: str) -> bool:
         return False
 
 
+_FINAL_ANSWER_LABEL = "☤ Hermes"
+# The final answer framing must fit in this window with room for the CLI
+# epilogue; a longer final response yields no verdict and uses the failure
+# budget instead of inventing one.
+_FINAL_STATUS_WINDOW = 65_536
+
+
+def _strip_log_frame(line: str) -> str:
+    """Normalize one log line: drop ANSI escapes, CR and box borders."""
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip(" \t│")
+
+
+def _is_answer_bar(line: str) -> bool:
+    """True for the Hermes CLI's full-width answer-frame bar."""
+    stripped = _strip_log_frame(line).strip()
+    return bool(stripped) and set(stripped) == {"─"}
+
+
+def _final_response_lines(tail: str) -> list[str]:
+    """Lines inside the final assistant response of the current execution.
+
+    The Hermes CLI frames every answer as an opening bar, a brand label row,
+    the response body, then a closing bar; progress and tool output live in
+    earlier blocks. A status marker is final only when it appears inside this
+    block — never in progress or tool output echoed earlier in the run.
+    """
+    lines = tail.splitlines()
+    anchor = None
+    for i in range(1, len(lines)):
+        if _is_answer_bar(lines[i - 1]) and _FINAL_ANSWER_LABEL in _strip_log_frame(
+            lines[i]
+        ):
+            anchor = i
+    if anchor is None:
+        return []
+    body: list[str] = []
+    for raw in lines[anchor + 1 :]:
+        if _is_answer_bar(raw):
+            break
+        body.append(_strip_log_frame(raw))
+    return body
+
+
+def _unframed_final_status(tail: str) -> tuple[str | None, str | None]:
+    """Exact-line verdict for unframed worker output (external adapters).
+
+    ZEROFACTORY_WORKER_COMMAND launches write plain stdout to the same worker
+    log without the Hermes answer frame. Their status is final only when it is
+    the last non-empty line of the current execution; anything else stays
+    "no verdict" and uses the failure budget.
+    """
+    lines = [stripped for line in tail.splitlines() if (stripped := line.strip())]
+    if not lines:
+        return None, None
+    last = lines[-1]
+    if last == "ZF_WORKER_STATUS: COMPLETE":
+        return "COMPLETE", None
+    if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", last):
+        return "BLOCKED", match.group(1)
+    return None, None
+
+
+def _builder_final_status(
+    task_id: str, execution_id: str | None
+) -> tuple[str | None, str | None]:
+    """Read the builder's machine-readable final status from its worker log."""
+    if not execution_id:
+        return None, None
+    log_path = _worker_log_path(task_id)
+    separator = WORKER_LOG_DISPATCH_SEPARATOR.encode("ascii")
+    current = f"{WORKER_LOG_DISPATCH_SEPARATOR} {execution_id}".encode("utf-8")
+    try:
+        with log_path.open("rb") as log_file:
+            start = max(0, log_file.seek(0, 2) - _FINAL_STATUS_WINDOW)
+            log_file.seek(start)
+            if start:
+                log_file.readline()  # Do not interpret a partial status or separator.
+            tail = log_file.read()
+            _, boundary, after = tail.rpartition(b"\n" + separator)
+            if boundary:
+                header, _, tail = after.partition(b"\n")
+                if separator + header.rstrip(b"\r") != current:
+                    return None, None
+            else:
+                # The worker may have logged more than the final-status window.
+                # Verify the latest execution header without loading the whole log.
+                log_file.seek(0)
+                last_header = None
+                for line in log_file:
+                    if line.startswith(separator):
+                        last_header = line.rstrip(b"\r\n")
+                if last_header != current:
+                    return None, None
+    except OSError:
+        return None, None
+
+    decoded = tail.decode("utf-8", errors="replace")
+    response_lines = _final_response_lines(decoded)
+    if not response_lines:
+        # External worker adapters produce no Hermes answer frame; honor their
+        # documented exact-line marker so exit 0 keeps its meaning.
+        return _unframed_final_status(decoded)
+    for line in reversed(response_lines):
+        if line == "ZF_WORKER_STATUS: COMPLETE":
+            return "COMPLETE", None
+        if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", line):
+            return "BLOCKED", match.group(1)
+    return None, None
+
+
 # Ad-hoc reaper DB connections match the dispatcher convention
 # (dispatcher/scheduler.py run_dispatch_cycle uses busy_timeout=15000): a WAL
 # database can be briefly held by the dashboard process (many open connections
@@ -1648,6 +1760,16 @@ def reap_active_workers(
                     )
                 ):
                     missing_output = "Worker exited without saving a draft for this run"
+            blocked_report = None
+            if retcode == 0 and curr_asgn == "zf-builder" and row_status == "running":
+                final_status, blocked_report = _builder_final_status(
+                    task_id, worker_execution_id
+                )
+                if final_status is None and (
+                    not worker_execution_id
+                    or meta.get("builder_completion_reported") != worker_execution_id
+                ):
+                    missing_output = "Builder exited without a completion handoff or explicit COMPLETE status"
             if missing_output:
                 retcode = 1  # Use the existing failure budget for missing output.
 
@@ -1690,6 +1812,43 @@ def reap_active_workers(
                 blocked_reason = str(meta.get("blocked_reason") or "").lower()
                 target_asgn = curr_asgn
                 recovery_park_reason = None
+
+                if blocked_report:
+                    reason = f"Builder reported blocked: {blocked_report}"
+                    meta["blocked_reason"] = reason
+                    meta["blocked_reason_type"] = "human-gate"
+                    meta["awaiting_pr"] = None
+                    if not _transition_after_worker_loss(
+                        conn,
+                        task_id,
+                        "blocked",
+                        target_assignee="human",
+                        blocked_reason=reason,
+                        metadata_patch=meta,
+                        actor="dispatcher",
+                        worker_teardown_done=True,
+                        worker_teardown_snapshot=teardown_snapshot,
+                        worker_execution_id=worker_execution_id,
+                        comment=f"{reason}\n\nWorker final status: ZF_WORKER_STATUS: BLOCKED - {blocked_report}",
+                        activity=("worker_blocked", reason, now),
+                    ):
+                        continue
+                    _defer_reaped_worker_cleanup(
+                        conn,
+                        post_commit_callbacks,
+                        task_id,
+                        pid,
+                        worker_identity,
+                        marker_db_path,
+                        execution_id=worker_execution_id,
+                    )
+                    _log.info(
+                        "Builder for task %s exited with a blocked status: %s",
+                        task_id,
+                        blocked_report,
+                    )
+                    reaped += 1
+                    continue
 
                 if meta.get("triage_phase") == "recovery":
                     if curr_stat == "running":

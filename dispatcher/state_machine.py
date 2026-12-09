@@ -676,10 +676,12 @@ def transition_task(
         meta.pop("reply_interview", None)
     if target_status != "running" or worker_pid is None:
         meta.pop("worker_execution_id", None)
+        meta.pop("builder_completion_reported", None)
         meta.pop("worker_process_identity", None)
         meta.pop("pending_worker_transition", None)
         meta.pop("pending_worker_timeout", None)
     elif previous_worker_execution_id != meta.get("worker_execution_id"):
+        meta.pop("builder_completion_reported", None)
         meta.pop("pending_worker_transition", None)
         meta.pop("pending_worker_timeout", None)
 
