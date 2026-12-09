@@ -209,8 +209,6 @@ def test_task_liveness_get_is_read_only_and_does_not_classify_stop(
             "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()["metadata"]
     assert after == before
-
-
 def test_stuck_tasks_health_get_does_not_write_deliberate_stop_marker(
     initialized_db, api_client, monkeypatch
 ):
@@ -225,7 +223,9 @@ def test_stuck_tasks_health_get_does_not_write_deliberate_stop_marker(
         patch.object(process_manager, "mark_deliberate_stop") as mark_stop,
         patch.object(process_manager, "forget_deliberate_stop") as forget_stop,
     ):
-        response = api_client.get("/api/plugins/zerofactory/health/stuck-tasks")
+        response = api_client.get(
+            "/api/plugins/zerofactory/health/stuck-tasks"
+        )
 
     assert response.status_code == 200, response.text
     body = response.json()
@@ -260,7 +260,9 @@ def test_worker_block_requires_resolved_current_execution_for_transition(
 
     resolve_execution = MagicMock(return_value=resolved_execution_id)
     transition = MagicMock()
-    monkeypatch.setattr(tasks_routes, "resolve_worker_execution_id", resolve_execution)
+    monkeypatch.setattr(
+        tasks_routes, "resolve_worker_execution_id", resolve_execution
+    )
     monkeypatch.setattr(tasks_routes, "transition_task", transition)
 
     response = tasks_routes.move_task(
@@ -273,7 +275,9 @@ def test_worker_block_requires_resolved_current_execution_for_transition(
         ),
     )
 
-    resolve_execution.assert_called_once_with(resolved_execution_id, actor="zf-builder")
+    resolve_execution.assert_called_once_with(
+        resolved_execution_id, actor="zf-builder"
+    )
     if matches_stored_execution:
         assert response["status"] == "blocked"
         transition.assert_called_once()
@@ -283,7 +287,10 @@ def test_worker_block_requires_resolved_current_execution_for_transition(
             transition.call_args.kwargs["metadata_patch"]["blocked_reason_type"]
             == "changes-requested"
         )
-        assert transition.call_args.kwargs["worker_execution_id"] == stored_execution_id
+        assert (
+            transition.call_args.kwargs["worker_execution_id"]
+            == stored_execution_id
+        )
     else:
         assert response["ignored"] is True
         transition.assert_not_called()
@@ -310,12 +317,12 @@ def test_move_uses_persisted_pid_over_metadata(initialized_db, metadata_pid):
     expected_identity = _task_identity(task_id)
 
     with (
-        patch(
-            "dispatcher.process_manager._worker_process_group_gone", return_value=False
-        ),
+        patch("dispatcher.process_manager._worker_process_group_gone", return_value=False),
         patch("dispatcher.process_manager.mark_deliberate_stop") as mark_stop,
         patch("dispatcher.process_manager.is_pid_alive", side_effect=[True, False]),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
+        patch(
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
+        ),
         patch(
             "dispatcher.process_manager.terminate_process_group", return_value=True
         ) as terminate,
@@ -341,9 +348,8 @@ def test_move_uses_persisted_pid_over_metadata(initialized_db, metadata_pid):
     assert row["worker_pid"] is None
 
 
-def test_move_stops_persisted_pid_not_stale_registry_handle(
-    initialized_db, monkeypatch
-):
+
+def test_move_stops_persisted_pid_not_stale_registry_handle(initialized_db, monkeypatch):
     task_id = "guard-move-stale-registry-handle"
     _seed_task(
         task_id,
@@ -359,14 +365,14 @@ def test_move_stops_persisted_pid_not_stale_registry_handle(
     expected_identity = _task_identity(task_id)
 
     with (
-        patch(
-            "dispatcher.process_manager._worker_process_group_gone", return_value=False
-        ),
+        patch("dispatcher.process_manager._worker_process_group_gone", return_value=False),
         patch(
             "dispatcher.process_manager.mark_deliberate_stop", return_value="attempt"
         ),
         patch("dispatcher.process_manager.is_pid_alive", side_effect=[True, False]),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
+        patch(
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
+        ),
         patch(
             "dispatcher.process_manager.terminate_process_group", return_value=True
         ) as terminate,
@@ -412,16 +418,18 @@ def test_move_preserves_registry_handle_without_matching_db_identity(
             return_value="attempt",
         ),
         patch("dispatcher.process_manager.is_pid_alive", return_value=True),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
         patch(
-            "dispatcher.process_manager._worker_process_group_gone", return_value=False
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
         ),
+        patch("dispatcher.process_manager._worker_process_group_gone", return_value=False),
         patch(
             "dispatcher.process_manager.terminate_process_group", return_value=True
         ) as terminate,
         patch("dispatcher.process_manager.cleanup_process_artifacts") as cleanup,
     ):
-        result = tasks_routes.move_task(task_id, TaskMove(status="todo", actor="user"))
+        result = tasks_routes.move_task(
+            task_id, TaskMove(status="todo", actor="user")
+        )
 
     assert result["status"] == "todo"
     terminate.assert_called_once_with(
@@ -437,6 +445,7 @@ def test_move_preserves_registry_handle_without_matching_db_identity(
     )
 
 
+
 def test_move_does_not_transition_while_recorded_worker_remains_alive(initialized_db):
     task_id = "guard-move-worker-still-alive"
     _seed_task(task_id, 4242, record_pid_column=True)
@@ -444,10 +453,10 @@ def test_move_does_not_transition_while_recorded_worker_remains_alive(initialize
     with (
         patch("dispatcher.process_manager.mark_deliberate_stop"),
         patch("dispatcher.process_manager.is_pid_alive", return_value=True),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
         patch(
-            "dispatcher.process_manager._worker_process_group_gone", return_value=False
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
         ),
+        patch("dispatcher.process_manager._worker_process_group_gone", return_value=False),
         patch(
             "dispatcher.process_manager.terminate_process_group", return_value=False
         ) as terminate,
@@ -516,14 +525,16 @@ def test_stop_route_tears_down_worker_once_before_transition(initialized_db):
             "dispatcher.process_manager.mark_deliberate_stop",
             mark_once_then_fail_on_duplicate,
         ),
-        patch(
-            "dispatcher.process_manager._worker_process_group_gone", return_value=False
-        ),
+        patch("dispatcher.process_manager._worker_process_group_gone", return_value=False),
         patch("dispatcher.process_manager.is_pid_alive", side_effect=[True, False]),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
+        patch(
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
+        ),
         patch(
             "dispatcher.process_manager.terminate_process_group",
-            side_effect=lambda *args, **kwargs: events.append("terminate") or True,
+            side_effect=lambda *args, **kwargs: (
+                events.append("terminate") or True
+            ),
         ) as terminate,
     ):
         result = tasks_routes.stop_task_session(task_id)
@@ -538,6 +549,7 @@ def test_stop_route_tears_down_worker_once_before_transition(initialized_db):
         ).fetchone()
     assert row["status"] == "blocked"
     assert row["worker_pid"] is None
+
 
 
 def test_stop_cleanup_runs_after_transition_commit(
@@ -585,8 +597,12 @@ def test_stop_cleanup_runs_after_transition_commit(
             "dispatcher.process_manager._worker_process_group_gone",
             return_value=False,
         ),
-        patch("dispatcher.process_manager.is_pid_alive", side_effect=[True, False]),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
+        patch(
+            "dispatcher.process_manager.is_pid_alive", side_effect=[True, False]
+        ),
+        patch(
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
+        ),
         patch(
             "dispatcher.process_manager.terminate_process_group",
             side_effect=lambda *_a, **_kw: events.append("terminate") or True,
@@ -599,7 +615,6 @@ def test_stop_cleanup_runs_after_transition_commit(
     assert task_id not in _active_workers
     assert not exit_file.exists()
     assert not temp_file.exists()
-
 
 @pytest.mark.parametrize("route", ["stop", "move"])
 @pytest.mark.parametrize("source_status", ["running", "blocked"])
@@ -761,9 +776,7 @@ def test_dashboard_stop_resolves_durable_quarantined_worker_after_commit(
         return
     assert result["ok"] is True
     if route == "stop":
-        assert (
-            transition.call_args.kwargs["worker_execution_id"] == current_execution_id
-        )
+        assert transition.call_args.kwargs["worker_execution_id"] == current_execution_id
     snapshot = transition.call_args.kwargs["worker_teardown_snapshot"]
     assert snapshot["status"] == source_status
     assert json.loads(snapshot["metadata"])["worker_execution_id"] == (
@@ -860,7 +873,9 @@ def test_dashboard_stop_fails_closed_for_unresolvable_ledger_only_quarantines(
     assert count == 2
 
 
-def test_task_commit_failure_does_not_end_profile_session(initialized_db, monkeypatch):
+def test_task_commit_failure_does_not_end_profile_session(
+    initialized_db, monkeypatch
+):
     import dispatcher
 
     task_id = "guard-profile-session-commit-failure"
@@ -879,7 +894,9 @@ def test_task_commit_failure_does_not_end_profile_session(initialized_db, monkey
 
     state_db = initialized_db.parent / "profile-state.db"
     with sqlite3.connect(state_db) as pconn:
-        pconn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, ended_at INTEGER)")
+        pconn.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, ended_at INTEGER)"
+        )
         pconn.execute(
             "INSERT INTO sessions (id, ended_at) VALUES ('profile-session', NULL)"
         )
@@ -927,7 +944,6 @@ def test_task_commit_failure_does_not_end_profile_session(initialized_db, monkey
             "SELECT ended_at FROM sessions WHERE id = 'profile-session'"
         ).fetchone()[0]
     assert ended_at is None
-
 
 @pytest.mark.parametrize("route", ["stop", "move"])
 def test_quarantine_ledger_delete_failure_rolls_back_task_transition(
@@ -991,7 +1007,9 @@ def test_quarantine_ledger_delete_failure_rolls_back_task_transition(
     monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
     with (
         patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
-        patch.object(process_manager, "cleanup_stopped_task_worker") as cleanup,
+        patch.object(
+            process_manager, "cleanup_stopped_task_worker"
+        ) as cleanup,
         pytest.raises(
             sqlite3.IntegrityError, match="injected quarantine ledger deletion failure"
         ),
@@ -1216,6 +1234,8 @@ def test_stop_route_does_not_adopt_worker_attached_after_workerless_snapshot(
     assert json.loads(row["metadata"]) == replacement_metadata
 
 
+
+
 @pytest.mark.parametrize("route", ["stop", "move"])
 def test_operator_stop_preserves_replacement_execution_after_teardown_race(
     initialized_db, monkeypatch, tmp_path, route
@@ -1268,15 +1288,21 @@ def test_operator_stop_preserves_replacement_execution_after_teardown_race(
             "dispatcher.process_manager._worker_process_group_gone",
             return_value=False,
         ),
-        patch("dispatcher.process_manager.is_pid_alive", side_effect=[True, False]),
-        patch("dispatcher.process_manager.inspect_process_identity", return_value=True),
+        patch(
+            "dispatcher.process_manager.is_pid_alive", side_effect=[True, False]
+        ),
+        patch(
+            "dispatcher.process_manager.inspect_process_identity", return_value=True
+        ),
         patch("dispatcher.process_manager.terminate_process_group", return_value=True),
         pytest.raises(process_manager.WorkerTeardownUnconfirmed),
     ):
         if route == "stop":
             tasks_routes.stop_task_session(task_id)
         else:
-            tasks_routes.move_task(task_id, TaskMove(status="todo", actor="user"))
+            tasks_routes.move_task(
+                task_id, TaskMove(status="todo", actor="user")
+            )
 
     with get_db_conn() as conn:
         row = conn.execute(
@@ -1297,8 +1323,6 @@ def test_operator_stop_preserves_replacement_execution_after_teardown_race(
     assert _active_workers[task_id] is proc
     assert exit_file.read_text(encoding="utf-8") == "old exit\n"
     assert temp_file.read_text(encoding="utf-8") == "partial\n"
-
-
 def test_triage_move_marker_failure_prevents_transition_and_signal(initialized_db):
     task_id = "guard-triage-move"
     _seed_task(task_id, 4242, status="triage", record_pid_column=True)
@@ -1313,7 +1337,9 @@ def test_triage_move_marker_failure_prevents_transition_and_signal(initialized_d
         patch("dispatcher.process_manager._worker_process_group_gone") as group_probe,
         patch("dispatcher.process_manager.terminate_process_group") as terminate,
         patch.object(tasks_routes, "transition_task") as transition,
-        pytest.raises(process_manager.WorkerTeardownUnconfirmed) as exc_info,
+        pytest.raises(
+            process_manager.WorkerTeardownUnconfirmed
+        ) as exc_info,
     ):
         tasks_routes.move_task(task_id, TaskMove(status="todo", actor="user"))
 
@@ -1331,7 +1357,9 @@ def test_triage_move_marker_failure_prevents_transition_and_signal(initialized_d
     assert row["status"] == "triage"
 
 
-@pytest.mark.parametrize("worker_pid", [1, 0, -3, True, "junk", None, 4242, 99999])
+@pytest.mark.parametrize(
+    "worker_pid", [1, 0, -3, True, "junk", None, 4242, 99999]
+)
 def test_route_fails_closed_when_dispatcher_is_unavailable(
     initialized_db,
     dispatcher_unavailable,
@@ -1349,9 +1377,7 @@ def test_route_fails_closed_when_dispatcher_is_unavailable(
     assert recorder.calls == []
     assert transitions == []
     with get_db_conn() as conn:
-        row = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     assert row["status"] == "running"
 
 
@@ -1371,7 +1397,9 @@ def test_obstructed_marker_directory_aborts_route_before_signal_or_transition(
         patch("dispatcher.process_manager.inspect_process_identity") as inspect,
         patch("dispatcher.process_manager._worker_process_group_gone") as group_probe,
         patch("dispatcher.process_manager.terminate_process_group") as terminate,
-        pytest.raises(process_manager.WorkerTeardownUnconfirmed) as exc_info,
+        pytest.raises(
+            process_manager.WorkerTeardownUnconfirmed
+        ) as exc_info,
     ):
         tasks_routes.stop_task_session(task_id)
 
@@ -1384,9 +1412,7 @@ def test_obstructed_marker_directory_aborts_route_before_signal_or_transition(
     terminate.assert_not_called()
     assert transitions == []
     with get_db_conn() as conn:
-        row = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     assert row["status"] == "running"
 
 
@@ -1447,7 +1473,8 @@ def test_stop_preserves_unconfirmed_handoff_without_exact_worker_target(
         )
         conn.commit()
         before = conn.execute(
-            "SELECT status, worker_pid, started_at, metadata FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, started_at, metadata "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         before_values = tuple(before)
@@ -1464,7 +1491,8 @@ def test_stop_preserves_unconfirmed_handoff_without_exact_worker_target(
     transition.assert_not_called()
     with get_db_conn() as conn:
         after = conn.execute(
-            "SELECT status, worker_pid, started_at, metadata FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, started_at, metadata "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     assert tuple(after) == before_values
@@ -1501,7 +1529,8 @@ def test_move_to_done_preserves_unconfirmed_handoff_without_exact_target(
         )
         conn.commit()
         before = conn.execute(
-            "SELECT status, worker_pid, started_at, metadata FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, started_at, metadata "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         before_values = tuple(before)
@@ -1520,7 +1549,8 @@ def test_move_to_done_preserves_unconfirmed_handoff_without_exact_target(
     transition.assert_not_called()
     with get_db_conn() as conn:
         after = conn.execute(
-            "SELECT status, worker_pid, started_at, metadata FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, started_at, metadata "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     assert tuple(after) == before_values
@@ -1528,7 +1558,6 @@ def test_move_to_done_preserves_unconfirmed_handoff_without_exact_target(
     assert saved["reviewer_handoff_pending"] is True
     assert saved["reviewer_handoff_worker_stop_unconfirmed"] is True
     assert saved["worker_teardown_unconfirmed"] is True
-
 
 def test_stop_clears_confirmed_worker_teardown_flags_and_preserves_handoff(
     initialized_db, monkeypatch

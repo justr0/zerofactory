@@ -1065,15 +1065,16 @@ def test_orchestrator_triage_route_ignores_unmatched_execution_or_assignee(
 
 
 @pytest.mark.parametrize(
-    ("status", "outcome_key", "ledger_state", "conflict"),
+    ("status", "outcome_key", "ledger_state", "ledger_pid", "conflict"),
     [
-        ("running", "pending_worker_transition", None, True),
-        ("triage", "pending_worker_timeout", None, True),
-        ("running", None, "reserved", True),
-        ("running", None, "quarantined", True),
-        ("running", None, "stopped", True),
-        ("blocked", None, None, False),
-        ("blocked", "pending_worker_transition", "reserved", False),
+        ("running", "pending_worker_transition", None, None, True),
+        ("triage", "pending_worker_timeout", None, None, True),
+        ("running", None, "reserved", 0, False),
+        ("running", None, "reserved", 4242, True),
+        ("running", None, "quarantined", 4242, True),
+        ("running", None, "stopped", 4242, True),
+        ("blocked", None, None, None, False),
+        ("blocked", "pending_worker_transition", "reserved", 0, False),
     ],
 )
 def test_recover_serializes_with_current_worker_ownership(
@@ -1084,6 +1085,7 @@ def test_recover_serializes_with_current_worker_ownership(
     status,
     outcome_key,
     ledger_state,
+    ledger_pid,
     conflict,
 ):
     import json
@@ -1096,7 +1098,9 @@ def test_recover_serializes_with_current_worker_ownership(
 
     task_id = "zf-recover-pre-attach"
     execution_id = "current-execution"
-    evidence_execution_id = execution_id if conflict else "superseded-execution"
+    evidence_execution_id = (
+        execution_id if status != "blocked" else "superseded-execution"
+    )
     metadata = {"worker_execution_id": execution_id, "precommit_retries": 1}
     if status == "running":
         metadata["spawning_at"] = 1
@@ -1148,7 +1152,7 @@ def test_recover_serializes_with_current_worker_ownership(
                 (
                     task_id,
                     evidence_execution_id,
-                    0 if ledger_state == "reserved" else 4242,
+                    ledger_pid,
                     ledger_state,
                 ),
             )
@@ -1196,6 +1200,10 @@ def test_recover_serializes_with_current_worker_ownership(
             assert saved["orchestrator_guidance"] == "Operator retry"
             assert saved["orchestrator_recovery_count"] == 1
             assert "precommit_retries" not in saved
+            if status == "running":
+                assert saved["recovered_worker_execution_id"] == execution_id
+                assert "worker_execution_id" not in saved
+                assert "spawning_at" not in saved
             assert dispatches == ["task_recovered"]
             assert snapshot(conn)[1] == before[1]
 
@@ -1488,6 +1496,7 @@ def test_replacing_review_park_voids_accepted_fix(
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
+        "recovered_worker_execution_id",
         "review_approval_requires_head",
         "review_cap_arbitration",
         "review_cap_checkout",
@@ -2456,6 +2465,17 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
                 assert key not in saved
         else:
             retained_keys = set(metadata) - {"awaiting_pr"}
+            if route == "recover":
+                retired = {
+                    "reviewer_handoff_pending",
+                    "last_reviewer_handoff_error",
+                    "reviewer_handoff_worker_stop_unconfirmed",
+                }
+                if evidence == "new_claim":
+                    assert saved["recovered_worker_execution_id"] == "new-execution"
+                    retired.update(("worker_execution_id", "spawning_at"))
+                assert retired.isdisjoint(saved)
+                retained_keys -= retired
             if route == "move" and evidence == "ongoing":
                 # Ordinary requeue may close a session record; it must not
                 # mistake that change for prior evidence of detachment.

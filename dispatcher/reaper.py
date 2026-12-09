@@ -1184,6 +1184,49 @@ def _is_unattended_approval_failure(task_id: str) -> bool:
         return False
 
 
+_FINAL_ANSWER_LABEL = "☤ Hermes"
+# The final answer framing must fit in this window with room for the CLI
+# epilogue; a longer final response yields no verdict and uses the failure
+# budget instead of inventing one.
+_FINAL_STATUS_WINDOW = 65_536
+
+
+def _strip_log_frame(line: str) -> str:
+    """Normalize one log line: drop ANSI escapes, CR and box borders."""
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip(" \t│")
+
+
+def _is_answer_bar(line: str) -> bool:
+    """True for the Hermes CLI's full-width answer-frame bar."""
+    stripped = _strip_log_frame(line).strip()
+    return bool(stripped) and set(stripped) == {"─"}
+
+
+def _final_response_lines(tail: str) -> list[str]:
+    """Lines inside the final assistant response of the current execution.
+
+    The Hermes CLI frames every answer as an opening bar, a brand label row,
+    the response body, then a closing bar; progress and tool output live in
+    earlier blocks. A status marker is final only when it appears inside this
+    block — never in progress or tool output echoed earlier in the run.
+    """
+    lines = tail.splitlines()
+    anchor = None
+    for i in range(1, len(lines)):
+        if _is_answer_bar(lines[i - 1]) and _FINAL_ANSWER_LABEL in _strip_log_frame(
+            lines[i]
+        ):
+            anchor = i
+    if anchor is None:
+        return []
+    body: list[str] = []
+    for raw in lines[anchor + 1 :]:
+        if _is_answer_bar(raw):
+            break
+        body.append(_strip_log_frame(raw))
+    return body
+
+
 def _builder_final_status(
     task_id: str, execution_id: str | None
 ) -> tuple[str | None, str | None]:
@@ -1195,7 +1238,7 @@ def _builder_final_status(
     current = f"{WORKER_LOG_DISPATCH_SEPARATOR} {execution_id}".encode("utf-8")
     try:
         with log_path.open("rb") as log_file:
-            start = max(0, log_file.seek(0, 2) - 16_384)
+            start = max(0, log_file.seek(0, 2) - _FINAL_STATUS_WINDOW)
             log_file.seek(start)
             if start:
                 log_file.readline()  # Do not interpret a partial status or separator.
@@ -1218,8 +1261,7 @@ def _builder_final_status(
     except OSError:
         return None, None
 
-    for line in reversed(tail.decode("utf-8", errors="replace").splitlines()):
-        line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip(" \t│")
+    for line in reversed(_final_response_lines(tail.decode("utf-8", errors="replace"))):
         if line == "ZF_WORKER_STATUS: COMPLETE":
             return "COMPLETE", None
         if match := re.fullmatch(r"ZF_WORKER_STATUS: BLOCKED - (.+)", line):
@@ -1440,6 +1482,8 @@ def reap_active_workers(
             else ""
         )
         meta = _parse_task_metadata(row["metadata"])
+        if row_status == "triage" and meta.get("last_recovered_at") is not None:
+            continue  # Recover can preserve an ongoing session in the triage queue.
         metadata_pid = meta.get("worker_pid")
         column_pid = row["worker_pid"] if "worker_pid" in row.keys() else None
         if (
@@ -1555,14 +1599,31 @@ def reap_active_workers(
             )
             continue
 
-        if retcode is not None:
-            # A completed wrapper can leave descendants in its process group.
-            # Only its persisted identity may authorize group teardown.
-            if not _terminate_exited_worker_group(
-                task_id, proc, pid, meta, marker_db_path
-            ):
-                continue
+        if retcode is not None or (
+            proc is None and pid and proc_state == ProcessState.CRASHED
+        ):
+            # Serialize authorization and teardown with Recover. A CAS on the
+            # later outcome cannot undo signals sent from a stale scan row.
+            owns_cleanup_transaction = not conn.in_transaction
+            try:
+                if owns_cleanup_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET id = id WHERE 0"
+                    )  # Acquire writer lock.
+                if cursor.execute(
+                    f"SELECT 1 FROM tasks WHERE {timeout_snapshot_where}",
+                    (task_id, *(row[column] for column in timeout_snapshot_columns)),
+                ).fetchone() is None or not _terminate_exited_worker_group(
+                    task_id, proc, pid, meta, marker_db_path
+                ):
+                    continue
+            finally:
+                if owns_cleanup_transaction and conn.in_transaction:
+                    conn.rollback()
 
+        if retcode is not None:
             try:
                 deliberate_stop = pending_timeout is None and _has_deliberate_stop(
                     task_id, pid, worker_execution_id, marker_db_path
@@ -1965,10 +2026,6 @@ def reap_active_workers(
             continue
         elif proc is None and pid:
             if proc_state == ProcessState.CRASHED:
-                if not _terminate_exited_worker_group(
-                    task_id, None, pid, meta, marker_db_path
-                ):
-                    continue
                 try:
                     deliberate_stop = pending_timeout is None and _has_deliberate_stop(
                         task_id, pid, worker_execution_id, marker_db_path

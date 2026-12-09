@@ -78,13 +78,17 @@ from .git_ops import git_subprocess_env
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
+    _cleanup_worker_process_state,
     _identity_is_valid,
     _kernel_boot_id,
     _windows_boot_identity,
+    _worker_process_group_gone,
     WorkerTeardownUnconfirmed,
     database_path_for_connection,
     get_worker_process_identity,
-    is_pid_alive,
+    is_pid_alive as is_pid_alive,
+    is_process_group_alive,
+    is_signal_safe_target,
 )
 from .reaper import _legacy_pid_evidence_agrees
 from .worker_spawner import WorkerSpawnRejected
@@ -357,7 +361,12 @@ def _has_unresolved_worker_evidence(
     )
 
 
-def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
+def _occupies_llm_worker_slot(
+    row: sqlite3.Row,
+    db_path: Path | None,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
+) -> bool:
     running = row["status"] == "running"
     if (
         running
@@ -371,9 +380,17 @@ def _occupies_llm_worker_slot(row: sqlite3.Row, db_path: Path | None) -> bool:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError):
         return False
+    if not isinstance(meta, dict):
+        return False
+    if (
+        previous_worker_pending is not None
+        and row["status"] in ("todo", "triage")
+        and meta.get("last_recovered_at") is not None
+        and previous_worker_pending(row, meta)
+    ):
+        return True
     return (
-        isinstance(meta, dict)
-        and (running or bool(meta.get("reviewer_handoff_pending")))
+        (running or bool(meta.get("reviewer_handoff_pending")))
         # Quarantines are counted separately by execution.
         and _has_unresolved_worker_evidence(
             row, meta, db_path, include_quarantine=False
@@ -385,18 +402,73 @@ def _count_running_agent_tasks(
     cursor: sqlite3.Cursor,
     excluded_task_ids: set[str] | frozenset[str] = frozenset(),
     db_path: Path | None = None,
+    *,
+    previous_worker_pending: Callable[[sqlite3.Row, dict[str, Any]], bool]
+    | None = None,
 ) -> int:
     """Count running agent stages and unresolved workers outside those stages."""
     rows = cursor.execute(
         "SELECT id, status, assignee, pr_url, metadata, worker_pid "
-        "FROM tasks WHERE status IN ('running', 'blocked', 'todo')"
+        "FROM tasks WHERE status IN ('running', 'blocked', 'todo', 'triage')"
     ).fetchall()
 
     return sum(
-        _occupies_llm_worker_slot(row, db_path)
+        _occupies_llm_worker_slot(row, db_path, previous_worker_pending)
         for row in rows
         if str(row["id"]) not in excluded_task_ids
     )
+
+
+def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
+    """Return a fetched comment's canonical and legacy source identities."""
+    comment_id = comment.get("comment_id")
+    identities = {str(comment_id)} if comment_id else set()
+    aliases = comment.get("legacy_comment_ids") or ()
+    if isinstance(aliases, (list, tuple, set)):
+        identities.update(str(alias) for alias in aliases if alias)
+    return identities
+
+
+def _learn_review_comment_aliases(
+    comments: list[dict], processed: set[str], meta: dict[str, Any]
+) -> bool:
+    """Retain typed pairs from the fetcher, even if no new mirror is written."""
+    saved = meta.get("review_comment_id_aliases", {})
+    aliases = dict(saved)
+    for comment in comments:
+        numeric = str(comment.get("comment_id") or "")
+        kind, _, suffix = numeric.partition("_")
+        if kind in ("review", "issue") and suffix.isdecimal():
+            for node in _review_comment_identity_ids(comment) - {numeric}:
+                prefix, _, node_id = node.partition("_")
+                if prefix == kind and node_id and not node_id.isdecimal():
+                    aliases[numeric] = node
+    for numeric, node in aliases.items():
+        if numeric in processed or node in processed:
+            processed.update((numeric, node))
+    if aliases == saved:
+        return False
+    meta["review_comment_id_aliases"] = aliases
+    return True
+
+
+def _is_new_review_comment(
+    comment: dict, processed: set[str], aliases: dict[str, str]
+) -> bool:
+    identities = _review_comment_identity_ids(comment)
+    if not identities or not processed.isdisjoint(identities):
+        return False
+    if comment.get("unresolved_comment_identity"):
+        # Only an unpaired numeric ID could belong to this unmatched node.
+        prefix = comment["comment_id"].split("_", 1)[0] + "_"
+        if any(
+            cid not in aliases
+            and cid.startswith(prefix)
+            and cid[len(prefix) :].isdecimal()
+            for cid in processed
+        ):
+            return False
+    return True
 
 
 def _task_worktree_boundary(
@@ -930,6 +1002,8 @@ def _attach_spawned_worker(
     session_id,
     process_identity,
     now,
+    *,
+    recovered_only=False,
 ):
     _ensure_superseded_worker_stop_table(cursor)
     conn.commit()
@@ -939,11 +1013,24 @@ def _attach_spawned_worker(
             "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
         )
         row = cursor.fetchone()
-        if not _spawn_claim_matches(row, assignee, execution_id):
+        recovered = _recovered_spawn_matches(row, execution_id)
+        if not recovered and (
+            recovered_only or not _spawn_claim_matches(row, assignee, execution_id)
+        ):
             conn.rollback()
             return False
 
         meta = json.loads(row["metadata"] or "{}")
+        if recovered:
+            # Preserve process evidence, not authority to finish the old claim.
+            meta.pop("recovered_worker_execution_id", None)
+            meta.pop("worker_execution_id", None)
+            pending_stop = meta.get("superseded_worker_stop_pending")
+            if (
+                isinstance(pending_stop, dict)
+                and pending_stop.get("worker_execution_id") == execution_id
+            ):
+                meta.pop("superseded_worker_stop_pending", None)
         sessions = meta.get("sessions")
         if not isinstance(sessions, list):
             sessions = []
@@ -985,7 +1072,7 @@ def _attach_spawned_worker(
         try:
             cursor.execute(
                 "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ?, "
-                "updated_at = ? WHERE id = ? AND status = 'running' "
+                "updated_at = ? WHERE id = ? AND status IS ? "
                 "AND assignee IS ? AND metadata IS ?",
                 (
                     pid,
@@ -993,6 +1080,7 @@ def _attach_spawned_worker(
                     json.dumps(meta),
                     now,
                     task_id,
+                    row["status"],
                     row["assignee"],
                     row["metadata"],
                 ),
@@ -1000,12 +1088,13 @@ def _attach_spawned_worker(
         except sqlite3.OperationalError:
             cursor.execute(
                 "UPDATE tasks SET metadata = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'running' AND assignee IS ? "
+                "WHERE id = ? AND status IS ? AND assignee IS ? "
                 "AND metadata IS ?",
                 (
                     json.dumps(meta),
                     now,
                     task_id,
+                    row["status"],
                     row["assignee"],
                     row["metadata"],
                 ),
@@ -1015,8 +1104,8 @@ def _attach_spawned_worker(
             return False
         cursor.execute(
             "DELETE FROM superseded_worker_stops "
-            "WHERE task_id = ? AND worker_execution_id = ? AND state = 'reserved'",
-            (task_id, execution_id),
+            "WHERE task_id = ? AND worker_execution_id = ? AND (state = 'reserved' OR ?)",
+            (task_id, execution_id, recovered),
         )
         conn.commit()
         return True
@@ -1955,6 +2044,24 @@ def _retry_superseded_worker_stops(
         db_scope, task_id, _execution_key = key
         if db_scope != db_identity:
             continue
+        row = cursor.execute(
+            "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if _recovered_spawn_matches(row, execution_id):
+            if is_signal_safe_target(pid) and _attach_spawned_worker(
+                cursor.connection,
+                cursor,
+                task_id,
+                original_assignee,
+                execution_id,
+                pid,
+                None,
+                worker_identity,
+                now,
+                recovered_only=True,
+            ):
+                _superseded_worker_quarantine.pop(key, None)
+            continue  # Recover does not authorize stopping this execution.
         stopped = (task_id, execution_id) in stopped_executions
         if not stopped and (
             not isinstance(worker_identity, dict)
@@ -2124,6 +2231,78 @@ def _quarantine_superseded_worker(
     )
 
 
+def _previous_worker_group_is_alive(
+    task_id: str, metadata: dict[str, Any], worker_pid: int | None, db_path: Path
+) -> bool:
+    """Reap local children and defer unless all previous worker groups are gone."""
+    metadata_pid = metadata.get("worker_pid")
+    if any(
+        pid is not None and not is_signal_safe_target(pid)
+        for pid in (metadata_pid, worker_pid)
+    ):
+        return True
+    if (
+        metadata_pid is not None
+        and worker_pid is not None
+        and metadata_pid != worker_pid
+    ):
+        return True
+    pid = metadata_pid if metadata_pid is not None else worker_pid
+    raw_identity = metadata.get("worker_process_identity")
+    if pid is None and isinstance(raw_identity, dict):
+        pid = raw_identity.get("pid")
+
+    def group_pending(proc, pid, raw_identity):
+        if raw_identity is not None:
+            identity = _validated_spawn_worker_identity(pid, raw_identity, db_path)
+            if identity is None or not _worker_process_group_gone(proc, pid, identity):
+                return True
+            return not _cleanup_worker_process_state(
+                task_id, pid, db_path=db_path, identity=identity
+            )
+        if pid is None:
+            return proc is not None
+        if not is_signal_safe_target(pid) or is_process_group_alive(pid):
+            return True
+        if proc is not None:
+            if _active_workers.get(task_id) is not proc:
+                return True
+            _active_workers.pop(task_id, None)
+        return False
+
+    proc = _active_workers.get(task_id)
+    if proc is not None:
+        if _active_worker_db_identity(proc) not in (None, db_path.resolve()):
+            return True
+        handle_pid = getattr(proc, "pid", None)
+        if not is_signal_safe_target(handle_pid) or proc.poll() is None:
+            return True
+        registered_identity = get_worker_process_identity(task_id, db_path=db_path)
+        if pid is not None and handle_pid != pid:
+            if group_pending(proc, handle_pid, registered_identity):
+                return True
+            proc = None
+        else:
+            pid = handle_pid
+            if raw_identity is None:
+                raw_identity = registered_identity
+    return group_pending(proc, pid, raw_identity)
+
+
+def _recovered_spawn_matches(row, execution_id: str | None) -> bool:
+    """Check whether Recover re-queued this exact in-flight spawn."""
+    if not execution_id or row is None or row["status"] not in ("todo", "triage"):
+        return False
+    try:
+        recovered_meta = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(recovered_meta, dict)
+        and recovered_meta.get("recovered_worker_execution_id") == execution_id
+    )
+
+
 # Parks that wait on a person or the arbiter rather than on a parent task.
 _DECISION_WAIT_PARK_TYPES = frozenset({"approved", "human-gate", "no-commits", "stuck"})
 
@@ -2242,10 +2421,7 @@ def _recover_pending_reviewer_handoffs(
                             "package.reviewer_handoff_retry",
                             db_path,
                             now,
-                            expected_status="todo",
-                            expected_assignee="zf-reviewer",
-                            expected_metadata=current["metadata"],
-                            expected_worker_pid=current["worker_pid"],
+                            current,
                         )
                         if not stopped or stopped_meta is None:
                             pending_ids.add(task_id)
@@ -2479,6 +2655,17 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                     cursor, now, db_path
                 )
                 quarantined_task_ids = _quarantined_task_ids(db_path)
+                checked_previous_workers: dict[tuple[str, str, int | None], bool] = {}
+
+                def previous_worker_pending(row, meta):
+                    task_id = str(row["id"])
+                    pid = row["worker_pid"] if "worker_pid" in row.keys() else None
+                    snapshot = (task_id, row["metadata"], pid)
+                    if snapshot not in checked_previous_workers:
+                        checked_previous_workers[snapshot] = (
+                            _previous_worker_group_is_alive(task_id, meta, pid, db_path)
+                        )
+                    return checked_previous_workers[snapshot]
 
                 # 0. Load global settings
                 try:
@@ -2621,6 +2808,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         cursor,
                         excluded_task_ids=workerless_handoffs,
                         db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
                     ),
                     db_path=db_path,
                 )
@@ -2863,9 +3051,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "blocking parent dependencies are not all done; will dispatch next cycle",
                             )
                             continue
-                        proc = _active_workers.get(task_id)
-                        if proc is not None and proc.poll() is None:
-                            continue
                         try:
                             cand_meta = json.loads(row["metadata"] or "{}")
                         except (TypeError, ValueError):
@@ -2883,6 +3068,14 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         ):
                             continue  # Only the PR conflict handler owns this attempt.
                         if _pending_review_builder_route(row, cand_meta) is not None:
+                            continue
+                        if previous_worker_pending(row, cand_meta):
+                            log_step_state(
+                                "dispatch",
+                                task_id,
+                                "deferred",
+                                "previous worker process group is not confirmed gone",
+                            )
                             continue
                         assignee = normalize_assignee(row["assignee"] or "zf-builder")
                         if (
@@ -2934,14 +3127,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 f"triage worker concurrency cap (1) reached ({running_triage_workers} active); will dispatch next cycle",
                             )
                             continue
-                        cand_sessions = cand_meta.get("sessions")
-                        if isinstance(cand_sessions, list) and any(
-                            isinstance(s, dict) and s.get("status") == "ongoing"
-                            for s in cand_sessions
-                        ):
-                            cand_pid = cand_meta.get("worker_pid")
-                            if cand_pid and is_pid_alive(int(cand_pid)):
-                                continue
                         title = row["title"] or ""
                         description = row["description"] or ""
                         priority = row["priority"] or "P2"
@@ -3114,6 +3299,26 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                             )
                                             continue
 
+                        # Snapshot the same row whose previous worker we checked.
+                        if (
+                            meta.get("last_recovered_at") is not None
+                            or meta.get("worker_pid") is not None
+                            or (
+                                "worker_pid" in row.keys()
+                                and row["worker_pid"] is not None
+                            )
+                        ):
+                            _disp._mark_task_session_ended(meta, now, "lost")
+                            for key in (
+                                "worker_pid",
+                                "worker_process_identity",
+                                "session_id",
+                                "started_at",
+                                "spawning_at",
+                                "recovered_worker_execution_id",
+                            ):
+                                meta.pop(key, None)
+
                         # Atomic claim to prevent double-dispatch across processes
                         task_orig_status = (
                             str(row["status"]) if "status" in row.keys() else "todo"
@@ -3141,10 +3346,15 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         meta["worker_execution_id"] = execution_id
 
                         where, expected = _review_poll_snapshot(row)
+                        clear_worker_columns = "".join(
+                            f", {column} = NULL"
+                            for column in ("worker_pid", "started_at")
+                            if column in row.keys()
+                        )
                         cursor.execute(
                             f"""
                             UPDATE tasks
-                            SET status = ?, updated_at = ?, metadata = ?
+                            SET status = ?, updated_at = ?, metadata = ?{clear_worker_columns}
                             WHERE {where}
                             AND NOT EXISTS (
                                 SELECT 1 FROM task_links tl
@@ -3778,13 +3988,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             meta = json.loads(raw_meta or "{}")
                         except Exception:
                             pass
-                        if isinstance(meta, dict) and (
-                            _has_pending_worker_outcome(meta)
-                            or (
-                                status == "running"
-                                and _has_unresolved_worker_evidence(row, meta, db_path)
-                            )
-                        ):
+                        if isinstance(meta, dict) and _has_pending_worker_outcome(meta):
                             log_step_state(
                                 "package",
                                 task_id,
@@ -3792,6 +3996,13 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "waiting for the reaper to process the worker outcome",
                             )
                             continue
+                        if (
+                            status in ("todo", "triage")
+                            and isinstance(meta, dict)
+                            and meta.get("last_recovered_at") is not None
+                            and previous_worker_pending(row, meta)
+                        ):
+                            continue  # PR reconciliation must not stop the recovered worker.
                         # An interrupted checkout refresh can leave a replacement
                         # on disk before its path is published. Recover its fence
                         # before discovery attempts to repair the task row.
@@ -4174,6 +4385,29 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 )
                                 continue
 
+                            # The reaper guard sits at this worktree-mutating
+                            # packaging entry, not before the linked-PR poll
+                            # above: a running reviewer or builder on an
+                            # existing PR must still reconcile an externally
+                            # merged or closed PR while its worker is active.
+                            # Recover deliberately leaves
+                            # reviewer_handoff_worker_stop_unconfirmed for
+                            # packaging to consume, so that state does not
+                            # defer here.
+                            if (
+                                status == "running"
+                                and meta.get("reviewer_handoff_worker_stop_unconfirmed")
+                                is not True
+                                and _has_unresolved_worker_evidence(row, meta, db_path)
+                            ):
+                                log_step_state(
+                                    "package",
+                                    task_id,
+                                    "deferred",
+                                    "waiting for the reaper to reconcile the active worker before packaging",
+                                )
+                                continue
+
                             if not workspace_path or not Path(workspace_path).exists():
                                 if _has_unresolved_worker_evidence(row, meta, db_path):
                                     log_step_state(
@@ -4245,7 +4479,11 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 # 4. Capacity-driven / Idle Improvement Scanner Check
                 _disp.reap_active_scanners(db_path=db_path)
                 llm_workers = _disp._global_llm_occupancy(
-                    _count_running_agent_tasks(cursor, db_path=db_path),
+                    _count_running_agent_tasks(
+                        cursor,
+                        db_path=db_path,
+                        previous_worker_pending=previous_worker_pending,
+                    ),
                     db_path=db_path,
                 )
                 scanner_pending_handoff_workers = (
@@ -5904,11 +6142,13 @@ def _poll_arbitration_park(
 
     task_id = str(row["id"])
     processed_cmt_ids = set(task_meta.get("processed_review_comment_ids", []))
+    saved_cmt_ids = processed_cmt_ids.copy()
     # Gather comments and audit events without holding a write lock during
     # GitHub reads. Publish them only if the polled park still owns the row.
     staged_comments: list[dict] = []
     staged_activity: list[tuple[str, str]] = []
     bound_legacy_request = False
+    alias_backfill = False
 
     def _activity(action: str, details: str) -> None:
         cursor.execute(
@@ -5917,10 +6157,11 @@ def _poll_arbitration_park(
         )
 
     def _stage_comment(comment: dict) -> None:
-        comment_id = comment["comment_id"]
-        if comment_id not in processed_cmt_ids:
+        if _is_new_review_comment(
+            comment, processed_cmt_ids, task_meta.get("review_comment_id_aliases", {})
+        ):
             staged_comments.append(comment)
-            processed_cmt_ids.add(comment_id)
+            processed_cmt_ids.update(_review_comment_identity_ids(comment))
 
     def _record_staged(_history_changed: bool) -> None:
         for comment in staged_comments:
@@ -5952,7 +6193,8 @@ def _poll_arbitration_park(
             staged_activity.append(activity)
         if (
             replacement_reason is not None
-            or staged_comments
+            or processed_cmt_ids != saved_cmt_ids
+            or alias_backfill
             or staged_activity
             or bound_legacy_request
         ):
@@ -5974,7 +6216,7 @@ def _poll_arbitration_park(
     # (an earlier attempt's request included: it asks for a decision, it is
     # not feedback).
     own_request_id = state.get("comment_id")
-    for comment in _disp.fetch_pr_review_comments(
+    fetched_comments = _disp.fetch_pr_review_comments(
         repo_path=repo_path,
         pr_url=current_pr_url,
         task_id=task_id,
@@ -5982,7 +6224,11 @@ def _poll_arbitration_park(
         additional_reviewer_usernames=_board_additional_reviewers(
             cursor, row, board_slug
         ),
-    ):
+    )
+    alias_backfill = _learn_review_comment_aliases(
+        fetched_comments, processed_cmt_ids, task_meta
+    )
+    for comment in fetched_comments:
         if comment.get("comment_id") == own_request_id:
             continue
         first_line = str(comment.get("body") or "").strip().splitlines()[:1]
@@ -6779,6 +7025,7 @@ def _poll_pr_and_route_review_impl(
                     return None
                 owned_row = accepted
             provisioned: dict[str, dict[str, str]] = {}
+            review_feedback = intent[0] == "review_feedback"
             checkout = _refresh_review_checkout(
                 cursor,
                 owned_row,
@@ -6791,6 +7038,8 @@ def _poll_pr_and_route_review_impl(
                 fd,
                 intent=intent,
                 provisioned=provisioned,
+                retain_review_artifacts=review_feedback,
+                verify_before_retirement=verify_head if review_feedback else None,
             )
             if checkout and (verify_head is None or verify_head()):
                 return checkout, provisioned, owned_row
@@ -7028,11 +7277,34 @@ def _poll_pr_and_route_review_impl(
         from .worktree import _review_feedback_refresh_intent
 
         builder_author = pending["builder"]
+        verdict = pending["verdict"]
+        pr_url = verdict["pr_url"]
+        identity = _github_pr_identity(pr_url)
+        pr_id = verdict.get("pr_id", pr_data.get("id"))
+        reviewed_head = pending["head"]
+
+        def _verify_head() -> bool:
+            if identity is None or not reviewed_head:
+                return False
+            try:
+                result = _view_pr(pr_url)
+                observed = json.loads(result.stdout) if result.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return False
+            return (
+                isinstance(observed, dict)
+                and observed.get("state") == "OPEN"
+                and _github_pr_identity(observed.get("url")) == identity
+                and observed.get("id") == pr_id
+                and observed.get("headRefOid") == reviewed_head
+            )
+
         refreshed = _refresh_builder_worktree(
             owned_row,
             builder_author,
             "pr_poll",
             intent=_review_feedback_refresh_intent(pending),
+            verify_head=_verify_head,
         )
         if refreshed is None:
             return
@@ -8006,11 +8278,13 @@ def _poll_pr_and_route_review_impl(
                     (task_id, "Arbitration request voided (task-left-park)", now),
                 )
 
-        discard_pending = fix_round_closed = False
+        discard_pending = fix_round_closed = alias_backfill = False
 
         def _persist_poll_metadata() -> bool:
             _check_poll_owner()
-            if not (voided_request or fix_round_closed or discard_pending):
+            if not (
+                voided_request or fix_round_closed or discard_pending or alias_backfill
+            ):
                 return True
             return (
                 _persist_review_park(
@@ -8077,8 +8351,13 @@ def _poll_pr_and_route_review_impl(
                 return True
             # The source row can still name the PR that the branch lookup replaced.
             pending_pr_url = pending["verdict"]["pr_url"]
-            if current_pr_url != pending_pr_url or (
-                pending.get("head") and pending["head"] != head
+            pending_pr_id = pending["verdict"].get("pr_id")
+            if pending_pr_id and not pr_data.get("id"):
+                return True
+            if (
+                current_pr_url != pending_pr_url
+                or (pending.get("head") and pending["head"] != head)
+                or (pending_pr_id and pending_pr_id != pr_data.get("id"))
             ):
                 discard_pending = True
                 meta = dict(meta)
@@ -8288,25 +8567,36 @@ def _poll_pr_and_route_review_impl(
         def _unprocessed_feedback() -> list[dict]:
             """PR comments this task has not processed, minus the arbitration
             protocol's own records: requests and verdicts are not feedback."""
-            nonlocal feedback
+            nonlocal feedback, alias_backfill
             if feedback is not None:
                 return feedback
-            processed = set(meta.get("processed_review_comment_ids", []))
-            feedback = [
-                c
-                for c in _disp.fetch_pr_review_comments(
-                    repo_path=repo_path,
-                    pr_url=current_pr_url,
-                    task_id=task_id,
-                    pr_data=pr_data,
-                    additional_reviewer_usernames=_board_additional_reviewers(
-                        cursor, row, board_slug
-                    ),
-                )
-                if c["comment_id"] not in processed
-                and not _cap_arb.is_protocol_comment(c)
-                and _fresh_after_journal_retirement(c.get("created_at"))
-            ]
+            saved_ids = set(meta.get("processed_review_comment_ids", []))
+            processed = saved_ids.copy()
+            fetched_comments = _disp.fetch_pr_review_comments(
+                repo_path=repo_path,
+                pr_url=current_pr_url,
+                task_id=task_id,
+                pr_data=pr_data,
+                additional_reviewer_usernames=_board_additional_reviewers(
+                    cursor, row, board_slug
+                ),
+            )
+            alias_backfill = _learn_review_comment_aliases(
+                fetched_comments, processed, meta
+            )
+            if processed != saved_ids:
+                meta["processed_review_comment_ids"] = sorted(processed)
+                alias_backfill = True
+            aliases = meta.get("review_comment_id_aliases", {})
+            feedback = []
+            for c in fetched_comments:
+                if _cap_arb.is_protocol_comment(c):
+                    continue
+                if _fresh_after_journal_retirement(
+                    c.get("created_at")
+                ) and _is_new_review_comment(c, processed, aliases):
+                    processed.update(_review_comment_identity_ids(c))
+                    feedback.append(c)
             return feedback
 
         # A park waits on a person, whatever GitHub reports about the PR. On a
@@ -8356,7 +8646,7 @@ def _poll_pr_and_route_review_impl(
             if repository is None or not _persist_poll_metadata():
                 return True
             owned_row = row
-            if voided_request or fix_round_closed or discard_pending:
+            if voided_request or fix_round_closed or discard_pending or alias_backfill:
                 owned_row = dict(row, metadata=json.dumps(meta), updated_at=now)
                 conn.commit()  # Conflict orchestration owns its transaction.
             _dispatch_polled_conflict(owned_row, repository)
@@ -8646,12 +8936,14 @@ def _poll_pr_and_route_review_impl(
                             "Auto-record memory from review comment failed: %s", exc
                         )
 
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
 
             verdict = dict(
                 pr_url=current_pr_url,
+                pr_id=pr_data.get("id"),
                 decision=decision,
                 approval_id=approval_id,
                 approval_at=approval_at,
@@ -8916,8 +9208,9 @@ def _poll_pr_and_route_review_impl(
             return True
         elif not is_approved and (new_pr_comments or pending is not None):
             accepted = row
-            if new_pr_comments or voided_request:
-                processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            if new_pr_comments or voided_request or alias_backfill:
+                for c in new_pr_comments:
+                    processed_cmt_ids.update(_review_comment_identity_ids(c))
                 task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
                 accepted = _checkpoint_feedback()
                 if accepted is None:
@@ -8930,7 +9223,8 @@ def _poll_pr_and_route_review_impl(
             "todo",
             "running",
         ):
-            processed_cmt_ids.update(c["comment_id"] for c in new_pr_comments)
+            for c in new_pr_comments:
+                processed_cmt_ids.update(_review_comment_identity_ids(c))
 
             task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
             task_meta.pop("reviewer_orphan_recovered", None)
@@ -9150,6 +9444,7 @@ def _poll_pr_and_route_review_impl(
                     or voided_request
                     or fix_round_closed
                     or discard_pending
+                    or alias_backfill
                 ):
 
                     def _record_approved_poll(_history_changed: bool) -> None:
@@ -9496,7 +9791,7 @@ def _stop_worker_for_cleanup(
 
 
 def _worker_stop_evidence(
-    row: sqlite3.Row, meta: dict[str, Any]
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Extract persisted stop evidence without consulting process liveness."""
     identity = meta.get("worker_process_identity")
@@ -9524,7 +9819,9 @@ def _worker_stop_evidence(
     return (pid if type(pid) is int and pid > 1 else None), identity
 
 
-def _has_detached_worker_fields(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
+def _has_detached_worker_fields(
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> bool:
     return (
         row["worker_pid"] is None
         and meta.get("worker_pid") is None
@@ -9540,7 +9837,10 @@ def _has_detached_worker_fields(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
 
 
 def _has_finished_builder_session(
-    row: sqlite3.Row, meta: dict[str, Any], *, allow_timed_out: bool = False
+    row: sqlite3.Row | dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    allow_timed_out: bool = False,
 ) -> bool:
     """Require reaper session history and no evidence of a current worker."""
     if not _has_detached_worker_fields(row, meta):
@@ -9570,7 +9870,9 @@ def _has_finished_builder_session(
     )
 
 
-def _has_confirmed_reaped_builder(row: sqlite3.Row, meta: dict[str, Any]) -> bool:
+def _has_confirmed_reaped_builder(
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> bool:
     """Recognize a packaging worker whose teardown the reaper confirmed."""
     if meta.get("reviewer_handoff_worker_stop_unconfirmed") is True:
         return False
@@ -9708,26 +10010,9 @@ def _stop_task_worker_and_clear_evidence(
     phase: str,
     db_path: Path,
     now: int,
-    *,
-    expected_status: str,
-    expected_assignee: str | None,
-    expected_metadata: str | None,
-    expected_worker_pid: int | None,
+    row: sqlite3.Row | dict[str, Any],
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Stop using the row's persisted identity, then CAS-clear its evidence."""
-    cursor.execute(
-        "SELECT status, assignee, metadata, worker_pid FROM tasks WHERE id = ?",
-        (task_id,),
-    )
-    row = cursor.fetchone()
-    if (
-        row is None
-        or row["status"] != expected_status
-        or row["assignee"] != expected_assignee
-        or row["metadata"] != expected_metadata
-        or row["worker_pid"] != expected_worker_pid
-    ):
-        return False, None
+    """Stop under the writer lock only while the observed handoff still owns the row."""
     try:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError):
@@ -9743,6 +10028,10 @@ def _stop_task_worker_and_clear_evidence(
         )
         return False, None
     pid, identity = _worker_stop_evidence(row, meta)
+    conn = cursor.connection
+    started_transaction = not conn.in_transaction
+    if _lock_packaging_snapshot(cursor, {"id": task_id, **dict(row)}) is None:
+        return False, None
     if not _stop_worker_for_cleanup(
         task_id,
         cursor,
@@ -9752,14 +10041,16 @@ def _stop_task_worker_and_clear_evidence(
         db_path=db_path,
         require_target=True,
     ):
+        if started_transaction:
+            conn.rollback()
         return False, None
     cleared = _clear_confirmed_worker_evidence(
         cursor,
         task_id,
-        expected_status=expected_status,
-        expected_assignee=expected_assignee,
-        expected_metadata=expected_metadata,
-        expected_worker_pid=expected_worker_pid,
+        expected_status=row["status"],
+        expected_assignee=row["assignee"],
+        expected_metadata=row["metadata"],
+        expected_worker_pid=row["worker_pid"],
         now=now,
     )
     return (cleared is not None), cleared
@@ -9829,10 +10120,7 @@ def _route_pr_to_reviewer(
             "package.route_reviewer",
             db_path,
             now,
-            expected_status=expected_status,
-            expected_assignee=expected_assignee,
-            expected_metadata=current["metadata"],
-            expected_worker_pid=current["worker_pid"],
+            current,
         )
     if not stopped or meta is None:
         _defer_reviewer_handoff(
@@ -10558,33 +10846,17 @@ def _package_and_open_pr(
                 steps.end("skip", "task changed during packaging; preserving worktree")
                 return False
             try:
-                current_meta = json.loads(current["metadata"] or "{}")
+                original_meta = json.loads(row["metadata"] or "{}")
             except (TypeError, ValueError):
-                current_meta = {}
+                original_meta = {}
             confirmed_reaped = isinstance(
-                current_meta, dict
-            ) and _has_confirmed_reaped_builder(current, current_meta)
+                original_meta, dict
+            ) and _has_confirmed_reaped_builder(row, original_meta)
+            # Both paths must lock the original packaging snapshot. A fresh
+            # row can retain worker evidence after Recover revokes stop authority.
             if confirmed_reaped:
-                # The reaper proved this builder session exited; retain the
-                # exact row snapshot and CAS it before reusing that proof.
-                cleared_meta = current_meta
-                cursor.execute(
-                    "UPDATE tasks SET updated_at = ? WHERE id = ? AND status = ? "
-                    "AND assignee IS ? AND metadata IS ? AND worker_pid IS ? "
-                    "AND started_at IS ?",
-                    (
-                        now,
-                        task_id,
-                        current["status"],
-                        current["assignee"],
-                        current["metadata"],
-                        current["worker_pid"],
-                        current["started_at"],
-                    ),
-                )
-                stopped = cursor.rowcount == 1
-                if not stopped:
-                    cleared_meta = None
+                stopped = _lock_packaging_snapshot(cursor, row) is not None
+                cleared_meta = original_meta
             else:
                 phase = (
                     "package.no_commit_retry"
@@ -10597,10 +10869,7 @@ def _package_and_open_pr(
                     phase,
                     db_path,
                     now,
-                    expected_status=current["status"],
-                    expected_assignee=current["assignee"],
-                    expected_metadata=current["metadata"],
-                    expected_worker_pid=current["worker_pid"],
+                    row,
                 )
             if not stopped or cleared_meta is None:
                 steps.end(
@@ -10623,8 +10892,8 @@ def _package_and_open_pr(
                 persisted_meta = None
             if (
                 stopped_row is None
-                or stopped_row["status"] != current["status"]
-                or stopped_row["assignee"] != current["assignee"]
+                or stopped_row["status"] != row["status"]
+                or stopped_row["assignee"] != row["assignee"]
                 or not isinstance(persisted_meta, dict)
                 or persisted_meta != cleared_meta
                 or _has_unresolved_worker_evidence(stopped_row, persisted_meta, db_path)

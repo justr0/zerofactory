@@ -53,25 +53,79 @@ UVICORN_VERSION="0.40.0"
 # Packaging commits the worktree after this gate. Do not sweep unrelated
 # baseline formatting into the task branch.
 format_task_changes() (
-  local base paths path
-  local -a files=()
+  local base tmp_dir index path source file entry status i
+  local -a files=() baseline_paths=() format_files=()
   base=$(git rev-parse --verify --end-of-options "${ZEROFACTORY_PRECOMMIT_BASE:?}^{commit}")
   if [ "$base" != "$ZEROFACTORY_PRECOMMIT_BASE" ]; then
     echo "  (error) Scoped formatting requires a verified commit ID" >&2
     exit 1
   fi
-  paths=$(mktemp)
-  trap 'rm -f -- "$paths"' EXIT
-  git diff --name-only --diff-filter=ACMRT -z "$base" -- '*.py' '*.pyi' > "$paths"
-  git ls-files --others --exclude-standard -z -- '*.py' '*.pyi' >> "$paths"
-  while IFS= read -r -d '' path; do
-    if [[ -f "$path" && ! -L "$path" ]]; then
-      files+=("./$path")
-    fi
-  done < "$paths"
-  if ((${#files[@]})); then
-    ruff check --force-exclude --fix -- "${files[@]}"
-    ruff format --force-exclude -- "${files[@]}"
+  tmp_dir=$(mktemp -d)
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  git ls-files --others --exclude-standard -z > "$tmp_dir/paths"
+  index=$(git rev-parse --git-path index)
+  if [[ -s "$tmp_dir/paths" ]]; then
+    # Include ordinary mv destinations in the worktree diff without staging them
+    # in the real index. Intent-to-add lets diff read their current contents.
+    # Preserve the index timestamp so Git can detect racily clean entries.
+    cp -p -- "$index" "$tmp_dir/index"
+    index="$tmp_dir/index"
+    GIT_INDEX_FILE="$index" git --literal-pathspecs -c core.splitIndex=false \
+      add --intent-to-add --pathspec-from-file="$tmp_dir/paths" --pathspec-file-nul
+  fi
+  # Detect renames before filtering destinations; the source may not end in .py.
+  GIT_INDEX_FILE="$index" git --no-optional-locks diff --name-status --find-renames \
+    --diff-filter=ACMRT -z "$base" -- > "$tmp_dir/changes"
+  while IFS= read -r -d '' status; do
+    IFS= read -r -d '' source || exit 1
+    path=$source
+    case "$status" in
+      R*|C*) IFS= read -r -d '' path || exit 1 ;;
+    esac
+    [[ "$status" == R* ]] || source=$path
+    case "$path" in
+      *.py|*.pyi)
+        if [[ -f "$path" && ! -L "$path" ]]; then
+          files+=("./$path")
+          baseline_paths+=("$source")
+        fi
+        ;;
+    esac
+  done < "$tmp_dir/changes"
+
+  if ((${#files[@]} == 0)); then
+    exit 0
+  fi
+
+  ruff check --force-exclude --no-fix --no-fix-only -- "${files[@]}"
+  for i in "${!files[@]}"; do
+    # Inspect the tree entry first: a missing blob is an error, not a new file.
+    file=${files[i]}
+    path=${baseline_paths[i]}
+    entry=$(git --literal-pathspecs ls-tree "$base" -- "$path")
+    case "${entry%% *}" in
+      100644|100755)
+        git cat-file blob "$base:$path" > "$tmp_dir/baseline"
+        # Stdin uses the current configuration for this file's actual path.
+        if ruff format --check --force-exclude --stdin-filename "$file" - \
+            < "$tmp_dir/baseline" > /dev/null; then
+          format_files+=("$file")
+        else
+          status=$?
+          if ((status != 1)); then
+            exit "$status"
+          fi
+          printf '  (info) Skipping Ruff format for %q: inherited formatting drift\n' "$file"
+        fi
+        ;;
+      *)
+        # No regular file at this path in the base, so no baseline to probe.
+        format_files+=("$file")
+        ;;
+    esac
+  done
+  if ((${#format_files[@]})); then
+    ruff format --force-exclude -- "${format_files[@]}"
   fi
 )
 

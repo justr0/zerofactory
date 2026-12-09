@@ -256,8 +256,18 @@ def register(ctx: Any):
     except Exception as e:
         print(f"[zerofactory] Initialization error: {e}")
 
-    # Register tick hook if supported by Hermes
+    # Register optional hooks independently so one unsupported hook cannot hide the others.
     if hasattr(ctx, "register_hook"):
+        try:
+            if __package__:
+                from .dispatcher.approval_notices import register_approval_notices
+            else:
+                from dispatcher.approval_notices import register_approval_notices
+
+            register_approval_notices(ctx)
+        except Exception:
+            pass
+
         try:
 
             def _on_kanban_dispatch_tick(*_a, **_kw):

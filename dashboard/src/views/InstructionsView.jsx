@@ -358,7 +358,12 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 React.createElement("span", { className: "font-mono text-sky-200 bg-slate-900 px-1.5 py-0.5 rounded border border-sky-500/60 font-bold" }, "Todo"),
                 " assigned to ",
                 React.createElement("span", { className: "font-mono text-emerald-200 bg-slate-900 px-1.5 py-0.5 rounded border border-emerald-500/60 font-bold" }, "zf-builder"),
-                ". The builder updates code and tests on the same branch, triggering automatic re-review."
+                ". The builder updates code and tests on the same branch, triggering automatic re-review. GitHub feedback is mirrored by record ID, not text. New GraphQL-only feedback waits only while a previously mirrored REST ID of the same type still lacks a confirmed node ID. A later page failure does not discard earlier feedback pages. Arbitration verdicts still require a complete conversation read."
+              ),
+              React.createElement(
+                "p",
+                { className: "text-slate-100 text-xs leading-relaxed m-0 font-normal" },
+                "If the checkout needs refreshing, the handoff waits for reviewer teardown, a matching open PR and head, and safe checkouts. Known ignored caches are kept in the board workspace under review-refresh-artifacts/<task_id>-<batch>/. Check dispatcher logs for the exact paths: a retry can create another batch. Inspect the batches before deleting them manually."
               )
             ),
             // HITL Safety Gates
@@ -554,6 +559,11 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             "p",
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "In task detail, Discussion & Activity shows the total comment count and opens with the newest 99 comments in chronological order. Use Load older comments to prepend earlier messages. The task-detail and comments APIs cap responses at 99 comments per page; the comments API uses a cursor for older pages. Grill-with-Docs questions and replies load separately, so they stay visible even when older than the newest page."
+          ),
+          React.createElement(
+            "p",
+            { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Discussion & Activity can also show native Hermes protected-write requests and outcomes for the owning worker. These notices do not approve the write or move the task. Respond only through the native Hermes approval prompt."
           )
         ),
         React.createElement(
@@ -594,7 +604,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 title: "3. Operator Rescue & HITL Gate",
                 badge: "Human Column",
                 badgeColor: "bg-purple-950 border-purple-500/70 text-purple-200",
-                desc: "Worker prompts are stored in a private UTF-8 file and supplied on stdin; Hermes reads the file with --query-file, while external adapters receive its path through {prompt_file} ({prompt} is a path-valued compatibility alias). Actual OS worker-launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, ENOENT, including missing executables or shebang interpreters) retry up to 3 times, then park the task in Human (blocked) instead of retrying each cycle. Launch errno is tracked separately, so a worker that actually exits 126/127 is not misclassified. Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to clear the retry budget and restore the failed stage and assignee."
+                desc: "Worker prompts are stored in a private UTF-8 file and supplied on stdin; Hermes reads the file with --query-file, while external adapters receive its path through {prompt_file} ({prompt} is a path-valued compatibility alias). Actual OS worker-launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, ENOENT, including missing executables or shebang interpreters) retry up to 3 times, then park the task in Human (blocked) instead of retrying each cycle. Launch errno is tracked separately, so a worker that actually exits 126/127 is not misclassified. Operators can inspect diagnostics and click '⚡ Recover Task' in the Task Detail modal or run hermes zerofactory recover <task_id> [--guidance] to clear the retry budget and restore the failed stage and assignee. Recovery never signals a live worker group and cancels any pending PR handoff without unlinking the PR. The previous worker still occupies an LLM slot until dispatch confirms its group is gone and can safely respawn."
               }
             ].map((tier, idx) =>
               React.createElement(

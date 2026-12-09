@@ -289,13 +289,18 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
      of a builder.
    - **`changes-requested` verdict (`blocked_reason_type`), `reviewDecision == CHANGES_REQUESTED`, or actionable PR review comments (`is_actionable_review_comment`)** → record comments (memory
      auto-extraction runs here), increment cumulative `review_round` across PR rework commits,
-     remove worktree, clear `blocked_reason` / `blocked_reason_type`, route back to builder on Round 1: `todo` + `assignee=<PR author>` + review-comment
+     refresh the worktree when needed, clear `blocked_reason` / `blocked_reason_type`, route back to builder on Round 1: `todo` + `assignee=<PR author>` + review-comment
      prompt block. Actionable review feedback from reviewers/humans overrides any prior `approved` status and unparks tasks back to `todo`. A standing
      `reviewDecision == CHANGES_REQUESTED` is fresh feedback everywhere except on an approval park (`blocked_reason_type == approved`): there the
      reviewer has already answered the fix commit, and GitHub keeps reporting the decision until the account that requested changes dismisses or
      re-reviews, so the park holds until a new review or comment (an unprocessed comment id) arrives. The dispatcher's own arbitration requests and
      arbiter verdicts are protocol, never feedback: they are not copied onto the task and do not re-queue a builder. When `review_round >= ZEROFACTORY_MAX_REVIEW_ROUNDS` (default **2**)
      → escalate: `blocked` + `assignee=human` + `review_cap_reached` (short-circuiting idempotently on subsequent poll cycles until recovered).
+
+     On a review-feedback checkout refresh, the dispatcher confirms worker teardown and rechecks the accepted open PR and head under the checkout fence before retiring the pinned checkouts. Only known ignored directories in the primary (`.pytest_cache`, `.ruff_cache`, `node_modules` at its root, and `__pycache__` at any depth) can be moved aside. Tracked edits, untracked files, other ignored files, unsafe index flags, unverified checkout ownership, or a failed PR check defer refresh; sibling checkouts must be clean. The dispatcher checks the PR again before routing the builder.
+
+     Archives live outside the task worktree at `<workspaces-root>/<board>/review-refresh-artifacts/<task_id>-<batch>/`. The root defaults to `~/.zerofactory/workspaces` and can be set with `ZEROFACTORY_WORKSPACES_DIR`. The dispatcher logs the exact path. If a move fails midway, already moved data stays in its original batch; a later eligible poll retries remaining moves against the same pinned inventory in a new batch. Look for all batches with the task ID prefix, inspect or copy out anything needed, and delete only those batches manually once the handoff is settled and the data is no longer needed.
+
      With arbitration on (`ZEROFACTORY_REVIEW_CAP_ARBITRATION`, default **0**: off, and the cap parks the task for a human as before; `1` enables it and needs a `zf-gatekeeper` profile)
      the cap also posts exactly one `[AI:zf-dispatcher] ARBITRATION REQUEST` conversation comment on the PR —
      carrying the request key `arbitration:<task_id>:<full_head_sha>:<attempt>` and the full head SHA — and parks the task
@@ -376,10 +381,12 @@ flowchart TD
 - Spawn command: `hermes -p <profile> --cli chat --query-file -` (with `--yolo --accept-hooks` only if unattended approvals are enabled).
   The private UTF-8 prompt file is supplied on stdin to avoid argv size limits. External adapters receive the file path through `{prompt_file}` (or the legacy `{prompt}` alias). Workers receive `HERMES_KANBAN_WORKSPACE`, `TERMINAL_CWD`, `HERMES_PROFILE`, profile-specific `HERMES_HOME`, and `ZEROFACTORY_WORKER_EXECUTION_ID`. The first two lines of the prompt also carry the dispatch identity because a worker's shell commands cannot rely on inheriting that environment variable.
 - `hermes zerofactory` worker commands resolve through the selected Hermes profile's enabled plugin and `$HERMES_HOME/profiles/<profile>/plugins/zerofactory` link. The dispatcher repairs dangling profile links before spawning; task worktrees deliberately do not need a `.hermes/` plugin directory. To verify from a worktree, run `hermes -p <profile> zerofactory list` for the selected worker profile.
-- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. Only the current execution's log marker counts. A blocked marker parks the task for human review even on exit 0; otherwise, exit 0 without an accepted current-execution completion handoff or explicit `COMPLETE` uses the existing worker failure budget.
+- Builder prompts require a final `ZF_WORKER_STATUS: COMPLETE` or `ZF_WORKER_STATUS: BLOCKED - <reason>` line. Only a marker inside the current execution's final assistant response (the last Hermes answer block) counts; markers echoed by progress or tool output earlier in the run are never treated as the final status. A blocked marker parks the task for human review even on exit 0; otherwise, exit 0 without an accepted current-execution completion handoff or an explicit `COMPLETE` in the final response uses the existing worker failure budget. The packaging gate also defers a running task whose worker evidence is unresolved at the worktree-mutating entry, while the linked-PR poll stays reachable so an externally merged or closed PR still reconciles for an active worker.
 
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
-- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its running slot; healthy deterministic packaging gets that grace window to proceed.
+- Native protected-write observers use the hook's session ID, not gateway environment variables. The worker profile's first stored user prompt and session workspace must match a private dispatcher launch record in the shared Hermes logs. That record selects the board database; the observer rechecks the running task's assignee and execution in the same transaction that records the sanitized comment and activity. The session, turn and tool-call IDs distinguish a new write from a replay. Desktop delivery is best-effort after commit, and the observers never grant approval or change task state.
+- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its slot; healthy deterministic packaging gets that grace window to proceed.
+- Manual recovery requeues without signaling a live worker process group. In the same transaction, Recover retires any pending accepted-PR handoff without removing the PR link or worker identity. The scheduler reaps tracked exited children and checks each validated previous group once per unchanged task snapshot. Live or unconfirmed recovered workers still occupy an LLM slot. When the groups are gone, stale markers are cleared before replacement. The reaper checks that the scanned task still owns the worker under the same SQLite writer lock used by Recover before stopping residual descendants.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
   `running > 900s && no log activity > 900s` (`DEFAULT_INACTIVITY_TIMEOUT_SECONDS`).
@@ -535,6 +542,16 @@ are recorded as content without triggering a reroute; substantive critique immed
 | `review_round >= 2` (cumulative per PR across rework commits) | escalate `blocked` + `human` + `review_cap_reached` (a quiet plain cap park holds, conflict or standing approval notwithstanding) |
 | Non-actionable comments only (approval notes, builder notes, automated bot messages) | record comments only; no reroute |
 | Arbitration protocol comments (the dispatcher's request, an arbiter's verdict line) | never feedback: ordinary routing neither records nor re-queues on them |
+
+The dispatcher reconciles GitHub's REST numeric IDs and GraphQL node IDs for
+review summaries and conversation comments. Ordinary and arbitration polling
+retain confirmed numeric-to-node pairs even when no new mirror is written. An
+unmatched GraphQL-only record waits only while a processed numeric ID of the
+same type still has no confirmed node alias. Distinct records with identical
+text are not deduplicated. A later REST page failure does not discard earlier
+pages used for mirroring or identity reconciliation. Arbitration verdicts
+still require a complete conversation read; an unreadable page or exhausted
+page budget cannot authorize a verdict.
 
 Review rounds are **themed** (round 1: correctness/tests/security/Ponytail gatekeeping;
 round 2: verification & polish) and hard-capped — the dispatcher is the enforcement point,

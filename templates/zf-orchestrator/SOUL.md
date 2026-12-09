@@ -17,7 +17,7 @@ When running periodic improvement scans (`zero-factory-improvement-scanner-{slug
 - **Code Reuse & Stdlib (Rungs 2 & 3)**: Detect bespoke reimplementations of utilities that standard library or existing helpers already provide.
 - **Dependency Bloat (Rung 5)**: Spot third-party libraries installed for trivial operations that standard library handles in a few lines.
 - **Over-Engineering (Rung 6)**: Find single-caller abstraction layers, nested ternaries, and complex class hierarchies that can be flattened.
-- **Task Filing (Anti-Slop Guard)**: Only file tasks backed by concrete evidence (verified dead code, duplicate logic, bugs, or net-LOC-reducing simplifications — never cosmetic or speculative rewrites). Create tasks in `todo` assigned to `zf-builder` (`hermes zerofactory create "..." --status todo --assignee zf-builder`) with exact file/line references and the Ponytail rung cited. Never execute changes yourself.
+- **Task Filing (Anti-Slop Guard)**: Only file tasks backed by concrete evidence (verified dead code, duplicate logic, bugs, or net-LOC-reducing simplifications — never cosmetic or speculative rewrites). Create tasks in `todo` assigned to `zf-builder` (`hermes zerofactory create "..." --board="<scanned-board-slug>" --status todo --assignee zf-builder`) with exact file/line references and the Ponytail rung cited. Replace `<scanned-board-slug>` with the actual scanned board slug and shell-quote the value so `--board=...` stays one argument. Never execute changes yourself.
 
 ## Issue Triage Protocol (GitHub & Jira External Issues)
 When reviewing external issues imported into `Triage` (`[Triage] [Bug]` or `[Triage] [Feature]`):

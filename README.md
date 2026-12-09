@@ -133,6 +133,17 @@ task-detail and comments GET APIs cap each page at 99 and return a cursor for
 older comments; [see the API flow](docs/FLOWS.md#dashboard-discussion-and-interview-reads).
 Grill-with-Docs questions and replies are loaded separately, even when they are
 older than the discussion page. No comments are removed.
+Native Hermes protected-write requests and outcomes can appear in the owning
+worker task's discussion and activity, with a best-effort local Linux desktop
+notification. Separate writes to the same file get separate notices. These
+notices cannot approve a write or move a task; only the native Hermes prompt can
+grant approval.
+GitHub review feedback is mirrored by record ID, not by text. The dispatcher
+remembers confirmed REST/GraphQL ID pairs. A new GraphQL-only record waits only
+if a previously mirrored numeric ID of the same type still lacks a confirmed
+node ID; once the IDs are paired, partial REST responses do not hold up new
+feedback. Mirroring keeps successfully read pages when a later page fails;
+arbitration verdicts still require a complete conversation read.
 
 ### Standalone dashboard and external worker adapter
 
@@ -278,7 +289,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
      2. **Zero Factory internal platform bug**: `hermes zerofactory report-bug --task <task_id> --title "..." --root-cause "..."` (files a sanitized issue on `hotcode-dev/zerofactory` and parks in `Human` / `blocked`).
      3. **External / human blocker**: `hermes zerofactory block <task_id> --reason "..."` (parks in `Human` / `blocked`).
    - **1-Attempt Guardrail & Escalation**: Autonomous orchestrator recovery is strictly capped at **1 attempt** per task. If a recovered task exhausts retries a second time, it moves directly to `Human` (`blocked`).
-6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`).
+6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`). Recovery requeues without signaling a live worker group or letting a previous PR handoff stop it. The previous worker still occupies an LLM slot until dispatch confirms its group is gone; only then can dispatch clear stale worker/session markers and respawn.
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required). A human may instead close without a PR using the explicit `--no-pr` decision; an agent's prose-only blocked message is not completion.
 
 `PATCH /tasks/{id}` rejects the `blocked_reason` and `blocked_reason_type` metadata fields (HTTP 400). To change the reason, use `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
@@ -296,13 +307,13 @@ Zero Factory implements a **Session-per-Handoff (Stateless Workers, Stateful Sub
    - The dispatcher provisions an isolated Git worktree, writes the UTF-8 prompt to a private file, and executes `hermes -p zf-builder --cli chat --query-file -` with the file on stdin; prompt text is never placed in `argv`. External adapters receive `{prompt_file}` as the preferred path placeholder (`{prompt}` remains a path-valued compatibility alias). Hermes adds `--yolo --accept-hooks` only when `allow_unattended_approvals` is explicitly enabled in Settings. Actual OS launch errors (E2BIG, EINVAL, EACCES, ENOEXEC, or ENOENT, including missing executables and shebang interpreters) count toward the three-attempt budget; the wrapper reports launch errno separately, so a worker that exits 126/127 is not misclassified. After three deterministic failures the task parks in Human / blocked. `hermes zerofactory recover <task_id>` clears that budget and restores the original stage and assignee; reviewer recovery on the same PR also preserves cumulative review counters.
    - Hermes initializes a dedicated session recorded in `~/.hermes/profiles/zf-builder/state.db` and tracked in task metadata (`metadata["sessions"]`).
    - Worker CLI commands are resolved from the selected Hermes profile's plugin configuration and `$HERMES_HOME/profiles/<profile>/plugins/zerofactory` link, not from a `.hermes/` directory in the task worktree. The dispatcher repairs profile plugin links before spawning workers; `hermes -p <profile> zerofactory list` can verify profile-specific resolution from any worktree.
-   - Packaging waits for the reaper to reconcile a tracked builder, even after the PID exits. Builders must record an accepted completion handoff or end with `ZF_WORKER_STATUS: COMPLETE` for their current execution; exit zero alone uses the worker failure budget. `ZF_WORKER_STATUS: BLOCKED - <reason>` parks the task for human review even on exit zero. The exhausted `no-commits` park also waits for a human decision, regardless of prerequisite status.
+   - Packaging waits for the reaper to reconcile a tracked builder, even after the PID exits. Builders must record an accepted completion handoff or end with `ZF_WORKER_STATUS: COMPLETE` for their current execution; only a marker inside the final assistant response counts, never one echoed by earlier progress or tool output. Exit zero alone uses the worker failure budget. `ZF_WORKER_STATUS: BLOCKED - <reason>` parks the task for human review even on exit zero. The exhausted `no-commits` park also waits for a human decision, regardless of prerequisite status. The packaging gate defers a running task with unresolved worker evidence at the worktree-mutating entry, while the linked-PR poll stays reachable so an externally merged or closed PR still reconciles for an active worker.
 2. **Review Handoff (`zf-reviewer`)**:
    - When implementation finishes, the dispatcher terminates the builder process (`SIGTERM`/`SIGKILL`), commits the branch, opens a GitHub Pull Request, and routes the ticket to `zf-reviewer`.
    - The dispatcher pre-digests the git diff and commit log in Python, then launches `hermes -p zf-reviewer ...`, creating a **brand new session** under `~/.hermes/profiles/zf-reviewer/state.db`.
 3. **Changes Requested (`zf-reviewer` ➔ `zf-builder`)**:
    - When the reviewer requests changes on GitHub, the dispatcher imports comments into the SQLite `task_comments` table.
-   - The reviewer worker is stopped, and the ticket routes back to `zf-builder`.
+   - When the checkout needs refreshing, the dispatcher confirms reviewer teardown and rechecks the open PR and reviewed head. Unknown changes or unsafe checkout state defer the refresh. Known ignored caches in the primary checkout are retained in `~/.zerofactory/workspaces/<board>/review-refresh-artifacts/<task_id>-<batch>/` by default. The dispatcher logs each batch; operators can inspect it and remove it manually once no longer needed. [See retry and cleanup details](docs/FLOWS.md#step-3--completion--pr-handling).
    - A **brand new session** is spawned for `zf-builder` with an injected prompt block (`🚨 CRITICAL: PULL REQUEST REVIEW COMMENTS TO ADDRESS`), allowing the builder to immediately address the feedback on the live worktree without the cognitive overhead of previous turns.
 
 ### Architectural Trade-offs: Session-per-Handoff vs. Single-Session-per-Agent-per-Task

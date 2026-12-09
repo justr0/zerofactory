@@ -44,6 +44,7 @@ if __package__ == "dispatcher":
     from zf_wincompat import detached_popen_kwargs, resolve_hermes_bin
 else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
+from .approval_notices import approval_binding_path, approval_binding_payload
 from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR, with_execution_token
 
 
@@ -277,11 +278,16 @@ def _spawn_size_metrics(
     )
 
 
-def _cleanup_failed_spawn_artifacts(exit_prefix: Path) -> None:
+def _cleanup_failed_spawn_artifacts(
+    exit_prefix: Path, approval_path: Path | None
+) -> None:
     """Remove only this launch's artifacts once no worker can still use them."""
     for suffix in (".prompt", ".spawn", ".spawn.tmp", ".exit", ".exit.tmp"):
         with suppress(OSError):
             Path(f"{exit_prefix}{suffix}").unlink(missing_ok=True)
+    if approval_path is not None:
+        with suppress(OSError):
+            approval_path.unlink(missing_ok=True)
 
 
 def _wait_for_worker_launch(status_path: Path, proc: subprocess.Popen) -> None:
@@ -1129,10 +1135,22 @@ def spawn_agent_worker(
     spawn_argv: list[str] | None = None
     identity = None
     session_id = None
+    approval_path = None
     try:
         _write_prompt_file(prompt_file_path, prompt_payload)
         cmd = build_worker_command(task_id, str(workdir), assignee, prompt_file_path)
         if cmd is None:
+            if execution_id:
+                # Observers may run in a different process than the client.
+                # Publish the dispatch binding before Hermes can execute tools.
+                with suppress(OSError):
+                    approval_path = approval_binding_path(task_id, group_token)
+                    _write_prompt_file(
+                        approval_path,
+                        approval_binding_payload(
+                            assignee, workdir, effective_db_path, prompt
+                        ),
+                    )
             hermes_bin = resolve_hermes_bin()
             cmd = [hermes_bin, "-p", assignee]
             if is_unattended_approvals_enabled(effective_db_path):
@@ -1354,14 +1372,14 @@ def spawn_agent_worker(
         raise
     except WorkerSpawnRejected as e:
         if proc is None:
-            _cleanup_failed_spawn_artifacts(exit_prefix)
+            _cleanup_failed_spawn_artifacts(exit_prefix, approval_path)
         steps.end("error", f"{type(e).__name__}: {e}")
         _log.warning("Worker spawn rejected for task %s: %s", task_id, e)
         raise
     except Exception as e:
         steps.end("error", f"{type(e).__name__}: {e}")
         if proc is None:
-            _cleanup_failed_spawn_artifacts(exit_prefix)
+            _cleanup_failed_spawn_artifacts(exit_prefix, approval_path)
         if isinstance(e, OSError) and e.errno == errno.E2BIG and spawn_argv is not None:
             try:
                 (
