@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -1744,6 +1745,101 @@ def test_spawn_board_scanner_closes_log_when_popen_raises(tmp_path, monkeypatch)
         assert not pid_file.exists()
     finally:
         _active_scanners.clear()
+
+
+@pytest.mark.parametrize("board_slug", ["team board", "-team"])
+def test_spawn_board_scanner_prompt_targets_scanned_board(
+    tmp_path, monkeypatch, board_slug
+):
+    """Scanner instructions explicitly route findings to the scanned board."""
+    _active_scanners.clear()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    proc = MagicMock(pid=515151)
+    try:
+        with (
+            patch.dict(
+                scanner.os.environ,
+                {
+                    "ZEROFACTORY_SKIP_WORKER_SPAWN": "",
+                    "ZEROFACTORY_SKIP_SCANNER_SPAWN": "",
+                },
+            ),
+            patch.object(
+                scanner,
+                "get_scanner_cron_config",
+                return_value={"scan_on_idle": True},
+            ),
+            patch.object(scanner, "get_active_scanner_pids", return_value={}),
+            patch.object(scanner, "resolve_hermes_bin", return_value="hermes"),
+            patch.object(scanner, "sync_repo_main"),
+            patch.object(scanner, "IS_WINDOWS", False),
+            patch.object(scanner, "_linux_scanner_scope_platform", return_value=True),
+            patch.object(
+                scanner, "_linux_scanner_scope_manager_available", return_value=True
+            ),
+            patch.object(
+                scanner, "_linux_scanner_scope_command", side_effect=lambda _, cmd: cmd
+            ),
+            patch.object(
+                scanner,
+                "capture_scanner_process_identity",
+                side_effect=_capture_test_identity,
+            ),
+            patch.object(
+                scanner, "_wait_for_linux_scanner_scope", return_value="active"
+            ),
+            patch.object(
+                scanner, "build_shell_wrapper", side_effect=lambda cmd, _: cmd
+            ),
+            patch.object(scanner.subprocess, "Popen", return_value=proc) as mock_popen,
+        ):
+            assert scanner.spawn_board_scanner(board_slug, tmp_path) == proc.pid
+
+        command = mock_popen.call_args.args[0]
+        prompt = command[command.index("-q") + 1]
+        option_fragment = prompt.split("(`", 1)[1].split("`)", 1)[0]
+        assert shlex.split(option_fragment) == [
+            f"--board={board_slug}",
+            "--status",
+            "todo",
+            "--assignee",
+            "zf-builder",
+        ]
+    finally:
+        _active_scanners.clear()
+
+
+def test_orchestrator_template_explains_scanned_board_argument():
+    template = (
+        Path(__file__).resolve().parents[3] / "templates/zf-orchestrator/SOUL.md"
+    ).read_text(encoding="utf-8")
+    filing_rule = next(
+        line for line in template.splitlines() if "**Task Filing" in line
+    )
+    example = next(
+        part
+        for part in filing_rule.split("`")
+        if part.startswith("hermes zerofactory create ")
+    )
+    placeholder = '"<scanned-board-slug>"'
+    assert f"--board={placeholder}" in example
+    assert (
+        "Replace `<scanned-board-slug>` with the actual scanned board slug"
+        in filing_rule
+    )
+    assert "shell-quote the value so `--board=...` stays one argument" in filing_rule
+    board_slug = "-team's board"
+    assert shlex.split(example.replace(placeholder, shlex.quote(board_slug))) == [
+        "hermes",
+        "zerofactory",
+        "create",
+        "...",
+        f"--board={board_slug}",
+        "--status",
+        "todo",
+        "--assignee",
+        "zf-builder",
+    ]
 
 
 def test_reap_active_scanners_preserves_embedded_scanner_in_slug(tmp_path):
