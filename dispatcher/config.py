@@ -19,6 +19,7 @@ if __package__ == "dispatcher":
         DEFAULT_MAX_ACTIVE_TASKS,
         DEFAULT_MAX_CONCURRENT_LLM_WORKERS,
         DEFAULT_MAX_CONCURRENT_WORKERS,
+        DEFAULT_MAX_DIFF_LINES,
         DEFAULT_TASK_TIMEOUT_SECONDS,
         load_settings,
     )
@@ -31,6 +32,7 @@ else:
         DEFAULT_MAX_ACTIVE_TASKS,
         DEFAULT_MAX_CONCURRENT_LLM_WORKERS,
         DEFAULT_MAX_CONCURRENT_WORKERS,
+        DEFAULT_MAX_DIFF_LINES,
         DEFAULT_TASK_TIMEOUT_SECONDS,
         load_settings,
     )

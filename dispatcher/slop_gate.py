@@ -20,12 +20,7 @@ from dataclasses import dataclass, field
 from itertools import chain, pairwise
 from pathlib import Path
 
-from .config import _d, get_db_path
-
-if __package__ == "dispatcher":
-    from settings import DEFAULT_MAX_DIFF_LINES  # type: ignore
-else:
-    from ..settings import DEFAULT_MAX_DIFF_LINES  # type: ignore
+from .config import DEFAULT_MAX_DIFF_LINES, _d, _log, get_db_path
 
 EXCLUDED_DIFF_PATHSPECS = (
     ":!*.lock",
@@ -165,7 +160,12 @@ def resolve_max_diff_lines(db_path: str | Path | None = None) -> tuple[int, str]
         try:
             return int(env_val), "environment"
         except ValueError:
-            pass
+            _log.warning(
+                "Ignoring invalid %s=%r; falling back to the %s setting",
+                _DIFF_BUDGET_ENV_VAR,
+                env_val,
+                _DIFF_BUDGET_SETTING_KEY,
+            )
     try:
         path = Path(db_path) if db_path is not None else get_db_path()
         if path.exists():
@@ -179,8 +179,14 @@ def resolve_max_diff_lines(db_path: str | Path | None = None) -> tuple[int, str]
                 conn.close()
             if row and row[0] is not None and str(row[0]).strip():
                 return int(str(row[0]).strip()), "settings"
-    except (OSError, ValueError, sqlite3.Error):
-        pass
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _log.warning(
+            "Failed to read %s setting from %s: %s; falling back to %s (default)",
+            _DIFF_BUDGET_SETTING_KEY,
+            db_path or "ambient db",
+            exc,
+            DEFAULT_MAX_DIFF_LINES,
+        )
     return DEFAULT_MAX_DIFF_LINES, "default"
 
 
