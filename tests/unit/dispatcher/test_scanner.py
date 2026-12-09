@@ -1817,12 +1817,15 @@ def test_orchestrator_template_explains_scanned_board_argument():
         line for line in template.splitlines() if "**Task Filing" in line
     )
     example = next(
-        part for part in filing_rule.split("`") if part.startswith("hermes zerofactory create ")
+        part
+        for part in filing_rule.split("`")
+        if part.startswith("hermes zerofactory create ")
     )
     placeholder = '"<scanned-board-slug>"'
     assert f"--board={placeholder}" in example
     assert (
-        "Replace `<scanned-board-slug>` with the actual scanned board slug" in filing_rule
+        "Replace `<scanned-board-slug>` with the actual scanned board slug"
+        in filing_rule
     )
     assert "shell-quote the value so `--board=...` stays one argument" in filing_rule
     board_slug = "-team's board"
