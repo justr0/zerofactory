@@ -10517,6 +10517,7 @@ def _package_and_open_pr(
             target_branch=target_branch or None,
             spec_text=spec_text,
             skip_untested_check=skip_untested,
+            db_path=db_path,
         )
         if not slop_ok:
             if finish_observation is not None:

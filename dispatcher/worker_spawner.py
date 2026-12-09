@@ -591,6 +591,7 @@ def spawn_agent_worker(
             target_branch=target_branch or None,
             spec_text=spec_text,
             skip_untested_check=skip_untested,
+            db_path=str(effective_db_path),
         )
         pre_digested_block = f"\n{pre_digested_git}\n\n" if pre_digested_git else "\n"
         automerge_reviewer_block = (

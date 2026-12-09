@@ -12,6 +12,7 @@ def test_get_and_patch_settings(api_client: TestClient):
     assert "settings" in data
     settings = data["settings"]
     assert "max_active_tasks" in settings
+    assert "max_diff_lines" in settings
     assert "task_timeout_seconds" in settings
     assert "inactivity_timeout_seconds" in settings
 
@@ -21,6 +22,7 @@ def test_get_and_patch_settings(api_client: TestClient):
         json={
             "max_active_tasks": 7,
             "max_concurrent_llm_workers": 3,
+            "max_diff_lines": 1000,
             "task_timeout_seconds": 7200,
             "inactivity_timeout_seconds": 1800,
         },
@@ -29,12 +31,14 @@ def test_get_and_patch_settings(api_client: TestClient):
     updated = patch_res.json()["settings"]
     assert updated["max_active_tasks"] == 7
     assert updated["max_concurrent_llm_workers"] == 3
+    assert updated["max_diff_lines"] == 1000
     assert updated["task_timeout_seconds"] == 7200
     assert updated["inactivity_timeout_seconds"] == 1800
 
     # 3. GET verifies persistence
     get_after = api_client.get("/api/plugins/zerofactory/settings").json()["settings"]
     assert get_after["max_active_tasks"] == 7
+    assert get_after["max_diff_lines"] == 1000
     assert get_after["task_timeout_seconds"] == 7200
     assert get_after["inactivity_timeout_seconds"] == 1800
 

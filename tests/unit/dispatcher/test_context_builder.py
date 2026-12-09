@@ -297,3 +297,72 @@ def test_digest_parent_and_peer_tasks_context(tmp_path: Path):
     assert "(PR: https://github.com/org/common/pull/1)" in ctx
     assert "Related Peer Tasks in this Feature:" in ctx
     assert "#t-3 [gateway]: Update gateway" in ctx
+
+
+def test_digest_reviewer_git_context_diff_budget_uses_worker_db(
+    tmp_path: Path, monkeypatch
+):
+    """Reviewer scorecard resolves the diff budget from the caller's DB, not the ambient one."""
+    monkeypatch.delenv("ZEROFACTORY_MAX_DIFF_LINES", raising=False)
+
+    repo = tmp_path / "repo_budget"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"], cwd=str(repo), check=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True
+    )
+    (repo / "base.txt").write_text("init\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "task/feature"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    (repo / "feature.py").write_text("def hello():\n    return 'world'\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feat: add hello function"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+
+    db_file = tmp_path / "board.db"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            "CREATE TABLE settings ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES"
+            " ('max_diff_lines', '2000', 0)"
+        )
+        conn.commit()
+
+    # Point the ambient DB lookup at an absent path: any unthreaded fallback
+    # must resolve the default cap, never the board's setting.
+    monkeypatch.setattr(
+        "dispatcher.slop_gate.get_db_path", lambda: tmp_path / "absent.db"
+    )
+
+    # Without db_path threading, the scorecard falls back to the default cap.
+    ctx_ambient = digest_reviewer_git_context(repo, target_branch="main")
+    assert "net cap `800` (source: default)" in ctx_ambient
+
+    # With the worker's DB threaded, the same scorecard reports the setting.
+    ctx_worker = digest_reviewer_git_context(
+        repo, target_branch="main", db_path=str(db_file)
+    )
+    assert "net cap `2000` (source: settings)" in ctx_worker

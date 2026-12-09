@@ -20,6 +20,7 @@ def digest_reviewer_git_context(
     target_branch: str | None = None,
     spec_text: str | None = None,
     skip_untested_check: bool = False,
+    db_path: str | None = None,
 ) -> str:
     """Extract pre-digested commits, diffstat, and code diff for reviewer prompt.
 
@@ -160,6 +161,7 @@ def digest_reviewer_git_context(
             is_diff_truncated=is_diff_truncated,
             spec_text=spec_text,
             skip_untested_check=skip_untested_check,
+            db_path=db_path,
         )
     except Exception as e:
         _log.debug("build_diff_hygiene_scorecard failed: %s", e)

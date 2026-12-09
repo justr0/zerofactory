@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import tokenize
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from itertools import chain, pairwise
 from pathlib import Path
 
-from .config import _d
+from .config import DEFAULT_MAX_DIFF_LINES, _d, _log, get_db_path
 
 EXCLUDED_DIFF_PATHSPECS = (
     ":!*.lock",
@@ -140,8 +141,53 @@ _DNT_FILE_EXTS = tuple(CODE_EXTENSIONS) + (
 
 DEFAULT_WARN_NET_LINES = 400
 DEFAULT_WARN_FILES = 12
-DEFAULT_MAX_DIFF_LINES = 800
 DEFAULT_UNTESTED_PROD_LINE_THRESHOLD = 20
+
+_DIFF_BUDGET_SETTING_KEY = "max_diff_lines"
+_DIFF_BUDGET_ENV_VAR = "ZEROFACTORY_MAX_DIFF_LINES"
+
+
+def resolve_max_diff_lines(db_path: str | Path | None = None) -> tuple[int, str]:
+    """Resolve the effective net-LOC diff budget cap and its source.
+
+    Precedence: an explicitly set ``ZEROFACTORY_MAX_DIFF_LINES`` environment
+    variable wins (``"environment"``); otherwise the ``max_diff_lines`` global
+    setting (``"settings"``); otherwise ``DEFAULT_MAX_DIFF_LINES``
+    (``"default"``). A resolved cap of 0 or less disables the budget.
+    """
+    env_val = os.environ.get(_DIFF_BUDGET_ENV_VAR, "").strip()
+    if env_val:
+        try:
+            return int(env_val), "environment"
+        except ValueError:
+            _log.warning(
+                "Ignoring invalid %s=%r; falling back to the %s setting",
+                _DIFF_BUDGET_ENV_VAR,
+                env_val,
+                _DIFF_BUDGET_SETTING_KEY,
+            )
+    try:
+        path = Path(db_path) if db_path is not None else get_db_path()
+        if path.exists():
+            conn = sqlite3.connect(str(path), timeout=2.0)
+            try:
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?",
+                    (_DIFF_BUDGET_SETTING_KEY,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row and row[0] is not None and str(row[0]).strip():
+                return int(str(row[0]).strip()), "settings"
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _log.warning(
+            "Failed to read %s setting from %s: %s; falling back to %s (default)",
+            _DIFF_BUDGET_SETTING_KEY,
+            db_path or "ambient db",
+            exc,
+            DEFAULT_MAX_DIFF_LINES,
+        )
+    return DEFAULT_MAX_DIFF_LINES, "default"
 
 
 def _diagnostic_text(text: str) -> str:
@@ -186,6 +232,8 @@ class DiffHygieneReport:
     dependency_files_touched: list[str] = field(default_factory=list)
     errors: list[SlopFinding] = field(default_factory=list)
     warnings: list[SlopFinding] = field(default_factory=list)
+    max_diff_cap: int = DEFAULT_MAX_DIFF_LINES
+    max_diff_source: str = "default"
 
     @property
     def net_lines(self) -> int:
@@ -1794,6 +1842,7 @@ def analyze_workspace_diff(
     include_working_tree: bool = False,
     spec_text: str | None = None,
     skip_untested_check: bool = False,
+    db_path: str | Path | None = None,
 ) -> DiffHygieneReport:
     """Analyze git diff (and optionally untracked/working-tree files) for slop & hygiene metrics."""
     report = DiffHygieneReport()
@@ -2223,14 +2272,10 @@ def analyze_workspace_diff(
                     )
                     break
 
-    # Aggregate budget & test-integrity checks (default cap: DEFAULT_MAX_DIFF_LINES = 800; <= 0 disables)
-    max_diff_env = os.environ.get("ZEROFACTORY_MAX_DIFF_LINES", "").strip()
-    max_diff_cap = DEFAULT_MAX_DIFF_LINES
-    if max_diff_env:
-        try:
-            max_diff_cap = int(max_diff_env)
-        except ValueError:
-            max_diff_cap = DEFAULT_MAX_DIFF_LINES
+    # Aggregate budget & test-integrity checks (resolved cap <= 0 disables)
+    max_diff_cap, max_diff_source = resolve_max_diff_lines(db_path)
+    report.max_diff_cap = max_diff_cap
+    report.max_diff_source = max_diff_source
     if max_diff_cap > 0 and report.net_lines > max_diff_cap:
         report.errors.append(
             SlopFinding(
@@ -2239,7 +2284,7 @@ def analyze_workspace_diff(
                 file="(diff)",
                 line=0,
                 snippet=f"+{report.added_lines}/-{report.deleted_lines} (net +{report.net_lines})",
-                message=f"Net added lines (+{report.net_lines}) exceeds ZEROFACTORY_MAX_DIFF_LINES={max_diff_cap}. Split or simplify the diff.",
+                message=f"Net added lines (+{report.net_lines}) exceeds diff budget cap {max_diff_cap} (source: {max_diff_source}). Split or simplify the diff.",
             )
         )
 
@@ -2298,6 +2343,7 @@ def run_deterministic_slop_gate(
     target_branch: str | None = None,
     spec_text: str | None = None,
     skip_untested_check: bool = False,
+    db_path: str | Path | None = None,
 ) -> tuple[bool, str, int]:
     """Run zero-token deterministic anti-slop checks before commit/PR creation.
 
@@ -2313,6 +2359,7 @@ def run_deterministic_slop_gate(
         include_working_tree=True,
         spec_text=spec_text,
         skip_untested_check=skip_untested_check,
+        db_path=db_path,
     )
     if not report.errors:
         return (
@@ -2330,7 +2377,7 @@ def run_deterministic_slop_gate(
     if len(report.errors) > 15:
         lines.append(f"... and {len(report.errors) - 15} more violation(s).")
     lines.append(
-        "Fix all violations above (remove debuggers/TODOs, unskip or add assertions/tests, revert Do Not Touch files, or trim diff below ZEROFACTORY_MAX_DIFF_LINES) before handoff."
+        "Fix all violations above (remove debuggers/TODOs, unskip or add assertions/tests, revert Do Not Touch files, or trim diff below the diff budget cap) before handoff."
     )
     return False, "\n".join(lines), 1
 
@@ -2341,6 +2388,7 @@ def build_diff_hygiene_scorecard(
     is_diff_truncated: bool = False,
     spec_text: str | None = None,
     skip_untested_check: bool = False,
+    db_path: str | Path | None = None,
 ) -> str:
     """Build a compact Diff Hygiene Scorecard markdown block for zf-reviewer."""
     report = analyze_workspace_diff(
@@ -2349,15 +2397,22 @@ def build_diff_hygiene_scorecard(
         include_working_tree=False,
         spec_text=spec_text,
         skip_untested_check=skip_untested_check,
+        db_path=db_path,
     )
     if not report.files_changed and not report.errors:
         return ""
 
     net_sign = "+" if report.net_lines >= 0 else ""
+    budget_note = (
+        f"disabled (source: {report.max_diff_source})"
+        if report.max_diff_cap <= 0
+        else f"net cap `{report.max_diff_cap}` (source: {report.max_diff_source})"
+    )
     lines = [
         "#### 🛡️ Diff Hygiene Scorecard (Zero-Token Deterministic Check):",
         f"- **Scope:** {len(report.files_changed)} file(s) changed (`+{report.added_lines} / -{report.deleted_lines}`, net `{net_sign}{report.net_lines}`)",
         f"- **Tests:** {len(report.test_files_changed)} test file(s) (`+{report.test_lines_added} / -{report.test_lines_deleted}` lines)",
+        f"- **Diff Budget:** {budget_note}",
     ]
 
     if report.dependency_files_touched:

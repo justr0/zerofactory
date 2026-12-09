@@ -61,6 +61,7 @@ export function ZeroFactoryKanbanApp() {
     const [settingsForm, setSettingsForm] = useState({
       max_active_tasks: 10,
       max_concurrent_llm_workers: 10,
+      max_diff_lines: 800,
       done_archive_days: 7,
       task_timeout_seconds: 3600,
       inactivity_timeout_seconds: 900,
@@ -237,6 +238,7 @@ export function ZeroFactoryKanbanApp() {
           setSettingsForm({
             max_active_tasks: data.settings.max_active_tasks ?? 10,
             max_concurrent_llm_workers: data.settings.max_concurrent_llm_workers ?? 10,
+            max_diff_lines: data.settings.max_diff_lines ?? 800,
             done_archive_days: data.settings.done_archive_days ?? 7,
             task_timeout_seconds: data.settings.task_timeout_seconds ?? 3600,
             inactivity_timeout_seconds: data.settings.inactivity_timeout_seconds ?? 900,
@@ -270,6 +272,7 @@ export function ZeroFactoryKanbanApp() {
         const payload = {
           max_active_tasks: Math.max(1, parseInt(settingsForm.max_active_tasks, 10) || 10),
           max_concurrent_llm_workers: Math.max(1, parseInt(settingsForm.max_concurrent_llm_workers, 10) || 10),
+          max_diff_lines: Math.max(0, Number.isNaN(parseInt(settingsForm.max_diff_lines, 10)) ? 800 : parseInt(settingsForm.max_diff_lines, 10)),
           done_archive_days: Math.max(0, Number.isNaN(parseInt(settingsForm.done_archive_days, 10)) ? 7 : parseInt(settingsForm.done_archive_days, 10)),
           task_timeout_seconds: Math.max(1, parseInt(settingsForm.task_timeout_seconds, 10) || 3600),
           inactivity_timeout_seconds: Math.max(1, parseInt(settingsForm.inactivity_timeout_seconds, 10) || 900),
@@ -299,6 +302,7 @@ export function ZeroFactoryKanbanApp() {
           setSettingsForm({
             max_active_tasks: res.settings.max_active_tasks ?? 10,
             max_concurrent_llm_workers: res.settings.max_concurrent_llm_workers ?? 10,
+            max_diff_lines: res.settings.max_diff_lines ?? 800,
             done_archive_days: res.settings.done_archive_days ?? 7,
             task_timeout_seconds: res.settings.task_timeout_seconds ?? 3600,
             inactivity_timeout_seconds: res.settings.inactivity_timeout_seconds ?? 900,

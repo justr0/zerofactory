@@ -42,6 +42,11 @@ DEFAULT_MAX_ACTIVE_TASKS = 10
 # Keep the task WIP limit independent from the process capacity limit.
 DEFAULT_MAX_CONCURRENT_LLM_WORKERS = 10
 
+# Deterministic slop gate net-LOC diff budget (dispatcher/slop_gate.py).
+# An explicitly set ZEROFACTORY_MAX_DIFF_LINES environment variable still
+# overrides this; a resolved cap <= 0 disables the budget.
+DEFAULT_MAX_DIFF_LINES = 800
+
 # Fallback cap for concurrent active agent worker subprocesses ('running').
 # Defaults to 1; customized per board via boards.max_concurrent_running.
 DEFAULT_MAX_CONCURRENT_WORKERS = 1
@@ -110,6 +115,7 @@ DEFAULT_IDLE_SCAN_COOLDOWN_SECONDS = DEFAULT_IDLE_SCAN_COOLDOWN_MINUTES * 60
 SETTING_KEYS = (
     "max_active_tasks",
     "max_concurrent_llm_workers",
+    "max_diff_lines",
     "activity_retention_days",
     "done_archive_days",
     "task_timeout_seconds",
@@ -138,6 +144,7 @@ SETTING_KEYS = (
 DEFAULT_SETTING_VALUES: dict[str, str] = {
     "max_active_tasks": str(DEFAULT_MAX_ACTIVE_TASKS),
     "max_concurrent_llm_workers": str(DEFAULT_MAX_CONCURRENT_LLM_WORKERS),
+    "max_diff_lines": str(DEFAULT_MAX_DIFF_LINES),
     "activity_retention_days": str(DEFAULT_ACTIVITY_RETENTION_DAYS),
     "done_archive_days": str(DEFAULT_DONE_ARCHIVE_DAYS),
     "task_timeout_seconds": str(DEFAULT_TASK_TIMEOUT_SECONDS),
@@ -182,6 +189,8 @@ def _parse_bool(value: Any) -> bool:
 _INT_SETTING_MINIMUMS = {
     "max_active_tasks": 1,
     "max_concurrent_llm_workers": 1,
+    # 0 is meaningful for the diff budget (disables it); negatives clamp to 0.
+    "max_diff_lines": 0,
     "activity_retention_days": 1,
     "done_archive_days": 0,
     "task_timeout_seconds": 1,
@@ -252,6 +261,7 @@ def load_settings(conn_or_cursor: Any) -> dict[str, Any]:
     settings: dict[str, Any] = {
         "max_active_tasks": DEFAULT_MAX_ACTIVE_TASKS,
         "max_concurrent_llm_workers": DEFAULT_MAX_CONCURRENT_LLM_WORKERS,
+        "max_diff_lines": DEFAULT_MAX_DIFF_LINES,
         "activity_retention_days": DEFAULT_ACTIVITY_RETENTION_DAYS,
         "done_archive_days": DEFAULT_DONE_ARCHIVE_DAYS,
         "task_timeout_seconds": DEFAULT_TASK_TIMEOUT_SECONDS,
