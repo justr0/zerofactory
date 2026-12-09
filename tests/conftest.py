@@ -75,6 +75,21 @@ def _hermetic_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep an inherited git environment from redirecting the suite's git calls.
+
+    ``cwd`` does not confine git: with ``GIT_DIR`` exported (as a leaked
+    builder-shell export once was), the ``git_repo`` fixture's ``git init``
+    and ``git config`` calls made with ``cwd=<temporary repo>`` act on the
+    inherited repository instead, writing ``core.worktree`` and a ``Test
+    User`` identity into the real base repository's shared ``.git/config``
+    (zf-jz-4b5f53fd). These three variables are what make git ignore ``cwd``.
+    """
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(key, raising=False)
+
+
 # ``Path.home()`` and ``expanduser("~")`` read ``HOME`` on POSIX but ``USERPROFILE``
 # (or ``HOMEDRIVE`` + ``HOMEPATH``) on Windows, where ``HOME`` is ignored: a fake
 # home that only overrides ``HOME`` resolves to the operator's real profile there.

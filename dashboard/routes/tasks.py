@@ -198,6 +198,7 @@ router = APIRouter()
 
 _TASK_INTENT_METADATA = frozenset(
     {
+        "builder_completion_reported",
         "close_pr",
         "conflict_review_feedback",
         "legacy_review_park_pr",
@@ -2193,6 +2194,15 @@ def move_task(
         "system",
         "dispatcher",
     )
+    if req.no_pr and (
+        req.status != "done"
+        or not operator_move
+        or _automation_actor(_spec_actor(req.actor))
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="--no-pr is only valid for a human closing a task without a PR",
+        )
     human_lane_move = req.status == "human"
     operator_human_move = operator_move and human_lane_move
 
@@ -2234,6 +2244,11 @@ def move_task(
             if done_snapshot is None:
                 raise HTTPException(
                     status_code=404, detail=f"Task '{task_id}' not found"
+                )
+            if req.no_pr and done_snapshot["pr_url"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="--no-pr is only valid for a human closing a task without a PR",
                 )
             try:
                 done_meta = json.loads(done_snapshot["metadata"] or "{}")
@@ -2402,6 +2417,9 @@ def move_task(
             resolved_worker_execution_id = None
 
         meta_updated = False
+        if req.no_pr:
+            meta["no_pr_decision"] = {"actor": req.actor or "user", "at": now}
+            meta_updated = True
         if human_lane_move:
             req.status = (
                 "triage"
@@ -2431,6 +2449,7 @@ def move_task(
         # marked via 'awaiting_pr'. Only an operator's verified Done action
         # authorizes the dispatcher to archive the linked PR.
         wants_packaging = is_agent_actor and not is_orchestrator_actor
+
         # A worker from an earlier stage of this task (never terminated, or still
         # finishing after a re-route) must not pull the task back: a builder's
         # late "done" report or a reviewer's late "block" call is stale once the
@@ -2661,6 +2680,8 @@ def move_task(
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
                     meta_updated = True
+                if req.actor == "zf-builder":
+                    meta["builder_completion_reported"] = meta["worker_execution_id"]
                 # Keep the dispatch token while the worker PID remains attached.
                 # The reaper clears both after confirming the worker has detached.
                 if "close_pr" in meta:
@@ -2680,6 +2701,9 @@ def move_task(
         elif "awaiting_pr" in meta or "close_pr" in meta:
             meta.pop("awaiting_pr", None)
             meta.pop("close_pr", None)
+            meta_updated = True
+        if req.status != "done" and "no_pr_decision" in meta:
+            meta.pop("no_pr_decision", None)
             meta_updated = True
 
         requested_block_reason = (
@@ -2791,6 +2815,11 @@ def move_task(
                 meta_updated = True
         elif resolved_assignee == "zf-goldfish" and curr["assignee"] != "zf-goldfish":
             raise HTTPException(409, "Only EGM drafting can queue a Goldfish audit.")
+        if new_status == "done" and not curr["pr_url"] and not req.no_pr:
+            raise HTTPException(
+                status_code=400,
+                detail="Closing a task without a PR requires the explicit --no-pr decision",
+            )
         if meta.get("reviewer_orphan_recovered") and (
             new_status != "todo" or resolved_assignee != "zf-reviewer"
         ):
@@ -3091,6 +3120,13 @@ def move_task(
         transition_result: dict[str, Any] | None = None
         if prev_status != req.status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
+                if req.status != "done":
+                    # transition_task merges metadata patches; send a tombstone so
+                    # a prior explicit no-PR decision is removed when the task revives.
+                    transition_metadata_patch = {
+                        **transition_metadata_patch,
+                        "no_pr_decision": None,
+                    }
                 if close_authorization is not None:
                     transition_metadata_patch = {
                         **transition_metadata_patch,
@@ -3304,6 +3340,20 @@ def move_task(
                     _log.debug(
                         "Auto-record memory from move_task reason failed: %s", _mem_err
                     )
+
+        if req.no_pr:
+            no_pr_comment = "Human explicitly closed this task without a PR (--no-pr)."
+            cursor.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                (task_id, req.actor or "user", no_pr_comment, now),
+            )
+            log_activity(
+                conn,
+                task_id,
+                req.actor or "user",
+                "no_pr_decision",
+                no_pr_comment,
+            )
 
         for quarantine_pid, _, quarantine_execution_id in resolved_worker_quarantines:
             cursor.execute(

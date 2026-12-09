@@ -390,6 +390,32 @@ def test_spec_revision_dialog_rejects_superseded_gate_playwright(
     assert comments[feedback_id].endswith("Clarify the updated input.")
 
 
+def test_drop_to_done_requires_no_pr_confirmation(
+    make_dashboard_task, playwright_dashboard
+):
+    page, expect, url = playwright_dashboard
+    title = "Close this task explicitly"
+    task_id = make_dashboard_task(title)
+    path = f"/api/plugins/zerofactory/tasks/{task_id}"
+    page.goto(url)
+    card = page.get_by_text(title, exact=True)
+    done = page.get_by_role("heading", name="Done", exact=True)
+
+    card.drag_to(done)
+    dialog = page.get_by_role("dialog", name="Close without a PR?")
+    dialog.get_by_role("button", name="Cancel").click()
+    assert page.request.get(urljoin(page.url, path)).json()["task"]["status"] != "done"
+
+    card.drag_to(done)
+    with _expect_response(page, f"{path}/move", "POST") as moved:
+        dialog.get_by_role("button", name="Close without PR").click()
+    assert moved.value.status == 200
+    assert moved.value.request.post_data_json["no_pr"] is True
+    expect(
+        done.locator("xpath=../../..").get_by_text(title, exact=True)
+    ).to_be_visible()
+
+
 def test_task_discussion_pages_playwright(make_dashboard_task, playwright_dashboard):
     from dashboard.db import get_db_conn
 
@@ -760,7 +786,8 @@ def test_open_task_polls_linked_blockers_playwright(
     expect(upstream.get_by_text("🔴 Blocks", exact=True)).to_be_visible()
 
     api_client.post(
-        f"{base}/{parent_id}/move", json={"status": "done", "actor": "user"}
+        f"{base}/{parent_id}/move",
+        json={"status": "done", "actor": "user", "no_pr": True},
     ).raise_for_status()
     page.clock.fast_forward(8_000)
     expect(status).to_contain_text(queued_label)

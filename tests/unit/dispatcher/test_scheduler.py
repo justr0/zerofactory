@@ -1,6 +1,7 @@
 """Unit tests for dispatcher/scheduler.py: dispatch cycle, concurrency flock, dependency unblocking, and WIP limits."""
 
 import errno
+import hashlib
 import json
 import os
 import signal
@@ -6517,7 +6518,7 @@ def test_run_dispatch_cycle_per_board_idle_scanning(tmp_path: Path):
         conn.execute(
             """
             INSERT INTO boards (slug, name)
-            VALUES 
+            VALUES
                 ('idle-board-enabled', 'Enabled'),
                 ('idle-board-zero-cap', 'Zero cap'),
                 ('idle-board-disabled', 'Disabled')
@@ -9522,7 +9523,7 @@ def test_no_diff_preserves_worktree_when_worker_stop_is_unconfirmed(
     ("no_commit_retries", "pending_outcome", "expected_status"),
     [
         (0, None, "todo"),
-        (1, None, "done"),
+        (1, None, "blocked"),
         (0, "pending_worker_transition", "running"),
         (0, "pending_worker_timeout", "running"),
     ],
@@ -9543,6 +9544,7 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
     metadata = {
         "awaiting_pr": True,
         "packaging_retries": 2,
+        "last_packaging_error": "prior package failure",
         "sessions": [
             {
                 "session_id": None,
@@ -9560,6 +9562,10 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
     if pending_outcome == "pending_worker_timeout":
         pending_evidence.update(pid=pid, reason="Worker timed out")
     raced_metadata = None
+    log_path = tmp_path / "worker.log"
+    log_path.write_text(
+        "Last worker message: blocked pending approval", encoding="utf-8"
+    )
     if pending_outcome:
         raced_metadata = {
             **metadata,
@@ -9621,6 +9627,7 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
             ),
             patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
             patch.object(dispatcher, "_remove_worktree") as remove_worktree,
+            patch.object(dispatcher, "_worker_log_path", return_value=log_path),
             patch(
                 "dispatcher.scheduler.subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -9640,7 +9647,7 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
             )
 
         state = cursor.execute(
-            "SELECT status, assignee, workspace_path, worker_pid, metadata "
+            "SELECT status, assignee, workspace_path, worker_pid, started_at, blocked_reason, metadata "
             "FROM tasks WHERE id = 't-no-diff-reaped'"
         ).fetchone()
         persisted = json.loads(state["metadata"])
@@ -9659,12 +9666,18 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
             )
             remove_worktree.assert_not_called()
         else:
-            assert state["workspace_path"] is None
+            assert state["workspace_path"] == str(workspace)
             assert persisted["no_commit_retries"] == 1
+            assert "awaiting_pr" not in persisted
+            assert "packaging_retries" not in persisted
+            assert "last_packaging_error" not in persisted
+            assert state["worker_pid"] is state["started_at"] is None
             stop.assert_not_called()
-            remove_worktree.assert_called_once_with(str(workspace), tmp_path)
+            remove_worktree.assert_not_called()
             action = (
-                "no_commits_retry" if expected_status == "todo" else "completed_no_diff"
+                "no_commits_retry"
+                if expected_status == "todo"
+                else "no_commits_blocked"
             )
             assert (
                 conn.execute(
@@ -9673,6 +9686,35 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
                 ).fetchone()[0]
                 == 1
             )
+            if expected_status == "blocked":
+                assert state["assignee"] == "human"
+                assert persisted["blocked_reason_type"] == "no-commits"
+                assert state["blocked_reason"] == persisted["blocked_reason"]
+                comment = conn.execute(
+                    "SELECT body FROM task_comments WHERE task_id = 't-no-diff-reaped'"
+                ).fetchone()[0]
+                assert "Last worker message: blocked pending approval" in comment
+                conn.execute(
+                    "INSERT INTO tasks (id, title, status) VALUES ('parent', 'Parent', 'done')"
+                )
+                conn.execute(
+                    "INSERT INTO task_links (parent_id, child_id, link_type) "
+                    "VALUES ('parent', 't-no-diff-reaped', 'blocks')"
+                )
+                conn.commit()
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                assert (
+                    conn.execute(
+                        "SELECT status FROM tasks WHERE id = 't-no-diff-reaped'"
+                    ).fetchone()[0]
+                    == "blocked"
+                )
+                comments = conn.execute(
+                    "SELECT body FROM task_comments WHERE task_id = 't-no-diff-reaped'"
+                )
+                assert [entry[0] for entry in comments] == [comment]
+            else:
+                assert state["assignee"] == "zf-builder"
 
 
 @pytest.mark.parametrize(
@@ -11384,6 +11426,7 @@ def test_reaped_builder_is_packaged(
         )
     if not changes_requested:
         metadata.update(
+            builder_completion_reported=execution_id,
             worker_failure_retries=1,
             last_worker_failure={"retcode": 130, "failed_at": now - 300},
         )
@@ -11602,22 +11645,25 @@ def test_reaped_builder_is_packaged(
             remove_worktree.assert_not_called()
             setup_worktree.assert_not_called()
             return
-        remove_worktree.assert_called_once_with(str(ws), ws, task_root=ws.parent)
         if no_diff:
+            retrying = package_outcome == "retry"
+            remove_worktree.assert_not_called()
             assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
-                "todo" if package_outcome == "retry" else "done",
-                "zf-builder",
+                "todo" if retrying else "blocked",
+                "zf-builder" if retrying else "human",
                 "",
             )
-            assert routed["workspace_path"] is routed["blocked_reason"] is None
-            assert "blocked_reason_type" not in routed_meta
-            assert "blocked_reason" not in routed_meta
+            assert routed["workspace_path"] == str(ws)
+            assert "awaiting_pr" not in routed_meta
+            if retrying:
+                assert routed["blocked_reason"] is None
+                assert "blocked_reason_type" not in routed_meta
+                assert "blocked_reason" not in routed_meta
+            else:
+                assert routed["blocked_reason"] == routed_meta["blocked_reason"]
+                assert routed_meta["blocked_reason_type"] == "no-commits"
             assert routed_meta["no_commit_retries"] == 1
-            action = (
-                "no_commits_retry"
-                if package_outcome == "retry"
-                else "completed_no_diff"
-            )
+            action = "no_commits_retry" if retrying else "no_commits_blocked"
             assert (
                 cursor.execute(
                     "SELECT COUNT(*) FROM task_activity WHERE task_id = 't-gh91' AND action = ?",
@@ -11627,6 +11673,7 @@ def test_reaped_builder_is_packaged(
             )
             setup_worktree.assert_not_called()
             return
+        remove_worktree.assert_called_once_with(str(ws), ws, task_root=ws.parent)
         setup_worktree.assert_called_once()
         assert (routed["status"], routed["assignee"], routed["pr_url"]) == (
             "todo",
@@ -12920,6 +12967,211 @@ def test_pending_reviewer_handoff_without_resolved_target_preserves_markers(
         ).fetchone()
     assert (state[0], state[1], state[2]) == ("todo", "zf-reviewer", None)
     assert json.loads(state[3]) == metadata
+
+
+@pytest.mark.skipif(not hasattr(os, "WNOWAIT"), reason="requires non-reaping waitid")
+def test_run_dispatch_cycle_reconciles_linked_terminal_pr_while_worker_active(
+    tmp_path: Path, git_repo: Path
+):
+    """Review round 2: the reaper guard sits at the worktree-mutating packaging
+    entry, not before the linked-PR poll. A running task with an existing PR is
+    still polled while its worker evidence is unresolved — an externally merged
+    PR reconciles and packaging stays deferred."""
+    import dispatcher
+    from dispatcher import pipeline_observation, scheduler
+    from dispatcher.process_manager import (
+        _WORKER_IDENTITY_VERSION,
+        _register_active_worker,
+    )
+
+    db_path = tmp_path / "active-pr-poll.db"
+    _init_test_db(db_path)
+    task_id = "t-active-pr-poll"
+    workspace = _task_workspace(tmp_path, task_id)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", workspace],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    pr_url = "https://github.com/example/repo/pull/9"
+    now = int(time.time())
+    # A real, live worker in its own process group, registered like the
+    # spawner would: the merged-PR reconciliation must be able to stop and
+    # confirm it while packaging stays deferred.
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "input(); raise SystemExit(17)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    identity = {
+        "version": _WORKER_IDENTITY_VERSION,
+        "db_path": str(db_path.resolve()),
+        "pid": worker.pid,
+        "pgid": worker.pid,
+        "start_time": 100,
+        "boot_id": "test-boot-id",
+        "pid_namespace": [0, 0],
+        "token": hashlib.sha256(f"test-{task_id}".encode("utf-8")).hexdigest()[:32],
+    }
+    assert _register_active_worker(task_id, worker, db_path, identity=identity)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("INSERT INTO boards (slug, name) VALUES ('b1', 'Board 1')")
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, metadata, board_slug, "
+            "workspace_path, pr_url, started_at, updated_at, created_at) "
+            "VALUES (?, 'Active poll', 'running', 'zf-builder', ?, 'b1', ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                json.dumps(
+                    {
+                        "awaiting_pr": True,
+                        "worker_pid": worker.pid,
+                        "worker_execution_id": "exec-active-pr-poll",
+                        "worker_process_identity": identity,
+                        "started_at": now,
+                        "sessions": [
+                            {"session_id": "sess-active", "status": "ongoing"}
+                        ],
+                    }
+                ),
+                str(workspace),
+                pr_url,
+                now,
+                now,
+                now,
+            ),
+        )
+
+    pr_data = {
+        "id": "PR_active",
+        "url": pr_url,
+        "state": "MERGED",
+        "headRefOid": "c" * 40,
+        "reviews": [],
+    }
+    views: list[list[str]] = []
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        if cmd[:2] == ["gh", "pr"] or cmd[:2] == ["gh", "api"]:
+            views.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_data), "")
+        return real_run(cmd, **kwargs)
+
+    try:
+        with (
+            patch.object(dispatcher, "reap_active_workers", return_value=0),
+            patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+            patch.object(dispatcher, "spawn_agent_worker") as spawn,
+            patch.object(scheduler, "_package_candidate_safely") as package,
+            patch.object(scheduler.subprocess, "run", run),
+            patch("dispatcher.fetch_pr_review_comments", lambda **_: []),
+            patch.object(
+                pipeline_observation, "begin_pr_observation", lambda *_: ("park", 0)
+            ),
+            patch.object(
+                pipeline_observation, "publish_pr_observation", lambda *a: None
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    "ZEROFACTORY_WORKSPACES_DIR": str(tmp_path),
+                    "ZEROFACTORY_SKIP_GIT": "",
+                },
+            ),
+        ):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+    finally:
+        if worker.stdin:
+            worker.stdin.close()
+        worker.wait(timeout=5)
+
+    spawn.assert_not_called()
+    package.assert_not_called()
+    assert views, "the linked-PR poll must run while the worker is active"
+    row = _read_task(db_path, task_id)
+    assert row["status"] == "done"
+
+
+@pytest.mark.skipif(not hasattr(os, "WNOWAIT"), reason="requires non-reaping waitid")
+def test_package_phase_waits_for_worker_reconciliation(tmp_path: Path, git_repo: Path):
+    import dispatcher
+    from dispatcher.process_manager import is_pid_alive
+
+    db_path = tmp_path / "live-packaging.db"
+    _init_test_db(db_path)
+    task_id = "t-live-package"
+    workspace = _task_workspace(tmp_path, task_id)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", workspace],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    now = int(time.time())
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("INSERT INTO boards (slug, name) VALUES ('b1', 'Board 1')")
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, metadata, board_slug, "
+            "workspace_path, updated_at, created_at) "
+            "VALUES (?, 'Live package', 'todo', 'zf-builder', '{}', 'b1', ?, ?, ?)",
+            (task_id, str(workspace), now, now),
+        )
+
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", "input(); raise SystemExit(17)"],
+            stdin=subprocess.PIPE,
+        ) as worker,
+        patch.object(dispatcher, "reap_active_workers", return_value=0) as reap,
+        patch.object(dispatcher, "resolve_task_repo_path", return_value=git_repo),
+        patch.object(dispatcher, "spawn_agent_worker") as spawn,
+        patch("dispatcher.scheduler._package_candidate_safely") as package,
+        patch.dict(os.environ, {"ZEROFACTORY_WORKSPACES_DIR": str(tmp_path)}),
+    ):
+        spawn.return_value = (worker.pid, "test-session")
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        spawn.assert_called_once()
+        with sqlite3.connect(db_path) as conn:
+            status, pid, raw_meta = conn.execute(
+                "SELECT status, worker_pid, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            assert (status, pid) == ("running", worker.pid)
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(dict(json.loads(raw_meta), awaiting_pr=True)), task_id),
+            )
+
+        os.environ["ZEROFACTORY_SKIP_GIT"] = ""
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        package.assert_not_called()
+
+        def exit_during_reap(*args, **kwargs):
+            assert worker.stdin is not None
+            worker.stdin.write(b"\n")
+            worker.stdin.flush()
+            os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
+            assert not is_pid_alive(worker.pid)
+            return 0  # The exit happened after this cycle's reaper probe.
+
+        reap.side_effect = exit_during_reap
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        package.assert_not_called()
+        assert worker.wait(timeout=5) == 17
+
+        # With the worker detached, the same checkout reaches the package call.
+        reap.side_effect = None
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET worker_pid = NULL, metadata = ? WHERE id = ?",
+                (json.dumps({"awaiting_pr": True}), task_id),
+            )
+        assert run_dispatch_cycle(db_path)["ok"] is True
+        package.assert_called_once()
 
 
 def test_scanner_uses_capacity_after_packaging_persists_unconfirmed_handoff(
