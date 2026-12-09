@@ -2837,12 +2837,13 @@ def test_cleanup_process_artifacts_requires_matching_worker_identity(tmp_path, m
     database = tmp_path / "board.db"
     identity = _identity_for_test(4321, database)
     monkeypatch.setattr("dispatcher.process_manager.get_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
     owned_prefix = logs_dir / f"worker_{task_id}.{identity['token']}"
     foreign_prefix = logs_dir / f"worker_{task_id}.{'e' * 32}"
     legacy_prefix = logs_dir / f"worker_{task_id}"
-    suffixes = (".exit", ".exit.tmp", ".spawn", ".spawn.tmp", ".prompt")
+    suffixes = (".exit", ".exit.tmp", ".spawn", ".spawn.tmp", ".prompt", ".approval")
     owned = [Path(f"{owned_prefix}{suffix}") for suffix in suffixes]
     unowned = [
         Path(f"{prefix}{suffix}")

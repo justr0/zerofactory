@@ -559,6 +559,11 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             "p",
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "In task detail, Discussion & Activity shows the total comment count and opens with the newest 99 comments in chronological order. Use Load older comments to prepend earlier messages. The task-detail and comments APIs cap responses at 99 comments per page; the comments API uses a cursor for older pages. Grill-with-Docs questions and replies load separately, so they stay visible even when older than the newest page."
+          ),
+          React.createElement(
+            "p",
+            { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Discussion & Activity can also show native Hermes protected-write requests and outcomes for the owning worker. These notices do not approve the write or move the task. Respond only through the native Hermes approval prompt."
           )
         ),
         React.createElement(

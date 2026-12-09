@@ -53,6 +53,7 @@ else:
         get_zerofactory_stop_marker_root,
     )
 
+from .approval_notices import approval_binding_path
 from .config import _active_workers, _log, _runtime_state
 
 if __package__ == "dispatcher":
@@ -2248,6 +2249,10 @@ def cleanup_process_artifacts(
     prefix = _identity_artifact_prefix(task_id, identity, db_path)
     if prefix is None:
         return
+    try:
+        approval_binding_path(task_id, identity["token"]).unlink(missing_ok=True)
+    except OSError:
+        pass
     for suffix in (".exit", ".exit.tmp", ".spawn", ".spawn.tmp", ".prompt"):
         path = Path(f"{prefix}{suffix}")
         try:
