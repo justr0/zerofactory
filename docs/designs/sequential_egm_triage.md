@@ -30,7 +30,7 @@ A solution is needed that enforces adversarial specification stress-testing upst
 ## Goals
 
 *   **Strict Concurrency Cap ($\le 1$ Worker in Triage):** Execute the Elephant drafting and Goldfish audit sequentially as separate, stateless sessions so that the second GPU worker slot remains permanently available for active implementation tasks.
-*   **Dedicated Goldfish Profile (`zf-goldfish`):** Establish a dedicated 4th profile with an isolated `state.db`, specialized contrarian system prompt, and strictly read-only tool privileges, integrated into the existing `hermes zerofactory setup` and `sync-profiles` mechanics.
+*   **Dedicated Goldfish Profile (`zf-goldfish`):** Establish a dedicated 4th profile with an isolated `state.db`, specialized contrarian system prompt, and read-only tool privileges apart from the terminal it uses to post its audit (every board-changing `hermes zerofactory` command is denied through `approvals.deny`), integrated into the existing `hermes zerofactory setup` and `sync-profiles` mechanics.
 *   **Zero-Context Adversarial Audit:** Guarantee that the Goldfish review runs in a fresh, isolated Hermes session with zero conversational memory of the drafting phase, evaluating only the draft specification, repository documentation, and the Ponytail Anti-Overengineering checklist.
 *   **Deterministic Substrate Integration:** Manage all phase transitions (`elephant_drafting` $\rightarrow$ `goldfish_auditing` $\rightarrow$ `human_approval`) deterministically inside the Python dispatcher and SQLite substrate without requiring the LLM to manage Git, worktrees, or Kanban state.
 *   **Parked Ingestion for Issue Flood Protection (Option A):** Ingest external GitHub issues into `status = 'triage'` with `assignee = 'human'`, ensuring zero automated GPU compute is spent on external submissions until explicitly activated by an operator.
@@ -83,7 +83,7 @@ Zero Factory expands its agent profile roster from 3 to 4 specialized profiles i
 | Profile | Substrate & Tool Permissions | Context Boundary | Primary Responsibility |
 |---|---|---|---|
 | `zf-orchestrator` | Workspace Read, SQLite Write (`tasks.description`, `memory`), Hermes CLI | Deep repository & goal context (Elephant) | Goal decomposition, docs inspection, specification drafting. |
-| **`zf-goldfish`** | **Strictly Read-Only** Code & Docs, Discussion Comment Write | **Zero-Context** (No chat history, ephemeral session) | Adversarial audit: YAGNI violations, speculative bloat, acceptance criteria testability. |
+| **`zf-goldfish`** | Code & Docs Read; Audit Comment Write (terminal enabled so it can post the audit; every board-changing `hermes zerofactory` command denied through `approvals.deny`) | **Zero-Context** (No chat history, ephemeral session) | Adversarial audit: YAGNI violations, speculative bloat, acceptance criteria testability. |
 | `zf-builder` | Worktree Read/Write, Shell Precommit, Git Stage | Isolated per-task Git worktree | Code and test implementation. |
 | `zf-reviewer` | PR Diff Read, GitHub Review Comment Write | Isolated PR diff & commit log | 2-round thematic code review on GitHub PRs. |
 
@@ -191,7 +191,7 @@ or Split across repos        triage_phase = 'elephant_drafting'
      - *YAGNI / Minimalism:* Can this be solved with existing standard library code or repo utilities without new abstractions?
      - *Implementation Readiness:* Are file paths, interfaces, and migration steps concrete and testable?
      - *Failure Mode Coverage:* Are error states, edge cases, and rollback procedures defined?
-  4. Terminal Command: Post structured audit comment via `hermes zerofactory comment {task_id} "<report>"` and exit cleanly.
+  4. Terminal Command: Write the report to the profile's scratch file, then post it via `hermes zerofactory comment {task_id} --body-file <report file> --author zf-goldfish --audit-verdict <verdict> --execution-id <dispatch token>` and exit cleanly. The report never appears inside the command: a shell would execute backticks and `$(...)` in it. The token is spelled out because the gateway that runs the session's shell commands carries the environment of whichever worker started it. Anything else the Hermes dangerous-command detector flags stays blocked, because the session runs unattended.
 
 ### 5. Parked Ingestion Flow (`issues/importer.py` & `scripts/zf_queue_watchdog.py`)
 
