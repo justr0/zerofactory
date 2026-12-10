@@ -209,6 +209,7 @@ hermes zerofactory recover <task_id> [--guidance "..."] # Recover stuck task to 
 hermes zerofactory report-bug --task <task_id> --title "..." # Report internal Zero Factory defect to GitHub issues
 hermes zerofactory block <task_id> --reason "..." # Block a task
 hermes zerofactory comment <task_id> "Note..."    # Post a comment to a ticket
+hermes zerofactory comment <task_id> --body-file report.md  # Post a UTF-8 text file as the comment (agents post audits this way)
 
 # Board operations
 hermes zerofactory board list                                          # List all project boards

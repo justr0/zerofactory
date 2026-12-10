@@ -828,5 +828,56 @@ def test_hermes_cli_plugin_resolves_from_fresh_worktree_for_each_profile(
         assert "Zero Factory Kanban (0 tasks):" in result.stdout
 
 
+def _registered_subcommands() -> set[str]:
+    """Subcommand names of the real `hermes zerofactory` parser."""
+    import argparse
+
+    import __init__ as zf_cli
+
+    parser = argparse.ArgumentParser(prog="hermes zerofactory")
+
+    class Ctx:
+        def register_cli_command(self, name, help, setup_fn, handler_fn):
+            setup_fn(parser)
+
+    zf_cli.register(Ctx())
+    choices = next(
+        action.choices
+        for action in parser._actions
+        if hasattr(action, "choices") and action.choices and "list" in action.choices
+    )
+    return set(choices)
+
+
+def test_goldfish_template_posts_audits_but_cannot_change_board_state():
+    """The auditor's terminal exists for its audit; every other command is denied."""
+    from fnmatch import fnmatchcase
+
+    template = yaml.safe_load(
+        (PM.get_plugin_root() / "templates" / "zf-goldfish" / "config.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert template["toolsets"] == ["file", "terminal"]
+    assert "terminal" not in template["agent"]["disabled_toolsets"]
+
+    deny = template["approvals"]["deny"]
+    commands = _registered_subcommands()
+    assert {"list", "stats", "comment"} <= commands
+    for name in sorted(commands):
+        # list, stats and comment serve the audit; every other command changes board state.
+        changing = name not in {"list", "stats", "comment"}
+        for prefix in ("hermes zerofactory", "hermes -p zf-goldfish zerofactory"):
+            command = f"{prefix} {name} --probe"
+            denied = any(fnmatchcase(command, rule) for rule in deny)
+            assert denied == changing, command
+    # Hermes strips a profile flag placed after the plugin name, so deny that form outright.
+    for command in (
+        "hermes zerofactory --profile zf-goldfish move x",
+        "hermes zerofactory -p zf-goldfish move x",
+    ):
+        assert any(fnmatchcase(command, rule) for rule in deny), command
+
+
 if __name__ == "__main__":
     unittest.main()

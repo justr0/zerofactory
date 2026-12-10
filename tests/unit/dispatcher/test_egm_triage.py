@@ -865,12 +865,43 @@ def test_goldfish_prompt_generation(tmp_path: Path):
         assert "Spec Auditor (zf-goldfish)" in prompt
         assert "Expose gRPC endpoint" in prompt
         assert "Ponytail 7-Rung Ladder of Laziness" in prompt
+        from dispatcher import worker_spawner
+
+        report_path = (
+            worker_spawner._paths.get_hermes_profiles_root()
+            / "zf-goldfish"
+            / "cache"
+            / "scratch"
+            / "zf-goldfish-audit-task-gold-p.md"
+        )
+        assert "Never put report text inside a shell command" in prompt
         for verdict in ("approved", "revision-requested"):
             assert (
-                'hermes zerofactory comment task-gold-p "<audit report markdown>" '
-                f"--author zf-goldfish --audit-verdict {verdict}"
+                f"hermes zerofactory comment task-gold-p --body-file {report_path} "
+                f"--author zf-goldfish --audit-verdict {verdict}\n"
             ) in prompt
         assert "### SPEC AUDIT:" not in prompt
+
+
+def test_goldfish_prompt_command_carries_dispatch_token(tmp_path: Path):
+    """The gateway runs a worker's shell commands with an earlier worker's environment."""
+    token = "e" * 32
+    meta = json.dumps({"specification": "Draft", "worker_execution_id": token})
+    with mock_native_worker(tmp_path / "zf.db", pid=9999) as mock_popen:
+        spawn_agent_worker(
+            task_id="task-gold-t",
+            title="Gateway",
+            description="Build gateway",
+            priority="P1",
+            assignee="zf-goldfish",
+            workspace_path=str(tmp_path),
+            branch_name="main",
+            board_slug="test-board",
+            metadata=meta,
+        )
+        prompt = prompt_from_native_worker(mock_popen)
+    for verdict in ("approved", "revision-requested"):
+        assert f"--audit-verdict {verdict} --execution-id {token}\n" in prompt
 
 
 def test_triage_task_grill_mode(egm_task):

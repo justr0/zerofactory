@@ -565,7 +565,14 @@ def register(ctx: Any):
         # comment
         p_comment = subparsers.add_parser("comment", help="Add a comment to a task")
         p_comment.add_argument("task_id", help="Task ID")
-        p_comment.add_argument("body", help="Comment body")
+        p_comment.add_argument(
+            "body", nargs="?", default=None, help="Comment body (omit with --body-file)"
+        )
+        p_comment.add_argument(
+            "--body-file",
+            default=None,
+            help="Read the comment body from a UTF-8 text file instead of BODY",
+        )
         p_comment.add_argument(
             "--author",
             default=None,
@@ -1443,6 +1450,24 @@ def register(ctx: Any):
                 )
                 sys.exit(1)
         elif action == "comment":
+            if (args.body is None) == (args.body_file is None):
+                print(
+                    "Error: pass either a comment body or --body-file, not both",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if args.body_file is not None:
+                try:
+                    args.body = Path(args.body_file).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as e:
+                    print(
+                        f"Error reading --body-file {args.body_file}: {e}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if not args.body.strip():
+                    print("Error: --body-file is empty", file=sys.stderr)
+                    sys.exit(1)
             author = getattr(args, "author", None) or get_active_profile() or "user"
             audit_verdict = getattr(args, "audit_verdict", None)
             interview_question = getattr(args, "interview_question", False)

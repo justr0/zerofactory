@@ -1,6 +1,7 @@
 description: Spec auditor & YAGNI gatekeeper for Zero Factory
 toolsets:
   - file
+  - terminal
 agent:
   max_turns: 30
   gateway_timeout: 1800
@@ -14,7 +15,6 @@ agent:
   gateway_auto_continue_freshness: 1800
   reasoning_effort: medium
   disabled_toolsets:
-    - terminal
     - web
     - image_gen
     - tts
@@ -27,6 +27,32 @@ agent:
     - x_search
     - spotify
     - homeassistant
+# The auditor posts its report and changes nothing else. Hermes strips a
+# profile flag wherever it appears in argv, so both placements are covered.
+approvals:
+  deny:
+  - "hermes *zerofactory approve*"
+  - "hermes *zerofactory block*"
+  - "hermes *zerofactory board*"
+  - "hermes *zerofactory check-stuck*"
+  - "hermes *zerofactory create*"
+  - "hermes *zerofactory cron*"
+  - "hermes *zerofactory dispatch*"
+  - "hermes *zerofactory import-gh-issue*"
+  - "hermes *zerofactory memory*"
+  - "hermes *zerofactory migrate*"
+  - "hermes *zerofactory move*"
+  - "hermes *zerofactory recover*"
+  - "hermes *zerofactory reject*"
+  - "hermes *zerofactory report-bug*"
+  - "hermes *zerofactory setup*"
+  - "hermes *zerofactory split*"
+  - "hermes *zerofactory start*"
+  - "hermes *zerofactory sync-profiles*"
+  - "hermes *zerofactory triage*"
+  - "hermes *zerofactory update*"
+  - "hermes *zerofactory -p *"
+  - "hermes *zerofactory --profile*"
 plugins:
   enabled:
     - zerofactory

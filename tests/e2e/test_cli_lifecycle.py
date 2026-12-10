@@ -561,14 +561,29 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     task_id, role, "goldfish_auditing", token, specification="Draft"
                 )
                 prompt, env = self._capture_egm_adapter_launch(task_id, role, metadata)
-                command = (
-                    f'hermes zerofactory comment {task_id} "<audit report markdown>" '
-                    f"--author {role} --audit-verdict {verdict}"
+                command = next(
+                    line.strip()
+                    for line in prompt.splitlines()
+                    if f"--audit-verdict {verdict} --execution-id {token}" in line
                 )
-                assert any(line.strip() == command for line in prompt.splitlines())
-                report = "Findings from the current draft."
                 args = shlex.split(command)[2:]
-                args[2] = report
+                flag = args.index("--execution-id")
+                bare = args[:flag] + args[flag + 2 :]
+                report_path = Path(args[args.index("--body-file") + 1])
+                self.assertEqual(
+                    report_path,
+                    self.fake_home
+                    / ".hermes"
+                    / "profiles"
+                    / role
+                    / "cache"
+                    / "scratch"
+                    / f"zf-goldfish-audit-{task_id}.md",
+                )
+                # Backticks, $(...) and quotes must reach the task as text.
+                report = 'Findings: `git log`, "$(id)" and "quotes" stay text.'
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(report, encoding="utf-8")
                 self.assertNotIn("HERMES_PROFILE", env)
                 self.assertEqual(env[EXECUTION_ID_ENV], token)
                 with patch.dict(os.environ, env, clear=True):
@@ -577,17 +592,19 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                         redirect_stderr(io.StringIO()),
                         self.assertRaises(SystemExit) as invalid,
                     ):
-                        self._run_cli([*args[:-1], "rejected"])
+                        self._run_cli([*bare[:-1], "rejected"])
                     assert invalid.exception.code == 2
                     del os.environ[EXECUTION_ID_ENV]
+                    # Without the flag the report needs the dispatched worker's env.
                     for supplied in (None, "c" * 32):
                         if supplied is not None:
                             os.environ[EXECUTION_ID_ENV] = supplied
                         with self.assertRaises(HTTPException) as refused:
-                            self._run_cli(args)
+                            self._run_cli(bare)
                         assert refused.exception.status_code == 409
-                    self.assertEqual(persisted(task_id), (metadata, []))
-                    os.environ[EXECUTION_ID_ENV] = token
+                    # The documented command carries its token: a stale gateway env
+                    # (another worker's ID) cannot make it fail or post as that worker.
+                    os.environ[EXECUTION_ID_ENV] = "c" * 32
                     self.assertIn(
                         f"Added comment to task {task_id}", self._run_cli(args)
                     )
@@ -598,6 +615,54 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                         [("zf-goldfish", f"{heading}\n\n{report}")],
                     ),
                 )
+
+    def test_cli_comment_body_file(self):
+        """`--body-file` posts a UTF-8 file verbatim and rejects every misuse."""
+        seen = []
+        task_id = "zf-body-file"
+        report = Path(self.td) / "report.md"
+
+        def exit_code(args_list):
+            with (
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                self._run_cli(args_list)
+            return stopped.exception.code
+
+        with patch.object(
+            zf_cli,
+            "_add_comment",
+            side_effect=lambda tid, payload: seen.append(payload),
+        ):
+            body = '### 🔴 Blocker — audit\n\n`code`, $(id) and "quotes".\n'
+            report.write_text(body, encoding="utf-8")
+            self.assertIn(
+                f"Added comment to task {task_id}",
+                self._run_cli(["comment", task_id, "--body-file", str(report)]),
+            )
+            self.assertEqual(seen[-1].body, body)
+
+            self.assertEqual(
+                exit_code(["comment", task_id, "inline", "--body-file", str(report)]),
+                2,
+            )
+            self.assertEqual(exit_code(["comment", task_id]), 2)
+            self.assertEqual(
+                exit_code(
+                    ["comment", task_id, "--body-file", str(Path(self.td) / "nope.md")]
+                ),
+                1,
+            )
+            report.write_text(" \n\t\n", encoding="utf-8")
+            self.assertEqual(
+                exit_code(["comment", task_id, "--body-file", str(report)]), 1
+            )
+            report.write_bytes(b"\xff\xfe\x00bad")
+            self.assertEqual(
+                exit_code(["comment", task_id, "--body-file", str(report)]), 1
+            )
+            self.assertEqual(len(seen), 1)
 
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""

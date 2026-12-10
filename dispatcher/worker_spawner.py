@@ -818,6 +818,22 @@ def spawn_agent_worker(
             task_meta=task_meta,
         )
 
+        # The report is posted from a file so no part of it is ever parsed by a shell.
+        audit_report_path = (
+            _paths.get_hermes_profiles_root()
+            / "zf-goldfish"
+            / "cache"
+            / "scratch"
+            / f"zf-goldfish-audit-{task_id}.md"
+        )
+        # The gateway that runs the auditor's shell commands was started by an
+        # earlier worker, so its environment can carry a stale dispatch token. The
+        # documented command carries this dispatch's token itself.
+        execution_flag = (
+            f" --execution-id {task_meta['worker_execution_id']}"
+            if task_meta.get("worker_execution_id")
+            else ""
+        )
         goal_instructions = (
             f"Your role as Spec Auditor (zf-goldfish):\n"
             f"You are the Goldfish Auditor in the Sequential EGM Triage Pipeline (Revision Round {revision_count}).\n"
@@ -837,10 +853,11 @@ def spawn_agent_worker(
             f"   - 🟡 **Major**: Notable design concerns or testing gaps that should be addressed.\n"
             f"   - 🟢 **Nit**: Minor suggestions or style preferences.\n"
             f"2. Post one audit report with an explicit recommendation. Put your findings in the comment body; no verdict heading is required.\n"
+            f"   Write the whole report to {audit_report_path} with your file tools, then post it from that file. Never put report text inside a shell command: the shell would execute backticks and $(...) in it.\n"
             f"   If no Blockers exist:\n"
-            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict approved\n'
+            f"   hermes zerofactory comment {task_id} --body-file {audit_report_path} --author zf-goldfish --audit-verdict approved{execution_flag}\n"
             f"   If one or more Blockers exist:\n"
-            f'   hermes zerofactory comment {task_id} "<audit report markdown>" --author zf-goldfish --audit-verdict revision-requested\n'
+            f"   hermes zerofactory comment {task_id} --body-file {audit_report_path} --author zf-goldfish --audit-verdict revision-requested{execution_flag}\n"
             f"3. Finish your turn cleanly (exit 0). DO NOT move or update the task status; Zero Factory will automatically park the task for human review.\n"
         )
 
