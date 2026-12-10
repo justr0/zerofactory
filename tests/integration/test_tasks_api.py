@@ -1,10 +1,12 @@
 """Integration tests for Task API endpoints (/api/plugins/zerofactory/tasks)."""
 
 import json
+import os
 import subprocess
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -2231,6 +2233,61 @@ def test_interview_reply_requires_current_question_when_bound(
         assert len(comments) == 1
     comment = comments[0]
     assert comment["id"] == reply["comment_id"] and selection in comment["body"]
+
+
+def _hold_dispatcher_owner_lock() -> int:
+    """Hold the owner lock the way a dispatch loop in another process would."""
+    from dispatcher import fcntl
+
+    owner_path = Path(os.environ["ZEROFACTORY_LOCK_PATH"] + ".owner")
+    fd = os.open(str(owner_path), os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["owner_elsewhere", "unowned"])
+def test_move_to_todo_dispatches_only_when_no_other_loop_owner(
+    api_client, create_task, monkeypatch, held
+):
+    """API moves leave the cycle to the loop owner; otherwise one cycle runs."""
+    import dispatcher
+    from dashboard.routes import tasks
+
+    monkeypatch.delenv("ZEROFACTORY_SKIP_DISPATCHER", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_DISABLE_DISPATCHER", raising=False)
+
+    lock_fd = _hold_dispatcher_owner_lock() if held else None
+    try:
+        spawn = Mock()
+        monkeypatch.setattr(tasks, "Thread", spawn)
+        task_id, url = create_task(
+            "Owner-gated move", status="triage", assignee="zf-builder"
+        )
+        response = api_client.post(f"{url}/move", json={"status": "todo"})
+    finally:
+        if lock_fd is not None:
+            from dispatcher import fcntl
+
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "id": task_id,
+        "status": "todo",
+        "prev_status": "triage",
+        "reason": None,
+        "outcome": "moved",
+    }
+    assert _persisted_task(task_id)["status"] == "todo"
+    if held:
+        spawn.assert_not_called()
+    else:
+        spawn.assert_called_once()
+        kwargs = spawn.call_args.kwargs
+        assert kwargs["daemon"] is True
+        assert kwargs["args"] == (dispatcher.run_dispatch_cycle,)
 
 
 @pytest.mark.parametrize("status", ["done", "running", "triage"])

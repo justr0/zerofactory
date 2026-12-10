@@ -334,9 +334,21 @@ def _trigger_async_dispatch(log_context: str) -> None:
     """Spawn a daemon thread running one dispatch cycle (best-effort, silent on failure)."""
     try:
         if __package__ in ("dashboard.routes", "routes"):
+            from dispatcher import dispatcher_owned_elsewhere  # type: ignore
             from dispatcher import run_dispatch_cycle  # type: ignore
         else:
+            from ...dispatcher import dispatcher_owned_elsewhere
             from ...dispatcher import run_dispatch_cycle
+
+        if dispatcher_owned_elsewhere():
+            # Another process owns the dispatch loop and its own interval picks
+            # this change up; running a cycle here would parent the worker to
+            # the web server, whose restart would kill it.
+            _log.debug(
+                "Skipping async dispatch after %s: dispatch loop owned elsewhere.",
+                log_context,
+            )
+            return
 
         Thread(
             target=copy_context().run,
