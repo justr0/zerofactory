@@ -188,6 +188,16 @@ def test_exactly_one_verdict_line_per_outcome(tmp_path, monkeypatch):
     assert prompt.count("record ONE verdict") == 1
 
 
+def test_verdicts_carry_the_dispatch_token(tmp_path, monkeypatch):
+    """Each verdict spells out the token ahead of a stale one in the shell environment."""
+    token = "e" * 32
+    prompt = _reviewer_prompt(
+        tmp_path, monkeypatch, automerge=False, metadata={"worker_execution_id": token}
+    )
+    for reason in ("changes-requested", "human-gate", "approved"):
+        assert prompt.count(f"--reason '{reason}' --execution-id {token}`") == 1
+
+
 def test_github_writes_are_gated_on_a_tracked_dispatch_probe(tmp_path, monkeypatch):
     """A late background-process notification can revive a retired session; the
     prompt must make it probe the board before its first GitHub write so a

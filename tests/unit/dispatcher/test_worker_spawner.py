@@ -220,7 +220,7 @@ ORCHESTRATOR_COMMANDS = {
             "hermes zerofactory recover task-context --guidance-file {guidance}",
             "hermes zerofactory report-bug --task task-context --title-file {bug_title} "
             "--body-file {bug_body}",
-            "hermes zerofactory block task-context --reason-file {reason}",
+            "hermes zerofactory block task-context --reason-file {reason}{flag}",
         ),
     ),
 }
@@ -270,9 +270,8 @@ def test_orchestrator_passes_text_through_files(tmp_path, monkeypatch, variant, 
         assert command.format(**_scratch_files(tmp_path), flag=flag) in prompt
     for inline in INLINE_WORKER_TEXT:
         assert inline not in prompt, inline
-    assert prompt.count(f"--execution-id {token}") == (
-        3 if token and variant == "drafting" else 0
-    )
+    expected = {"drafting": 3, "recovery": 1}.get(variant, 0) if token else 0
+    assert prompt.count(f"--execution-id {token}") == expected
 
 
 def test_reviewer_records_rules_through_a_file(tmp_path, monkeypatch):
