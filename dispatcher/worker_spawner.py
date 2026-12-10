@@ -617,6 +617,13 @@ def spawn_agent_worker(
             "- `Moved task ... to running` (exit 0) means you are still tracked; continue the review.\n"
             "- Any refusal (non-zero exit, `Move ... was ignored`, `no matching dispatcher-tracked worker execution`, or an HTTP 409) means you are not the tracked dispatch (a 409 can also mean an operator PR hold or an EGM gate): do not write to GitHub, do not write to the board, and end the turn immediately.\n\n"
         )
+        rule_file = (
+            _paths.get_hermes_profiles_root()
+            / "zf-reviewer"
+            / "cache"
+            / "scratch"
+            / f"zf-reviewer-memory-{task_id}.md"
+        )
         prompt = (
             f"Task ID: {task_id}\n"
             f"Title: {title}\n"
@@ -646,7 +653,7 @@ def spawn_agent_worker(
             f"5. Continuous Learning & Repository Knowledge:\n"
             f"   - If you catch a recurring mistake, testing gotcha, or project convention that future tasks should follow, record it!\n"
             f"   - In your review comment or summary, include a line: `GOTCHA: <rule>` or `CONVENTION: <rule>` (the system will auto-record it).\n"
-            f'   - Or run: `hermes zerofactory memory add --board {board_slug or "default"} "<rule>" --category <gotcha|convention>`.\n'
+            f"   - Or write the rule to {rule_file} and run: `hermes zerofactory memory add --board {board_slug or 'default'} --content-file {rule_file} --category <gotcha|convention>`.\n"
             f"6. When finished, record ONE verdict with `hermes zerofactory block {task_id} --reason ...`:\n"
             f"   - Defects remain (in ANY round, including Round {max_review_rounds}): run `hermes zerofactory block {task_id} --reason 'changes-requested'` (never use `--reason 'approved'` while defects remain). The dispatcher owns the round budget: it routes Round 1 back to the builder and, at Round {max_review_rounds}, hands the merge decision to the review-cap arbiter, or parks the task Human blocked when arbitration is off. Never hand a defect to a human yourself.\n"
             f"   - Code passes: {reviewer_approved_action}\n"
@@ -673,6 +680,24 @@ def spawn_agent_worker(
             task_meta=task_meta,
         )
 
+        # Workers hand model-authored text over as a file: inside a shell command
+        # a shell would execute the backticks and $(...) that text contains.
+        scratch = (
+            _paths.get_hermes_profiles_root() / "zf-orchestrator" / "cache" / "scratch"
+        )
+        interview_file = scratch / f"zf-orchestrator-interview-{task_id}.md"
+        spec_file = scratch / f"zf-orchestrator-spec-{task_id}.md"
+        memory_file = scratch / f"zf-orchestrator-memory-{task_id}.md"
+        guidance_file = scratch / f"zf-orchestrator-guidance-{task_id}.md"
+        bug_title_file = scratch / f"zf-orchestrator-bug-title-{task_id}.md"
+        bug_body_file = scratch / f"zf-orchestrator-bug-body-{task_id}.md"
+        reason_file = scratch / f"zf-orchestrator-reason-{task_id}.md"
+        execution_flag = (
+            f" --execution-id {task_meta['worker_execution_id']}"
+            if task_meta.get("worker_execution_id")
+            else ""
+        )
+
         if is_recovery:
             failure_info = json.dumps(task_meta.get("last_worker_failure") or {})
             precommit_err = str(task_meta.get("last_precommit_error") or "None")
@@ -688,17 +713,18 @@ def spawn_agent_worker(
                 f"- Last Worker Failure: {failure_info}\n"
                 f"- Last Precommit Error:\n{precommit_err}\n\n"
                 f"Diagnose the root cause and execute EXACTLY ONE of the following CLI actions before exiting:\n"
+                f"Write the text to the file with your file tools, then pass the file. Never put that text inside a shell command: a shell would execute backticks and $(...) in it.\n"
                 + (
                     "This task has a pending EGM specification. Do not run Recover; only a human can resume drafting or auditing.\n"
                     if task_meta.get("egm") and not task_meta.get("approved_at")
-                    else f'For a recoverable project failure: hermes zerofactory recover {task_id} --guidance "<exact root cause and fix instructions>"\n'
+                    else f"For a recoverable project failure: hermes zerofactory recover {task_id} --guidance-file {guidance_file}\n"
                 )
                 + f"ZERO FACTORY INTERNAL PLATFORM BUG:\n"
                 f"   If the failure was caused by a defect in Zero Factory itself (dispatcher, worktree, CLI, state machine):\n"
-                f'   hermes zerofactory report-bug --task {task_id} --title "<bug summary>" --root-cause "<diagnosis>"\n'
+                f"   hermes zerofactory report-bug --task {task_id} --title-file {bug_title_file} --body-file {bug_body_file}\n"
                 f"OTHER FAILURE REQUIRING HUMAN (include your findings):\n"
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
-                f'   hermes zerofactory block {task_id} --reason "<clear explanation for the human operator>"\n'
+                f"   hermes zerofactory block {task_id} --reason-file {reason_file}\n"
             )
         elif is_egm_drafting:
             prior_draft = (
@@ -722,8 +748,8 @@ def spawn_agent_worker(
                 f"2. EVALUATE HUMAN INPUT & AMBIGUITY (GRILL-WITH-DOCS GATE):\n"
                 f"   - Check the discussion comments above for any prior questions and human responses.\n"
                 f"   - If there are unresolved architectural choices, design trade-offs, scope ambiguities, or missing acceptance criteria:\n"
-                f'     * Run hermes zerofactory comment {task_id} "<question and optional choices>" --interview-question --author zf-orchestrator\n'
-                f"       Pass the dispatch token as `--execution-id` to this comment, too.\n"
+                f"     * Write the text to the file with your file tools, then pass the file. Never put that text inside a shell command: a shell would execute backticks and $(...) in it.\n"
+                f"     * Run hermes zerofactory comment {task_id} --body-file {interview_file} --interview-question --author zf-orchestrator{execution_flag}\n"
                 f"       Put a clear, targeted question alone on the first line (no heading or label). On later lines, optionally add clear, mutually exclusive choices as `- [ ] **Option A:** Details`, etc., and `**Documentation Context:**` with relevant citations.\n"
                 f"     * Only after the comment succeeds, request the human interview:\n"
                 f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator\n"
@@ -737,9 +763,9 @@ def spawn_agent_worker(
                 f"     * Concrete, testable acceptance criteria\n"
                 f"     * YAGNI & Ponytail justification\n"
                 f"   - Save the finalized specification on this run, even if it matches the prior draft:\n"
-                f'     hermes zerofactory update {task_id} --specification "<full specification markdown>"\n'
-                f"   - Record any new conventions or architectural decisions into board memory:\n"
-                f'     hermes zerofactory memory add --board {board_slug or "default"} "<rule or decision>" --category decision\n'
+                f"     hermes zerofactory update {task_id} --specification-file {spec_file}{execution_flag}\n"
+                f"   - Record any new conventions or architectural decisions into board memory (one run per rule, rewriting the file each time):\n"
+                f"     hermes zerofactory memory add --board {board_slug or 'default'} --content-file {memory_file} --category decision\n"
                 f"   - DO NOT split the task or move it to todo! Finish your turn cleanly with exit code 0.\n"
                 f"     Zero Factory will automatically dispatch zf-goldfish to audit your specification before human approval.\n"
             )
@@ -763,16 +789,17 @@ def spawn_agent_worker(
                 f"       - [ ] **Option C:** <Details, trade-offs, pros/cons>\n"
                 f"       **Documentation Context:** <Citations to openwiki/ or codebase patterns>\n\n"
                 f"     * Post the question to the task discussion:\n"
-                f'       hermes zerofactory comment {task_id} "<formatted interview question>"\n'
+                f"       Write the text to the file with your file tools, then pass the file. Never put that text inside a shell command: a shell would execute backticks and $(...) in it.\n"
+                f"       hermes zerofactory comment {task_id} --body-file {interview_file}\n"
                 f"     * Keep the task in Triage awaiting human reply (assign to human so the dashboard displays the interview options and the dispatcher pauses re-dispatch until answered):\n"
                 f"       hermes zerofactory move {task_id} triage --assignee human\n"
                 f"     * Finish your turn cleanly (DO NOT mark blocked, DO NOT write implementation code in worktree, DO NOT open PR).\n\n"
                 f"   - If all decisions have been resolved (or the human has replied with their selection in the comments):\n"
-                f"     * Record any new conventions or architectural decisions into board memory:\n"
-                f'       hermes zerofactory memory add --board {board_slug or "default"} "<rule or decision>" --category decision\n'
+                f"     * Record any new conventions or architectural decisions into board memory (one run per rule, rewriting the file each time):\n"
+                f"       hermes zerofactory memory add --board {board_slug or 'default'} --content-file {memory_file} --category decision\n"
                 f"     * If needed, update openwiki/ documentation or ADRs in {workdir}.\n"
                 f"     * Update the task description with the finalized specification, acceptance criteria, and test plan:\n"
-                f'       hermes zerofactory update {task_id} --description "<comprehensive specification & acceptance criteria>"\n'
+                f"       hermes zerofactory update {task_id} --description-file {spec_file}\n"
                 f"     * MULTI-REPO DECOMPOSITION (IF TASK TARGETS MULTIPLE REPOSITORIES):\n"
                 f"       If this task relates to 2 or more repositories (or target_repos contains multiple repositories), Zero Factory isolates each builder task to a single repo worktree.\n"
                 f"       Decompose this triage task into separate Todo tasks per repository:\n"

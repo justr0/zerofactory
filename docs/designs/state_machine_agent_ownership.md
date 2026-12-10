@@ -268,9 +268,9 @@ flowchart TD
         *   In `_handle_precommit_failure()` (line 1138), `_handle_local_merge_conflict()` (line 646), and `_handle_pr_conflict_from_github()` (line 919), when `retries > max_retries`: if `int(meta.get("orchestrator_recovery_count", 0)) < 1`, pop `meta.pop("awaiting_pr", None)`, set `meta["triage_phase"] = "recovery"`, and transition the task to `status = "todo"`, `target_assignee = "zf-orchestrator"` instead of `status = "blocked"`. Otherwise (`orchestrator_recovery_count >= 1`), pop `awaiting_pr`, set `meta.pop("triage_phase", None)`, and transition to `status = "blocked"`, `target_assignee = "human"`.
     *   In `dispatcher/worker_spawner.py`:
         *   Under `elif assignee == "zf-orchestrator":` (line 343), evaluate `if task_meta.get("triage_phase") == "recovery":` **before** `if is_egm:`. Inject `task_meta.get("last_worker_failure")`, `task_meta.get("last_precommit_error")`, and `task_meta.get("blocked_reason")`, and instruct `zf-orchestrator` to diagnose the failure and execute one of:
-            1. `hermes zerofactory recover {task_id} --guidance "<actionable fix instructions for zf-builder>"`
-            2. `hermes zerofactory report-bug --task {task_id} --title "<defect title>" --body "<stack trace & failure details>"`
-            3. `hermes zerofactory block {task_id} --reason "<external blocker explanation>"`
+            1. `hermes zerofactory recover {task_id} --guidance-file <guidance file>`
+            2. `hermes zerofactory report-bug --task {task_id} --title-file <title file> --body-file <body file>`
+            3. `hermes zerofactory block {task_id} --reason-file <reason file>`
     *   **Rationale**: Wires 1-shot autonomous `recovery` and Zero Factory bug reporting across worker crashes, timeouts, precommit failures, and merge conflicts without speculative config flags.
 
 *   **Phase 1 Verification Checkpoint**: Run `pytest tests/unit/test_paths.py tests/unit/dispatcher/test_state_machine.py tests/unit/dispatcher/test_scheduler.py tests/unit/dispatcher/test_reaper.py tests/unit/dispatcher/test_precommit_dispatcher.py`.

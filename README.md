@@ -205,11 +205,13 @@ hermes zerofactory import-gh-issue --sync         # Sync open issues with zerofa
 hermes zerofactory import-gh-issue --sync --label custom # Sync open issues with a specific request label
 hermes zerofactory move <task_id> running          # Transition task status (agents: `move done` carries the dispatch token, see below)
 hermes zerofactory move <task_id> done --no-pr     # Human explicitly closes a task without a PR
-hermes zerofactory recover <task_id> [--guidance "..."] # Recover stuck task to Todo with builder advice
-hermes zerofactory report-bug --task <task_id> --title "..." # Report internal Zero Factory defect to GitHub issues
-hermes zerofactory block <task_id> --reason "..." # Block a task
+hermes zerofactory recover <task_id> [--guidance "..." | --guidance-file note.md] # Recover stuck task to Todo with builder advice
+hermes zerofactory report-bug --task <task_id> --title "..." [--body "..."] # Report internal Zero Factory defect to GitHub issues
+hermes zerofactory report-bug --task <task_id> --title-file title.md --body-file body.md  # Same, reading both texts from UTF-8 files
+hermes zerofactory block <task_id> [--reason "..." | --reason-file note.md] # Block a task
 hermes zerofactory comment <task_id> "Note..."    # Post a comment to a ticket
 hermes zerofactory comment <task_id> --body-file report.md  # Post a UTF-8 text file as the comment (agents post audits this way)
+hermes zerofactory update <task_id> --description-file spec.md  # Set the description from a UTF-8 text file (--specification-file for an EGM draft)
 
 # Board operations
 hermes zerofactory board list                                          # List all project boards
@@ -291,9 +293,9 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 5. **Self-Healing & Autonomous Recovery (`recovery` stage)**:
    - **Deterministic Orphan Reaping (0 Tokens)**: If a worker process exits abruptly or an active session is lost, the dispatcher reaper immediately reaps the dead subprocess and recovers the task to `Todo` (`worker_recovered`). Workerless `running` rows are recovered after the spawn grace whether or not `awaiting_pr` is set; stalled packaging therefore releases its running slot, while fresh packaging is allowed to proceed during the grace. A recovered reviewer stays in Todo for PR polling across polls with no verdict and is not respawned; feedback routes it to the builder or approval path, and changed ownership ends the polling exception.
    - **Autonomous Orchestrator Diagnosis (`recovery`)**: When a task exhausts its 3× retry budget (worker crash/timeout, precommit failure, or merge conflict) and `orchestrator_recovery_count < 1`, the dispatcher routes it to the `recovery` stage (`status="todo"`, `assignee="zf-orchestrator"`, `triage_phase="recovery"`) with pre-digested failure logs and precommit outputs. `zf-orchestrator` executes one of three actions:
-     1. **Recoverable project code/test issue**: `hermes zerofactory recover <task_id> --guidance "..."` (increments `orchestrator_recovery_count = 1` and returns to `Todo` for `zf-builder`).
-     2. **Zero Factory internal platform bug**: `hermes zerofactory report-bug --task <task_id> --title "..." --root-cause "..."` (files a sanitized issue on `hotcode-dev/zerofactory` and parks in `Human` / `blocked`).
-     3. **External / human blocker**: `hermes zerofactory block <task_id> --reason "..."` (parks in `Human` / `blocked`).
+     1. **Recoverable project code/test issue**: `hermes zerofactory recover <task_id> --guidance-file <file>` (increments `orchestrator_recovery_count = 1` and returns to `Todo` for `zf-builder`).
+     2. **Zero Factory internal platform bug**: `hermes zerofactory report-bug --task <task_id> --title-file <file> --body-file <file>` (files a sanitized issue on `hotcode-dev/zerofactory` and parks in `Human` / `blocked`).
+     3. **External / human blocker**: `hermes zerofactory block <task_id> --reason-file <file>` (parks in `Human` / `blocked`).
    - **1-Attempt Guardrail & Escalation**: Autonomous orchestrator recovery is strictly capped at **1 attempt** per task. If a recovered task exhausts retries a second time, it moves directly to `Human` (`blocked`).
 6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`). Recovery requeues without signaling a live worker group or letting a previous PR handoff stop it. The previous worker still occupies an LLM slot until dispatch confirms its group is gone; only then can dispatch clear stale worker/session markers and respawn.
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required). A human may instead close without a PR using the explicit `--no-pr` decision; an agent's prose-only blocked message is not completion.
@@ -413,6 +415,7 @@ hermes zerofactory memory list --board <slug> [--category <cat>] [-q <query>]
 
 # Record a new repository memory
 hermes zerofactory memory add --board <slug> "<content>" --category convention --tags "test,lint"
+hermes zerofactory memory add --board <slug> --content-file rule.md --category decision  # Read the memory from a UTF-8 text file (agents record rules this way)
 
 # Delete a memory
 hermes zerofactory memory delete <memory_id>
