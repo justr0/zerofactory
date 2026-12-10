@@ -182,7 +182,7 @@ or Split across repos        triage_phase = 'elephant_drafting'
 
 * **Elephant Prompt (`zf-orchestrator`)**:
   Receives: Task Title, Description, Board Architecture (`board.architecture`), `openwiki/` links, board memories, and discussion history.
-  Instruction: Draft comprehensive specification into `tasks.description` using the standard specification template (Context, Proposed Changes, Acceptance Criteria, Test Plan) and exit cleanly.
+  Instruction: Write the specification (Context, Proposed Changes, Acceptance Criteria, Test Plan) to the profile's scratch file and save it with `hermes zerofactory update {task_id} --specification-file <spec file> --execution-id <dispatch token>`; ask an unresolved question with `hermes zerofactory comment {task_id} --body-file <question file> --interview-question --author zf-orchestrator --execution-id <dispatch token>`; record decisions with `hermes zerofactory memory add --board <slug> --content-file <rule file> --category decision`. Model-authored text is never placed inside a shell command, because a shell would execute backticks and `$(...)` in it. The token is spelled out because the gateway that runs a session's shell commands carries the environment of whichever worker started it. Exit cleanly.
 * **Goldfish Prompt (`zf-goldfish`)**:
   Zero conversational history. Receives strictly:
   1. The Draft Specification (extracted directly from `tasks.description`).

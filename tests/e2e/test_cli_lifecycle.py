@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -493,6 +493,64 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
         self.assertEqual(meta["specification"], "Fresh draft")
         self.assertEqual(meta["egm_draft_saved"], draft_token)
 
+    def _egm_prompt_command(self, prompt, marker):
+        """Arguments of the orchestrator prompt line that carries `marker`."""
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        line = next(line for line in prompt.splitlines() if marker in line)
+        os.environ[EXECUTION_ID_ENV] = "c" * 32  # another worker's gateway env
+        return shlex.split(line[line.index("hermes zerofactory ") :])[2:]
+
+    def test_cli_egm_prompt_saves_the_draft_from_a_file(self):
+        task_id, token = "zf-draft-file", "a" * 32
+        metadata = self._seed_running_egm(
+            task_id, "zf-orchestrator", "elephant_drafting", token
+        )
+        prompt, _env = self._capture_egm_adapter_launch(
+            task_id, "zf-orchestrator", metadata
+        )
+        args = self._egm_prompt_command(prompt, "--specification-file")
+        spec_file = Path(args[args.index("--specification-file") + 1])
+        self.assertEqual(spec_file.name, f"zf-orchestrator-spec-{task_id}.md")
+        self.assertEqual(args[args.index("--execution-id") + 1], token)
+        spec = '## Spec\n\nRun `pytest -q` in $(pwd) before "commit".\n'
+        spec_file.parent.mkdir(parents=True, exist_ok=True)
+        spec_file.write_text(spec, encoding="utf-8")
+
+        self.assertIn(f"Updated task {task_id}", self._run_cli(args))
+
+        meta = self._egm_metadata(task_id)
+        self.assertEqual(meta["specification"], spec)
+        self.assertEqual(meta["egm_draft_saved"], token)
+
+    def test_cli_egm_prompt_asks_the_human_from_a_file(self):
+        task_id, token = "zf-ask-file", "b" * 32
+        metadata = self._seed_running_egm(
+            task_id, "zf-orchestrator", "elephant_drafting", token
+        )
+        prompt, _env = self._capture_egm_adapter_launch(
+            task_id, "zf-orchestrator", metadata
+        )
+        args = self._egm_prompt_command(prompt, "--interview-question")
+        question_file = Path(args[args.index("--body-file") + 1])
+        self.assertEqual(question_file.name, f"zf-orchestrator-interview-{task_id}.md")
+        self.assertEqual(args[args.index("--execution-id") + 1], token)
+        question = (
+            "Search with `git grep $(pwd)` or plain text?\n- [ ] **Option A:** `x`\n"
+        )
+        question_file.parent.mkdir(parents=True, exist_ok=True)
+        question_file.write_text(question, encoding="utf-8")
+
+        self.assertIn(f"Added comment to task {task_id}", self._run_cli(args))
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            ((author, body),) = conn.execute(
+                "SELECT author, body FROM task_comments WHERE task_id = ?", (task_id,)
+            ).fetchall()
+        self.assertEqual(author, "zf-orchestrator")
+        for line in question.splitlines():
+            self.assertIn(line, body)
+
     def _capture_egm_adapter_launch(self, task_id, role, metadata):
         from dispatcher import worker_spawner
         from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
@@ -663,6 +721,160 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 exit_code(["comment", task_id, "--body-file", str(report)]), 1
             )
             self.assertEqual(len(seen), 1)
+
+    def test_cli_text_file_options(self):
+        """`--*-file` options deliver a UTF-8 file verbatim and reject misuse."""
+        seen = []
+        text = 'Rule `x`, "$(id)" and "quotes".\n\n— línea\n'
+        report = Path(self.td) / "text.md"
+
+        def exit_code(args_list):
+            with (
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                self._run_cli(args_list)
+            return stopped.exception.code
+
+        def request():
+            _, args, kwargs = seen[-1]
+            return kwargs["req"] if "req" in kwargs else args[1]
+
+        cases = [
+            (
+                "update-description",
+                ["update", "t", "--description-file"],
+                "_update_task",
+                "description",
+            ),
+            (
+                "update-specification",
+                ["update", "t", "--specification-file"],
+                "_update_task",
+                "specification",
+            ),
+            (
+                "memory",
+                ["memory", "add", "--board", "b", "--content-file"],
+                "_create_memory",
+                "content",
+            ),
+            (
+                "recover",
+                ["recover", "t", "--guidance-file"],
+                "_recover_task",
+                "guidance",
+            ),
+            ("block", ["block", "t", "--reason-file"], "_move_task", "reason"),
+            (
+                "report-title",
+                ["report-bug", "--task", "t", "--title-file"],
+                "_report_task_bug",
+                "title",
+            ),
+            (
+                "report-body",
+                ["report-bug", "--task", "t", "--title", "Title", "--body-file"],
+                "_report_task_bug",
+                "body",
+            ),
+        ]
+        results = {
+            "_update_task": {},
+            "_create_memory": {"memory": {"id": "m1", "category": "decision"}},
+            "_recover_task": {
+                "status": "todo",
+                "assignee": "zf-builder",
+                "orchestrator_recovery_count": 1,
+            },
+            "_move_task": {"status": "blocked"},
+            "_report_task_bug": {"ok": True},
+        }
+        patches = [
+            patch.object(
+                zf_cli,
+                name,
+                side_effect=lambda *a, _name=name, **kw: (
+                    seen.append((_name, a, kw)) or results[_name]
+                ),
+            )
+            for name in results
+        ]
+        with ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            for name, args_list, func, field in cases:
+                with self.subTest(case=name):
+                    seen.clear()
+                    report.write_text(text, encoding="utf-8")
+                    self._run_cli([*args_list, str(report)])
+                    self.assertEqual(seen[-1][0], func)
+                    self.assertEqual(getattr(request(), field), text)
+
+                    for bad in (self.td, " \n\t\n", b"\xff\xfe\x00bad"):
+                        with self.subTest(case=name, bad=bad):
+                            seen.clear()
+                            if isinstance(bad, bytes):
+                                report.write_bytes(bad)
+                                code = exit_code([*args_list, str(report)])
+                            elif bad == self.td:
+                                code = exit_code(
+                                    [*args_list, str(Path(bad) / "nope.txt")]
+                                )
+                            else:
+                                report.write_text(bad, encoding="utf-8")
+                                code = exit_code([*args_list, str(report)])
+                            self.assertEqual(code, 1)
+                            self.assertEqual(seen, [])
+
+            both = [
+                [
+                    "update",
+                    "t",
+                    "--description",
+                    "x",
+                    "--description-file",
+                    str(report),
+                ],
+                [
+                    "update",
+                    "t",
+                    "--specification",
+                    "x",
+                    "--specification-file",
+                    str(report),
+                ],
+                ["memory", "add", "--board", "b", "x", "--content-file", str(report)],
+                ["recover", "t", "--guidance", "x", "--guidance-file", str(report)],
+                ["block", "t", "--reason", "x", "--reason-file", str(report)],
+                [
+                    "report-bug",
+                    "--task",
+                    "t",
+                    "--title",
+                    "x",
+                    "--title-file",
+                    str(report),
+                ],
+                [
+                    "report-bug",
+                    "--task",
+                    "t",
+                    "--title",
+                    "T",
+                    "--body",
+                    "x",
+                    "--body-file",
+                    str(report),
+                ],
+                ["memory", "add", "--board", "b"],
+                ["report-bug", "--task", "t"],
+            ]
+            for args_list in both:
+                with self.subTest(misuse=args_list):
+                    seen.clear()
+                    self.assertEqual(exit_code(args_list), 2)
+                    self.assertEqual(seen, [])
 
     def test_cli_block_uses_trusted_execution_context_only(self):
         """Block forwards worker context, but never invents an execution ID."""

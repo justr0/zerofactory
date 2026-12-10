@@ -246,6 +246,19 @@ def _prepare_dispatcher():
     ensure_builtin_cron_jobs()
 
 
+def _text_from_file(path: str, option: str) -> str:
+    """Text of the UTF-8 file behind a ``--*-file`` option; exits when unusable."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"Error reading {option} {path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not text.strip():
+        print(f"Error: {option} is empty", file=sys.stderr)
+        sys.exit(1)
+    return text
+
+
 def register(ctx: Any):
     """Register plugin CLI commands and lifecycle hooks with Hermes."""
 
@@ -532,8 +545,24 @@ def register(ctx: Any):
         p_update = subparsers.add_parser("update", help="Update task fields")
         p_update.add_argument("task_id", help="Task ID")
         p_update.add_argument("--title", default=None, help="New title")
-        p_update.add_argument("--description", default=None, help="New description")
-        p_update.add_argument("--specification", default=None, help="New specification")
+        p_update_description = p_update.add_mutually_exclusive_group()
+        p_update_description.add_argument(
+            "--description", default=None, help="New description"
+        )
+        p_update_description.add_argument(
+            "--description-file",
+            default=None,
+            help="Read the new description from a UTF-8 text file instead of --description",
+        )
+        p_update_specification = p_update.add_mutually_exclusive_group()
+        p_update_specification.add_argument(
+            "--specification", default=None, help="New specification"
+        )
+        p_update_specification.add_argument(
+            "--specification-file",
+            default=None,
+            help="Read the new specification from a UTF-8 text file instead of --specification",
+        )
         p_update.add_argument("--execution-id", default=None, help=handoff_token_help)
         p_update.add_argument(
             "--metadata", default=None, help="JSON string of metadata updates"
@@ -555,7 +584,15 @@ def register(ctx: Any):
         # block
         p_block = subparsers.add_parser("block", help="Mark a task as blocked")
         p_block.add_argument("task_id", help="Task ID")
-        p_block.add_argument("--reason", default="review-required", help="Block reason")
+        p_block_reason = p_block.add_mutually_exclusive_group()
+        p_block_reason.add_argument(
+            "--reason", default="review-required", help="Block reason"
+        )
+        p_block_reason.add_argument(
+            "--reason-file",
+            default=None,
+            help="Read the block reason from a UTF-8 text file instead of --reason",
+        )
         p_block.add_argument(
             "--actor",
             default=None,
@@ -697,10 +734,16 @@ def register(ctx: Any):
             help="Recover a stuck or blocked task back to todo",
         )
         p_recover.add_argument("task_id", help="Task ID to recover")
-        p_recover.add_argument(
+        p_recover_guidance = p_recover.add_mutually_exclusive_group()
+        p_recover_guidance.add_argument(
             "--guidance",
             default=None,
             help="Diagnostic guidance or instructions for zf-builder",
+        )
+        p_recover_guidance.add_argument(
+            "--guidance-file",
+            default=None,
+            help="Read the guidance from a UTF-8 text file instead of --guidance",
         )
         p_recover.add_argument(
             "--actor",
@@ -719,15 +762,25 @@ def register(ctx: Any):
             dest="task_id",
             help="Task ID where the internal defect occurred",
         )
-        p_report_bug.add_argument(
-            "--title",
-            required=True,
-            help="Bug report issue title",
+        p_report_bug_title = p_report_bug.add_mutually_exclusive_group()
+        p_report_bug_title.add_argument(
+            "--title", default=None, help="Bug report issue title"
         )
-        p_report_bug.add_argument(
+        p_report_bug_title.add_argument(
+            "--title-file",
+            default=None,
+            help="Read the issue title from a UTF-8 text file instead of --title",
+        )
+        p_report_bug_body = p_report_bug.add_mutually_exclusive_group()
+        p_report_bug_body.add_argument(
             "--body",
             default=None,
             help="Detailed defect description, logs, or error trace",
+        )
+        p_report_bug_body.add_argument(
+            "--body-file",
+            default=None,
+            help="Read the defect description from a UTF-8 text file instead of --body",
         )
         p_report_bug.add_argument(
             "--actor",
@@ -857,7 +910,14 @@ def register(ctx: Any):
         p_madd.add_argument("--board", required=True, help="Board slug")
         p_madd.add_argument(
             "content",
+            nargs="?",
+            default=None,
             help=f"Memory content / finding / convention (max {_MEMORY_CONTENT_MAX_LENGTH} chars)",
+        )
+        p_madd.add_argument(
+            "--content-file",
+            default=None,
+            help="Read the memory content from a UTF-8 text file instead of CONTENT",
         )
         p_madd.add_argument(
             "--category",
@@ -1373,6 +1433,14 @@ def register(ctx: Any):
                 except Exception as e:
                     print(f"Error parsing --metadata JSON: {e}", file=sys.stderr)
                     sys.exit(1)
+            if getattr(args, "description_file", None) is not None:
+                args.description = _text_from_file(
+                    args.description_file, "--description-file"
+                )
+            if getattr(args, "specification_file", None) is not None:
+                args.specification = _text_from_file(
+                    args.specification_file, "--specification-file"
+                )
             specification = getattr(args, "specification", None)
             draft_update = specification is not None or (
                 isinstance(meta_val, dict) and "specification" in meta_val
@@ -1422,10 +1490,15 @@ def register(ctx: Any):
             # code path in dashboard/plugin_api.py records the "Blocked: ..."
             # comment — identical to `move <id> blocked --reason ...`.
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
+            reason = (
+                _text_from_file(args.reason_file, "--reason-file")
+                if getattr(args, "reason_file", None) is not None
+                else args.reason
+            )
             req = TaskMove(
                 status="blocked",
                 actor=actor,
-                reason=args.reason,
+                reason=reason,
                 worker_execution_id=resolve_worker_execution_id(actor=actor),
             )
             res = _move_task(args.task_id, req)
@@ -1441,7 +1514,7 @@ def register(ctx: Any):
                     f"task remains {res.get('status', 'running')}"
                 )
             elif res.get("status") == "blocked":
-                print(f"Task {args.task_id} marked as BLOCKED ({args.reason})")
+                print(f"Task {args.task_id} marked as BLOCKED ({reason})")
             else:
                 print(
                     f"Warning: Block for task {args.task_id} did not complete; "
@@ -1457,17 +1530,7 @@ def register(ctx: Any):
                 )
                 sys.exit(2)
             if args.body_file is not None:
-                try:
-                    args.body = Path(args.body_file).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError) as e:
-                    print(
-                        f"Error reading --body-file {args.body_file}: {e}",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
-                if not args.body.strip():
-                    print("Error: --body-file is empty", file=sys.stderr)
-                    sys.exit(1)
+                args.body = _text_from_file(args.body_file, "--body-file")
             author = getattr(args, "author", None) or get_active_profile() or "user"
             audit_verdict = getattr(args, "audit_verdict", None)
             interview_question = getattr(args, "interview_question", False)
@@ -1575,7 +1638,11 @@ def register(ctx: Any):
 
         elif action == "recover":
             task_id = args.task_id
-            guidance = getattr(args, "guidance", None)
+            guidance = (
+                _text_from_file(args.guidance_file, "--guidance-file")
+                if getattr(args, "guidance_file", None) is not None
+                else getattr(args, "guidance", None)
+            )
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
             try:
                 res = _recover_task(
@@ -1596,6 +1663,13 @@ def register(ctx: Any):
 
         elif action == "report-bug":
             task_id = args.task_id
+            if getattr(args, "title_file", None) is not None:
+                args.title = _text_from_file(args.title_file, "--title-file")
+            if getattr(args, "body_file", None) is not None:
+                args.body = _text_from_file(args.body_file, "--body-file")
+            if not (getattr(args, "title", None) or "").strip():
+                print("Error: pass either --title or --title-file", file=sys.stderr)
+                sys.exit(2)
             title = args.title
             body = getattr(args, "body", None)
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
@@ -1766,6 +1840,16 @@ def register(ctx: Any):
                     else []
                 )
                 author = getattr(args, "author", None) or get_active_profile() or "user"
+                if (args.content is None) == (
+                    getattr(args, "content_file", None) is None
+                ):
+                    print(
+                        "Error: pass either memory content or --content-file, not both",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+                if getattr(args, "content_file", None) is not None:
+                    args.content = _text_from_file(args.content_file, "--content-file")
                 content = (args.content or "").strip()
                 if len(content) > _MEMORY_CONTENT_MAX_LENGTH:
                     print(

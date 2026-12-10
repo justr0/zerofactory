@@ -112,6 +112,7 @@ def _spawn_triage_prompt(
         digest_board_memories_context=lambda *args, **kwargs: "",
         digest_board_architecture_context=lambda *args, **kwargs: "",
         digest_parent_and_peer_tasks_context=lambda *args, **kwargs: "",
+        digest_reviewer_git_context=lambda *args, **kwargs: "",
     )
     hermes_home = tmp_path / "hermes"
 
@@ -181,12 +182,113 @@ def test_triage_prompts_include_ordered_task_comments(
     assert "Unrelated task comment" not in prompt
 
 
-def test_egm_prompt_requires_an_explicit_interview_question(tmp_path, monkeypatch):
-    prompt, _ = _spawn_triage_prompt(tmp_path, "zf-orchestrator", monkeypatch)
+_ORCHESTRATOR_FILES = {
+    "interview": "interview",
+    "spec": "spec",
+    "memory": "memory",
+    "guidance": "guidance",
+    "bug_title": "bug-title",
+    "bug_body": "bug-body",
+    "reason": "reason",
+}
+
+ORCHESTRATOR_COMMANDS = {
+    "drafting": (
+        {"egm": True, "revision_count": 0},
+        (
+            "hermes zerofactory comment task-context --body-file {interview} "
+            "--interview-question --author zf-orchestrator{flag}",
+            "hermes zerofactory update task-context --specification-file {spec}{flag}",
+            "hermes zerofactory memory add --board default --content-file {memory} "
+            "--category decision",
+        ),
+    ),
+    "grill": (
+        {"triage_mode": "grill"},
+        (
+            "hermes zerofactory comment task-context --body-file {interview}",
+            "hermes zerofactory memory add --board default --content-file {memory} "
+            "--category decision",
+            "hermes zerofactory update task-context --description-file {spec}",
+        ),
+    ),
+    "recovery": (
+        {"triage_phase": "recovery"},
+        (
+            "hermes zerofactory recover task-context --guidance-file {guidance}",
+            "hermes zerofactory report-bug --task task-context --title-file {bug_title} "
+            "--body-file {bug_body}",
+            "hermes zerofactory block task-context --reason-file {reason}",
+        ),
+    ),
+}
+
+INLINE_WORKER_TEXT = (
+    '"<question and optional choices>"',
+    '"<full specification markdown>"',
+    '"<rule or decision>"',
+    '"<formatted interview question>"',
+    '"<comprehensive specification & acceptance criteria>"',
+    '--guidance "<',
+    "--root-cause",
+    '--reason "<',
+    '"<rule>"',
+)
+
+
+def _scratch_files(tmp_path: Path) -> dict[str, Path]:
+    """The orchestrator's scratch files under the home `_spawn_triage_prompt` patches."""
+    with patch("paths.get_hermes_home", return_value=tmp_path / "hermes"):
+        scratch = (
+            worker_spawner._paths.get_hermes_profiles_root()
+            / "zf-orchestrator"
+            / "cache"
+            / "scratch"
+        )
+    return {
+        name: scratch / f"zf-orchestrator-{part}-task-context.md"
+        for name, part in _ORCHESTRATOR_FILES.items()
+    }
+
+
+@pytest.mark.parametrize("token", [None, "e" * 32])
+@pytest.mark.parametrize("variant", sorted(ORCHESTRATOR_COMMANDS))
+def test_orchestrator_passes_text_through_files(tmp_path, monkeypatch, variant, token):
+    """Model-authored text goes through a file; the dispatch token is spelled out."""
+    metadata, commands = ORCHESTRATOR_COMMANDS[variant]
+    prompt, _ = _spawn_triage_prompt(
+        tmp_path,
+        "zf-orchestrator",
+        monkeypatch,
+        metadata={**metadata, "worker_execution_id": token},
+    )
+    flag = f" --execution-id {token}" if token else ""
+
+    for command in commands:
+        assert command.format(**_scratch_files(tmp_path), flag=flag) in prompt
+    for inline in INLINE_WORKER_TEXT:
+        assert inline not in prompt, inline
+    assert prompt.count(f"--execution-id {token}") == (
+        2 if token and variant == "drafting" else 0
+    )
+
+
+def test_reviewer_records_rules_through_a_file(tmp_path, monkeypatch):
+    prompt, _ = _spawn_triage_prompt(tmp_path, "zf-reviewer", monkeypatch)
+    with patch("paths.get_hermes_home", return_value=tmp_path / "hermes"):
+        rule_file = (
+            worker_spawner._paths.get_hermes_profiles_root()
+            / "zf-reviewer"
+            / "cache"
+            / "scratch"
+            / "zf-reviewer-memory-task-context.md"
+        )
     assert (
-        'hermes zerofactory comment task-context "<question and optional choices>" '
-        "--interview-question --author zf-orchestrator"
+        f"- Or write the rule to {rule_file} and run: `hermes zerofactory memory add "
+        f"--board default --content-file {rule_file} --category <gotcha|convention>`.\n"
     ) in prompt
+    for inline in INLINE_WORKER_TEXT:
+        assert inline not in prompt, inline
 
 
 HISTORY_ENTRIES = tuple(
