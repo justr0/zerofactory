@@ -876,8 +876,8 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                     self.assertEqual(exit_code(args_list), 2)
                     self.assertEqual(seen, [])
 
-    def test_cli_block_uses_trusted_execution_context_only(self):
-        """Block forwards worker context, but never invents an execution ID."""
+    def test_cli_block_never_invents_an_execution_id(self):
+        """Block forwards the worker context, but never invents an execution ID."""
         token = "trusted-execution-token"
         with (
             patch.dict(
@@ -919,18 +919,43 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             self._run_cli(["block", "zf-task", "--actor", "zf-builder"])
         self.assertIsNone(move.call_args.args[1].worker_execution_id)
 
-        # Block intentionally has no caller-supplied execution-ID option.
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.parser.parse_args(
-                [
-                    "block",
-                    "zf-task",
-                    "--actor",
-                    "zf-builder",
-                    "--execution-id",
-                    token,
-                ]
+    def test_cli_block_carries_the_dispatch_token(self):
+        """The token on the command wins over another worker's token in the environment."""
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+
+        task_id, token = "zf-block-token", "d" * 32
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, metadata, created_at, updated_at) "
+                "VALUES (?, 'Fix the banner', 'running', 'zf-builder', ?, 1, 1)",
+                (task_id, json.dumps({"worker_execution_id": token})),
             )
+        args = [
+            "block",
+            task_id,
+            "--reason",
+            "review-required",
+            "--actor",
+            "zf-builder",
+        ]
+        real_move = zf_cli._move_task
+        results = []
+
+        def record(task_id, req):
+            results.append(real_move(task_id, req))
+            return results[-1]
+
+        with (
+            patch.dict(os.environ, {EXECUTION_ID_ENV: "c" * 32}),
+            patch.object(zf_cli, "_move_task", side_effect=record),
+            redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as ignored:
+                self._run_cli(args)
+            self.assertEqual(ignored.exception.code, 1)
+            self.assertTrue(results[-1]["ignored"])
+            self._run_cli([*args, "--execution-id", token])
+            self.assertFalse(results[-1].get("ignored"))
 
     def test_cli_block_reports_pending_teardown_truthfully(self):
         with patch.object(

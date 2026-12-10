@@ -408,6 +408,18 @@ def is_unattended_approvals_enabled(
     return False
 
 
+def _drop_stale_scratch_files(*files: Path) -> None:
+    """Remove a previous dispatch's per-task files.
+
+    The prompts hand worker text over as a file, so a command run without a
+    fresh write must fail on the missing file instead of posting the earlier
+    round's text under this dispatch's token.
+    """
+    for file in files:
+        with suppress(OSError):
+            file.unlink(missing_ok=True)
+
+
 def spawn_agent_worker(
     task_id: str,
     title: str,
@@ -556,6 +568,15 @@ def spawn_agent_worker(
     except Exception:
         task_meta = {}
 
+    # The gateway that runs a worker's shell commands was started by an earlier
+    # worker, so its environment can carry a stale dispatch token. The commands
+    # below spell this dispatch's token out themselves.
+    execution_flag = (
+        f" --execution-id {task_meta['worker_execution_id']}"
+        if task_meta.get("worker_execution_id")
+        else ""
+    )
+
     if assignee == "zf-reviewer":
         target_branch = ""
         if board_slug:
@@ -606,9 +627,9 @@ def spawn_agent_worker(
             else ""
         )
         reviewer_approved_action = (
-            f"run `hermes zerofactory block {task_id} --reason 'approved'` (Auto-Merge is ACTIVE: the dispatcher will automatically merge this PR into the target branch upon your approval; DO NOT mark done yourself)."
+            f"run `hermes zerofactory block {task_id} --reason 'approved'{execution_flag}` (Auto-Merge is ACTIVE: the dispatcher will automatically merge this PR into the target branch upon your approval; DO NOT mark done yourself)."
             if automerge_enabled
-            else f"run `hermes zerofactory block {task_id} --reason 'approved'` (the task will be assigned to human for review/merge, and the dispatcher will automatically move the task to 'done' once merged on GitHub; DO NOT mark done yourself)."
+            else f"run `hermes zerofactory block {task_id} --reason 'approved'{execution_flag}` (the task will be assigned to human for review/merge, and the dispatcher will automatically move the task to 'done' once merged on GitHub; DO NOT mark done yourself)."
         )
         reviewer_tracked_dispatch_block = (
             "🚨 CRITICAL: CONFIRM YOUR DISPATCH IS STILL TRACKED BEFORE ANY GITHUB WRITE\n"
@@ -624,6 +645,7 @@ def spawn_agent_worker(
             / "scratch"
             / f"zf-reviewer-memory-{task_id}.md"
         )
+        _drop_stale_scratch_files(rule_file)
         prompt = (
             f"Task ID: {task_id}\n"
             f"Title: {title}\n"
@@ -655,9 +677,9 @@ def spawn_agent_worker(
             f"   - In your review comment or summary, include a line: `GOTCHA: <rule>` or `CONVENTION: <rule>` (the system will auto-record it).\n"
             f"   - Or write the rule to {rule_file} and run: `hermes zerofactory memory add --board {board_slug or 'default'} --content-file {rule_file} --category <gotcha|convention>`.\n"
             f"6. When finished, record ONE verdict with `hermes zerofactory block {task_id} --reason ...`:\n"
-            f"   - Defects remain (in ANY round, including Round {max_review_rounds}): run `hermes zerofactory block {task_id} --reason 'changes-requested'` (never use `--reason 'approved'` while defects remain). The dispatcher owns the round budget: it routes Round 1 back to the builder and, at Round {max_review_rounds}, hands the merge decision to the review-cap arbiter, or parks the task Human blocked when arbitration is off. Never hand a defect to a human yourself.\n"
+            f"   - Defects remain (in ANY round, including Round {max_review_rounds}): run `hermes zerofactory block {task_id} --reason 'changes-requested'{execution_flag}` (never use `--reason 'approved'` while defects remain). The dispatcher owns the round budget: it routes Round 1 back to the builder and, at Round {max_review_rounds}, hands the merge decision to the review-cap arbiter, or parks the task Human blocked when arbitration is off. Never hand a defect to a human yourself.\n"
             f"   - Code passes: {reviewer_approved_action}\n"
-            f"   - Code passes, but the repository requires a human's explicit merge authorization (check its AGENTS.md): do not record 'approved'. Post your comment with the sentence `No code changes requested.` and run `hermes zerofactory block {task_id} --reason 'human-gate'`. The task then waits for the human merge decision instead of going back to the builder.\n"
+            f"   - Code passes, but the repository requires a human's explicit merge authorization (check its AGENTS.md): do not record 'approved'. Post your comment with the sentence `No code changes requested.` and run `hermes zerofactory block {task_id} --reason 'human-gate'{execution_flag}`. The task then waits for the human merge decision instead of going back to the builder.\n"
             f"   - The `Review Round` header above is the only round count that applies. Earlier comments on this PR may say 'Round 2 of 2' or 'cap reached'; they were written under an older budget and are superseded.\n"
             f"7. Provide a clear review summary.\n"
         )
@@ -692,10 +714,14 @@ def spawn_agent_worker(
         bug_title_file = scratch / f"zf-orchestrator-bug-title-{task_id}.md"
         bug_body_file = scratch / f"zf-orchestrator-bug-body-{task_id}.md"
         reason_file = scratch / f"zf-orchestrator-reason-{task_id}.md"
-        execution_flag = (
-            f" --execution-id {task_meta['worker_execution_id']}"
-            if task_meta.get("worker_execution_id")
-            else ""
+        _drop_stale_scratch_files(
+            interview_file,
+            spec_file,
+            memory_file,
+            guidance_file,
+            bug_title_file,
+            bug_body_file,
+            reason_file,
         )
 
         if is_recovery:
@@ -724,7 +750,7 @@ def spawn_agent_worker(
                 f"   hermes zerofactory report-bug --task {task_id} --title-file {bug_title_file} --body-file {bug_body_file}\n"
                 f"OTHER FAILURE REQUIRING HUMAN (include your findings):\n"
                 f"   If the task requires credentials, external infrastructure, or human intervention:\n"
-                f"   hermes zerofactory block {task_id} --reason-file {reason_file}\n"
+                f"   hermes zerofactory block {task_id} --reason-file {reason_file}{execution_flag}\n"
             )
         elif is_egm_drafting:
             prior_draft = (
@@ -752,7 +778,7 @@ def spawn_agent_worker(
                 f"     * Run hermes zerofactory comment {task_id} --body-file {interview_file} --interview-question --author zf-orchestrator{execution_flag}\n"
                 f"       Put a clear, targeted question alone on the first line (no heading or label). On later lines, optionally add clear, mutually exclusive choices as `- [ ] **Option A:** Details`, etc., and `**Documentation Context:**` with relevant citations.\n"
                 f"     * Only after the comment succeeds, request the human interview:\n"
-                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator\n"
+                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator{execution_flag}\n"
                 f"     * Finish your turn cleanly (DO NOT proceed with spec drafting until answered).\n\n"
                 f"3. DRAFT TECHNICAL SPECIFICATION & COMMIT TO SUBSTRATE:\n"
                 f"   - If all requirements are clear, draft a comprehensive technical specification including:\n"
@@ -853,14 +879,7 @@ def spawn_agent_worker(
             / "scratch"
             / f"zf-goldfish-audit-{task_id}.md"
         )
-        # The gateway that runs the auditor's shell commands was started by an
-        # earlier worker, so its environment can carry a stale dispatch token. The
-        # documented command carries this dispatch's token itself.
-        execution_flag = (
-            f" --execution-id {task_meta['worker_execution_id']}"
-            if task_meta.get("worker_execution_id")
-            else ""
-        )
+        _drop_stale_scratch_files(audit_report_path)
         goal_instructions = (
             f"Your role as Spec Auditor (zf-goldfish):\n"
             f"You are the Goldfish Auditor in the Sequential EGM Triage Pipeline (Revision Round {revision_count}).\n"

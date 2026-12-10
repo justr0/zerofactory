@@ -201,6 +201,8 @@ ORCHESTRATOR_COMMANDS = {
             "hermes zerofactory update task-context --specification-file {spec}{flag}",
             "hermes zerofactory memory add --board default --content-file {memory} "
             "--category decision",
+            "hermes zerofactory move task-context triage --assignee human "
+            "--actor zf-orchestrator{flag}",
         ),
     ),
     "grill": (
@@ -218,7 +220,7 @@ ORCHESTRATOR_COMMANDS = {
             "hermes zerofactory recover task-context --guidance-file {guidance}",
             "hermes zerofactory report-bug --task task-context --title-file {bug_title} "
             "--body-file {bug_body}",
-            "hermes zerofactory block task-context --reason-file {reason}",
+            "hermes zerofactory block task-context --reason-file {reason}{flag}",
         ),
     ),
 }
@@ -268,9 +270,8 @@ def test_orchestrator_passes_text_through_files(tmp_path, monkeypatch, variant, 
         assert command.format(**_scratch_files(tmp_path), flag=flag) in prompt
     for inline in INLINE_WORKER_TEXT:
         assert inline not in prompt, inline
-    assert prompt.count(f"--execution-id {token}") == (
-        2 if token and variant == "drafting" else 0
-    )
+    expected = {"drafting": 3, "recovery": 1}.get(variant, 0) if token else 0
+    assert prompt.count(f"--execution-id {token}") == expected
 
 
 def test_reviewer_records_rules_through_a_file(tmp_path, monkeypatch):
@@ -289,6 +290,39 @@ def test_reviewer_records_rules_through_a_file(tmp_path, monkeypatch):
     ) in prompt
     for inline in INLINE_WORKER_TEXT:
         assert inline not in prompt, inline
+
+
+STALE_FILES = {
+    "zf-orchestrator": (
+        {"egm": True, "revision_count": 0},
+        [
+            f"zf-orchestrator-{part}-task-context.md"
+            for part in _ORCHESTRATOR_FILES.values()
+        ],
+    ),
+    "zf-reviewer": (None, ["zf-reviewer-memory-task-context.md"]),
+    "zf-goldfish": ({"egm": True}, ["zf-goldfish-audit-task-context.md"]),
+}
+
+
+@pytest.mark.parametrize("role", sorted(STALE_FILES))
+def test_spawn_drops_the_previous_dispatch_files(tmp_path, monkeypatch, role):
+    """A command run without a fresh write fails on the missing file."""
+    metadata, names = STALE_FILES[role]
+    with patch("paths.get_hermes_home", return_value=tmp_path / "hermes"):
+        scratch = (
+            worker_spawner._paths.get_hermes_profiles_root()
+            / role
+            / "cache"
+            / "scratch"
+        )
+    scratch.mkdir(parents=True)
+    for name in names:
+        (scratch / name).write_text("Previous round", encoding="utf-8")
+
+    _spawn_triage_prompt(tmp_path, role, monkeypatch, metadata=metadata)
+
+    assert [path.name for path in scratch.iterdir()] == []
 
 
 HISTORY_ENTRIES = tuple(

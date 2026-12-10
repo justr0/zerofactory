@@ -598,6 +598,7 @@ def register(ctx: Any):
             default=None,
             help="Actor executing block (defaults to HERMES_PROFILE or 'user')",
         )
+        p_block.add_argument("--execution-id", default=None, help=handoff_token_help)
 
         # comment
         p_comment = subparsers.add_parser("comment", help="Add a comment to a task")
@@ -1499,7 +1500,9 @@ def register(ctx: Any):
                 status="blocked",
                 actor=actor,
                 reason=reason,
-                worker_execution_id=resolve_worker_execution_id(actor=actor),
+                worker_execution_id=resolve_worker_execution_id(
+                    getattr(args, "execution_id", None), actor=actor
+                ),
             )
             res = _move_task(args.task_id, req)
             if res.get("ignored"):
