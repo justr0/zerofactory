@@ -7,16 +7,20 @@ shim modules that re-export ``globalThis.__HERMES_*__`` namespaces, and
 code ranges onto those shims, then evaluates one blob ``import()``. The fake
 ``ctx.rest`` door records calls and forwards them to the real
 ``/api/plugins/zerofactory`` backend behind the shared HTTP bridge.
+
+A second host copy loads from a ``file://`` URL — the shape of the Hermes
+Desktop Electron renderer — with the plugin source injected by the test, and
+proves the bundle's inline stylesheet styles the board where the absolute
+link href cannot resolve.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 import pytest
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from tests.e2e.test_dashboard_ui_playwright import (
     _build_test_app,
@@ -32,183 +36,24 @@ STYLESHEET_SELECTOR = (
     'link[rel="stylesheet"][href="/dashboard-plugins/zerofactory/dist/style.css"]'
 )
 
-# importSpecifierRe() from apps/desktop/src/contrib/runtime-loader.ts.
-BARE_SPECIFIER_RE = re.compile(r"(from\s*|import\s*\(\s*|import\s+)(['\"])([^'\"]+)\2")
-_REGEX_KEYWORD_RE = re.compile(
-    r"^(?:await|case|delete|do|else|in|instanceof|new|of|return|throw|typeof|void|yield)$"
+INLINE_STYLE_SELECTOR = "style[data-zerofactory-stylesheet]"
+
+# Static imports as Rollup emits them into the single-file ES module: hoisted
+# to the top, one after another, and never inside a dynamic import() (asserted
+# below), so a header reader returns the same bare-specifier set as the
+# loader's full string/comment-aware scanner.
+_STATIC_IMPORT_RE = re.compile(
+    r'\s*import\s*(?:[^;]*?\bfrom\s*)?(["\'])([^"\']+)\1\s*;?'
 )
-_WORD_RE = re.compile(r"[A-Za-z0-9_$]")
-
-
-def _is_regex_start(source: str, slash: int) -> bool:
-    """Port of the loader's isRegexStart (division vs regex-literal heuristic)."""
-    j = slash - 1
-    while j >= 0 and source[j].isspace():
-        j -= 1
-    if j < 0:
-        return True
-    prev = source[j]
-    if prev in ("+", "-"):
-        return j == 0 or source[j - 1] != prev
-    if prev in (")", "]", "'", '"', "`"):
-        return False
-    if prev == "}":
-        return True
-    if _WORD_RE.match(prev):
-        k = j
-        while k >= 0 and _WORD_RE.match(source[k]):
-            k -= 1
-        if k >= 0 and source[k] == ".":
-            return False
-        return bool(_REGEX_KEYWORD_RE.match(source[k + 1 : j + 1]))
-    return True
-
-
-def _regex_end(source: str, slash: int) -> int:
-    """Port of the loader's regexEnd (end offset of a regex literal, or -1)."""
-    j = slash + 1
-    in_class = False
-    while j < len(source):
-        char = source[j]
-        if char == "\\":
-            j += 2
-        elif char == "\n":
-            return -1
-        elif char == "[":
-            in_class = True
-            j += 1
-        elif char == "]":
-            in_class = False
-            j += 1
-        elif char == "/" and not in_class:
-            j += 1
-            while j < len(source) and re.match(r"[A-Za-z]", source[j]):
-                j += 1
-            return j
-        else:
-            j += 1
-    return -1
-
-
-def _code_ranges(source: str) -> list[tuple[int, int]]:
-    """Port of the loader's codeRanges (code offsets, string/comment text excluded)."""
-    ranges: list[tuple[int, int]] = []
-    stack: list[str] = []
-    state = "code"
-    code_start = 0
-    i = 0
-
-    def close_code(end: int) -> None:
-        if end > code_start:
-            ranges.append((code_start, end))
-
-    while i < len(source):
-        char = source[i]
-        nxt = source[i + 1] if i + 1 < len(source) else ""
-
-        if state == "code":
-            if char == "/" and nxt == "/":
-                close_code(i)
-                state = "line-comment"
-                i += 2
-            elif char == "/" and nxt == "*":
-                close_code(i)
-                state = "block-comment"
-                i += 2
-            elif char in ("'", '"'):
-                close_code(i)
-                state = "single" if char == "'" else "double"
-                i += 1
-            elif char == "`":
-                close_code(i)
-                stack.append("template")
-                state = "template"
-                i += 1
-            elif char == "/":
-                end = _regex_end(source, i) if _is_regex_start(source, i) else -1
-                if end > 0:
-                    close_code(i)
-                    i = end
-                    code_start = i
-                else:
-                    i += 1
-            elif char == "}" and stack and stack[-1] == "expr":
-                close_code(i)
-                stack.pop()
-                state = "template"
-                i += 1
-            else:
-                i += 1
-            continue
-
-        if state == "line-comment":
-            if char == "\n":
-                state = "code"
-                code_start = i
-            i += 1
-            continue
-
-        if state == "block-comment":
-            if char == "*" and nxt == "/":
-                i += 2
-                state = "code"
-                code_start = i
-            else:
-                i += 1
-            continue
-
-        if state in ("single", "double"):
-            if char == "\\":
-                i += 2
-            elif char == ("'" if state == "single" else '"'):
-                i += 1
-                state = "code"
-                code_start = i
-            elif char == "\n":
-                i += 1
-                state = "code"
-                code_start = i
-            else:
-                i += 1
-            continue
-
-        # Template-literal text.
-        if char == "\\":
-            i += 2
-        elif char == "$" and nxt == "{":
-            stack.append("expr")
-            state = "code"
-            i += 2
-            code_start = i
-        elif char == "`":
-            stack.pop()
-            state = "code"
-            i += 1
-            code_start = i
-        else:
-            i += 1
-
-    close_code(len(source))
-    return ranges
 
 
 def _bare_import_specifiers(source: str) -> set[str]:
-    """Bare specifiers the loader would see (matches inside strings excluded)."""
-    ranges = _code_ranges(source)
-
-    def in_code(at: int) -> bool:
-        for start, end in ranges:
-            if at < start:
-                return False
-            if at < end:
-                return True
-        return False
-
-    return {
-        match.group(3)
-        for match in BARE_SPECIFIER_RE.finditer(source)
-        if match.group(3) and in_code(match.start())
-    }
+    """Bare specifiers of the hoisted static import header."""
+    found, pos = set(), 0
+    while match := _STATIC_IMPORT_RE.match(source, pos):
+        found.add(match.group(2))
+        pos = match.end()
+    return found
 
 
 HOST_HTML = r"""<!doctype html>
@@ -219,8 +64,8 @@ HOST_HTML = r"""<!doctype html>
 </head>
 <body class="bg-slate-950 text-slate-100">
   <div id="root"></div>
-  <script src="/assets/react.js"></script>
-  <script src="/assets/react-dom.js"></script>
+  <script src="__BRIDGE_ORIGIN__/assets/react.js"></script>
+  <script src="__BRIDGE_ORIGIN__/assets/react-dom.js"></script>
   <script>
     // Host globals, laid out like apps/desktop/src/sdk/runtime.ts pluginNamespaces().
     window.__HERMES_REACT__ = window.React;
@@ -404,17 +249,28 @@ HOST_HTML = r"""<!doctype html>
             method: (opts.method || "GET").toUpperCase(),
             body: opts.body,
           });
-          const response = await fetch("/api/plugins/zerofactory" + path, {
+          // Mirror the real transports: ctx.rest receives the plugin's plain
+          // object and both of them JSON.stringify it for the wire.
+          const wireBody =
+            opts.body === undefined ? undefined : JSON.stringify(opts.body);
+          const response = await fetch("__BRIDGE_ORIGIN__/api/plugins/zerofactory" + path, {
             method: (opts.method || "GET").toUpperCase(),
             headers:
-              opts.body !== undefined ? { "Content-Type": "application/json" } : undefined,
-            body: opts.body,
+              wireBody !== undefined ? { "Content-Type": "application/json" } : undefined,
+            body: wireBody,
           });
           const text = await response.text();
           if (!response.ok) {
             const error = new Error(response.status + ": " + text);
             error.statusCode = response.status;
-            throw error;
+            // ipcRenderer wraps the Electron transport's rejection as
+            // `Error invoking remote method 'hermes:api': Error: <status>:
+            // <body>`; offer both shell shapes via the ipcWrapped flag.
+            throw (window.__ZF_TEST__.ipcWrapped
+              ? new Error(
+                  "Error invoking remote method 'hermes:api': Error: " + error.message
+                )
+              : error);
           }
           return text ? JSON.parse(text) : {};
         },
@@ -433,11 +289,15 @@ HOST_HTML = r"""<!doctype html>
       return import(url);
     }
 
-    window.__ZF_TEST__.boot = async function () {
+    window.__ZF_TEST__.boot = async function (injectedSource) {
       const record = window.__ZF_TEST__;
-      const response = await fetch("/desktop/plugin.js");
-      if (!response.ok) throw new Error("plugin.js fetch failed: " + response.status);
-      const mod = await loadDesktopPlugin(await response.text());
+      let source = injectedSource;
+      if (source === undefined) {
+        const response = await fetch("__BRIDGE_ORIGIN__/desktop/plugin.js");
+        if (!response.ok) throw new Error("plugin.js fetch failed: " + response.status);
+        source = await response.text();
+      }
+      const mod = await loadDesktopPlugin(source);
       record.plugin = mod.default;
       record.plugin.register(makePluginContext());
       const route = record.contributions.find((c) => c.area === "routes");
@@ -463,8 +323,48 @@ HOST_HTML = r"""<!doctype html>
 </html>"""
 
 
+def _host_page(bridge_origin: str = "", auto_boot: bool = True) -> str:
+    """The synthetic Desktop host page.
+
+    ``bridge_origin`` points the page's classic script tags and rest door at
+    an absolute origin (the file:// host copy cannot use relative URLs), and
+    ``auto_boot=False`` leaves booting to the test, which injects the plugin
+    source (a file:// document cannot fetch the bridge).
+    """
+    html = HOST_HTML.replace("__BRIDGE_ORIGIN__", bridge_origin.rstrip("/"))
+    if not auto_boot:
+        html = html.replace("    window.__ZF_TEST__.boot();\n", "")
+    return html
+
+
 def _build_desktop_host_app():
     app = _build_test_app()
+
+    # The file:// host copy fetches the bridge cross-origin with an opaque
+    # ("null") origin, so make the test door permissive like the Webapp's
+    # plugin asset serving.
+    @app.middleware("http")
+    async def _permissive_cors(request, call_next):
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        return response
+
+    @app.options("/{rest:path}")
+    def _cors_preflight(rest: str):
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "*",
+                "Access-Control-Allow-Headers": "*",
+            },
+        )
+
+    @app.get("/dashboard-plugins/zerofactory/dist/style.css")
+    def _stylesheet():
+        return FileResponse(
+            REPO_ROOT / "dashboard" / "dist" / "style.css", media_type="text/css"
+        )
 
     @app.get("/desktop/plugin.js")
     def _plugin():
@@ -472,7 +372,7 @@ def _build_desktop_host_app():
 
     @app.get("/desktop", response_class=HTMLResponse)
     def _host():
-        return HOST_HTML
+        return _host_page()
 
     return app
 
@@ -502,6 +402,9 @@ def test_desktop_plugin_bundle_contract():
     specifiers = _bare_import_specifiers(source)
     assert specifiers <= ALLOWED_BARE_SPECIFIERS, specifiers
     assert {"react", "@hermes/plugin-sdk"} <= specifiers
+    # Single-file: every dynamic import is inlined, so the one-blob loader
+    # never sees an import() call to rewrite.
+    assert "import(" not in source
 
     # The default export contract survives minification (quote style varies
     # by minifier: oxc emits backtick strings).
@@ -513,7 +416,7 @@ def test_desktop_plugin_bundle_contract():
 
 
 def test_desktop_plugin_host_loads_board_playwright(
-    api_client, default_board, monkeypatch
+    api_client, default_board, monkeypatch, tmp_path
 ):
     sync_api = pytest.importorskip("playwright.sync_api")
     expect = sync_api.expect
@@ -591,7 +494,10 @@ def test_desktop_plugin_host_loads_board_playwright(
                 for call in rest_calls
             )
 
-            # Creating a task keeps the POST method and the call site's JSON body.
+            # Creating a task keeps the POST method and the call site's JSON
+            # body, handed to ctx.rest as the plain object the real transports
+            # serialize themselves — a pre-serialized string recorded here
+            # would be double-encoded on the wire.
             page.get_by_role("button", name="+ New Task").click()
             page.get_by_placeholder("e.g. Implement caching layer for Redis").fill(
                 "Desktop SDK task"
@@ -604,13 +510,13 @@ def test_desktop_plugin_host_loads_board_playwright(
                 for call in record["restCalls"]
                 if call["method"] == "POST" and call["path"] == "/tasks"
             ]
-            assert (
-                created
-                and json.loads(created[-1]["body"])["title"] == "Desktop SDK task"
-            )
+            assert created and isinstance(created[-1]["body"], dict)
+            assert created[-1]["body"]["title"] == "Desktop SDK task"
 
             # A non-OK result rejects with the server's message (detail, then
-            # error), surfaced by the UI through the shared error contract.
+            # error), surfaced by the UI through the shared error contract —
+            # for both shell shapes: the Webapp's plain `<status>: <body>`
+            # rejection and the Electron ipcRenderer-wrapped one.
             def reject_with(payload):
                 def handler(route):
                     if route.request.method != "POST":
@@ -622,30 +528,40 @@ def test_desktop_plugin_host_loads_board_playwright(
             def tasks_matcher(url):
                 return url.endswith("/api/plugins/zerofactory/tasks")
 
-            for field, message in (
-                ("detail", "Desktop rest contract: detail wins"),
-                ("error", "Desktop rest contract: error fallback"),
-            ):
-                page.get_by_role("button", name="+ New Task").click()
-                handler = reject_with({field: message})
-                page.route(tasks_matcher, handler)
-                page.get_by_placeholder("e.g. Implement caching layer for Redis").fill(
-                    f"{field} contract task"
+            for ipc_wrapped in (False, True):
+                page.evaluate(
+                    "(wrapped) => { window.__ZF_TEST__.ipcWrapped = wrapped; }",
+                    ipc_wrapped,
                 )
-                page.get_by_role("button", name="Create Task").click()
-                expect(
-                    page.get_by_text("Failed to create task: " + message)
-                ).to_be_visible()
-                page.unroute(tasks_matcher, handler)
-                page.get_by_role("button", name="Cancel").click()
+                for field, message in (
+                    ("detail", "Desktop rest contract: detail wins"),
+                    ("error", "Desktop rest contract: error fallback"),
+                ):
+                    page.get_by_role("button", name="+ New Task").click()
+                    handler = reject_with({field: message})
+                    page.route(tasks_matcher, handler)
+                    page.get_by_placeholder(
+                        "e.g. Implement caching layer for Redis"
+                    ).fill(f"{field} contract task")
+                    page.get_by_role("button", name="Create Task").click()
+                    expect(
+                        page.get_by_text("Failed to create task: " + message)
+                    ).to_be_visible()
+                    page.unroute(tasks_matcher, handler)
+                    page.get_by_role("button", name="Cancel").click()
+            page.evaluate("() => { window.__ZF_TEST__.ipcWrapped = false; }")
 
-            # Stylesheet lifecycle: exactly one link, one more after a hot
-            # reload re-register, gone after the recorded dispose hooks run.
+            # Stylesheet lifecycle: exactly one link and one inline style, one
+            # more of each after a hot reload re-register, gone after the
+            # recorded dispose hooks run.
             stylesheet = page.locator(STYLESHEET_SELECTOR)
+            inline_style = page.locator(INLINE_STYLE_SELECTOR)
             expect(stylesheet).to_have_count(1)
+            expect(inline_style).to_have_count(1)
             contributions_before = len(_test_record(page)["contributions"])
             page.evaluate("() => window.__ZF_TEST__.reRegister()")
             expect(stylesheet).to_have_count(1)
+            expect(inline_style).to_have_count(1)
             record = _test_record(page)
             assert len(record["contributions"]) == contributions_before + 2
             assert record["contributions"][-2:] == [
@@ -670,8 +586,65 @@ def test_desktop_plugin_host_loads_board_playwright(
                 "() => window.__ZF_TEST__.disposers.splice(0).forEach((dispose) => dispose())"
             )
             expect(stylesheet).to_have_count(0)
+            expect(inline_style).to_have_count(0)
             page.evaluate("() => window.__ZF_TEST__.reRegister()")
             expect(stylesheet).to_have_count(1)
+            expect(inline_style).to_have_count(1)
+
+            # The injected stylesheet text really styles the board (Tailwind
+            # preflight box-sizing), not just a present-but-dead link element.
+            # The stylesheet is @scope-wrapped around .zerofactory-root, whose
+            # bare selectors match descendants only, so read a descendant.
+            assert (
+                page.locator(".zerofactory-root div").first.evaluate(
+                    "el => getComputedStyle(el).boxSizing"
+                )
+                == "border-box"
+            )
+
+            # Hermes Desktop's renderer is a file:// document: the absolute
+            # link href cannot resolve there, so the board must be styled by
+            # the inline style the bundle carries. Load a second host copy
+            # from a file:// URL, inject the plugin source (a file:// page
+            # cannot fetch the bridge), and let its rest door run against the
+            # bridge through the permissive-CORS test app.
+            host_path = tmp_path / "desktop-host.html"
+            host_path.write_text(
+                _host_page(bridge_origin=f"http://127.0.0.1:{port}", auto_boot=False),
+                encoding="utf-8",
+            )
+            file_page = browser.new_page()
+            file_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            file_page.goto(host_path.as_uri())
+            file_page.evaluate(
+                "source => window.__ZF_TEST__.boot(source)",
+                PLUGIN_JS.read_text(encoding="utf-8"),
+            )
+            file_page.get_by_text("Desktop host kanban task", exact=True).wait_for(
+                timeout=15000
+            )
+            file_link = file_page.locator(STYLESHEET_SELECTOR)
+            file_inline = file_page.locator(INLINE_STYLE_SELECTOR)
+            expect(file_link).to_have_count(1)
+            expect(file_inline).to_have_count(1)
+            file_root = file_page.locator(".zerofactory-root")
+            expect(file_root).to_have_count(1)
+            board_div = file_page.locator(".zerofactory-root div").first
+            assert (
+                board_div.evaluate("el => getComputedStyle(el).boxSizing")
+                == "border-box"
+            )
+            file_page.evaluate(
+                "() => window.__ZF_TEST__.disposers.splice(0).forEach((dispose) => dispose())"
+            )
+            expect(file_link).to_have_count(0)
+            expect(file_inline).to_have_count(0)
+            assert (
+                board_div.evaluate("el => getComputedStyle(el).boxSizing")
+                == "content-box"
+            )
+            assert file_page.evaluate("() => window.__ZF_TEST__.errors") == []
+            file_page.close()
 
             assert _test_record(page)["errors"] == []
             assert page_errors == [], f"Uncaught page errors: {page_errors}"

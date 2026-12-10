@@ -19,10 +19,17 @@ const stripApiBase = (url) =>
 
 // The desktop REST door rejects with `Error("<status>: <body text>")`. Keep
 // the dashboard hosts' error contract (standalone.jsx throws the server's
-// `detail || error || statusText`).
+// `detail || error || statusText`). On Hermes Desktop the rejection arrives
+// wrapped by ipcRenderer as `Error invoking remote method 'hermes:api':
+// Error: <status>: <body>`, so strip that wrapper before parsing the status
+// prefix (the app's own error-page-text.ts does the same).
 const restErrorMessage = (error) => {
   const message = error instanceof Error && error.message ? error.message : String(error);
-  const body = message.replace(/^\d{3}:\s*/, "");
+  const unwrapped = message.replace(
+    /^Error invoking remote method '[^']+': Error: /,
+    ""
+  );
+  const body = unwrapped.replace(/^\d{3}:\s*/, "");
   if (body.startsWith("{")) {
     try {
       const data = JSON.parse(body);
@@ -45,7 +52,12 @@ export const fetchJSON = async (url, options = {}) => {
   try {
     return await rest(stripApiBase(url), {
       method: options.method,
-      body: options.body,
+      // ctx.rest serializes `body` itself (both transports run
+      // JSON.stringify(request.body)), while call sites hand us an already
+      // JSON.stringify'd string. Hand the object back so the wire body is
+      // not a double-encoded string literal ("Input should be a valid
+      // dictionary or object to extract fields from").
+      body: options.body === undefined ? undefined : JSON.parse(options.body),
     });
   } catch (error) {
     throw new Error(restErrorMessage(error));

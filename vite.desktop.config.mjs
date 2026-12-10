@@ -38,7 +38,9 @@ export default defineConfig({
     rollupOptions: {
       external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', '@hermes/plugin-sdk'],
       output: {
-        inlineDynamicImports: true,
+        // Single file for the runtime loader (inlineDynamicImports is the
+        // deprecated spelling of this option in Vite 8).
+        codeSplitting: false,
         // Vite's lib-ESM default keeps whitespace and region comments
         // (minify resolves to {compress, mangle, codegen: false}); the disk
         // plugin ships as one minified file, so minify fully and drop the
