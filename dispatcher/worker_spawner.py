@@ -408,6 +408,18 @@ def is_unattended_approvals_enabled(
     return False
 
 
+def _drop_stale_scratch_files(*files: Path) -> None:
+    """Remove a previous dispatch's per-task files.
+
+    The prompts hand worker text over as a file, so a command run without a
+    fresh write must fail on the missing file instead of posting the earlier
+    round's text under this dispatch's token.
+    """
+    for file in files:
+        with suppress(OSError):
+            file.unlink(missing_ok=True)
+
+
 def spawn_agent_worker(
     task_id: str,
     title: str,
@@ -624,6 +636,7 @@ def spawn_agent_worker(
             / "scratch"
             / f"zf-reviewer-memory-{task_id}.md"
         )
+        _drop_stale_scratch_files(rule_file)
         prompt = (
             f"Task ID: {task_id}\n"
             f"Title: {title}\n"
@@ -692,6 +705,15 @@ def spawn_agent_worker(
         bug_title_file = scratch / f"zf-orchestrator-bug-title-{task_id}.md"
         bug_body_file = scratch / f"zf-orchestrator-bug-body-{task_id}.md"
         reason_file = scratch / f"zf-orchestrator-reason-{task_id}.md"
+        _drop_stale_scratch_files(
+            interview_file,
+            spec_file,
+            memory_file,
+            guidance_file,
+            bug_title_file,
+            bug_body_file,
+            reason_file,
+        )
         execution_flag = (
             f" --execution-id {task_meta['worker_execution_id']}"
             if task_meta.get("worker_execution_id")
@@ -752,7 +774,7 @@ def spawn_agent_worker(
                 f"     * Run hermes zerofactory comment {task_id} --body-file {interview_file} --interview-question --author zf-orchestrator{execution_flag}\n"
                 f"       Put a clear, targeted question alone on the first line (no heading or label). On later lines, optionally add clear, mutually exclusive choices as `- [ ] **Option A:** Details`, etc., and `**Documentation Context:**` with relevant citations.\n"
                 f"     * Only after the comment succeeds, request the human interview:\n"
-                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator\n"
+                f"       hermes zerofactory move {task_id} triage --assignee human --actor zf-orchestrator{execution_flag}\n"
                 f"     * Finish your turn cleanly (DO NOT proceed with spec drafting until answered).\n\n"
                 f"3. DRAFT TECHNICAL SPECIFICATION & COMMIT TO SUBSTRATE:\n"
                 f"   - If all requirements are clear, draft a comprehensive technical specification including:\n"
@@ -853,6 +875,7 @@ def spawn_agent_worker(
             / "scratch"
             / f"zf-goldfish-audit-{task_id}.md"
         )
+        _drop_stale_scratch_files(audit_report_path)
         # The gateway that runs the auditor's shell commands was started by an
         # earlier worker, so its environment can carry a stale dispatch token. The
         # documented command carries this dispatch's token itself.
