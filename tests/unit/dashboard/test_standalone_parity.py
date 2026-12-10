@@ -9,7 +9,44 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
-from fastapi.routing import APIRoute
+
+
+def _plugin_route_pairs(application, api: str) -> set[tuple[str, str]]:
+    """Every ``(method, path)`` the application serves below ``api``.
+
+    FastAPI <= 0.128 flattens ``include_router()`` children into the parent's
+    route list. Newer FastAPI (>= 0.167) keeps an opaque ``_IncludedRouter``
+    wrapper per include and flattens lazily, so recurse through the wrapper's
+    original router and its include prefix. Attribute access stays guarded so
+    the walk also works on generations that flatten eagerly.
+    """
+    pairs: set[tuple[str, str]] = set()
+
+    def walk(routes, prefix: str) -> None:
+        for route in routes:
+            if type(route).__name__ == "_IncludedRouter":
+                context = getattr(route, "include_context", None)
+                inner_prefix = getattr(context, "prefix", "") or ""
+                walk(
+                    getattr(getattr(route, "original_router", None), "routes", []),
+                    prefix + inner_prefix,
+                )
+                continue
+            path = getattr(route, "path", None)
+            if not isinstance(path, str):
+                continue
+            full_path = prefix + path
+            methods = getattr(route, "methods", None)
+            if methods and full_path.startswith(api):
+                for method in methods:
+                    pairs.add((method, full_path.removeprefix(api)))
+                continue
+            nested = getattr(route, "routes", None)
+            if nested:
+                walk(nested, full_path)
+
+    walk(application.routes, "")
+    return pairs
 
 
 def test_standalone_ui_wires_every_management_surface(initialized_db, default_board):
@@ -50,12 +87,7 @@ def test_standalone_ui_wires_every_management_surface(initialized_db, default_bo
     for path in ui_routes:
         assert path in script or path in html, path
 
-    routes = {
-        (method, route.path.removeprefix(api))
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith(api)
-        for method in route.methods
-    }
+    routes = _plugin_route_pairs(app, api)
     required = {
         ("GET", "/tasks"),
         ("POST", "/tasks"),
