@@ -853,11 +853,15 @@ def test_goldfish_template_posts_audits_but_cannot_change_board_state():
     """The auditor's terminal exists for its audit; every other command is denied."""
     from fnmatch import fnmatchcase
 
-    template = yaml.safe_load(
-        (PM.get_plugin_root() / "templates" / "zf-goldfish" / "config.yaml").read_text(
-            encoding="utf-8"
-        )
+    # This tree's template: in a task worktree get_plugin_root() resolves to the
+    # primary checkout, whose working tree can be older than the tree under test.
+    template_path = (
+        Path(__file__).resolve().parents[2]
+        / "templates"
+        / "zf-goldfish"
+        / "config.yaml"
     )
+    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
     assert template["toolsets"] == ["file", "terminal"]
     assert "terminal" not in template["agent"]["disabled_toolsets"]
 
