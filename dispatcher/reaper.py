@@ -665,14 +665,13 @@ def _park_live_turn_failure(
 ) -> bool:
     """Park a task whose session turn outlived the bounded wait.
 
-    A re-dispatch would put a second writer into the worktree, and the
-    orchestrator recovery route re-spawns one, so the only safe outcome is a
-    human park. Mirrors the permanent-failure accounting otherwise.
+    A re-dispatch would put a second writer into the worktree, so the only
+    safe outcome is a human park. Mirrors the permanent-failure accounting.
     """
     reason = (
         f"{failure} (attempt {attempts}/{limit}); the execution's session turn "
-        f"is still running {LIVE_TURN_WAIT_SECONDS}s after the failure and the "
-        "gateway stop did not confirm it ended, so no retry may attach to "
+        f"is still running {LIVE_TURN_WAIT_SECONDS}s after its detection and "
+        "the gateway stop did not confirm it ended, so no retry may attach to "
         "the worktree; task parked for human review"
     )
     prior_failure = meta.get("last_worker_failure")
@@ -686,10 +685,8 @@ def _park_live_turn_failure(
         "failed_at": now,
         "worker_execution_id": worker_execution_id,
     }
-    # The park retires the execution token, but the turn may still be running:
-    # keep the two-writers evidence in its own fence so an operator Recover
-    # cannot re-dispatch into the live worktree. ``park_meta`` already carries
-    # meta's fence; only a park without one (a timeout intent) builds it.
+    # Keep the two-writers evidence in its own fence: ``park_meta`` already
+    # carries meta's fence; only a park without one builds it.
     if worker_execution_id and read_turn_fence(park_meta) is None:
         park_meta[TURN_FENCE_KEY] = fence_payload(
             worker_execution_id, snapshot.get("assignee"), now
@@ -707,7 +704,11 @@ def _park_live_turn_failure(
         actor="dispatcher",
         worker_teardown_done=True,
         worker_teardown_snapshot=snapshot,
-        worker_execution_id=worker_execution_id,
+        worker_execution_id=(
+            worker_execution_id
+            if _worker_execution_id(meta) == worker_execution_id
+            else None
+        ),
         comment=f"Blocked: {reason}",
         activity=("worker_failed_permanently", reason, now),
     ):
@@ -734,18 +735,17 @@ def _failure_turn_verdict(
 ) -> str:
     """Gate between a recorded worker failure and a dispatchable task.
 
-    Returns ``"proceed"`` when the failed execution has no live session turn
-    (the caller applies the failure exactly as before), ``"wait"`` inside the
-    bounded wait, or ``"parked"`` past it. A live turn is stopped through its
-    profile gateway first; only a stop the gateway cannot confirm waits.
+    Returns ``"proceed"`` when the failed execution has no live session turn,
+    ``"wait"`` inside the bounded wait, or ``"parked"`` past it. A live turn
+    is stopped through its profile gateway first; only a stop the gateway
+    cannot confirm waits.
     """
     execution_id = worker_execution_id or _worker_execution_id(meta)
     if not execution_id:
         return "proceed"
     # The fence is the wait state: its fixed anchor bounds the wait. A
-    # committed timeout intent carries its own fixed anchor and a metadata
-    # snapshot the application CAS depends on: never rewrite the row while
-    # one is pending.
+    # committed timeout intent carries its own fixed anchor: never rewrite
+    # the row while one is pending.
     pending_timeout = meta.get("pending_worker_timeout")
     intent_anchor = (
         pending_timeout.get("timed_out_at")
@@ -758,13 +758,11 @@ def _failure_turn_verdict(
     anchor = intent_anchor or (fence["anchor"] if fence else now)
     if not execution_turn_is_live(execution_id, profile, anchor, now=now):
         # The turn is over by the one definition: a fence recorded by an
-        # earlier wait has served its purpose and must not outlive it. The
-        # caller's transition removes it — a separate write here would change
-        # the row under the pending teardown snapshot.
+        # earlier wait has served its purpose and must not outlive it.
         meta[TURN_FENCE_KEY] = None
         return "proceed"
-    # Stop the turn where it runs before anything re-queues the task: the
-    # gateway interrupt reaches the writer even with the worker process gone.
+    # Stop the turn before anything re-queues the task: the gateway interrupt
+    # reaches the writer even with the worker process gone.
     if stop_execution_turn(execution_id, profile) is True:
         meta[TURN_FENCE_KEY] = None
         return "proceed"
@@ -2515,79 +2513,30 @@ def reap_active_workers(
                 )
                 else "todo"
             )
-            # The same two-writers rule as the failure paths: the supported
-            # gateway stop is attempted first; only an unconfirmed stop waits
-            # or parks, anchored on this detection, not on the row's age.
-            if worker_execution_id and execution_turn_is_live(
-                worker_execution_id,
-                curr_asgn or None,
-                int(row["updated_at"] or now),
-                now=now,
-            ):
-                if stop_execution_turn(worker_execution_id, curr_asgn or None) is True:
-                    pass  # Confirmed over: the orphan recovery below proceeds.
-                else:
-                    fence = read_turn_fence(meta)
-                    if fence is None:
-                        # Keep the two-writers evidence on the task: the park
-                        # this may become, and any operator requeue after it,
-                        # must not lose the live turn behind the missing
-                        # process evidence.
-                        set_turn_fence(
-                            cursor,
-                            task_id,
-                            fence_payload(worker_execution_id, curr_asgn or None, now),
-                        )
-                        detection = now
-                    else:
-                        detection = fence["anchor"]
-                    if not turn_wait_expired(detection, now=now):
-                        _log.warning(
-                            "Reaper: deferring orphan recovery for task %s: its "
-                            "session turn is still live without any process "
-                            "evidence and the gateway stop did not confirm it "
-                            "ended; no worker may attach until it is over",
-                            task_id,
-                        )
-                        continue
-                    orphan_reason = (
-                        "Orphaned running task whose session turn is still live "
-                        f"{LIVE_TURN_WAIT_SECONDS}s after the last dispatcher "
-                        "evidence; the gateway stop did not confirm it ended, so "
-                        "the task was parked instead of recovered"
-                    )
-                    cursor.execute(
-                        "UPDATE tasks SET status = 'blocked', assignee = 'human', "
-                        "blocked_reason = ?, updated_at = ? WHERE "
-                        f"{timeout_snapshot_where}",
-                        (
-                            orphan_reason,
-                            now,
-                            task_id,
-                            *(row[column] for column in timeout_snapshot_columns),
-                        ),
-                    )
-                    if cursor.rowcount == 1:
-                        if worker_execution_id:
-                            set_turn_fence(
-                                cursor,
-                                task_id,
-                                read_turn_fence(meta)
-                                or fence_payload(
-                                    worker_execution_id,
-                                    curr_asgn or None,
-                                    detection,
-                                ),
-                            )
-                        cursor.execute(
-                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed_permanently', ?, ?)",
-                            (task_id, orphan_reason, now),
-                        )
-                    _log.warning(
-                        "Task %s parked: its session turn outlived the orphan wait",
-                        task_id,
-                    )
+            # The same stop/wait/park decision as the failure paths, keyed on
+            # the fence identity when the accepted handoff already stripped
+            # the execution token: the fence's fixed anchor bounds the wait;
+            # without one, liveness anchors at this detection.
+            fence = read_turn_fence(meta)
+            turn_execution = (
+                fence["worker_execution_id"] if fence is not None else None
+            ) or worker_execution_id
+            if turn_execution:
+                turn_verdict = _failure_turn_verdict(
+                    conn,
+                    task_id,
+                    meta,
+                    now,
+                    profile=(fence["profile"] if fence is not None else None)
+                    or curr_asgn
+                    or None,
+                    reason="Orphaned running task (no active worker process or session)",
+                    snapshot=teardown_snapshot,
+                    worker_execution_id=turn_execution,
+                )
+                if turn_verdict == "parked":
                     reaped += 1
+                if turn_verdict != "proceed":
                     continue
             owns_orphan_transaction = not conn.in_transaction
             try:
@@ -2612,7 +2561,7 @@ def reap_active_workers(
                     if curr_asgn == "zf-reviewer"
                     else {}
                 )
-                if worker_execution_id:
+                if turn_execution:
                     # The turn is over by the one definition, or the stop just
                     # confirmed it: the fence has served its purpose and is
                     # dropped with the recovery's own transition.

@@ -508,6 +508,7 @@ class TestTaskRecovery(unittest.TestCase):
             )
             saved = json.loads(raw_meta)
             self.assertIsInstance(saved.pop("last_recovered_at"), int)
+            self.assertEqual(bool(saved.pop("previous_execution_turn", None)), race)
             self.assertEqual(saved, {**evidence, "recovered_by": "user"})
             worker.stdin.close()
             os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)

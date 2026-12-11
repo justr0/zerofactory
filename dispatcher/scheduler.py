@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from contextvars import copy_context
 from importlib import import_module
 
@@ -10333,38 +10333,6 @@ def _route_pr_to_reviewer(
     return True
 
 
-def _rewrite_task_metadata_cas(
-    cursor: sqlite3.Cursor,
-    conn: sqlite3.Connection,
-    task_id: str,
-    mutate,
-) -> None:
-    """Apply ``mutate`` to the row's current metadata behind a compare-and-set."""
-    row_meta_row = cursor.execute(
-        "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row_meta_row is None:
-        return
-    raw = (
-        row_meta_row["metadata"]
-        if isinstance(row_meta_row, sqlite3.Row)
-        else row_meta_row[0]
-    )
-    try:
-        current = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        return
-    if not isinstance(current, dict):
-        return
-    mutate(current)
-    with suppress(sqlite3.Error):
-        cursor.execute(
-            "UPDATE tasks SET metadata = ? WHERE id = ? AND metadata IS ?",
-            (json.dumps(current), task_id, raw),
-        )
-        conn.commit()
-
-
 def _packaging_turn_is_clear(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
@@ -10378,71 +10346,71 @@ def _packaging_turn_is_clear(
     """Whether packaging may touch the worktree without a live session turn.
 
     Returns ``(clear, row, meta)`` and the caller must carry the returned
-    snapshots forward: the gate's own compare-and-set cleanup changes the
-    stored metadata, and this pass's later guarded writes match against them.
-    The token is the accepted handoff's execution id, kept as the durable turn
-    fence with a fixed anchor — also the bounded wait's anchor, the same
-    decision as the failure and orphan paths; past the bound the task parks
-    with the fence preserved, so an operator requeue cannot resume packaging
-    into the live worktree.
+    snapshots forward: the gate's compare-and-set writes change the stored
+    metadata, and this pass's later guarded writes match against them. The
+    token is the accepted handoff's execution id, kept as the durable turn
+    fence with a fixed anchor across packaging retries — a clear observation
+    is not proof that a queued follow-up cannot start — and that fence is
+    also the bounded wait's anchor; past the bound the task parks with the
+    fence preserved, so no requeue resumes packaging into the live worktree.
     """
 
-    def _refresh() -> tuple[sqlite3.Row | dict[str, Any], dict[str, Any]]:
-        # The CAS cleanup committed new metadata; re-read so this pass's own
-        # snapshot checks bind to what is stored now, not to the stale scan.
-        latest = cursor.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        if latest is None:
-            return row, meta
+    def _abort_ownership_changed(what: str) -> tuple[bool, Any, dict[str, Any]]:
+        steps.end("skip", f"task ownership changed while the turn {what} ran")
+        _log.warning(
+            "Task %s packaging aborted: the task changed while the turn %s ran",
+            task_id,
+            what,
+        )
+        return False, row, meta
+
+    def _cas_fence(mutate) -> tuple[bool, dict[str, Any]]:
+        """Apply ``mutate`` behind the original packaging snapshot's CAS; ``False`` means the row changed while the gate ran: this pass must abort before any worktree mutation."""
+        next_meta = dict(meta)
+        mutate(next_meta)
+        where, expected = _review_poll_snapshot(row)
         try:
-            latest_meta = json.loads(latest["metadata"] or "{}")
-        except (TypeError, ValueError):
-            return row, meta
-        if not isinstance(latest_meta, dict):
-            return row, meta
-        return latest, latest_meta
+            cursor.execute(
+                f"UPDATE tasks SET metadata = ? WHERE {where}",
+                (json.dumps(next_meta), *expected),
+            )
+            owned = cursor.rowcount == 1
+        except sqlite3.Error:
+            owned = False
+        conn.commit()
+        return owned, (next_meta if owned else meta)
 
     fence = read_turn_fence(meta)
-    if fence is not None:
-        # The fence's fixed anchor decides liveness: a row known-live at
-        # detection cannot slide back to idle on a later poll, and a row
-        # that was already idle (or closed) at detection never blocks.
-        turn_token = fence["worker_execution_id"]
-        turn_profile = fence["profile"] or assignee
-        if not execution_turn_is_live(
-            turn_token, turn_profile, fence["anchor"], now=now
-        ):
-            _rewrite_task_metadata_cas(
-                cursor,
-                conn,
-                task_id,
-                lambda current: current.pop(TURN_FENCE_KEY, None),
-            )
-            return True, *_refresh()
-    else:
+    if fence is None:
         turn_token = meta.get("worker_execution_id") or meta.get(
             "builder_completion_reported"
         )
         if not isinstance(turn_token, str) or not turn_token:
             return True, row, meta
-        if not execution_turn_is_live(turn_token, assignee, now, now=now):
-            return True, row, meta
-        # First detection: fix the anchor so later polls cannot idle the row
-        # while Hermes rate-limits its activity writes to once a minute. The
-        # fence rides the branch's own metadata write below — a separate CAS
-        # here would invalidate the park's compare-and-set snapshot.
         fence = fence_payload(turn_token, assignee, now)
+        if not execution_turn_is_live(turn_token, assignee, now, now=now):
+            # First sight of the token: record the fence with a fixed anchor
+            # so a queued follow-up cannot start unguarded, and later polls
+            # cannot idle the row under Hermes's rate-limited activity writes.
+            owned, next_meta = _cas_fence(
+                lambda current: current.__setitem__(TURN_FENCE_KEY, fence)
+            )
+            if not owned:
+                return _abort_ownership_changed("fence record")
+            meta = next_meta
+            row = dict(row, metadata=json.dumps(next_meta))
+            return True, row, meta
     turn_token = fence["worker_execution_id"]
     turn_profile = fence["profile"] or assignee
+    if not execution_turn_is_live(turn_token, turn_profile, fence["anchor"], now=now):
+        # A clear observation is not proof that a queued follow-up cannot
+        # start: the fence identity stays, and every pass rechecks it here.
+        return True, row, meta
     if stop_execution_turn(turn_token, turn_profile) is True:
-        _rewrite_task_metadata_cas(
-            cursor,
-            conn,
-            task_id,
-            lambda current: current.pop(TURN_FENCE_KEY, None),
-        )
-        return True, *_refresh()
+        owned, next_meta = _cas_fence(lambda current: current.pop(TURN_FENCE_KEY, None))
+        if not owned:
+            return _abort_ownership_changed("stop")
+        return True, dict(row, metadata=json.dumps(next_meta)), next_meta
     if turn_wait_expired(fence["anchor"], now=now):
         turn_reason = (
             "The builder execution's session turn is still live "
@@ -10480,12 +10448,9 @@ def _packaging_turn_is_clear(
             )
         return False, row, meta
 
-    _rewrite_task_metadata_cas(
-        cursor,
-        conn,
-        task_id,
-        lambda current: current.__setitem__(TURN_FENCE_KEY, fence),
-    )
+    if read_turn_fence(meta) is None:
+        # First detection: fix the bounded wait's anchor at this detection.
+        _cas_fence(lambda current: current.__setitem__(TURN_FENCE_KEY, fence))
     steps.end("skip", "live session turn; packaging waits for it within the bound")
     _log.warning(
         "Task %s defers packaging: its session turn is still live after the "
@@ -10532,12 +10497,10 @@ def _package_and_open_pr(
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
     # Same two-writers rule as the failure paths, on the successful handoff:
-    # a follow-up turn started around the completion report can still be
-    # editing the worktree that precommit, commit, push and the review are
-    # about to consume. The turn is stopped through the worker profile's
-    # gateway; packaging waits out any turn the stop cannot confirm within a
-    # bound and parks past it. The gate's CAS cleanup rewrites the stored
-    # metadata, so this pass carries the returned snapshots forward.
+    # a follow-up turn can still be editing the worktree that precommit,
+    # commit, push and the review consume. The turn is stopped through the
+    # worker profile's gateway; packaging waits out any turn the stop cannot
+    # confirm within a bound and parks past it.
     turn_clear, row, meta = _packaging_turn_is_clear(
         conn, cursor, row, meta, task_id, assignee, now, steps
     )

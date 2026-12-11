@@ -72,8 +72,8 @@ def ensure_previous_turn_is_over(
     The fence carries the live-turn evidence across requeues and
     ``last_worker_failure`` is the fallback anchor for a turn that turned live
     after its failure was booked. The guard stops the turn through the worker
-    profile's gateway and refuses — logged, retried next cycle once the turn is
-    over — only when the stop cannot confirm the turn ended.
+    profile's gateway and refuses — logged, retried next cycle once the turn
+    is over — only when the stop cannot confirm the turn ended.
 
     ``clear_stale_fence=False`` skips the cleanup write, for the dispatch
     loop's gate before a compare-and-set on the scanned row.

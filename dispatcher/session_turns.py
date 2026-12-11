@@ -5,24 +5,23 @@ worker failed: a background-process notification starts a follow-up turn in the
 same gateway-hosted session and it keeps editing the worktree (incident
 2026-12-10, task zf-jz-3c534604). The supported cross-process interrupt is the
 owner-side ``session.interrupt`` RPC, dialed through ``connect_gateway`` with
-the Hermes home at the worker profile directory and confirmed by the gateway
-reporting the session no longer running (verified against a real gateway with
-a fake provider: the turn of a SIGKILLed worker client was interrupted and its
-tool process reaped). ONE definition of "may still be live" decides every
-check: a row of the worker profile's ``sessions`` table carrying the
-execution-id token, with ``ended_at`` null and ``last_activity_at`` later than
-the anchor minus the dispatcher cycle interval. Never the task's
-``metadata.sessions`` entry; an open row with only older activity is idle. The
-lookup fails closed: a read error, an ambiguous transcript, or any other
-unverifiable state reads as live, never as permission to write.
+the Hermes home at the worker profile directory, addressed to the owner id
+``session.resume`` returns, and confirmed by the gateway reporting the session
+no longer running. ONE definition of "may still be live" decides every check:
+a row of the worker profile's ``sessions`` table carrying the execution-id
+token, with ``ended_at`` null and ``last_activity_at`` later than the anchor
+minus the dispatcher cycle interval. Never the task's ``metadata.sessions``
+entry; an open row with only older activity is idle. The lookup fails closed:
+a read error, an ambiguous transcript, or any other unverifiable state reads as
+live, never as permission to write.
 
 Once a check has positively identified the turn as live, the task records the
 durable turn fence (``TURN_FENCE_KEY``) — token, profile and a fixed anchor,
 as task metadata of its own, separate from ``last_worker_failure`` and the
 retry budget; its anchor is also the bounded wait's anchor. The fence survives
 operator requeues and accepted completions, and clears only once the turn is
-confirmed over: a successful scan with no live match, or a gateway stop that
-reports the session no longer running.
+confirmed over: a successful no-live-match scan, or a stop reporting the
+session no longer running.
 """
 
 from __future__ import annotations
@@ -44,18 +43,18 @@ if __package__ == "dispatcher":
 else:
     from ..paths import resolve_profile_state_db  # type: ignore
 
-#: How much older than the anchor an open row's activity may be before the row
-#: is idle: the dispatcher cycle interval, since a failure is recorded up to
-#: one cycle after the worker actually exited.
+#: How much older than the anchor an open row's activity may be before it is
+#: idle: the dispatcher cycle interval, since a failure is recorded up to one
+#: cycle after the worker actually exited.
 LIVE_TURN_ACTIVITY_MARGIN_SECONDS = DISPATCH_INTERVAL_SECONDS
 
-#: Bounded wait (seconds) across dispatcher cycles before a still-live turn is
-#: treated as a permanent failure instead of a delay.
+#: Bounded wait (seconds) across dispatcher cycles before a still-live turn
+#: becomes a permanent failure instead of a delay.
 LIVE_TURN_WAIT_SECONDS = 600
 
-#: Task metadata that keeps "the previous execution's session turn may still be
-#: live" apart from ``last_worker_failure`` and the retry budget. Payload:
-#: ``{"worker_execution_id", "profile", "anchor"}`` with a fixed anchor.
+#: Task metadata that keeps "the previous execution's session turn may still
+#: be live" apart from ``last_worker_failure`` and the retry budget, with the
+#: payload ``{"worker_execution_id", "profile", "anchor"}`` and a fixed anchor.
 TURN_FENCE_KEY = "previous_execution_turn"
 
 #: Scan verdicts. ``live``: an open session row carries the dispatch token.
@@ -119,13 +118,13 @@ def scan_execution_turn(
     if conn is None:
         # A missing transcript cannot host the execution's session; an
         # unreadable one (corrupt/locked) leaves the answer unknown.
-        if state_db is not None and not Path(state_db).expanduser().resolve().is_file():
+        if not Path(state_db).expanduser().resolve().is_file():
             return TURN_CLEAR, None
         return TURN_UNVERIFIED, None
     match: tuple[str, object, object] | None = None
     try:
         # A readable database without the transcript schema carries no
-        # evidence of any dispatch: a successful no-match, not unreadable.
+        # dispatch evidence: a successful no-match, not unreadable.
         tables = {
             row[0]
             for row in conn.execute(
@@ -147,9 +146,8 @@ def scan_execution_turn(
         ).fetchall()
         for (session_id,) in candidates:
             # Newest valid header wins, the way the established stop lookup
-            # resolves the execution: iterate the cursor to the first valid
-            # header — malformed header-like messages are skipped, never
-            # allowed to hide an older valid one, whatever their number.
+            # resolves the execution: malformed header-like messages are
+            # skipped, never allowed to hide an older valid one.
             token = None
             for (content,) in conn.execute(
                 "SELECT content FROM messages "
@@ -194,9 +192,8 @@ def execution_turn_is_live(
 ) -> bool:
     """The one definition of a live turn, used by every check: an open profile
     session row carrying the dispatch token whose activity is later than
-    ``anchor_ts`` minus the dispatcher cycle interval. An open row with only
-    older activity is idle; an ambiguous or unreadable transcript is live.
-    """
+    ``anchor_ts`` minus the dispatcher cycle interval; an ambiguous or
+    unreadable transcript is live."""
     if type(anchor_ts) is not int or anchor_ts <= 0:
         return False
     verdict, session = scan_execution_turn(execution_id, profile, state_db=state_db)
@@ -305,9 +302,8 @@ def stop_execution_turn(execution_id: str, profile: str | None) -> bool | None:
 
     Dials the worker profile's own gateway and issues the owner-side
     ``session.interrupt`` RPC, then confirms the session no longer reports a
-    running turn. ``True``: confirmed over. ``None``: unknown (unreadable
-    transcript, gateway unreachable) — callers fall back to the bounded wait.
-    ``False``: delivered but the turn kept running.
+    running turn. ``True``: confirmed over. ``None``: unknown — callers fall
+    back to the bounded wait. ``False``: delivered but the turn kept running.
     """
     verdict, session = scan_execution_turn(execution_id, profile)
     if verdict == TURN_CLEAR:
@@ -365,15 +361,20 @@ async def _interrupt_via_gateway(profile_home: Path, session_id: str) -> bool | 
             )
             if not snapshot.get("running"):
                 return True
+            # ``session.resume`` resolves a transcript segment to its logical
+            # owner and names that owner in the reply; the interrupt and the
+            # confirmation must address the returned owner, not the transcript
+            # id this lookup asked about.
+            owner_id = snapshot.get("session_id") or session_id
             generation = snapshot.get("execution_generation")
             _log.info(
                 "Interrupting live session turn %s (execution generation %s)",
-                session_id,
+                owner_id,
                 generation,
             )
             await client.rpc(
                 "session.interrupt",
-                session_id=session_id,
+                session_id=owner_id,
                 execution_generation=generation,
                 _timeout=_RPC_TIMEOUT_SECONDS,
             )
@@ -381,7 +382,7 @@ async def _interrupt_via_gateway(profile_home: Path, session_id: str) -> bool | 
                 await asyncio.sleep(1)
                 snapshot = await client.rpc(
                     "session.resume",
-                    session_id=session_id,
+                    session_id=owner_id,
                     omit_messages=True,
                     _timeout=_RPC_TIMEOUT_SECONDS,
                 )
