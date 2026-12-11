@@ -17,6 +17,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 import dispatcher.process_manager as process_manager
 
@@ -461,13 +462,12 @@ def test_move_does_not_transition_while_recorded_worker_remains_alive(initialize
             "dispatcher.process_manager.terminate_process_group", return_value=False
         ) as terminate,
         patch.object(tasks_routes, "transition_task") as transition,
-        pytest.raises(
-            process_manager.WorkerTeardownUnconfirmed,
-            match="Could not confirm worker process-group teardown",
-        ),
+        pytest.raises(HTTPException) as exc_info,
     ):
         tasks_routes.move_task(task_id, TaskMove(status="todo", actor="user"))
 
+    assert exc_info.value.status_code == 409
+    assert "Could not confirm worker process-group teardown" in exc_info.value.detail
     terminate.assert_called_once_with(
         None,
         4242,

@@ -2659,6 +2659,50 @@ def test_move_running_non_marker_stop_refusal_returns_its_own_409(
     assert (after_task, after_activity) == before[:2]
 
 
+def test_move_running_unconfirmed_teardown_stop_refusal_returns_its_own_409(
+    api_client, create_task, initialized_db, monkeypatch
+):
+    """A teardown attempt the stop cannot confirm is a 409, not a 500."""
+    from dispatcher import process_manager as pm
+
+    task_id, url = create_task("Move to todo stops an unconfirmable worker")
+    identity = _windows_worker_identity(initialized_db)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = 4242, started_at = ?, metadata = ? WHERE id = ?",
+            (
+                1_800_000_000,
+                json.dumps(
+                    {
+                        "worker_process_identity": identity,
+                        "worker_execution_id": "execution-current",
+                    }
+                ),
+                task_id,
+            ),
+        )
+    marker = Mock()
+    monkeypatch.setattr(pm, "mark_deliberate_stop", marker)
+    is_alive = Mock(return_value=True)
+    monkeypatch.setattr(pm, "is_pid_alive", is_alive)
+    inspect = Mock(return_value=True)
+    monkeypatch.setattr(pm, "inspect_process_identity", inspect)
+    group_probe = Mock(return_value=False)
+    monkeypatch.setattr(pm, "_worker_process_group_gone", group_probe)
+    terminate_group = Mock(return_value=False)
+    monkeypatch.setattr(pm, "terminate_process_group", terminate_group)
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "Could not confirm worker process-group teardown" in detail
+    marker.assert_called_once()
+    terminate_group.assert_called_once()
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+
+
 def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     api_client, create_task, monkeypatch, attach_builder_execution
 ):

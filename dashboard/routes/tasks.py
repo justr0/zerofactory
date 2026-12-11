@@ -3078,28 +3078,23 @@ def move_task(
                     except WorkerTeardownUnconfirmed as exc:
                         if stop_handoff_for_human:
                             return False
-                        refusal = str(exc)
-                        if (
-                            operator_move
-                            and prev_status == "running"
-                            and not refusal.startswith(
-                                "Could not confirm worker process-group teardown"
-                            )
-                        ):
-                            # The route's own stop refused before any signal,
-                            # transition or write (a marker-write refusal, an
-                            # invalid or unsafe worker target): answer 409
-                            # with the refusal's own message instead of a raw
-                            # server error. A refusal raised after the
-                            # teardown attempt (the worker remained alive; a
-                            # race after a confirmed stop) keeps its raw
-                            # signal, as the pinned stop-guard tests require.
+                        if operator_move and prev_status == "running":
+                            # Any typed refusal of the route's own stop (a
+                            # marker-write refusal, an invalid or unsafe
+                            # worker target, an unconfirmed teardown)
+                            # answers 409 with the refusal's own message
+                            # instead of a raw server error. A refusal
+                            # raised after a confirmed stop comes from the
+                            # transition below (a race) and stays loud
+                            # there.
                             raise HTTPException(
                                 status_code=409,
-                                detail=refusal
-                                or (
-                                    "The worker stop for this move was "
-                                    "refused; nothing was changed."
+                                detail=(
+                                    str(exc)
+                                    or (
+                                        "The worker stop for this move was "
+                                        "refused; nothing was changed."
+                                    )
                                 ),
                             ) from exc
                         raise
