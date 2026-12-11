@@ -2197,23 +2197,29 @@ def _legacy_manual_close_renewal_event(
     return None
 
 
-def _operator_running_move_execution_conflict(
+def _running_move_execution_conflict(
     status: object,
     current_worker_execution_id: object,
     supplied_worker_execution_id: object | None = None,
     *,
     field_supplied: bool = False,
+    compare_supplied: bool = True,
 ) -> str | None:
-    """The operator conflict for a move of a running row, from the locked row.
+    """The execution conflict for a move of a running row, from the locked row.
 
     Decided from the row's status and current execution id alone — never from
     residual worker evidence or the target status. A running row without a
     current execution id cannot record the confirmed worker stop every move
     out of it depends on (a same-status move would still rewrite packaging
     state such as ``awaiting_pr``), so the move is refused before any
-    teardown, lookup or write, naming Recover as the way to requeue. A
-    supplied execution id (an empty string or JSON null included) must match
-    the row's current one; only an absent field is omitted.
+    teardown, lookup or write, naming Recover as the way to requeue. That
+    holds for every actor that is not reporting as a tracked worker: an
+    operator or the automation actors ``system`` and ``dispatcher``. A
+    tracked agent's own report is the separate worker-report ownership
+    contract, acknowledged or parked below. A supplied execution id (an
+    empty string or JSON null included) must match the row's current one;
+    only an absent field is omitted, and comparing a supplied id stays
+    operator-specific.
     """
     if status != "running":
         return None
@@ -2225,7 +2231,11 @@ def _operator_running_move_execution_conflict(
             "record a confirmed worker stop; nothing was changed. Use Recover "
             "to requeue the task."
         )
-    if field_supplied and supplied_worker_execution_id != current_worker_execution_id:
+    if (
+        compare_supplied
+        and field_supplied
+        and supplied_worker_execution_id != current_worker_execution_id
+    ):
         return (
             "The supplied worker_execution_id does not match the task's "
             "current worker execution; nothing was changed."
@@ -2310,7 +2320,7 @@ def move_task(
             # --no-pr guard, the checkout guard and the GitHub authorization
             # below: the move cannot proceed past any of them, so report the
             # execution conflict instead of a refusal it would never reach.
-            execution_conflict = _operator_running_move_execution_conflict(
+            execution_conflict = _running_move_execution_conflict(
                 done_snapshot["status"],
                 done_meta.get("worker_execution_id"),
                 req.worker_execution_id,
@@ -2373,27 +2383,41 @@ def move_task(
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute(move_query, (task_id,))
         curr = cursor.fetchone()
-        if curr is not None and operator_move:
-            # The operator contract for a running row, decided first from the
-            # locked row's status and execution id alone: before the Done
-            # authorization snapshot mismatch below, the pending-checkout
-            # guard, every target-specific guard and preflight, stop handling
-            # and any write. No current execution comes first, then a supplied
-            # mismatch. A tracked agent's own running report is not an
-            # operator move and is acknowledged later as a distinct case.
-            locked_meta = {}
+        locked_meta = {}
+        if curr is not None:
+            # The locked row's metadata is parsed once here, with the same
+            # object check as the Done preflight, and passed to the move
+            # below.
             try:
                 locked_meta = json.loads(curr["metadata"] or "{}")
-            except Exception:
-                pass
-            execution_conflict = _operator_running_move_execution_conflict(
-                curr["status"],
-                locked_meta.get("worker_execution_id"),
-                req.worker_execution_id,
-                field_supplied="worker_execution_id" in req.model_fields_set,
-            )
-            if execution_conflict is not None:
-                raise HTTPException(status_code=409, detail=execution_conflict)
+            except (TypeError, ValueError):
+                locked_meta = {}
+            if not isinstance(locked_meta, dict):
+                locked_meta = {}
+            # A tracked agent's move is its worker report: the separate
+            # worker-report ownership contract below acknowledges or parks
+            # it, so the row's execution conflict does not refuse it here.
+            is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
+            if not is_agent_actor:
+                # The row's execution conflict, decided first from the locked
+                # row's status and execution id alone: before the Done
+                # authorization snapshot mismatch below, the pending-checkout
+                # guard, every target-specific guard and preflight, stop
+                # handling and any write. No current execution comes first,
+                # and it holds for every non-report actor — an operator or
+                # the automation actors ``system`` and ``dispatcher`` — since
+                # a same-status move of a detached packaging row would
+                # otherwise rewrite packaging state such as ``awaiting_pr``
+                # silently. A supplied mismatch is an operator check.
+                execution_conflict = _running_move_execution_conflict(
+                    curr["status"],
+                    locked_meta.get("worker_execution_id"),
+                    req.worker_execution_id,
+                    field_supplied="worker_execution_id" in req.model_fields_set,
+                    compare_supplied=operator_move,
+                )
+                if execution_conflict is not None:
+                    raise HTTPException(status_code=409, detail=execution_conflict)
         if done_snapshot is not None and (
             curr is None
             or tuple(curr) != tuple(done_snapshot)
@@ -2411,12 +2435,9 @@ def move_task(
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
         prev_status = curr["status"]
-        meta_raw = curr["metadata"] if "metadata" in curr.keys() else "{}"
-        meta = {}
-        try:
-            meta = json.loads(meta_raw or "{}")
-        except Exception:
-            pass
+        # The locked row's metadata was parsed once above, with the same
+        # object check as the Done preflight; reuse it here.
+        meta = locked_meta
         _require_checkout_provisioned(meta, "moving this task")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         move_t0 = log_step_start(
@@ -2453,7 +2474,7 @@ def move_task(
         worker_teardown_snapshot = {
             "status": prev_status,
             "assignee": curr["assignee"],
-            "metadata": meta_raw,
+            "metadata": curr["metadata"],
         }
         if "worker_pid" in curr.keys():
             worker_teardown_snapshot["worker_pid"] = curr["worker_pid"]
@@ -2528,7 +2549,6 @@ def move_task(
             ):
                 meta.pop("triage_phase", None)
                 meta_updated = True
-        is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
         is_orchestrator_actor = req.actor == "zf-orchestrator"
 
         # 'done' is strictly terminal. An agent reporting completion (builder/
@@ -3322,6 +3342,15 @@ def move_task(
                     # are unchanged.
                     if prev_status != "running":
                         raise
+                    if operator_human_move:
+                        # A Move to Human keeps the unconfirmed response
+                        # shape whether the typed refusal comes from its
+                        # stop or from the transition, carrying the
+                        # refusal's own message as the reason; ordinary
+                        # Todo/Blocked refusals answer 409 with the message
+                        # as detail below.
+                        unconfirmed_stop_detail = str(exc) or None
+                        return unconfirmed_worker_stop_result()
                     conn.rollback()
                     raise HTTPException(
                         status_code=409,

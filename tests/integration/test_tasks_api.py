@@ -2779,6 +2779,103 @@ def test_move_replacement_race_refusal_returns_its_own_409(
     assert _persisted_activity(task_id) == before[1]
 
 
+@pytest.mark.parametrize("actor", ["system", "dispatcher"])
+def test_move_running_automation_actor_detached_packaging_conflict(
+    api_client, create_task, initialized_db, monkeypatch, actor
+):
+    """A non-operator move hits the same no-current-execution contract.
+
+    The missing-execution check is scoped to the row, not the actor: a
+    same-status automation move of a detached packaging row would otherwise
+    rewrite packaging state such as awaiting_pr silently, so it answers 409
+    naming Recover, with the whole row — metadata included — unchanged.
+    """
+    from unittest.mock import Mock
+
+    from dispatcher import process_manager as pm
+
+    task_id, url = create_task("Automation actor move contract")
+    _seed_running_row_without_execution(
+        task_id, initialized_db, monkeypatch, row_state="detached"
+    )
+    terminate = Mock(return_value=True)
+    monkeypatch.setattr(pm, "terminate_worker_process", terminate)
+
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "running", "actor": actor})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no current worker execution" in detail
+    assert "Recover" in detail
+    assert _task_snapshot(api_client, task_id, url) == before
+    terminate.assert_not_called()
+
+
+def test_move_human_transition_refusal_keeps_unconfirmed_shape(
+    api_client, create_task, attach_builder_execution, initialized_db
+):
+    """A Move to Human keeps the unconfirmed shape for a transition refusal.
+
+    The ordinary Move to Human stops nothing, so the typed refusal comes
+    straight from the transition's pending-outcome guard: the response keeps
+    the unconfirmed shape with the refusal's own message as the reason, and
+    the row and its activity are unchanged.
+    """
+    task_id, url = create_task("Move to human refused by the pending outcome")
+    attach_builder_execution(
+        task_id,
+        "execution-current",
+        pending_worker_transition={
+            "status": "blocked",
+            "blocked_reason": None,
+            "target_assignee": "human",
+            "metadata_patch": {},
+            "actor": "zf-builder",
+            "comment": None,
+            "worker_execution_id": "execution-stale",
+        },
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "human", "actor": "user"})
+    assert res.status_code == 409, res.text
+    body = res.json()
+    assert body["outcome"] == "unconfirmed"
+    assert "requires confirmed teardown" in body["reason"]
+    assert body["status"] == "running"
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+
+
+@pytest.mark.parametrize("raw_metadata", ["null", "[]"])
+def test_move_running_non_object_metadata_reports_execution_conflict(
+    api_client, create_task, initialized_db, raw_metadata
+):
+    """Non-object metadata cannot reach a .get() on the locked row.
+
+    A running row stored with JSON null or [] carries no worker execution
+    id: the locked metadata is parsed once with the Done preflight's object
+    check, so the move answers the no-current-execution 409 instead of a
+    server error, and nothing about the row changes.
+    """
+    task_id, url = create_task("Non-object metadata move")
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+            (1_800_000_000, raw_metadata, task_id),
+        )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move",
+        json={"status": "blocked", "assignee": "human", "actor": "user"},
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no current worker execution" in detail
+    assert "Recover" in detail
+    assert _task_snapshot(api_client, task_id, url) == before
+
+
 def test_move_running_stop_refusal_returns_its_own_409(
     api_client, create_task, initialized_db, monkeypatch
 ):
