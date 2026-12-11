@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from contextvars import copy_context
 from importlib import import_module
 
@@ -3168,23 +3168,33 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
 
                         # The two-writers gate runs before the dispatcher's
                         # first worktree mutation (checkout provisioning, the
-                        # pre-implementation merge, the spawn); the fence
-                        # clear stays with the spawn-level guard so the claim
-                        # below still matches the scanned metadata.
-                        try:
-                            ensure_previous_turn_is_over(
-                                task_id,
-                                cand_meta,
-                                assignee,
-                                clear_stale_fence=False,
-                            )
-                        except WorkerSpawnRejected:
+                        # pre-implementation merge, the spawn) and again at
+                        # the merge boundary; the fence identity stays.
+                        turn_decision = ensure_previous_turn_is_over(
+                            task_id, cand_meta, assignee, now=now
+                        )
+                        if turn_decision == "park" and _park_for_live_turn(
+                            conn,
+                            cursor,
+                            row,
+                            task_id,
+                            now,
+                            cand_meta,
+                            "the previous execution's session turn is still "
+                            f"live {LIVE_TURN_WAIT_SECONDS}s after its "
+                            "detection and the stop was not confirmed; parked",
+                        ):
+                            continue
+                        if turn_decision != "clear" or not _task_row_authorized(
+                            cursor, row
+                        ):
                             log_step_state(
                                 "dispatch",
                                 task_id,
                                 "deferred",
-                                "the previous execution's session turn is still "
-                                "live; no worker or git write until it is over",
+                                "the previous execution's session turn is "
+                                "still live or the task changed during the "
+                                "stop; no worker or git write until it is over",
                             )
                             continue
 
@@ -3310,6 +3320,23 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     if failed:
                                         continue
                                     if repo_for_task and repo_for_task.exists():
+                                        # Merge boundary: recheck the original
+                                        # fence and the authorized snapshot —
+                                        # no git write past a live turn.
+                                        if ensure_previous_turn_is_over(
+                                            task_id, meta, assignee, now=now
+                                        ) != "clear" or not _task_row_authorized(
+                                            cursor, row
+                                        ):
+                                            log_step_state(
+                                                "dispatch",
+                                                task_id,
+                                                "deferred",
+                                                "the previous execution's "
+                                                "session turn reopened before "
+                                                "the merge; no git write",
+                                            )
+                                            continue
                                         merged_ok, conflict_files, merge_err = (
                                             _disp.pull_and_merge_main(
                                                 Path(workspace_path), repo_for_task
@@ -5055,6 +5082,17 @@ def _owns_committed_snapshot(
         and conn.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone()
         is not None
     )
+
+
+def _task_row_authorized(cursor: sqlite3.Cursor, row: sqlite3.Row | dict) -> bool:
+    """The scanned snapshot still owns the row: no operator move mid-gate."""
+    try:
+        stored = cursor.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (str(row["id"]),)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return stored is not None and stored[0] == row["metadata"]
 
 
 _CHECKOUT_FENCE_ERROR = "task checkout refresh in progress"
@@ -9604,6 +9642,36 @@ def _park_packaging_task(
     )
 
 
+def _park_for_live_turn(
+    conn: sqlite3.Connection,
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row | dict[str, Any],
+    task_id: str,
+    now: int,
+    meta: dict[str, Any],
+    reason: str,
+) -> bool:
+    """Park past the bounded live-turn wait; the fence rides ``meta``."""
+    try:
+        previous = _lock_packaging_snapshot(cursor, row)
+        if previous is None:
+            return False
+        parked = _park_packaging_task(
+            cursor,
+            task_id,
+            now,
+            dict(meta, blocked_reason=reason, blocked_reason_type="stuck"),
+            previous,
+        )
+        conn.commit()
+        return parked
+    except sqlite3.Error as exc:
+        with suppress(sqlite3.Error):
+            conn.rollback()
+        _log.warning("Task %s could not record the live-turn park: %s", task_id, exc)
+        return False
+
+
 def _worker_log_tail(task_id: str, max_chars: int = 4000) -> str:
     """Return a bounded tail of the worker log for blocked-task context."""
     try:
@@ -10387,30 +10455,29 @@ def _packaging_turn_is_clear(
         )
         if not isinstance(turn_token, str) or not turn_token:
             return True, row, meta
+        # First sight of the token: record the fence with a fixed anchor so a
+        # queued follow-up cannot start unguarded and later polls cannot idle
+        # the row under Hermes's rate-limited activity writes.
         fence = fence_payload(turn_token, assignee, now)
-        if not execution_turn_is_live(turn_token, assignee, now, now=now):
-            # First sight of the token: record the fence with a fixed anchor
-            # so a queued follow-up cannot start unguarded, and later polls
-            # cannot idle the row under Hermes's rate-limited activity writes.
-            owned, next_meta = _cas_fence(
-                lambda current: current.__setitem__(TURN_FENCE_KEY, fence)
-            )
-            if not owned:
-                return _abort_ownership_changed("fence record")
-            meta = next_meta
-            row = dict(row, metadata=json.dumps(next_meta))
-            return True, row, meta
+        owned, next_meta = _cas_fence(
+            lambda current: current.__setitem__(TURN_FENCE_KEY, fence)
+        )
+        if not owned:
+            return _abort_ownership_changed("fence record")
+        meta = next_meta
+        row = dict(row, metadata=json.dumps(next_meta))
     turn_token = fence["worker_execution_id"]
     turn_profile = fence["profile"] or assignee
     if not execution_turn_is_live(turn_token, turn_profile, fence["anchor"], now=now):
-        # A clear observation is not proof that a queued follow-up cannot
-        # start: the fence identity stays, and every pass rechecks it here.
+        # A clear scan is not proof no follow-up is queued: the identity
+        # stays, and every pass rechecks it at this boundary.
         return True, row, meta
-    if stop_execution_turn(turn_token, turn_profile) is True:
-        owned, next_meta = _cas_fence(lambda current: current.pop(TURN_FENCE_KEY, None))
-        if not owned:
+    if stop_execution_turn(turn_token, turn_profile, anchor_ts=fence["anchor"]) is True:
+        # A confirmed stop ends the observation, not the identity (the fence
+        # stays for a later retry); an operator move mid-stop aborts the pass.
+        if not _task_row_authorized(cursor, row):
             return _abort_ownership_changed("stop")
-        return True, dict(row, metadata=json.dumps(next_meta)), next_meta
+        return True, row, meta
     if turn_wait_expired(fence["anchor"], now=now):
         turn_reason = (
             "The builder execution's session turn is still live "
@@ -10425,32 +10492,17 @@ def _packaging_turn_is_clear(
             task_id,
             LIVE_TURN_WAIT_SECONDS,
         )
-        try:
-            with conn:
-                previous = _lock_packaging_snapshot(cursor, row)
-                if previous is not None:
-                    park_meta = dict(
-                        meta,
-                        blocked_reason=turn_reason,
-                        blocked_reason_type="stuck",
-                    )
-                    park_meta[TURN_FENCE_KEY] = fence
-                    if _park_packaging_task(cursor, task_id, now, park_meta, previous):
-                        cursor.execute(
-                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'packaging_turn_wait_expired', ?, ?)",
-                            (task_id, turn_reason, now),
-                        )
-        except sqlite3.Error as exc:
-            _log.warning(
-                "Task %s could not record the packaging turn park: %s",
-                task_id,
-                exc,
-            )
+        _park_for_live_turn(
+            conn,
+            cursor,
+            row,
+            task_id,
+            now,
+            meta,
+            turn_reason,
+        )
         return False, row, meta
 
-    if read_turn_fence(meta) is None:
-        # First detection: fix the bounded wait's anchor at this detection.
-        _cas_fence(lambda current: current.__setitem__(TURN_FENCE_KEY, fence))
     steps.end("skip", "live session turn; packaging waits for it within the bound")
     _log.warning(
         "Task %s defers packaging: its session turn is still live after the "

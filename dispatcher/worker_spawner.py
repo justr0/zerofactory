@@ -25,10 +25,11 @@ from .config import (
     resolve_profile_state_db,
 )
 from .session_turns import (
-    clear_turn_fence_in_db,
+    LIVE_TURN_WAIT_SECONDS,
     execution_turn_is_live,
     read_turn_fence,
     stop_execution_turn,
+    turn_wait_expired,
 )
 from .process_manager import (
     IS_WINDOWS,
@@ -58,69 +59,53 @@ class WorkerSpawnRejected(RuntimeError):
     """A worker spawn was safely rejected, before or after process creation."""
 
 
+#: Refusal text shared by the spawn boundaries: an unconfirmed turn must not
+#: share its worktree with the next worker.
+LIVE_TURN_REFUSAL = (
+    "the previous execution's session turn is still live in its profile "
+    "transcript; the gateway stop did not confirm it ended, and attaching "
+    "another worker would put two writers into the worktree"
+)
+
+
 def ensure_previous_turn_is_over(
-    task_id: str,
-    task_meta: dict,
-    assignee: str,
-    steps: "StepTracker | None" = None,
-    *,
-    db_path: "Path | str | None" = None,
-    clear_stale_fence: bool = True,
-) -> None:
-    """Refuse to attach a worker while the previous execution's turn is live.
+    task_id, task_meta, assignee, steps=None, *, now=None
+) -> str:
+    """The shared fixed-anchor stop/wait/park decision at worker boundaries.
 
-    The fence carries the live-turn evidence across requeues and
-    ``last_worker_failure`` is the fallback anchor for a turn that turned live
-    after its failure was booked. The guard stops the turn through the worker
-    profile's gateway and refuses — logged, retried next cycle once the turn
-    is over — only when the stop cannot confirm the turn ended.
-
-    ``clear_stale_fence=False`` skips the cleanup write, for the dispatch
-    loop's gate before a compare-and-set on the scanned row.
+    Returns ``"clear"``, ``"wait"`` inside the bounded wait, or ``"park"``
+    past it. The fence is the one durable identity for the previous
+    execution's turn and stays for the life of the execution, so this guard
+    never writes task metadata.
     """
     fence = read_turn_fence(task_meta)
-    execution_id, profile, anchor = None, None, 0
-    if fence is not None:
-        execution_id = fence["worker_execution_id"]
-        profile = fence["profile"]
-        anchor = fence["anchor"]
-    else:
-        failure = task_meta.get("last_worker_failure")
-        if isinstance(failure, dict):
-            execution_id = failure.get("worker_execution_id")
-            failed_at = failure.get("failed_at")
-            if isinstance(execution_id, str) and execution_id:
-                if type(failed_at) is int and failed_at > 0:
-                    anchor = failed_at
-                profile = failure.get("profile")
-    if not isinstance(execution_id, str) or not execution_id:
-        return
-    if not isinstance(profile, str) or not profile:
-        profile = assignee
-    # Idle or over: the fence has served its purpose; a live turn is stopped
-    # first, and only a confirmed stop lets the worktree change writers.
-    if anchor <= 0 or not execution_turn_is_live(execution_id, profile, anchor):
-        stopped = True
-    else:
-        stopped = stop_execution_turn(execution_id, profile) is True
-    if stopped:
-        if fence is not None and clear_stale_fence:
-            clear_turn_fence_in_db(db_path, task_id)
-        return
-    message = (
-        "the previous execution's session turn is still live in its profile "
-        "transcript; the gateway stop did not confirm it ended, and attaching "
-        "another worker would put two writers into the worktree"
-    )
+    if fence is None:
+        return "clear"
+    execution_id = fence["worker_execution_id"]
+    profile = fence["profile"] or assignee
+    anchor = fence["anchor"]
+    if not execution_turn_is_live(execution_id, profile, anchor, now=now):
+        return "clear"
+    if stop_execution_turn(execution_id, profile, anchor_ts=anchor) is True:
+        return "clear"
+    if turn_wait_expired(anchor, now=now):
+        _log.error(
+            "Refusing to attach worker for task %s: its previous execution's "
+            "session turn outlived the %ss bounded wait (failed execution %s)",
+            task_id,
+            LIVE_TURN_WAIT_SECONDS,
+            execution_id,
+        )
+        return "park"
     if steps is not None:
-        steps.end("blocked", message)
+        steps.end("blocked", LIVE_TURN_REFUSAL)
     _log.error(
         "Refusing to attach worker for task %s: %s (failed execution %s)",
         task_id,
-        message,
+        LIVE_TURN_REFUSAL,
         execution_id,
     )
-    raise WorkerSpawnRejected(message)
+    return "wait"
 
 
 class _WorkerExecFailed(OSError):
@@ -639,9 +624,8 @@ def spawn_agent_worker(
     except Exception:
         task_meta = {}
 
-    ensure_previous_turn_is_over(
-        task_id, task_meta, assignee, steps, db_path=effective_db_path
-    )
+    if ensure_previous_turn_is_over(task_id, task_meta, assignee, steps) != "clear":
+        raise WorkerSpawnRejected(LIVE_TURN_REFUSAL)
 
     # The gateway that runs a worker's shell commands was started by an earlier
     # worker, so its environment can carry a stale dispatch token. The commands
