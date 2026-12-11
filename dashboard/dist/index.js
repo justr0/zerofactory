@@ -2153,7 +2153,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					title: "Precommit, Slop Gate & PR",
 					badge: "Running: packaging",
 					bcolor: "text-sky-100 bg-sky-900/90 border-sky-500/70",
-					desc: "Dispatcher runs .zerofactory/precommit.sh (format ➔ build ➔ tests) and the zero-token Anti-Slop Gate (blocking debuggers, placeholder comments, skipped or assertion-free tests, untested >20-line production diffs, Do Not Touch file edits, and >800-line diffs, up to 3 retries), merges latest main, pushes, and opens a GitHub PR (0 LLM tokens). Workerless packaging gets the spawn grace to proceed; stalled packaging is then recovered so it cannot hold a running slot forever."
+					desc: "Dispatcher runs .zerofactory/precommit.sh (format ➔ build ➔ tests) and the zero-token Anti-Slop Gate (blocking debuggers, placeholder comments, skipped or assertion-free tests, untested >20-line production diffs, Do Not Touch file edits, and >800-line diffs, up to 3 retries), merges latest main, pushes, and opens a GitHub PR (0 LLM tokens). Workerless packaging gets the spawn grace to proceed; stalled packaging is then recovered so it cannot hold a running slot forever. Before committing, packaging also waits out any live session turn from the accepted handoff (bounded wait, then the task parks for a human), so a follow-up turn cannot edit the worktree while it is committed, pushed or reviewed."
 				},
 				{
 					num: "6",
@@ -2280,7 +2280,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					title: "1. Deterministic Reaper (0 Tokens)",
 					badge: "Dispatcher Reaper",
 					badgeColor: "bg-emerald-950 border-emerald-500/70 text-emerald-200",
-					desc: "The built-in dispatcher reaper (dispatcher/reaper.py) audits active processes every 30s without invoking LLMs. Dead or orphaned sessions and expired workerless packaging are restored to Todo (worker_recovered), and invalid (status, assignee) pairs are auto-repaired."
+					desc: "The built-in dispatcher reaper (dispatcher/reaper.py) audits active processes every 30s without invoking LLMs. Dead or orphaned sessions and expired workerless packaging are restored to Todo (worker_recovered), and invalid (status, assignee) pairs are auto-repaired. A failed, timed-out or lost worker whose session turn is still live defers instead: the task is not retried while that turn may still be writing the worktree — a spawn is refused with a logged reason instead of attaching a second writer, and the claim is retried once the turn is over (bounded wait, then a human park). Consecutive failures count as attempt N/3 until an operator action, a handoff, or a recovery resets the count."
 				},
 				{
 					title: "2. Autonomous Recovery Stage (Max 1)",

@@ -3311,6 +3311,8 @@ def test_timeout_retry_is_accounted_after_delayed_worker_exit(
             "retcode": -9,
             "reason": "timed out",
             "failed_at": now + 1,
+            "worker_execution_id": "exec-t-delayed-timeout-exit",
+            "profile": "zf-builder",
         }
         assert "pending_worker_timeout" not in saved_metadata
         assert saved_metadata["sessions"][0]["status"] == "timed_out"

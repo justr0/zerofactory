@@ -2788,13 +2788,20 @@ def move_task(
         should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
         if req.status in ("todo", "running", "done") and not pending_spec:
-            if "last_worker_failure" in meta:
+            # A tracked worker's completion handoff enters packaging, it does
+            # not hand the task off: the failure budget stays until the
+            # reviewer handoff (or an operator/recovery action) resets it, so
+            # an exit failure after an accepted `done` still counts toward the
+            # consecutive-failure limit (zf-jz-3c534604: two attempts both
+            # booked 1/3 because this erase ran on the completion report).
+            keeps_failure_budget = req.status == "done" and wants_packaging
+            if "last_worker_failure" in meta and not keeps_failure_budget:
                 meta.pop("last_worker_failure", None)
                 meta_updated = True
             if "permanently_blocked" in meta:
                 meta.pop("permanently_blocked", None)
                 meta_updated = True
-            if "worker_failure_retries" in meta:
+            if "worker_failure_retries" in meta and not keeps_failure_budget:
                 meta.pop("worker_failure_retries", None)
                 meta_updated = True
             if "blocked_reason" in meta or "blocked_reason_type" in meta:

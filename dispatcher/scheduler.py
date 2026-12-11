@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from contextvars import copy_context
 from importlib import import_module
 
@@ -75,6 +75,7 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
+from .session_turns import LIVE_TURN_WAIT_SECONDS, execution_turn_is_live
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
@@ -10302,6 +10303,123 @@ def _route_pr_to_reviewer(
     return True
 
 
+def _rewrite_task_metadata_cas(
+    cursor: sqlite3.Cursor,
+    conn: sqlite3.Connection,
+    task_id: str,
+    mutate,
+) -> None:
+    """Apply ``mutate`` to the row's current metadata behind a compare-and-set."""
+    row_meta_row = cursor.execute(
+        "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row_meta_row is None:
+        return
+    raw = (
+        row_meta_row["metadata"]
+        if isinstance(row_meta_row, sqlite3.Row)
+        else row_meta_row[0]
+    )
+    try:
+        current = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return
+    if not isinstance(current, dict):
+        return
+    mutate(current)
+    with suppress(sqlite3.Error):
+        cursor.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = ? AND metadata IS ?",
+            (json.dumps(current), task_id, raw),
+        )
+        conn.commit()
+
+
+def _packaging_turn_is_clear(
+    conn: sqlite3.Connection,
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row | dict[str, Any],
+    meta: dict[str, Any],
+    task_id: str,
+    assignee: str,
+    now: int,
+    steps: StepTracker,
+) -> bool:
+    """Whether packaging may touch the worktree without a live session turn.
+
+    The token is the accepted handoff's execution id. A live turn defers
+    packaging within a bounded wait (recorded as ``packaging_turn_wait_since``);
+    past the bound the task is parked for a human instead of committing over a
+    live writer.
+    """
+    turn_token = meta.get("worker_execution_id") or meta.get(
+        "builder_completion_reported"
+    )
+    if not isinstance(turn_token, str) or not turn_token:
+        return True
+    if not execution_turn_is_live(turn_token, assignee, now, now=now):
+        if meta.get("packaging_turn_wait_since") is not None:
+            _rewrite_task_metadata_cas(
+                cursor,
+                conn,
+                task_id,
+                lambda current: current.pop("packaging_turn_wait_since", None),
+            )
+        return True
+    waited_since = meta.get("packaging_turn_wait_since")
+    if type(waited_since) is not int or waited_since <= 0:
+        waited_since = now
+    if now - waited_since > LIVE_TURN_WAIT_SECONDS:
+        turn_reason = (
+            "The builder execution's session turn is still live "
+            f"{LIVE_TURN_WAIT_SECONDS}s after the accepted handoff; no "
+            "supported cross-process interrupt exists, so packaging was "
+            "parked instead of committing over a live writer"
+        )
+        steps.end("skip", "live session turn outlived the packaging wait")
+        _log.warning(
+            "Task %s parked before packaging: its session turn is still live "
+            "%ss after the accepted handoff",
+            task_id,
+            LIVE_TURN_WAIT_SECONDS,
+        )
+        try:
+            with conn:
+                previous = _lock_packaging_snapshot(cursor, row)
+                if previous is not None:
+                    park_meta = dict(
+                        meta,
+                        blocked_reason=turn_reason,
+                        blocked_reason_type="stuck",
+                    )
+                    park_meta.pop("packaging_turn_wait_since", None)
+                    if _park_packaging_task(cursor, task_id, now, park_meta, previous):
+                        cursor.execute(
+                            "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'packaging_turn_wait_expired', ?, ?)",
+                            (task_id, turn_reason, now),
+                        )
+        except sqlite3.Error as exc:
+            _log.warning(
+                "Task %s could not record the packaging turn park: %s",
+                task_id,
+                exc,
+            )
+        return False
+    _rewrite_task_metadata_cas(
+        cursor,
+        conn,
+        task_id,
+        lambda current: current.__setitem__("packaging_turn_wait_since", waited_since),
+    )
+    steps.end("skip", "live session turn; packaging waits for it within the bound")
+    _log.warning(
+        "Task %s defers packaging: its session turn is still live after the "
+        "accepted handoff; the worktree is not committed over a live writer",
+        task_id,
+    )
+    return False
+
+
 def _package_and_open_pr(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
@@ -10337,6 +10455,15 @@ def _package_and_open_pr(
         return False
     if _has_pending_worker_outcome(meta):
         steps.end("skip", "waiting for the reaper to process the worker outcome")
+        return False
+    # Same two-writers rule as the failure paths, on the successful handoff:
+    # a follow-up turn started around the completion report can still be
+    # editing the worktree that precommit, commit, push and the review are
+    # about to consume. No cross-process interrupt exists in Hermes v1.0.0,
+    # so packaging waits out the turn within a bound and parks past it.
+    if not _packaging_turn_is_clear(
+        conn, cursor, row, meta, task_id, assignee, now, steps
+    ):
         return False
 
     finish_observation = None

@@ -24,6 +24,7 @@ from .config import (
     normalize_assignee,
     resolve_profile_state_db,
 )
+from .session_turns import execution_turn_is_live
 from .process_manager import (
     IS_WINDOWS,
     _WORKER_GROUP_TOKEN_ENV,
@@ -50,6 +51,51 @@ from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR, with_execution_token
 
 class WorkerSpawnRejected(RuntimeError):
     """A worker spawn was safely rejected, before or after process creation."""
+
+
+def ensure_previous_turn_is_over(
+    task_id: str,
+    task_meta: dict,
+    assignee: str,
+    steps: "StepTracker | None" = None,
+) -> None:
+    """Refuse to attach a worker while the previous execution's turn is live.
+
+    A failed worker's session can keep a live turn after the dispatcher booked
+    the failure (a background-process notification resumes the ended session in
+    the gateway). Attaching a new worker then puts two writers into one
+    worktree. Hermes v1.0.0 offers no cross-process interrupt to stop that
+    turn, so the spawn fails with a logged reason and the dispatcher requeues;
+    the claim is retried once the turn is over.
+    """
+    failure = task_meta.get("last_worker_failure")
+    if not isinstance(failure, dict):
+        return
+    execution_id = failure.get("worker_execution_id")
+    failed_at = failure.get("failed_at")
+    if not isinstance(execution_id, str) or not execution_id:
+        return
+    if type(failed_at) is not int or failed_at <= 0:
+        return
+    profile = failure.get("profile")
+    if not isinstance(profile, str) or not profile:
+        profile = assignee
+    if not execution_turn_is_live(execution_id, profile, failed_at):
+        return
+    message = (
+        "the previous execution's session turn is still live in its profile "
+        "transcript; attaching another worker would put two writers into the "
+        "worktree"
+    )
+    if steps is not None:
+        steps.end("blocked", message)
+    _log.error(
+        "Refusing to attach worker for task %s: %s (failed execution %s)",
+        task_id,
+        message,
+        execution_id,
+    )
+    raise WorkerSpawnRejected(message)
 
 
 class _WorkerExecFailed(OSError):
@@ -567,6 +613,8 @@ def spawn_agent_worker(
         )
     except Exception:
         task_meta = {}
+
+    ensure_previous_turn_is_over(task_id, task_meta, assignee, steps)
 
     # The gateway that runs a worker's shell commands was started by an earlier
     # worker, so its environment can carry a stale dispatch token. The commands

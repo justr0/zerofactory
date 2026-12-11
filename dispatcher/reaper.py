@@ -39,6 +39,11 @@ from .process_manager import (
     resolve_quarantined_worker_stop,
 )
 
+from .session_turns import (
+    LIVE_TURN_WAIT_SECONDS,
+    execution_turn_is_live,
+    turn_wait_expired,
+)
 from .state_machine import transition_task
 from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR
 from .worktree import _PENDING_CHECKOUT_ADD
@@ -642,6 +647,183 @@ def _is_worker_teardown_unconfirmed(exc: Exception) -> bool:
     return getattr(exc, "is_worker_teardown_unconfirmed", False) is True
 
 
+def _persist_failure_wait(
+    conn: sqlite3.Connection,
+    task_id: str,
+    now: int,
+    record: dict[str, Any],
+) -> None:
+    """Record on the running row that the reaper is waiting out a live turn.
+
+    The record is the wait state the next cycles read (its ``failed_at`` is the
+    bounded wait's anchor), so it is written as a compare-and-set on the current
+    row metadata instead of through a transition.
+    """
+    try:
+        row = conn.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        return
+    if row is None:
+        return
+    raw = row["metadata"] if isinstance(row, sqlite3.Row) else row[0]
+    current = _parse_task_metadata(raw)
+    current["last_worker_failure"] = record
+    with suppress(sqlite3.Error):
+        conn.execute(
+            "UPDATE tasks SET metadata = ?, updated_at = ? "
+            "WHERE id = ? AND metadata IS ?",
+            (json.dumps(current), now, task_id, raw),
+        )
+
+
+def _park_live_turn_failure(
+    conn: sqlite3.Connection,
+    task_id: str,
+    meta: dict[str, Any],
+    now: int,
+    attempts: int,
+    limit: int,
+    failure: str,
+    snapshot: dict[str, Any],
+    worker_execution_id: str | None,
+) -> bool:
+    """Park a task whose session turn outlived the bounded wait.
+
+    A re-dispatch would put a second writer into the worktree, and the
+    orchestrator recovery route re-spawns one, so the only safe outcome is a
+    human park. Mirrors the permanent-failure accounting otherwise.
+    """
+    reason = (
+        f"{failure} (attempt {attempts}/{limit}); the execution's session turn "
+        f"is still running {LIVE_TURN_WAIT_SECONDS}s after the failure and no "
+        "supported cross-process interrupt exists, so no retry may attach to "
+        "the worktree; task parked for human review"
+    )
+    prior_failure = meta.get("last_worker_failure")
+    park_meta = dict(meta)
+    park_meta["worker_failure_retries"] = attempts
+    park_meta["last_worker_failure"] = {
+        "retcode": prior_failure.get("retcode")
+        if isinstance(prior_failure, dict)
+        else None,
+        "reason": reason,
+        "failed_at": now,
+        "worker_execution_id": worker_execution_id,
+    }
+    park_meta["permanently_blocked"] = True
+    park_meta["blocked_reason_type"] = "stuck"
+    park_meta["blocked_reason"] = reason
+    if not _transition_after_worker_loss(
+        conn,
+        task_id,
+        "blocked",
+        target_assignee="human",
+        blocked_reason=reason,
+        metadata_patch=park_meta,
+        actor="dispatcher",
+        worker_teardown_done=True,
+        worker_teardown_snapshot=snapshot,
+        worker_execution_id=worker_execution_id,
+        comment=f"Blocked: {reason}",
+        activity=("worker_failed_permanently", reason, now),
+    ):
+        return False
+    _log.warning(
+        "Task %s parked: its session turn outlived the %ss wait after a "
+        "worker failure; no retry was attached",
+        task_id,
+        LIVE_TURN_WAIT_SECONDS,
+    )
+    return True
+
+
+def _failure_turn_verdict(
+    conn: sqlite3.Connection,
+    task_id: str,
+    meta: dict[str, Any],
+    now: int,
+    *,
+    profile: str | None,
+    retcode: int,
+    reason: str,
+    snapshot: dict[str, Any],
+    worker_execution_id: str | None,
+) -> str:
+    """Gate between a recorded worker failure and a dispatchable task.
+
+    Returns ``"proceed"`` when the failed execution has no live session turn
+    (the caller applies the failure exactly as before), ``"wait"`` when the
+    turn is still live inside the bounded wait, or ``"parked"`` when the wait
+    expired with the turn still live and the task was parked for a human.
+    """
+    execution_id = worker_execution_id or _worker_execution_id(meta)
+    if not execution_id:
+        return "proceed"
+    # A committed timeout intent carries its own fixed anchor and a metadata
+    # snapshot the application CAS depends on: never rewrite the row while one
+    # is pending.
+    pending_timeout = meta.get("pending_worker_timeout")
+    intent_anchor = (
+        pending_timeout.get("timed_out_at")
+        if isinstance(pending_timeout, dict)
+        and pending_timeout.get("worker_execution_id") == execution_id
+        and type(pending_timeout.get("timed_out_at")) is int
+        else None
+    )
+    waiting = meta.get("last_worker_failure")
+    waiting = (
+        waiting
+        if isinstance(waiting, dict)
+        and waiting.get("worker_execution_id") == execution_id
+        and type(waiting.get("failed_at")) is int
+        else None
+    )
+    anchor = intent_anchor or (waiting["failed_at"] if waiting is not None else now)
+    if not execution_turn_is_live(execution_id, profile, anchor, now=now):
+        return "proceed"
+    attempts = int(meta.get("worker_failure_retries", 0)) + 1
+    limit = _d().get_max_worker_retries()
+    if turn_wait_expired(anchor, now=now):
+        if _park_live_turn_failure(
+            conn,
+            task_id,
+            meta,
+            now,
+            attempts,
+            limit,
+            reason,
+            snapshot,
+            execution_id,
+        ):
+            return "parked"
+        return "wait"
+    if waiting is None and intent_anchor is None:
+        _persist_failure_wait(
+            conn,
+            task_id,
+            now,
+            {
+                "retcode": retcode,
+                "reason": reason,
+                "failed_at": now,
+                "worker_execution_id": execution_id,
+                "profile": profile,
+            },
+        )
+    _log.warning(
+        "Reaper: deferring task %s: its session turn is still live after the "
+        "worker was lost (attempt %s/%s waits within %ss); no retry may "
+        "attach to the worktree until the turn is over",
+        task_id,
+        attempts,
+        limit,
+        LIVE_TURN_WAIT_SECONDS,
+    )
+    return "wait"
+
+
 def _is_stop_marker_error(exc: Exception) -> bool:
     """Recognize the marker-store error across package/top-level imports."""
     return getattr(exc, "is_stop_marker_error", False) is True
@@ -661,6 +843,23 @@ def _apply_timeout_failure(
     batch_timeout_cas: tuple[str, tuple[Any, ...], bool] | None = None,
 ) -> bool:
     """Apply timeout retry/accounting after worker termination is confirmed."""
+    verdict = _failure_turn_verdict(
+        cursor.connection,
+        task_id,
+        meta,
+        now,
+        profile=curr_asgn or None,
+        retcode=-9,
+        reason=stuck_reason,
+        snapshot=worker_teardown_snapshot,
+        worker_execution_id=worker_execution_id,
+    )
+    if verdict == "parked":
+        # The permanent outcome was booked (blocked for a human); the caller
+        # counts the reaped worker and cleans up its registry entry.
+        return True
+    if verdict != "proceed":
+        return False
     if batch_timeout_cas is not None:
         where, values, has_worker_pid_column = batch_timeout_cas
         conn = cursor.connection
@@ -706,6 +905,8 @@ def _apply_timeout_failure(
         "retcode": -9,
         "reason": stuck_reason,
         "failed_at": now,
+        "worker_execution_id": worker_execution_id,
+        "profile": curr_asgn or None,
     }
     max_worker_retries = _d().get_max_worker_retries()
     if fail_retries >= max_worker_retries:
@@ -808,11 +1009,34 @@ def _apply_exit_failure(
     snapshot: dict[str, Any],
     missing_output: str | None = None,
 ) -> bool:
+    """Book a worker exit failure once its session turn cannot double-write."""
+    verdict = _failure_turn_verdict(
+        conn,
+        task_id,
+        meta,
+        now,
+        profile=snapshot.get("assignee"),
+        retcode=retcode,
+        reason=missing_output or f"Worker process exited with code {retcode}",
+        snapshot=snapshot,
+        worker_execution_id=_worker_execution_id(meta),
+    )
+    if verdict == "parked":
+        # The permanent outcome was booked (blocked for a human); the caller
+        # counts the reaped worker and cleans up its registry entry.
+        return True
+    if verdict != "proceed":
+        return False
     meta = _d()._mark_task_session_ended(meta, now, "failed")
     meta["worker_process_identity"] = None
     attempts = int(meta.get("worker_failure_retries", 0)) + 1
     meta["worker_failure_retries"] = attempts
-    meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
+    meta["last_worker_failure"] = {
+        "retcode": retcode,
+        "failed_at": now,
+        "worker_execution_id": _worker_execution_id(meta),
+        "profile": snapshot.get("assignee"),
+    }
     if missing_output:
         meta["last_worker_failure"]["reason"] = missing_output
     limit = _d().get_max_worker_retries()
@@ -2145,6 +2369,19 @@ def reap_active_workers(
                     )
                     reaped += 1
                     continue
+                turn_verdict = _failure_turn_verdict(
+                    conn,
+                    task_id,
+                    meta,
+                    now,
+                    profile=curr_asgn or None,
+                    retcode=-1,
+                    reason="PID not found",
+                    snapshot=teardown_snapshot,
+                    worker_execution_id=worker_execution_id,
+                )
+                if turn_verdict != "proceed":
+                    continue
                 meta = _d()._mark_task_session_ended(meta, now, "lost")
                 meta["worker_process_identity"] = None
                 fail_retries = int(meta.get("worker_failure_retries", 0)) + 1
@@ -2153,6 +2390,8 @@ def reap_active_workers(
                     "retcode": -1,
                     "reason": "PID not found",
                     "failed_at": now,
+                    "worker_execution_id": worker_execution_id,
+                    "profile": curr_asgn or None,
                 }
                 max_worker_retries = _d().get_max_worker_retries()
                 if fail_retries >= max_worker_retries:
@@ -2291,6 +2530,53 @@ def reap_active_workers(
                 )
                 else "todo"
             )
+            # The same two-writers rule as the failure paths: a workerless row
+            # can still carry a live session turn (the incident's turn outlived
+            # both its process and its PID evidence). The row's untouched
+            # updated_at is the bounded wait's anchor; past the bound the park
+            # below replaces the recovery.
+            if worker_execution_id and execution_turn_is_live(
+                worker_execution_id,
+                curr_asgn or None,
+                int(row["updated_at"] or now),
+                now=now,
+            ):
+                if not turn_wait_expired(int(row["updated_at"] or now), now=now):
+                    _log.warning(
+                        "Reaper: deferring orphan recovery for task %s: its "
+                        "session turn is still live without any process "
+                        "evidence; no worker may attach until it is over",
+                        task_id,
+                    )
+                    continue
+                orphan_reason = (
+                    "Orphaned running task whose session turn is still live "
+                    f"{LIVE_TURN_WAIT_SECONDS}s after the last dispatcher "
+                    "evidence; no supported cross-process interrupt exists, so "
+                    "the task was parked instead of recovered"
+                )
+                cursor.execute(
+                    "UPDATE tasks SET status = 'blocked', assignee = 'human', "
+                    "blocked_reason = ?, updated_at = ? WHERE "
+                    f"{timeout_snapshot_where}",
+                    (
+                        orphan_reason,
+                        now,
+                        task_id,
+                        *(row[column] for column in timeout_snapshot_columns),
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    cursor.execute(
+                        "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'worker_failed_permanently', ?, ?)",
+                        (task_id, orphan_reason, now),
+                    )
+                _log.warning(
+                    "Task %s parked: its session turn outlived the orphan wait",
+                    task_id,
+                )
+                reaped += 1
+                continue
             owns_orphan_transaction = not conn.in_transaction
             try:
                 if owns_orphan_transaction:
