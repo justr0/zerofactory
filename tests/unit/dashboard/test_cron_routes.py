@@ -2,6 +2,7 @@
 
 import builtins
 import importlib
+import os
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -348,6 +349,57 @@ def test_cron_run_job(api_client: TestClient, monkeypatch, reason):
     )
     assert res.status_code == (400 if "detail" in expected else 200)
     assert res.json() == expected
+
+
+def _hold_dispatcher_owner_lock() -> int:
+    """Hold the owner lock the way a dispatch loop in another process would."""
+    from dispatcher import fcntl
+
+    owner_path = Path(os.environ["ZEROFACTORY_LOCK_PATH"] + ".owner")
+    fd = os.open(str(owner_path), os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["owner_elsewhere", "unowned"])
+def test_cron_run_queue_check_gated_on_loop_owner(
+    api_client: TestClient, monkeypatch, held
+):
+    """The queue-check run route cycles only when no other loop owner exists."""
+    cycles = []
+
+    def fake_cycle(*, prepare):
+        cycles.append(prepare)
+        return {"ok": True, "reaped": 0, "dispatched": 0}
+
+    monkeypatch.setattr(scheduler, "run_dispatch_cycle", fake_cycle)
+    lock_fd = _hold_dispatcher_owner_lock() if held else None
+    try:
+        res = api_client.post(
+            "/api/plugins/zerofactory/cron/zero-factory-task-queue-check/run"
+        )
+    finally:
+        if lock_fd is not None:
+            from dispatcher import fcntl
+
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    assert res.status_code == 200
+    if held:
+        assert res.json() == {
+            "ok": True,
+            "skipped": True,
+            "reason": "dispatcher_owned_elsewhere",
+            "message": "Dispatch skipped: dispatcher_owned_elsewhere",
+        }
+        assert cycles == []
+    else:
+        assert len(cycles) == 1
+        assert res.json() == {
+            "ok": True,
+            "message": "Dispatched cycle: 0 reaped, 0 dispatched",
+        }
 
 
 def test_cron_run_unknown_job(api_client: TestClient):
