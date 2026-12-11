@@ -2258,15 +2258,6 @@ def move_task(
         "system",
         "dispatcher",
     )
-    if req.no_pr and (
-        req.status != "done"
-        or not operator_move
-        or _automation_actor(_spec_actor(req.actor))
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="--no-pr is only valid for a human closing a task without a PR",
-        )
     human_lane_move = req.status == "human"
     operator_human_move = operator_move and human_lane_move
 
@@ -2315,11 +2306,9 @@ def move_task(
                 done_meta = {}
             if not isinstance(done_meta, dict):
                 done_meta = {}
-            # The locked row's execution conflict — no current execution
-            # first, then a supplied mismatch — outranks the row-dependent
-            # --no-pr guard, the checkout guard and the GitHub authorization
-            # below: the move cannot proceed past any of them, so report the
-            # execution conflict instead of a refusal it would never reach.
+            # The execution conflict outranks the row-dependent guards below
+            # (--no-pr, checkout, GitHub authorization): the move cannot
+            # proceed past any of them.
             execution_conflict = _running_move_execution_conflict(
                 done_snapshot["status"],
                 done_meta.get("worker_execution_id"),
@@ -2394,21 +2383,28 @@ def move_task(
                 locked_meta = {}
             if not isinstance(locked_meta, dict):
                 locked_meta = {}
-            # A tracked agent's move is its worker report: the separate
-            # worker-report ownership contract below acknowledges or parks
-            # it, so the row's execution conflict does not refuse it here.
             is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
-            if not is_agent_actor:
-                # The row's execution conflict, decided first from the locked
-                # row's status and execution id alone: before the Done
-                # authorization snapshot mismatch below, the pending-checkout
-                # guard, every target-specific guard and preflight, stop
-                # handling and any write. No current execution comes first,
-                # and it holds for every non-report actor — an operator or
-                # the automation actors ``system`` and ``dispatcher`` — since
-                # a same-status move of a detached packaging row would
-                # otherwise rewrite packaging state such as ``awaiting_pr``
-                # silently. A supplied mismatch is an operator check.
+            is_orchestrator_actor = req.actor == "zf-orchestrator"
+            wants_packaging = is_agent_actor and not is_orchestrator_actor
+            # A request is a worker report by the branch it enters, never by
+            # the actor label alone: only these shapes reach the
+            # ownership-report branches below (a block report, an
+            # orchestrator triage report, a builder/reviewer completion or
+            # running report), which park the row unchanged. Every other
+            # agent-labelled request is an ordinary move and gets the row's
+            # execution conflict like every other actor.
+            is_worker_report_shape = is_agent_actor and (
+                req.status == "blocked"
+                or (is_orchestrator_actor and req.status == "triage")
+                or (wants_packaging and req.status in ("done", "running"))
+            )
+            if not is_worker_report_shape:
+                # The row's execution conflict is decided first from the
+                # locked row's status and execution id alone, before the
+                # --no-pr guard and the snapshot mismatch below, the
+                # pending-checkout guard, every target-specific guard and
+                # preflight, stop handling and any write. A supplied
+                # mismatch is an operator check.
                 execution_conflict = _running_move_execution_conflict(
                     curr["status"],
                     locked_meta.get("worker_execution_id"),
@@ -2418,6 +2414,20 @@ def move_task(
                 )
                 if execution_conflict is not None:
                     raise HTTPException(status_code=409, detail=execution_conflict)
+        # The request-shape --no-pr guard runs after the row's execution
+        # conflict: a running row without a current execution id answers the
+        # Recover 409 ahead of it, and a request that passes execution
+        # validation keeps the existing 400. GitHub authorization above
+        # never runs for a request this guard refuses.
+        if req.no_pr and (
+            req.status != "done"
+            or not operator_move
+            or _automation_actor(_spec_actor(req.actor))
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="--no-pr is only valid for a human closing a task without a PR",
+            )
         if done_snapshot is not None and (
             curr is None
             or tuple(curr) != tuple(done_snapshot)
@@ -2549,14 +2559,12 @@ def move_task(
             ):
                 meta.pop("triage_phase", None)
                 meta_updated = True
-        is_orchestrator_actor = req.actor == "zf-orchestrator"
 
         # 'done' is strictly terminal. An agent reporting completion (builder/
         # reviewer) means "work finished — package it": the task stays 'running'
         # and the dispatcher runs precommit -> commit -> push -> PR -> reviewer,
         # marked via 'awaiting_pr'. Only an operator's verified Done action
         # authorizes the dispatcher to archive the linked PR.
-        wants_packaging = is_agent_actor and not is_orchestrator_actor
 
         # A worker from an earlier stage of this task (never terminated, or still
         # finishing after a re-route) must not pull the task back: a builder's
@@ -3129,15 +3137,15 @@ def move_task(
                             nonlocal unconfirmed_stop_detail
                             unconfirmed_stop_detail = str(exc) or None
                             return False
-                        if operator_move and prev_status == "running":
+                        if prev_status == "running":
                             # Any typed refusal of the route's own stop (a
                             # marker-write refusal, an invalid or unsafe
                             # worker target, an unconfirmed teardown)
                             # answers 409 with the refusal's own message
-                            # instead of a raw server error. A refusal
-                            # raised after a confirmed stop comes from the
-                            # transition below (a race) and stays loud
-                            # there.
+                            # for every actor on a running-row move. A
+                            # refusal raised after a confirmed stop comes
+                            # from the transition below (the replacement
+                            # race) and is translated there the same way.
                             raise HTTPException(
                                 status_code=409,
                                 detail=(

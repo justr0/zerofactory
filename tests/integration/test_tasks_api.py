@@ -2582,14 +2582,51 @@ def test_move_running_operator_contract_matrix(
         terminate.assert_not_called()
 
 
-def test_move_done_no_pr_guard_reports_execution_conflict_first(
+def test_move_agent_actual_move_reports_execution_conflict(
     api_client, create_task, initialized_db, monkeypatch
 ):
-    """Done's row-dependent --no-pr guard cannot mask the execution conflict.
+    """An agent-labelled request that is not a worker report gets the conflict.
 
-    A detached packaging row with a linked PR and no_pr: true answers the
-    no-current-execution/Recover 409 instead of the --no-pr 400, and the
-    GitHub authorization is never reached.
+    zf-builder Move to Todo on detached packaging enters an ordinary move
+    path, not a worker-report branch: it answers the
+    no-current-execution/Recover 409 and leaves the row, its metadata and
+    its activity unchanged. The report shapes keep their own contract: a
+    completion report on the same row is parked ("Completion ignored").
+    """
+    task_id, url = create_task("Agent actual move execution conflict")
+    _seed_running_row_without_execution(
+        task_id, initialized_db, monkeypatch, row_state="detached"
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "zf-builder"})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no current worker execution" in detail
+    assert "Recover" in detail
+    assert _task_snapshot(api_client, task_id, url) == before
+
+    # The ownership-report shape on the same row is still parked, unchanged.
+    res = api_client.post(f"{url}/move", json={"status": "done", "actor": "zf-builder"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ignored"] is True
+    assert "Completion ignored" in body["reason"]
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert after_task == before[0]
+    assert any(item["action"] == "move_rejected" for item in after_activity)
+
+
+def test_move_done_no_pr_guard_reports_execution_conflict_first(
+    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch
+):
+    """The --no-pr guards cannot mask the execution conflict.
+
+    On a detached packaging row with a linked PR, no_pr: true answers the
+    no-current-execution/Recover 409 ahead of every --no-pr guard — the
+    row-dependent Done guard for an operator and the request-shape guard for
+    a Move to Todo or a dispatcher Done — and the GitHub authorization is
+    never reached. A request that passes execution validation keeps the
+    existing 400.
     """
     from dispatcher import scheduler as dispatcher_scheduler
 
@@ -2605,15 +2642,27 @@ def test_move_done_no_pr_guard_reports_execution_conflict_first(
             (CONTRACT_MATRIX_PR_URL, task_id),
         )
     before = _task_snapshot(api_client, task_id, url)
-    res = api_client.post(
-        f"{url}/move", json={"status": "done", "actor": "user", "no_pr": True}
-    )
-    assert res.status_code == 409, res.text
-    detail = res.json()["detail"]
-    assert "no current worker execution" in detail
-    assert "Recover" in detail
+    for payload in (
+        {"status": "done", "actor": "user", "no_pr": True},
+        {"status": "todo", "actor": "user", "no_pr": True},
+        {"status": "done", "actor": "dispatcher", "no_pr": True},
+    ):
+        res = api_client.post(f"{url}/move", json=payload)
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "no current worker execution" in detail
+        assert "Recover" in detail
+        assert _task_snapshot(api_client, task_id, url) == before
     authorize.assert_not_called()
-    assert _task_snapshot(api_client, task_id, url) == before
+
+    # A live worker passes execution validation, so the request-shape guard
+    # keeps its existing 400 without touching the row.
+    attach_builder_execution(task_id, "execution-current")
+    res = api_client.post(
+        f"{url}/move", json={"status": "todo", "actor": "user", "no_pr": True}
+    )
+    assert res.status_code == 400, res.text
+    assert "--no-pr is only valid" in res.json()["detail"]
 
 
 def test_move_done_detach_during_authorization_reports_execution_conflict(
@@ -2961,10 +3010,16 @@ def test_move_running_non_marker_stop_refusal_returns_its_own_409(
     assert (after_task, after_activity) == before[:2]
 
 
+@pytest.mark.parametrize("move_actor", ["user", "system", "dispatcher"])
 def test_move_running_unconfirmed_teardown_stop_refusal_returns_its_own_409(
-    api_client, create_task, initialized_db, monkeypatch
+    api_client, create_task, initialized_db, monkeypatch, move_actor
 ):
-    """A teardown attempt the stop cannot confirm is a 409, not a 500."""
+    """A teardown attempt the stop cannot confirm is a 409, not a 500.
+
+    Every actor that reaches the route's own pre-transition stop on a
+    running row — an operator or the automation actors — gets the typed
+    refusal's own message; the row and its activity stay unchanged.
+    """
     from dispatcher import process_manager as pm
 
     task_id, url = create_task("Move to todo stops an unconfirmable worker")
@@ -2995,7 +3050,7 @@ def test_move_running_unconfirmed_teardown_stop_refusal_returns_its_own_409(
     terminate_group = Mock(return_value=False)
     monkeypatch.setattr(pm, "terminate_process_group", terminate_group)
     before = _task_snapshot(api_client, task_id, url)
-    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": move_actor})
     assert res.status_code == 409, res.text
     detail = res.json()["detail"]
     assert "Could not confirm worker process-group teardown" in detail
