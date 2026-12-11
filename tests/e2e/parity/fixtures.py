@@ -1,10 +1,9 @@
 """Throwaway database seeding and the live fake worker used by scenarios.
 
-Everything here writes only under the harness's temporary directory. The
-fake worker is a real, harness-owned ``sleep`` process carrying the worker
+Everything writes only under the harness's temporary directory; the fake
+worker is a real, harness-owned ``sleep`` process carrying the worker
 group-token and execution-id environment, so the board's pipeline status
-accepts it as the task's active worker — the same evidence a real
-dispatcher-tracked worker presents.
+accepts it as the task's active worker.
 """
 
 from __future__ import annotations
@@ -31,20 +30,15 @@ BLOCKED_ID = "zf-parity-blocked"
 def seed_database(db_path: Path) -> None:
     """Create the schema and the fixture board and tasks in the throwaway DB."""
     os.environ["ZEROFACTORY_DB"] = str(db_path)
-    from dashboard.db import (
-        init_db,
-    )  # imported lazily: needs the plugin tree on sys.path
+    from dashboard.db import init_db  # lazy: needs the plugin tree on sys.path
     from dispatcher.scheduler import _ensure_superseded_worker_stop_table
 
     init_db()
     now = int(time.time())
     with sqlite3.connect(str(db_path)) as conn:
-        # The worker-stop ledger is created by the dispatcher, not by init_db;
-        # without it read_facts()'s missing-table fallback treats every task
-        # as stopped and no worker can ever be confirmed.
+        # The worker-stop ledger is created by the dispatcher, not init_db;
+        # without it read_facts() treats every task as stopped.
         _ensure_superseded_worker_stop_table(conn.cursor())
-        conn.commit()
-    with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, ?, ?)",
             (BOARD, now, now),
@@ -115,10 +109,9 @@ def spawn_fake_worker(
 ) -> FakeWorker:
     """Start a live process that presents a valid worker group identity.
 
-    The identity mirrors what ``dispatcher.process_manager`` persists for real
-    workers: version 2 POSIX process-group identity, verified against
-    ``/proc`` (start time, namespace, boot id, group token) by
-    ``dashboard.pipeline_status.worker_active``.
+    The identity mirrors what ``dispatcher.process_manager`` persists for
+    real workers (version 2 POSIX group identity), verified against ``/proc``
+    by ``dashboard.pipeline_status.worker_active``.
     """
     token = secrets.token_hex(16)
     env = os.environ.copy()

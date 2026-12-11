@@ -1,14 +1,9 @@
-"""Parity run orchestration: guards, isolation, hosts, scenarios, teardown.
-
-The runner refuses unsafe runs before any process starts (guards), starts
-each selected host on a free loopback port against the throwaway home and
-database, runs the shared scenario set per host in Chromium, and tears every
-process and the temporary directory down — including on SIGINT/SIGTERM.
-"""
+"""Parity run orchestration: guards, isolation, hosts, scenarios, teardown."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -16,6 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 from tests.e2e.parity import fixtures
 from tests.e2e.parity.guards import (
@@ -26,6 +22,7 @@ from tests.e2e.parity.guards import (
     guard_database_path,
     guard_hermes_home,
     guard_port_free,
+    native_hermes_root,
     resolve_default_home,
 )
 from tests.e2e.parity.hosts import (
@@ -33,6 +30,7 @@ from tests.e2e.parity.hosts import (
     DriverUnavailable,
     HostHandle,
     HostRuntime,
+    _signal_group,
     _terminate,
     driver_for,
 )
@@ -57,34 +55,109 @@ def _live_factory_db() -> Path:
     return Path(get_zerofactory_db_path()).expanduser().resolve()
 
 
-def _find_chromium() -> str:
-    for candidate in ("chromium", "chromium-browser", "google-chrome"):
-        found = shutil.which(candidate)
-        if found:
-            return found
+def _make_run_dir(bases: list[Path] | None = None) -> Path:
+    """Create the run directory, never below the native Hermes root.
+
+    Hermes maps any home below that root onto the real home (real spawn
+    ledger, profiles, locks) — no safe base refuses the run.
+    """
+    native = native_hermes_root()
+    if bases is None:
+        bases = [Path(tempfile.gettempdir()), Path("/tmp")]
+    for base in bases:
+        resolved = Path(base).expanduser().resolve()
+        if not resolved.is_relative_to(native):
+            return Path(tempfile.mkdtemp(prefix="zf-parity-", dir=str(resolved)))
     raise RunRefused(
-        "Chromium was not found; install it (e.g. /usr/bin/chromium) — the "
-        "parity harness runs browser scenarios, it never skips them."
+        "Refusing to run: no candidate temp directory lies outside the native Hermes root "
+        f"({native}); the throwaway home would resolve to the real Hermes home. "
+        "Point TMPDIR outside ~/.hermes."
     )
 
 
-def _require_playwright():
+def _require_tooling():
+    """The Playwright API and a Chromium executable, or refuse the run."""
     try:
         from playwright.sync_api import expect, sync_playwright
     except ImportError as exc:
         raise RunRefused(
-            "Playwright is not installed in this environment. Run the harness "
-            "with the documented uv command (see tests/e2e/parity/README.md)."
+            "Playwright is not installed in this environment. Run the harness with the documented uv command (see tests/e2e/parity/README.md)."
         ) from exc
-    return sync_playwright, expect
+    for candidate in ("chromium", "chromium-browser", "google-chrome"):
+        found = shutil.which(candidate)
+        if found:
+            return sync_playwright, expect, found
+    raise RunRefused(
+        "Chromium was not found; install it (e.g. /usr/bin/chromium) — the parity harness runs browser scenarios, it never skips them."
+    )
+
+
+def _run_dir_straggler_pids(run_dir: Path) -> list[int]:
+    """PIDs of stray harness processes still attached to the run directory.
+
+    The legacy host can detach helper workers into fresh process groups, so
+    match the run dir in a process' environ, cwd and exe.
+    """
+    pid = os.getpid()
+    marker = str(run_dir).encode()
+    matches: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == pid:
+            continue
+        try:
+            if marker in (entry / "environ").read_bytes():
+                matches.append(int(entry.name))
+                continue
+        except OSError:
+            pass
+        for attr in ("cwd", "exe"):
+            try:
+                if marker in os.readlink(entry / attr).encode():
+                    matches.append(int(entry.name))
+                    break
+            except OSError:
+                continue
+    return matches
+
+
+def _remove_run_dir(run_dir: Path, keep_temp: bool) -> None:
+    """Reap stragglers, remove the run dir, verify a quiet removal.
+
+    Detached helpers escape the child's group signal; reap anything still
+    attached (TERM -> KILL) before removing. A dying helper's final flush can
+    recreate the directory seconds later: hold a short quiet watch.
+    """
+    if keep_temp:
+        return
+    signalled: set[int] = set()
+    for _ in range(6):
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            stragglers = [
+                p for p in _run_dir_straggler_pids(run_dir) if p not in signalled
+            ]
+            if not stragglers:
+                break
+            for p in stragglers:
+                _signal_group(p, signal.SIGKILL if p in signalled else signal.SIGTERM)
+                signalled.add(p)
+            time.sleep(0.5)
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if not run_dir.exists():
+            quiet_deadline = time.monotonic() + 5.0
+            while time.monotonic() < quiet_deadline and not run_dir.exists():
+                time.sleep(0.25)
+            if not run_dir.exists():
+                return
+            # Something recreated it: reap and remove again once it is gone.
+        time.sleep(1.0)
 
 
 class _ProcessTracker:
     """Every harness child process, terminated on exit — including SIGINT."""
 
-    def __init__(self, logs_dir: Path) -> None:
+    def __init__(self) -> None:
         self.processes: list[subprocess.Popen] = []
-        self.logs_dir = logs_dir
 
     def spawn(
         self, argv: list[str], *, env: dict, cwd: str, log_path: Path
@@ -117,8 +190,7 @@ def _install_signal_teardown() -> None:
             signal.signal(signum, _raise_exit)
         except (OSError, ValueError):
             pass
-    # SIGINT keeps its default KeyboardInterrupt: the finally blocks in
-    # run_parity() run the teardown on either exception path.
+    # SIGINT keeps its KeyboardInterrupt default: finally blocks run teardown.
 
 
 def run_parity(
@@ -129,13 +201,15 @@ def run_parity(
     keep_temp: bool = False,
 ) -> int:
     """Run the matrix and return the process exit code."""
+    # No bytecode outside the run dir: children get PYTHONDONTWRITEBYTECODE
+    # via the scrubbed env, this process gets it here (and in __main__).
+    sys.dont_write_bytecode = True
     _install_signal_teardown()
-    sync_playwright, expect = _require_playwright()
-    chromium = _find_chromium()
+    sync_playwright, expect, chromium = _require_tooling()
 
-    run_dir = Path(tempfile.mkdtemp(prefix="zf-parity-"))
+    run_dir = _make_run_dir()
     report_path = json_path or (run_dir / "parity-matrix.json")
-    tracker = _ProcessTracker(run_dir / "logs")
+    tracker = _ProcessTracker()
     (run_dir / "logs").mkdir(parents=True)
     started: list[tuple[object, HostHandle]] = []
     unavailable: dict[str, str] = {}
@@ -153,7 +227,6 @@ def run_parity(
         worker_state: dict = {}
 
         def refresh_worker() -> None:
-            """Replace the fake worker and re-track the stop-scenario task."""
             old = worker_state.get("worker")
             if old is not None:
                 fixtures.kill_fake_worker(old)
@@ -170,7 +243,6 @@ def run_parity(
 
         runtime_by_host = {
             name: HostRuntime(
-                name=name,
                 port=ports[name],
                 db_path=db_path,
                 hermes_home=home,
@@ -201,32 +273,34 @@ def run_parity(
                 continue
             started.append((driver, handle))
 
-        browser = (
-            sync_playwright()
-            .start()
-            .chromium.launch(executable_path=chromium, headless=True)
-        )
+        browser = None
         try:
-            expect.set_options(timeout=15_000)
             from tests.e2e.parity.scenarios import (
                 SCENARIOS,
                 ScenarioContext,
                 ScenarioUnsupported,
             )
 
-            for driver, handle in started:
-                page = browser.new_page()
-                contexts[handle.name] = ScenarioContext(
-                    host=handle.name,
-                    base_url=handle.base_url,
-                    api_base=handle.api_base,
-                    page=page,
-                    expect=expect,
-                    db_path=db_path,
-                    api_token=handle.api_token,
-                    worker_state=worker_state,
-                    refresh_worker=refresh_worker,
+            if started:
+                browser = (
+                    sync_playwright()
+                    .start()
+                    .chromium.launch(executable_path=chromium, headless=True)
                 )
+                expect.set_options(timeout=15_000)
+                for driver, handle in started:
+                    page = browser.new_page()
+                    contexts[handle.name] = ScenarioContext(
+                        host=handle.name,
+                        base_url=handle.base_url,
+                        api_base=handle.api_base,
+                        page=page,
+                        expect=expect,
+                        db_path=db_path,
+                        api_token=handle.api_token,
+                        worker_state=worker_state,
+                        refresh_worker=refresh_worker,
+                    )
 
             def run_cell(host: str, scenario: str) -> str:
                 if host in failed:
@@ -240,24 +314,24 @@ def run_parity(
                 except Exception as exc:  # noqa: BLE001 - the cell records it
                     if isinstance(exc, ScenarioUnsupported):
                         return UNSUPPORTED
-                    message = f"{type(exc).__name__}: {exc}"[:500]
-                    cell_errors.setdefault(host, {})[scenario] = message
+                    cell_errors.setdefault(host, {})[scenario] = (
+                        f"{type(exc).__name__}: {exc}"[:500]
+                    )
                     return FAIL
 
             matrix = build_matrix(host_names, scenario_names, run_cell)
             matrix.errors = cell_errors
         finally:
-            browser.close()
+            if browser is not None:
+                browser.close()
 
         notes = {}
         for name in host_names:
-            handle = next((h for _, h in started if h.name == name), None)
-            if handle is not None:
-                notes[name] = handle.base_url
-            elif name in failed:
+            if name in failed:
                 notes[name] = f"FAILED TO START — {failed[name]}"
             else:
-                notes[name] = unavailable.get(name, "")
+                handle = next((h for _, h in started if h.name == name), None)
+                notes[name] = handle.base_url if handle else unavailable.get(name, "")
         table = format_matrix(matrix)
         report = {
             "hosts": host_names,
@@ -272,36 +346,41 @@ def run_parity(
         print(table)
         print()
         for name in host_names:
-            note = notes.get(name)
-            if note:
-                print(f"{name}: {note}")
+            if notes.get(name):
+                print(f"{name}: {notes[name]}")
         if not keep_temp and json_path is None:
-            # The default report lives inside the run directory, which is
-            # removed below: emit the JSON document itself so the default
-            # invocation still delivers the machine-readable matrix without
-            # writing outside the temporary directory.
-            print("JSON report: (inside the removed run directory; JSON follows)")
+            # The report lives inside the removed run dir: emit the JSON too.
             print("--- parity matrix JSON ---")
             print(json.dumps(report, indent=2))
         else:
             print(f"JSON report: {report_path}")
-            if keep_temp:
-                print(f"(run directory {run_dir} is retained (--keep))")
-            else:
-                print(
-                    f"(run directory {run_dir} is removed on exit; the JSON "
-                    "report above survives; pass --keep to retain it)"
-                )
         return matrix.exit_code(required_hosts)
     finally:
-        for driver, handle in started:
+        # Teardown must complete even when the interrupt that unwound into
+        # this block arrives again mid-teardown: mask the teardown signals
+        # for the bounded window — one raising here would leak the hosts,
+        # their detached helpers and the run directory.
+        masked: dict[int, Any] = {}
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             try:
-                driver.stop(handle)
-            except Exception:  # noqa: BLE001 - teardown never raises
-                pass
-        tracker.terminate_all()
-        if not keep_temp:
-            shutil.rmtree(run_dir, ignore_errors=True)
+                masked[signum] = signal.getsignal(signum)
+                signal.signal(signum, signal.SIG_IGN)
+            except (OSError, ValueError):
+                masked.pop(signum, None)
+        try:
+            for driver, handle in started:
+                try:
+                    driver.stop(handle)
+                except Exception:  # noqa: BLE001 - teardown never raises
+                    pass
+            tracker.terminate_all()
+            _remove_run_dir(run_dir, keep_temp)
+        finally:
+            for signum, handler in masked.items():
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -310,12 +389,22 @@ def main(argv: list[str] | None = None) -> int:
     from tests.e2e.parity.hosts import HOST_DRIVERS
     from tests.e2e.parity.scenarios import SCENARIOS
 
+    def refuse(message: str) -> int:
+        print(message, file=sys.stderr)
+        return RUN_REFUSAL_EXIT
+
     parser = argparse.ArgumentParser(
         prog="python -m tests.e2e.parity",
         description=(
             "Run the named ZeroFactory board scenarios against each dashboard "
             "host and print the parity matrix (scenario x host)."
         ),
+        epilog=(
+            "Documented invocation (pins mirror the precommit test stack):\n"
+            "  uv run --no-project --with pytest==9.0.3 --with fastapi==0.133.1 --with httpx==0.28.1 --with pydantic==2.13.4 --with pyyaml==6.0.3 --with uvicorn==0.40.0 --with playwright \\\n"
+            '  python -B -m tests.e2e.parity --hosts legacy,standalone --json "$PWD/parity-matrix.json"'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--hosts",
@@ -325,37 +414,23 @@ def main(argv: list[str] | None = None) -> int:
         + ")",
     )
     parser.add_argument(
-        "--scenarios",
-        default=None,
-        help="comma-separated scenario subset (default: every named scenario)",
+        "--scenarios", default=None, help="comma-separated subset (default: all)"
     )
     parser.add_argument(
         "--required",
         default="legacy,standalone",
-        help="comma-separated hosts whose failure exits non-zero",
+        help="comma-separated hosts that must pass every scenario cell (any non-pass cell — fail, unsupported or missing — exits non-zero)",
     )
-    parser.add_argument(
-        "--json",
-        dest="json_path",
-        default=None,
-        help="write the JSON matrix report to this path (default: inside the run directory)",
-    )
-    parser.add_argument(
-        "--keep",
-        action="store_true",
-        help="keep the throwaway home, database and logs for debugging",
-    )
+    parser.add_argument("--json", default=None, help="JSON matrix report path")
+    parser.add_argument("--keep", action="store_true", help="keep throwaway state")
     args = parser.parse_args(argv)
 
     host_names = [name.strip() for name in args.hosts.split(",") if name.strip()]
-    unknown_hosts = [name for name in host_names if name not in HOST_DRIVERS]
-    if unknown_hosts:
-        print(
-            f"Unknown host(s): {', '.join(unknown_hosts)}; "
-            f"available: {', '.join(sorted(HOST_DRIVERS))}",
-            file=sys.stderr,
+    unknown = [name for name in host_names if name not in HOST_DRIVERS]
+    if unknown:
+        return refuse(
+            f"Unknown host(s): {', '.join(unknown)}; available: {', '.join(sorted(HOST_DRIVERS))}"
         )
-        return RUN_REFUSAL_EXIT
     scenario_names = (
         [name.strip() for name in args.scenarios.split(",") if name.strip()]
         if args.scenarios
@@ -363,20 +438,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     missing = [name for name in scenario_names if name not in SCENARIOS]
     if missing:
+        return refuse(
+            f"Unknown scenario(s): {', '.join(missing)}; available: {', '.join(SCENARIOS)}"
+        )
+    required_hosts = [name.strip() for name in args.required.split(",") if name.strip()]
+    absent = [name for name in required_hosts if name not in host_names]
+    if absent:
         print(
-            f"Unknown scenario(s): {', '.join(missing)}; "
-            f"available: {', '.join(SCENARIOS)}",
+            f"Required host(s) not in --hosts: {', '.join(absent)}; they will fail the exit code without ever running.",
             file=sys.stderr,
         )
-        return RUN_REFUSAL_EXIT
-    required_hosts = [name.strip() for name in args.required.split(",") if name.strip()]
 
     try:
         return run_parity(
             host_names,
             scenario_names,
             required_hosts,
-            json_path=Path(args.json_path) if args.json_path else None,
+            json_path=Path(args.json) if args.json else None,
             keep_temp=args.keep,
         )
     except (GuardRefused, RunRefused) as exc:

@@ -1,8 +1,4 @@
-"""Unit tests for the parity matrix builder.
-
-Two fake hosts and three fake scenarios prove the cell semantics — including
-the unsupported cell — and the exit code, without any process or browser.
-"""
+"""Unit tests for the parity matrix builder: cell semantics and exit code."""
 
 from __future__ import annotations
 
@@ -16,6 +12,8 @@ from tests.e2e.parity.matrix import (
 
 HOSTS = ["fake-a", "fake-b"]
 SCENARIOS = ["s_one", "s_two", "s_three"]
+
+NO_CELL = ("nobody", "nowhere")
 
 
 def fake_run_cell(unsupported_cell: tuple[str, str], failing_cell: tuple[str, str]):
@@ -46,27 +44,54 @@ def test_matrix_cells_cover_every_host_scenario_pair() -> None:
     )
 
 
-def test_matrix_errors_record_failures_and_only_failures() -> None:
-    run_cell, _calls = fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
+def test_run_cell_recorded_errors_surface_through_error() -> None:
+    """The runner contract: run_cell may record the message behind a FAIL."""
+    cell_errors: dict[str, dict[str, str]] = {host: {} for host in HOSTS}
+
+    def run_cell(host: str, scenario: str) -> str:
+        if (host, scenario) == ("fake-b", "s_one"):
+            cell_errors[host][scenario] = "ValueError: boom"
+            return FAIL
+        return PASS
+
     matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
-    assert matrix.errors["fake-a"] == {} and matrix.errors["fake-b"] == {}
-    matrix.errors["fake-b"]["s_two"] = "boom"
-    assert matrix.error("fake-b", "s_two") == "boom"
+    matrix.errors = cell_errors
+    assert matrix.error("fake-b", "s_one") == "ValueError: boom"
     assert matrix.error("fake-a", "s_one") is None
-    assert matrix.error("fake-b", "s_one") is None
+    assert matrix.error("fake-b", "s_three") is None
 
 
-def test_exit_code_non_zero_only_for_a_required_host_failure() -> None:
+def test_exit_code_is_zero_only_when_required_hosts_pass_every_cell() -> None:
+    run_cell, _calls = fake_run_cell(NO_CELL, NO_CELL)
+    matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
+    assert matrix.exit_code(HOSTS) == 0
+
+
+def test_exit_code_fails_a_required_host_with_any_non_pass_cell() -> None:
     run_cell, _calls = fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
     matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
-    # The failing host is required: non-zero.
+    # A required host that fails a scenario: non-zero.
     assert matrix.exit_code(["fake-b"]) == 1
-    # Both hosts required, one fails: non-zero.
+    # A required host whose cell is unsupported (driver never started):
+    # not a green gate either — non-zero.
+    assert matrix.exit_code(["fake-a"]) == 1
     assert matrix.exit_code(HOSTS) == 1
-    # The unsupported-only host is not required: the run still exits zero.
-    assert matrix.exit_code(["fake-a"]) == 0
-    # No required hosts: an unsupported matrix never fails the gate.
+    # No required hosts: nothing to gate.
     assert matrix.exit_code([]) == 0
+
+
+def test_exit_code_fails_unsupported_or_missing_required_hosts() -> None:
+    matrix = build_matrix(["legacy"], SCENARIOS, lambda _h, _s: UNSUPPORTED)
+    # A driver-unavailable host yields unsupported cells: the gate stays red.
+    assert matrix.exit_code(["legacy"]) == 1
+    # Not required: the declared-but-unavailable webapp column never turns
+    # the required legacy/standalone gate red.
+    assert matrix.exit_code([]) == 0
+    # A required host that never produced cells must not count as passed.
+    run_cell, _calls = fake_run_cell(NO_CELL, NO_CELL)
+    matrix = build_matrix(["fake-a"], SCENARIOS, run_cell)
+    assert matrix.exit_code(["fake-a"]) == 0
+    assert matrix.exit_code(["fake-b"]) == 1
 
 
 def test_format_matrix_renders_rows_columns_and_unsupported() -> None:

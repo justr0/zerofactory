@@ -1,9 +1,5 @@
-"""Safety guards for the parity harness.
-
-Every guard is a pure check that raises :class:`GuardRefused` before the
-harness starts any process. The runner calls them in order before spawning
-hosts; unit tests (``test_parity_guards.py``) prove each refusal with fake
-"real" paths and no process started.
+"""Safety guards for the parity harness: pure checks that raise
+:class:`GuardRefused` before the harness starts any process.
 """
 
 from __future__ import annotations
@@ -21,24 +17,40 @@ class RunRefused(RuntimeError):
     """The environment cannot run the harness (missing tooling)."""
 
 
-def resolve_default_home() -> Path:
-    """The real Hermes default home this process would resolve to.
+def native_hermes_root() -> Path:
+    """The native Hermes root: Hermes collapses any home below it onto it."""
+    return (Path.home() / ".hermes").resolve()
 
-    ``HERMES_HOME`` wins exactly as Hermes itself resolves it; without it the
-    default ``~/.hermes`` applies.
+
+def resolve_default_home() -> Path:
+    """The real Hermes root this process would resolve to.
+
+    Mirrors ``hermes_constants._hermes_root_of``: ``HERMES_HOME`` wins, but a
+    home below the native ``~/.hermes`` resolves to that root, and a custom
+    ``<root>/profiles/<name>`` home resolves to ``<root>``.
     """
-    raw = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
-    return Path(raw).expanduser().resolve()
+    native = native_hermes_root()
+    raw = os.environ.get("HERMES_HOME")
+    if not raw:
+        return native
+    resolved = Path(raw).expanduser().resolve()
+    if resolved.is_relative_to(native):
+        return native
+    if resolved.parent.name == "profiles":
+        return resolved.parent.parent
+    return resolved
 
 
 def guard_hermes_home(candidate: Path, default_home: Path) -> Path:
-    """Refuse a run whose throwaway home is the real default home."""
+    """Refuse a throwaway home that is or sits below the real Hermes root.
+
+    Hermes maps any home below the root onto the root itself.
+    """
     resolved = candidate.expanduser().resolve()
-    if resolved == default_home.expanduser().resolve():
+    real = default_home.expanduser().resolve()
+    if resolved.is_relative_to(real):
         raise GuardRefused(
-            f"Refusing to run: the harness home {resolved} is the real "
-            "Hermes default home. The harness must only ever use a throwaway "
-            "home under its own temporary directory."
+            f"Refusing to run: the harness home {resolved} is or sits inside the real Hermes root. The harness must only ever use a throwaway home under its own temporary directory."
         )
     return resolved
 
@@ -48,9 +60,7 @@ def guard_database_path(candidate: Path, live_db: Path) -> Path:
     resolved = candidate.expanduser().resolve()
     if resolved == live_db.expanduser().resolve():
         raise GuardRefused(
-            f"Refusing to run: the harness database {resolved} is the live "
-            "Zero Factory board database. The harness must only write its "
-            "own throwaway database."
+            f"Refusing to run: the harness database {resolved} is the live Zero Factory board database. The harness must only write its own throwaway database."
         )
     return resolved
 
@@ -62,8 +72,7 @@ def guard_port_free(port: int, host: str = "127.0.0.1") -> int:
             probe.bind((host, port))
         except OSError as exc:
             raise GuardRefused(
-                f"Refusing to run: loopback port {port} is already taken "
-                f"({exc}). The harness does not share ports."
+                f"Refusing to run: loopback port {port} is already taken ({exc}). The harness does not share ports."
             ) from exc
     return port
 
@@ -75,22 +84,23 @@ def allocate_free_port(host: str = "127.0.0.1") -> int:
         return int(sock.getsockname()[1])
 
 
-#: ``argv`` shapes the harness must never spawn. Pairs are matched anywhere
-#: after a ``hermes`` binary token; ``systemctl`` is refused outright.
-FORBIDDEN_HERMES_SUBCOMMANDS: dict[str, set[str]] = {
-    "dashboard": {"register", "password"},
-    "gateway": {"install", "migrate"},
-    "webapp": set(),
+#: The only ``hermes dashboard`` flags allowed, with per-flag value counts.
+HERMES_DASHBOARD_FLAGS: dict[str, int] = {
+    "--host": 1,
+    "--port": 1,
+    "--skip-build": 0,
+    "--no-open": 0,
+    "--isolated": 0,
 }
 
 
 def assert_permitted_command(argv: list[str]) -> list[str]:
-    """Refuse the forbidden host-management commands before they spawn.
+    """Refuse any argv beyond the allowlisted commands, before it spawns.
 
-    The harness drives the legacy dashboard and the standalone server only;
-    it must never call ``hermes webapp``, ``hermes gateway install``,
-    ``hermes gateway migrate``, ``hermes dashboard register``,
-    ``hermes dashboard password`` or ``systemctl``.
+    ``systemctl`` is refused outright; every ``hermes ...`` argv must be a
+    plain ``hermes dashboard`` start using only the known flags above —
+    ``hermes webapp``, gateway commands, ``register``/``password``, profile
+    routing and unknown flags all refuse.
     """
     program = Path(str(argv[0]) if argv else "").name
     if program == "systemctl":
@@ -100,18 +110,22 @@ def assert_permitted_command(argv: list[str]) -> list[str]:
     for index, token in enumerate(argv):
         if str(token) != "hermes" and Path(str(token)).name != "hermes":
             continue
-        subcommand = str(argv[index + 1]) if index + 1 < len(argv) else ""
-        if subcommand == "webapp":
+        rest = [str(item) for item in argv[index + 1 :]]
+        if rest and rest[0] in ("--version", "--help"):
+            return argv
+        if not rest or rest[0] != "dashboard":
+            subcommand = rest[0] if rest else "(no subcommand)"
             raise GuardRefused(
-                "Refusing to call `hermes webapp`; the Webapp host driver task has not landed."
+                f"Refusing to spawn `hermes {subcommand}`; the harness only ever starts `hermes dashboard --host ... --isolated` — never `hermes webapp`, `hermes gateway install|migrate`, `hermes dashboard register|password` or anything else."
             )
-        nested = FORBIDDEN_HERMES_SUBCOMMANDS.get(subcommand)
-        if nested is None:
-            continue
-        argument = str(argv[index + 2]) if index + 2 < len(argv) else ""
-        if not nested or argument in nested:
-            raise GuardRefused(
-                f"Refusing to call `hermes {subcommand} {argument}`; the harness "
-                "never registers dashboards, sets passwords or migrates gateways."
-            )
+        cursor = 1
+        while cursor < len(rest):
+            flag = rest[cursor]
+            values = HERMES_DASHBOARD_FLAGS.get(flag)
+            if values is None:
+                raise GuardRefused(
+                    f"Refusing to pass `{flag}` to `hermes dashboard`; the harness may only start a dashboard server with known flags."
+                )
+            cursor += 1 + values
+        return argv
     return argv

@@ -1,49 +1,52 @@
 # Dashboard host parity harness
 
 One command runs the same named browser scenarios against the ZeroFactory
-board UI on each supported host — in isolation from the live Hermes home and
-the live factory — and prints a parity matrix (scenario x host). The matrix
-is the "full parity validated" gate before the legacy dashboard host is
-retired.
+board UI on each supported host, in isolation from the live Hermes home and
+the live factory, and prints a parity matrix (scenario x host).
 
 ## Documented command
 
-From the repository root, with `npm ci` already run in the worktree
-(`dashboard/dist` is committed, so the UI bundle is present) and Chromium
-installed:
+From the repository root, with Chromium installed (`dashboard/dist` is
+committed, so no `npm ci` or `node_modules` is needed):
 
 ```bash
-uv run --no-project --with pytest --with fastapi --with httpx --with pydantic \
-  --with pyyaml --with uvicorn --with playwright \
-  python -m tests.e2e.parity --hosts legacy,standalone \
+uv run --no-project --with pytest==9.0.3 --with fastapi==0.133.1 \
+  --with httpx==0.28.1 --with pydantic==2.13.4 --with pyyaml==6.0.3 \
+  --with uvicorn==0.40.0 --with playwright \
+  python -B -m tests.e2e.parity --hosts legacy,standalone \
   --json "$PWD/parity-matrix.json"
 ```
 
-The harness:
+The pins mirror the precommit test stack; `-B` (and
+`PYTHONDONTWRITEBYTECODE=1` for every spawned host) keeps bytecode out of
+the worktree under test.
 
-1. refuses to start unless every guard passes (see below);
-2. creates a throwaway Hermes home, a throwaway board database seeded with
-   the parity fixtures, and a live fake worker process — all under its own
-   temporary run directory;
-3. starts each selected host on a free loopback port (`legacy`: a real
-   `hermes dashboard` process for the throwaway home with the plugin linked
-   into it and the page token taken from its shell environment;
-   `standalone`: `python -m dashboard.standalone`);
-4. runs the named scenario set in Chromium against each host;
-5. prints the parity table to stdout and writes the JSON report, then
-   terminates every process it started and removes the run directory.
+## What it does
 
-The JSON report follows the `--json` path when given. Without `--json` the
-report is written inside the run directory (which is removed), so the JSON
-document is emitted on stdout after the table, under the
-`--- parity matrix JSON ---` marker — the harness still writes nothing
-outside its own temporary directory.
+After the guards pass, it creates a throwaway Hermes home, a throwaway board
+database seeded with the parity fixtures and a live fake worker — all under
+one temporary run directory, never below the native Hermes root (`/tmp` is
+the fallback: Hermes maps any home below that root onto the real home, and a
+worker session's `$TMPDIR` sits inside it). Each selected host starts on a
+free loopback port — `legacy`: a real `hermes dashboard` process with the
+plugin linked from a byte-identical worktree mirror inside the run directory
+(the `hermes` launcher execs `python -I`, ignoring bytecode env vars), the
+page token from its shell environment, and
+`--isolated` plus a `HERMES_GATEWAY_LOCK_DIR` inside the run directory so
+the host rendezvous stays sandboxed away from the machine's real dashboard;
+`standalone`: `python -m dashboard.standalone`. The scenario set runs in
+Chromium per host, the table and JSON report print, and on exit every
+process is terminated (including detached helper workers, reaped by a scan
+for the run directory) and the run directory removed. Without `--json` the
+JSON document also prints under the `--- parity matrix JSON ---` marker;
+nothing is written outside the temporary directory.
 
-Exit codes: `0` every required host passed, `1` a required host failed a
-scenario, `2` the run was refused before any process started (guards or
-missing tooling). The `webapp` host is declared and reports
-`unsupported` for every cell until the Webapp host driver task lands; it is
-not a required host.
+Exit codes: `0` only when every required host passed every scenario cell;
+`1` when a required host has any non-pass cell (a failure, an `unsupported`
+cell — e.g. its driver never started — or a required host missing from the
+matrix); `2` the run was refused before any process started. `webapp` is
+declared and reports `unsupported` until its driver task lands; it is not
+required, so it never turns the gate red.
 
 ## Scenario set
 
@@ -55,23 +58,19 @@ never changes the existing drivers or scenarios.
 
 ## Safety guards (`guards.py`)
 
-The harness refuses to start before any process spawns when:
-
-- the resolved Hermes home is the real default home;
-- the board database path is the live factory database;
-- a needed loopback port is already taken.
-
-It never calls `hermes webapp`, `hermes gateway install`,
-`hermes gateway migrate`, `hermes dashboard register`,
-`hermes dashboard password` or `systemctl` — `assert_permitted_command`
-refuses those argv shapes before any spawn — and it never writes outside
-its own temporary run directory. Every process it starts is terminated on
-exit, including on SIGINT.
+Before any process spawns, the harness refuses a candidate home that is or
+sits below the real Hermes root, the live factory database path, and a taken
+loopback port. It only ever spawns `hermes dashboard` with allowlisted
+flags, `python -m dashboard.standalone` and its fixture worker
+(`assert_permitted_command` refuses `hermes webapp`, `hermes gateway
+install|migrate`, `hermes dashboard register|password`, `systemctl` and any
+other argv shape), never writes outside its run directory, and terminates
+every process it started on exit — including on SIGINT.
 
 ## Unit tests
 
-`test_parity_guards.py` proves each guard refusal with fake "real" paths;
-`test_parity_matrix.py` proves the matrix builder with two fake hosts and
-three fake scenarios (including the unsupported cell and the exit code).
-Both run inside the plain pytest suite (`pytest tests/e2e`) without
-Playwright, a browser or the host processes.
+`test_parity_guards.py` proves each guard refusal with fake "real" paths,
+plus at the runner level that `run_parity` calls the guards before its first
+spawn; `test_parity_matrix.py` proves the matrix builder with two fake hosts
+and three fake scenarios, including the unsupported cell and the exit code.
+Both run in the plain pytest suite without Playwright or a browser.

@@ -1,10 +1,9 @@
 """The named, shared parity scenario set.
 
 Each scenario is written once and takes the host through
-:class:`ScenarioContext`; the same selectors drive the legacy dashboard tab
-and the standalone page because both hosts render the same ZeroFactory React
-board. Adding a scenario means adding one function and one registry entry —
-no driver changes.
+:class:`ScenarioContext`; the same selectors drive every host because they
+all render the same ZeroFactory React board. Adding a scenario means one
+function and one registry entry — no driver changes.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from tests.e2e.parity import fixtures
 from tests.e2e.parity.hosts import api_request_json
@@ -45,28 +43,14 @@ class ScenarioContext:
     worker_state: dict  # {"worker": FakeWorker | None}; refresh_worker swaps it
     refresh_worker: object  # callable: re-seeds a live fake worker for stop_task
     #: Server root the plugin REST API is mounted under (see HostHandle).
-    api_base: str = ""
-
-    def __post_init__(self) -> None:
-        if not self.api_base:
-            parts = urlsplit(self.base_url)
-            self.api_base = f"{parts.scheme}://{parts.netloc}"
-
-    @property
-    def fake_worker(self) -> fixtures.FakeWorker:
-        return self.worker_state["worker"]
+    api_base: str
 
     def open(self) -> None:
         """Load the host's board fresh for a scenario."""
         self.page.goto(self.base_url)
 
     def reset_queued_task(self) -> None:
-        """Return the move-scenario fixture task to the Todo lane.
-
-        Scenarios share one throwaway database across hosts, so every
-        scenario restores the fixtures it mutates and re-fixtures itself
-        before acting; no host's run depends on a previous host's leftovers.
-        """
+        """Return the move-scenario fixture task to the Todo lane."""
         with sqlite3.connect(str(self.db_path)) as conn:
             conn.execute(
                 "UPDATE tasks SET status = 'todo', worker_pid = NULL, "
@@ -86,7 +70,7 @@ class ScenarioContext:
     def assert_worker_dead(self, timeout_s: float = 10.0) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if not self.fake_worker.alive():
+            if not self.worker_state["worker"].alive():
                 return
             time.sleep(0.2)
         raise AssertionError("the fake worker process survived the stop request")
@@ -94,9 +78,7 @@ class ScenarioContext:
 
 def board_renders_status_badges(ctx: ScenarioContext) -> None:
     """Lanes render with stage headings and task cards carry status badges."""
-    # Restore the canonical fixture state first: an earlier host's stop_task
-    # parks the stoppable task and moves on, so every host's first scenario
-    # re-seeds instead of inheriting leftovers.
+    # Re-seed first: an earlier host's stop_task parks the stoppable task.
     ctx.refresh_worker()
     ctx.reset_queued_task()
     ctx.open()

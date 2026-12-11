@@ -30,16 +30,16 @@ class MatrixResult:
         return self.errors.get(host, {}).get(scenario)
 
     def exit_code(self, required_hosts: list[str]) -> int:
-        """Non-zero when a required host fails any scenario.
+        """Zero only when every required host passed every scenario cell.
 
-        An ``unsupported`` cell never fails the exit code: the Webapp host is
-        declared before its driver task lands and must not turn the required
-        legacy/standalone gate red. A required host that *fails* a scenario
-        does.
+        Anything else on a required host exits non-zero: a ``FAIL``, an
+        ``UNSUPPORTED`` cell (e.g. the host's driver never started), or a
+        required host missing from the matrix entirely. ``webapp`` stays
+        safe because it is not a required host.
         """
         for host in required_hosts:
             cells = self.cells.get(host, {})
-            if any(cells.get(scenario) == FAIL for scenario in self.scenarios):
+            if any(cells.get(scenario) != PASS for scenario in self.scenarios):
                 return 1
         return 0
 
@@ -52,8 +52,8 @@ def build_matrix(
     """Fill the matrix by asking ``run_cell(host, scenario)`` for every cell.
 
     ``run_cell`` returns ``PASS``, ``FAIL`` or ``UNSUPPORTED`` and may record
-    an error message in ``errors``. New hosts and new scenarios need no change
-    here: both lists are data.
+    an error message in ``errors``. New hosts and new scenarios need no
+    change here: both lists are data.
     """
     matrix = MatrixResult(hosts=list(hosts), scenarios=list(scenarios))
     for host in hosts:
