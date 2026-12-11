@@ -2954,6 +2954,44 @@ def move_task(
                 ),
             }
 
+        if operator_move and prev_status == "running":
+            # Decide the operator contract for a running row before any stop
+            # handling, teardown or write, from the locked row's status and
+            # execution ID alone — not from residual worker evidence. The
+            # dashboard's drag-and-drop and the CLI send no
+            # worker_execution_id, so the row's current execution id drives
+            # the move; a supplied value (an empty string or JSON null
+            # included) must match it. A row with no current execution id —
+            # residual stop evidence or the normal post-reap packaging row
+            # (awaiting_pr set, no PID or identity) alike — cannot record a
+            # deliberate stop at all, and every move out of the row, the
+            # requeue to Todo included, answers 409 naming Recover.
+            has_current_execution = isinstance(
+                current_worker_execution_id, str
+            ) and bool(current_worker_execution_id)
+            if (
+                new_status != "running" or resolved_assignee != curr["assignee"]
+            ) and not has_current_execution:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The task has no current worker execution, so this "
+                        "move cannot record a confirmed worker stop; nothing "
+                        "was changed. Use Recover to requeue the task."
+                    ),
+                )
+            if (
+                "worker_execution_id" in req.model_fields_set
+                and has_current_execution
+                and req.worker_execution_id != current_worker_execution_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The supplied worker_execution_id does not match the "
+                        "task's current worker execution; nothing was changed."
+                    ),
+                )
         if stop_handoff_for_human and (
             not has_exact_current_stop_target
             or (
@@ -2982,49 +3020,6 @@ def move_task(
             and not has_exact_current_stop_target
         ):
             return unconfirmed_worker_stop_result()
-        if operator_move and prev_status == "running":
-            # Decide the operator contract for a running row before any
-            # teardown or write, from the locked row's status and execution
-            # ID alone. The dashboard's drag-and-drop and the CLI send no
-            # worker_execution_id, so the row's current execution id drives
-            # the move; a supplied value (an empty string included) must
-            # match it. A row with no current execution id — residual stop
-            # evidence or the normal post-reap packaging row (awaiting_pr
-            # set, no PID or identity) alike — cannot record a deliberate
-            # stop at all.
-            has_current_execution = isinstance(
-                current_worker_execution_id, str
-            ) and bool(current_worker_execution_id)
-            # The requeue direction is exempt: an operator Move to Todo of a
-            # bare row writes no stop evidence at all (the todo transition
-            # cleans the row), which the legacy-packaging-handoff requeue
-            # contract pins. Every other status/assignee change needs a
-            # confirmed stop this row cannot record.
-            if (
-                (new_status != "running" or resolved_assignee != curr["assignee"])
-                and new_status != "todo"
-                and not has_current_execution
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The task has no current worker execution, so this "
-                        "move cannot record a confirmed worker stop; nothing "
-                        "was changed. Use Recover to requeue the task."
-                    ),
-                )
-            if (
-                req.worker_execution_id is not None
-                and has_current_execution
-                and req.worker_execution_id != current_worker_execution_id
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The supplied worker_execution_id does not match the "
-                        "task's current worker execution; nothing was changed."
-                    ),
-                )
         worker_cleanup_targets = []
         stopped_profile = None
         if should_stop_worker:
@@ -3083,23 +3078,25 @@ def move_task(
                     except WorkerTeardownUnconfirmed as exc:
                         if stop_handoff_for_human:
                             return False
+                        refusal = str(exc)
                         if (
                             operator_move
                             and prev_status == "running"
-                            and getattr(exc, "is_stop_marker_error", False)
+                            and not refusal.startswith(
+                                "Could not confirm worker process-group teardown"
+                            )
                         ):
-                            # The route's own stop refused at its stop-marker
-                            # write, before any signal, transition or write;
-                            # answer 409 with the refusal's own message
-                            # instead of a raw server error. Narrow: a
-                            # refusal outside this running-row move (a
-                            # triage move's marker failure), or one raised
-                            # after the signal attempt (the worker remained
-                            # alive; a race after a confirmed stop), keeps
-                            # its raw signal.
+                            # The route's own stop refused before any signal,
+                            # transition or write (a marker-write refusal, an
+                            # invalid or unsafe worker target): answer 409
+                            # with the refusal's own message instead of a raw
+                            # server error. A refusal raised after the
+                            # teardown attempt (the worker remained alive; a
+                            # race after a confirmed stop) keeps its raw
+                            # signal, as the pinned stop-guard tests require.
                             raise HTTPException(
                                 status_code=409,
-                                detail=str(exc)
+                                detail=refusal
                                 or (
                                     "The worker stop for this move was "
                                     "refused; nothing was changed."

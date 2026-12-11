@@ -2432,10 +2432,17 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
         f"/api/plugins/zerofactory/tasks/{task_id}/{route}", json=payload
     )
     stop_worker.assert_not_called()
-    unconfirmed_move = route == "move" and evidence == "unconfirmed"
-    assert response.status_code == (409 if unconfirmed_move else 200), response.text
-    expected_status = starting_status if unconfirmed_move else "todo"
-    assert response.json()["status"] == expected_status
+    refused_move = route == "move" and starting_status == "running"
+    if refused_move:
+        # A running row without a current worker execution answers 409
+        # through the move route and stays unchanged; only Recover requeues.
+        assert response.status_code == 409, response.text
+        assert "no current worker execution" in response.json()["detail"]
+        expected_status = starting_status
+    else:
+        assert response.status_code == 200, response.text
+        expected_status = "todo"
+        assert response.json()["status"] == expected_status
 
     with get_db_conn() as conn:
         row = conn.execute(
@@ -2450,7 +2457,7 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
             None,
         )
         saved = json.loads(row["metadata"])
-        if unconfirmed_move:
+        if refused_move:
             assert saved == metadata
             return
         assert "awaiting_pr" not in saved

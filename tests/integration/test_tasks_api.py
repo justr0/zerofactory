@@ -2455,6 +2455,13 @@ def test_move_running_without_current_execution_returns_409(
                 "actor": "user",
                 "worker_execution_id": "execution-any",
             },
+            {"status": "todo", "actor": "user"},
+            {
+                "status": "todo",
+                "actor": "user",
+                "worker_execution_id": "execution-any",
+            },
+            {"status": "todo", "actor": "user", "worker_execution_id": None},
         ):
             res = api_client.post(f"{url}/move", json=payload)
             assert res.status_code == 409, res.text
@@ -2467,17 +2474,6 @@ def test_move_running_without_current_execution_returns_409(
             "zf-builder",
         )
         assert (after_task, after_activity) == before[:2]
-    terminate.assert_not_called()
-
-    # The requeue direction stays available: a bare row's Move to Todo
-    # writes no stop evidence and still requeues (legacy-handoff contract).
-    task_id, url = create_task("Move to todo requeues a bare packaging row")
-    seed_detached(task_id)
-    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
-    assert res.raise_for_status().json()["status"] == "todo"
-    saved = _persisted_task(task_id)
-    assert (saved["status"], saved["assignee"]) == ("todo", "zf-builder")
-    assert json.loads(saved["metadata"]).get("awaiting_pr") is None
     terminate.assert_not_called()
 
 
@@ -2524,8 +2520,8 @@ def test_move_running_with_stored_execution_id_operator_contract(
     assert terminate.call_args.kwargs["execution_id"] == "execution-current"
 
     # A wrong id is refused before any teardown or write. An empty string
-    # is a supplied value, not an omitted one.
-    for wrong_execution_id in ("execution-stale", ""):
+    # and an explicit JSON null are supplied values, not omitted ones.
+    for wrong_execution_id in ("execution-stale", "", None):
         task_id, url, terminate = start("Move carries a wrong id")
         before = _task_snapshot(api_client, task_id, url)
         res = api_client.post(
@@ -2616,6 +2612,47 @@ def test_move_running_stop_refusal_returns_its_own_409(
     detail = res.json()["detail"]
     assert "stop marker" in detail
     marker.assert_called_once()
+    is_alive.assert_not_called()
+    terminate_group.assert_not_called()
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+
+
+def test_move_running_non_marker_stop_refusal_returns_its_own_409(
+    api_client, create_task, initialized_db, monkeypatch
+):
+    """A non-marker refusal from the Move-to-Todo stop is a 409, not a 500."""
+    from dispatcher import process_manager as pm
+
+    task_id, url = create_task("Move to todo refused by the stop target guard")
+    identity = _windows_worker_identity(initialized_db)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = 1, started_at = ?, metadata = ? WHERE id = ?",
+            (
+                1_800_000_000,
+                json.dumps(
+                    {
+                        "worker_process_identity": identity,
+                        "worker_execution_id": "execution-current",
+                    }
+                ),
+                task_id,
+            ),
+        )
+    marker = Mock()
+    monkeypatch.setattr(pm, "mark_deliberate_stop", marker)
+    is_alive = Mock(return_value=True)
+    monkeypatch.setattr(pm, "is_pid_alive", is_alive)
+    terminate_group = Mock(return_value=True)
+    monkeypatch.setattr(pm, "terminate_process_group", terminate_group)
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no verified teardown target" in detail
+    marker.assert_not_called()
     is_alive.assert_not_called()
     terminate_group.assert_not_called()
     after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
