@@ -2406,13 +2406,13 @@ def _windows_worker_identity(initialized_db, pid=4242):
     }
 
 
-def test_move_running_without_worker_execution_id_returns_409(
+def test_move_running_without_current_execution_returns_409(
     api_client, create_task, initialized_db, monkeypatch
 ):
-    """A running task with tracked worker evidence moves only with its execution id."""
+    """A running row with no current worker execution cannot record a stop."""
     from dispatcher import process_manager as pm
 
-    task_id, url = create_task("Move without execution id")
+    task_id, url = create_task("Move without current execution")
     identity = _windows_worker_identity(initialized_db)
     # The dashboard process still holds the exited builder's registry handle
     # (pre-reap packaging handoff), while the task row has no execution id.
@@ -2430,29 +2430,55 @@ def test_move_running_without_worker_execution_id_returns_409(
             ),
         )
     before = _task_snapshot(api_client, task_id, url)
-    res = api_client.post(
-        f"{url}/move",
-        json={"status": "blocked", "assignee": "human", "actor": "user"},
-    )
-    assert res.status_code == 409, res.text
-    detail = res.json()["detail"]
-    assert "worker_execution_id" in detail
-    assert "current execution id" in detail
+    for payload in (
+        {"status": "blocked", "assignee": "human", "actor": "user"},
+        {
+            "status": "blocked",
+            "assignee": "human",
+            "actor": "user",
+            "worker_execution_id": "execution-any",
+        },
+    ):
+        res = api_client.post(f"{url}/move", json=payload)
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "no current worker execution" in detail
+        assert "Recover" in detail
     after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
     assert (after_task["status"], after_task["assignee"]) == ("running", "zf-builder")
     assert (after_task, after_activity) == before[:2]
 
 
-def test_move_running_with_worker_execution_id_succeeds(
+def test_move_running_with_stored_execution_id_operator_contract(
     api_client, create_task, attach_builder_execution, initialized_db
 ):
-    """The same move carrying the task's current execution id confirms the stop."""
-    task_id, url = create_task("Move with execution id")
-    terminate = attach_builder_execution(
-        task_id,
-        "execution-current",
-        worker_process_identity=_windows_worker_identity(initialized_db),
+    """Operator moves of a live-worker task need no field; a supplied one must match."""
+
+    def start(title):
+        task_id, url = create_task(title)
+        terminate = attach_builder_execution(
+            task_id,
+            "execution-current",
+            worker_process_identity=_windows_worker_identity(initialized_db),
+        )
+        terminate.reset_mock()
+        return task_id, url, terminate
+
+    # Omitted field: the row's current execution id drives the move, as today.
+    task_id, url, terminate = start("Move omits the field")
+    res = api_client.post(
+        f"{url}/move",
+        json={"status": "blocked", "assignee": "human", "actor": "user"},
     )
+    assert res.raise_for_status().json()["status"] == "blocked"
+    saved = _persisted_task(task_id)
+    assert (saved["status"], saved["assignee"]) == ("blocked", "human")
+    assert saved["worker_pid"] is None
+    terminate.assert_called_once()
+    assert terminate.call_args.kwargs["execution_id"] == "execution-current"
+
+    # The same move carrying the task's stored execution id is accepted.
+    task_id, url, terminate = start("Move carries the stored id")
     res = api_client.post(
         f"{url}/move",
         json={
@@ -2463,11 +2489,59 @@ def test_move_running_with_worker_execution_id_succeeds(
         },
     )
     assert res.raise_for_status().json()["status"] == "blocked"
-    saved = _persisted_task(task_id)
-    assert (saved["status"], saved["assignee"]) == ("blocked", "human")
-    assert saved["worker_pid"] is None
-    terminate.assert_called_once()
     assert terminate.call_args.kwargs["execution_id"] == "execution-current"
+
+    # A wrong id is refused before any teardown or write.
+    task_id, url, terminate = start("Move carries a wrong id")
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move",
+        json={
+            "status": "blocked",
+            "assignee": "human",
+            "actor": "user",
+            "worker_execution_id": "execution-stale",
+        },
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "does not match" in detail
+    assert "current worker execution" in detail
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+    terminate.assert_not_called()
+
+
+def test_move_running_other_teardown_refusal_returns_its_own_409(
+    api_client, create_task, attach_builder_execution, initialized_db
+):
+    """A teardown refusal other than the missing-execution state keeps its message."""
+    task_id, url = create_task("Move refused by the pending-outcome guard")
+    attach_builder_execution(
+        task_id,
+        "execution-current",
+        worker_process_identity=_windows_worker_identity(initialized_db),
+        pending_worker_transition={
+            "status": "blocked",
+            "blocked_reason": None,
+            "target_assignee": "human",
+            "metadata_patch": {},
+            "actor": "zf-builder",
+            "comment": None,
+            "worker_execution_id": "execution-current",
+        },
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move",
+        json={"status": "blocked", "assignee": "human", "actor": "user"},
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "requires confirmed teardown" in detail
+    assert "worker_execution_id" not in detail
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
 
 
 def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(

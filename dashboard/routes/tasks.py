@@ -2982,6 +2982,42 @@ def move_task(
             and not has_exact_current_stop_target
         ):
             return unconfirmed_worker_stop_result()
+        if operator_move and prev_status == "running":
+            # Decide the operator contract for a running row before any
+            # teardown or write. The dashboard's drag-and-drop and the CLI
+            # send no worker_execution_id, so the row's current execution id
+            # drives the move; a supplied value must match it. A row carrying
+            # worker stop evidence (a PID or identity) but no current
+            # execution id (the packaging phase after its worker exited)
+            # cannot record a deliberate stop at all.
+            has_current_execution = isinstance(
+                current_worker_execution_id, str
+            ) and bool(current_worker_execution_id)
+            if (
+                (new_status != "running" or resolved_assignee != curr["assignee"])
+                and current_worker_is_tracked
+                and not has_current_execution
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The task has no current worker execution, so this "
+                        "move cannot record a confirmed worker stop; nothing "
+                        "was changed. Use Recover to requeue the task."
+                    ),
+                )
+            if (
+                req.worker_execution_id
+                and has_current_execution
+                and req.worker_execution_id != current_worker_execution_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The supplied worker_execution_id does not match the "
+                        "task's current worker execution; nothing was changed."
+                    ),
+                )
         worker_cleanup_targets = []
         stopped_profile = None
         if should_stop_worker:
@@ -3223,28 +3259,24 @@ def move_task(
                         caller_managed_transaction=worker_teardown_done,
                     )
                 except _WorkerTeardownUnconfirmed as exc:
-                    # Only the missing-execution-id teardown of a running task
-                    # becomes a client error: the route did not stop the worker
-                    # itself and the row records no current execution id, so the
-                    # deliberate stop could not be evidenced. Every other
-                    # teardown signal (replacement races, marker failures,
-                    # pending-outcome guards) keeps its raw exception.
-                    if (
-                        prev_status != "running"
-                        or worker_teardown_done
-                        or (
-                            isinstance(current_worker_execution_id, str)
-                            and current_worker_execution_id
-                        )
-                    ):
+                    # The no-current-execution state is answered above, before
+                    # any teardown or write. Every other refusal of this
+                    # running-row move (the pending-outcome guard, marker
+                    # failures) answers 409 with its own message instead of
+                    # telling callers to send an execution id, which cannot
+                    # resolve a different guard. Refusals outside that move
+                    # keep their raw signal: other statuses are unchanged, and
+                    # a refusal after the route stopped the worker itself is a
+                    # race that must stay loud.
+                    if prev_status != "running" or worker_teardown_done:
                         raise
                     conn.rollback()
                     raise HTTPException(
                         status_code=409,
                         detail=(
-                            "The running worker's stop could not be confirmed for "
-                            "this move: pass worker_execution_id set to the task's "
-                            "current execution id, then retry."
+                            str(exc)
+                            or "The worker teardown for this move was refused; "
+                            "nothing was changed."
                         ),
                     ) from exc
             else:

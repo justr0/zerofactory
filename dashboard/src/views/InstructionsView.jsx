@@ -584,6 +584,8 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             "Use Run Dispatcher from the default-profile dashboard. When the dashboard runs under a zf-* profile such as zf-gatekeeper, POST /dispatch/run skips the shared board with reason dispatcher_disabled; no tasks are changed."),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Moving a running task that has no current worker execution (the packaging phase after its worker exited) answers 409 and changes nothing; the message says so, and Recover is the way to requeue it. For a task with a live worker, operator moves need no worker_execution_id: the row's current ID is used, and a supplied value must match it. Agents keep sending theirs."),
           React.createElement(
             "div",
             { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" },
