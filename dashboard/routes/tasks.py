@@ -2243,6 +2243,25 @@ def _running_move_execution_conflict(
     return None
 
 
+def _no_pr_request_error(
+    req: TaskMove, *, operator_move: bool, target_status: str
+) -> str | None:
+    """The request-shape refusal for a --no-pr move: a human-only decision.
+
+    Shared by the Done preflight (after execution validation, before any
+    checkout or GitHub work) and the locked path (after the row's execution
+    conflict), computed from the effective target — after the Human-lane
+    remap — and the actor kind.
+    """
+    if req.no_pr and (
+        target_status != "done"
+        or not operator_move
+        or _automation_actor(_spec_actor(req.actor))
+    ):
+        return "--no-pr is only valid for a human closing a task without a PR"
+    return None
+
+
 @router.post("/tasks/{task_id}/move")
 def move_task(
     task_id: str,
@@ -2260,6 +2279,10 @@ def move_task(
     )
     human_lane_move = req.status == "human"
     operator_human_move = operator_move and human_lane_move
+    # The Human lane's effective target is decided once from the locked row
+    # (at the report-path classification below) and reused by the remap and
+    # the request-shape guards; before the row is read it is the raw target.
+    effective_status = req.status
 
     now = int(time.time())
     try:
@@ -2287,6 +2310,7 @@ def move_task(
         close_authorization = None
         done_snapshot = None
         legacy_renewal_event = None
+        preflight_refusal = None
         move_query = (
             "SELECT status, assignee, metadata, board_slug, title, pr_url, "
             "worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?"
@@ -2317,12 +2341,27 @@ def move_task(
             )
             if execution_conflict is not None:
                 raise HTTPException(status_code=409, detail=execution_conflict)
+            # The request-shape --no-pr guard runs here too, after execution
+            # validation and before any checkout or GitHub work: an invalid
+            # request answers the human-only 400 ahead of the checkout
+            # refusal, as it does on the locked path.
+            no_pr_error = _no_pr_request_error(
+                req, operator_move=operator_move, target_status=req.status
+            )
+            if no_pr_error is not None:
+                raise HTTPException(status_code=400, detail=no_pr_error)
             if req.no_pr and done_snapshot["pr_url"]:
                 raise HTTPException(
                     status_code=400,
                     detail="--no-pr is only valid for a human closing a task without a PR",
                 )
-            _require_checkout_provisioned(done_meta, "moving this task")
+            try:
+                _require_checkout_provisioned(done_meta, "moving this task")
+            except HTTPException as exc:
+                # The checkout preflight runs outside the writer lock; its
+                # refusal is returned only after the locked execution check
+                # below, so a worker detaching first still names Recover.
+                preflight_refusal = exc
             renew_close = False
             if done_snapshot["status"] == "done" and done_snapshot["pr_url"]:
                 close_request = done_meta.get("close_pr")
@@ -2351,8 +2390,10 @@ def move_task(
                             cursor, task_id
                         )
                         renew_close = legacy_renewal_event is not None
-            if done_snapshot["pr_url"] and (
-                done_snapshot["status"] != "done" or renew_close
+            if (
+                preflight_refusal is None
+                and done_snapshot["pr_url"]
+                and (done_snapshot["status"] != "done" or renew_close)
             ):
                 try:
                     from ...dispatcher.scheduler import _authorize_manual_pr_close
@@ -2363,7 +2404,11 @@ def move_task(
                     task_id, done_snapshot["pr_url"]
                 )
                 if close_authorization is None:
-                    raise HTTPException(
+                    # The GitHub lookup also runs outside the writer lock; its
+                    # refusal is returned only after the locked execution
+                    # check below, so a worker detaching during the lookup
+                    # still names Recover instead of this refusal.
+                    preflight_refusal = HTTPException(
                         status_code=409,
                         detail="Could not verify the linked GitHub pull request. "
                         "Check the PR link and GitHub access, then move to Done again.",
@@ -2386,17 +2431,35 @@ def move_task(
             is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
             is_orchestrator_actor = req.actor == "zf-orchestrator"
             wants_packaging = is_agent_actor and not is_orchestrator_actor
+            # The Human lane's effective target is decided once from the
+            # locked row — in the drafting lanes a Move to Human lands on
+            # triage, elsewhere on blocked — and the remap below reuses it.
+            if human_lane_move:
+                effective_status = (
+                    "triage"
+                    if (
+                        curr["status"] == "triage"
+                        or locked_meta.get("triage_phase")
+                        in ("elephant_drafting", "goldfish_auditing", "human_approval")
+                        or locked_meta.get("awaiting_interview")
+                        or locked_meta.get("awaiting_approval")
+                    )
+                    else "blocked"
+                )
             # A request is a worker report by the branch it enters, never by
-            # the actor label alone: only these shapes reach the
+            # the actor label or the raw status alone: the report shapes are
+            # classified from the effective target, so the drafting lane's
+            # human alias lands in the orchestrator triage report like an
+            # explicit triage request. Only these shapes reach the
             # ownership-report branches below (a block report, an
             # orchestrator triage report, a builder/reviewer completion or
             # running report), which park the row unchanged. Every other
             # agent-labelled request is an ordinary move and gets the row's
             # execution conflict like every other actor.
             is_worker_report_shape = is_agent_actor and (
-                req.status == "blocked"
-                or (is_orchestrator_actor and req.status == "triage")
-                or (wants_packaging and req.status in ("done", "running"))
+                effective_status == "blocked"
+                or (is_orchestrator_actor and effective_status == "triage")
+                or (wants_packaging and effective_status in ("done", "running"))
             )
             if not is_worker_report_shape:
                 # The row's execution conflict is decided first from the
@@ -2414,20 +2477,21 @@ def move_task(
                 )
                 if execution_conflict is not None:
                     raise HTTPException(status_code=409, detail=execution_conflict)
+        # The Done preflight's out-of-lock refusals (the checkout preflight,
+        # the GitHub lookup) are returned only after the row's execution
+        # check: a worker detaching during either still names Recover.
+        if preflight_refusal is not None:
+            raise preflight_refusal
         # The request-shape --no-pr guard runs after the row's execution
         # conflict: a running row without a current execution id answers the
         # Recover 409 ahead of it, and a request that passes execution
         # validation keeps the existing 400. GitHub authorization above
         # never runs for a request this guard refuses.
-        if req.no_pr and (
-            req.status != "done"
-            or not operator_move
-            or _automation_actor(_spec_actor(req.actor))
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="--no-pr is only valid for a human closing a task without a PR",
-            )
+        no_pr_error = _no_pr_request_error(
+            req, operator_move=operator_move, target_status=effective_status
+        )
+        if no_pr_error is not None:
+            raise HTTPException(status_code=400, detail=no_pr_error)
         if done_snapshot is not None and (
             curr is None
             or tuple(curr) != tuple(done_snapshot)
@@ -2540,17 +2604,9 @@ def move_task(
             meta["no_pr_decision"] = {"actor": req.actor or "user", "at": now}
             meta_updated = True
         if human_lane_move:
-            req.status = (
-                "triage"
-                if (
-                    prev_status == "triage"
-                    or meta.get("triage_phase")
-                    in ("elephant_drafting", "goldfish_auditing", "human_approval")
-                    or meta.get("awaiting_interview")
-                    or meta.get("awaiting_approval")
-                )
-                else "blocked"
-            )
+            # The effective target was decided once from the locked row at
+            # the report-path classification; the remap reuses it.
+            req.status = effective_status
             req.assignee = "human"
             if not pending_spec and meta.get("triage_phase") in (
                 "elephant_drafting",
@@ -3350,9 +3406,10 @@ def move_task(
                     # are unchanged.
                     if prev_status != "running":
                         raise
-                    if operator_human_move:
-                        # A Move to Human keeps the unconfirmed response
-                        # shape whether the typed refusal comes from its
+                    if human_lane_move:
+                        # The Human lane keeps the unconfirmed response shape
+                        # for every actor — user, system and dispatcher
+                        # alike — whether the typed refusal comes from its
                         # stop or from the transition, carrying the
                         # refusal's own message as the reason; ordinary
                         # Todo/Blocked refusals answer 409 with the message
