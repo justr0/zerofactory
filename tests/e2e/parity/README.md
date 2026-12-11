@@ -22,24 +22,28 @@ worktree under test. The JSON report lives inside the run directory
 ## What it does
 
 Everything lives under one temporary run directory, never below the native
-Hermes root (`/tmp` is the fallback — Hermes maps any home below that root
-onto the real one, and a worker session's `$TMPDIR` sits inside it): a
-throwaway Hermes home, the seeded board database and a live fake worker.
-The harness process then runs scrubbed, and every child — hosts, fixture
-worker, Playwright driver, Chromium — inherits HOME, every XDG dir (runtime
-included), the temp overrides and the plugin state paths
-(`ZEROFACTORY_DB`/`_LOCK_PATH`/`_SCANNER_STATE`/`_WORKSPACES_DIR`) pinned
-inside the run directory. `legacy` is a real `hermes dashboard --isolated`
-process with the plugin linked from a worktree mirror inside the run
-directory (the launcher execs `python -I`, ignoring bytecode env vars), the
-page token from its shell, `dashboard.sessions: legacy` in the throwaway
-config (no gateway may start; the runner samples the whole host lifetime and
-blames any sighting) and `HERMES_GATEWAY_LOCK_DIR` inside the run directory;
+Hermes root or the configured home (`/tmp` is the fallback: Hermes maps any
+home below that root onto the real one, and a worker session's `$TMPDIR`
+sits inside it; unsafe bases are skipped before anything is created there).
+The run dir holds a throwaway Hermes home, the seeded board database
+and a live fake worker. The harness process runs scrubbed in place, so every
+child — hosts, fixture worker, Playwright driver, Chromium — inherits HOME,
+every XDG dir, the temp overrides and the plugin state paths pinned inside
+the run directory, while Chromium/Playwright overrides that would point
+outside it (`CHROME_CONFIG_HOME` included) are dropped. `legacy` is a real
+`hermes dashboard --isolated` process (plugin from a worktree mirror inside
+the run directory, since the launcher execs `python -I` and ignores bytecode
+env vars; page token from its shell; `dashboard.sessions: legacy` in the
+throwaway config; `HERMES_GATEWAY_LOCK_DIR` inside the run directory).
 `standalone` is `python -m dashboard.standalone`. Readiness belongs to the
 child: a host whose port is answered by another process (bind race) fails
-closed. On exit every owned process is terminated and confirmed gone (one
-bounded TERM -> KILL pass, including detached helpers and non-leader orphans
-— a survivor fails the run; `--keep` only retains files).
+closed. No gateway may start: one leaves a durable `purpose: gateway` entry
+in the throwaway home's spawn ledger, sampled after every scenario and at
+teardown, and a sighting blames its host. On exit every owned process is
+confirmed gone: the run enables the Linux child subreaper, so ownership is
+process descent — even a helper that detached into a new session with a
+scrubbed environment and cwd `/` is found — and one bounded TERM -> KILL
+pass reaps it (a survivor fails the run; `--keep` only retains files).
 
 Exit codes: `0` only when every required host passed every cell; `1` on any
 non-pass cell for a required host (fail, unsupported, missing) or a cleanup
@@ -56,5 +60,6 @@ adding one is data-only (`scenarios.py`). Before any spawn the guards
 database and a taken port; `assert_permitted_command` permits only
 `hermes dashboard` with known flags, `python -m dashboard.standalone` and
 the fixture worker. `test_parity_guards.py` proves every refusal with fake
-"real" paths plus runner-level no-spawn, gateway-sighting, non-leader-reap
-and real-Chromium probes; `test_parity_matrix.py` proves the matrix builder.
+"real" paths plus runner-level no-spawn, gateway-evidence, orphan-reap
+(detached helper included) and through-the-runner real-Chromium probes;
+`test_parity_matrix.py` proves the matrix builder.

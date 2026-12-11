@@ -25,8 +25,7 @@ class MatrixResult:
         return self.errors.get(host, {}).get(scenario)
 
     def exit_code(self, required_hosts: list[str]) -> int:
-        """Zero only when every required host passed every cell: a FAIL, an
-        UNSUPPORTED cell, a missing host or an empty matrix all exit 1."""
+        """Zero only when every required host passed every cell."""
         if required_hosts and (not self.cells or not self.scenarios):
             return 1
         for host in required_hosts:
@@ -56,16 +55,9 @@ def format_matrix(matrix: MatrixResult) -> str:
     """Render the scenario x host table printed to stdout."""
     header = ["scenario", *matrix.hosts]
     widths = [max([len(header[0]), *(len(s) for s in matrix.scenarios)])]
-    widths += [
-        max(
-            [
-                len(host),
-                *(len(matrix.cell(host, s)) for s in matrix.scenarios),
-                len(UNSUPPORTED),
-            ]
-        )
-        for host in matrix.hosts
-    ]
+    for host in matrix.hosts:
+        cells = [len(matrix.cell(host, s)) for s in matrix.scenarios]
+        widths.append(max([len(host), *cells, len(UNSUPPORTED)]))
     rows = ["  ".join(name.ljust(w) for name, w in zip(header, widths))]
     rows.append("  ".join("-" * w for w in widths))
     for scenario in matrix.scenarios:

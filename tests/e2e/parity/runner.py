@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -29,7 +30,6 @@ from tests.e2e.parity.hosts import (
     HostHandle,
     HostRuntime,
     _apply_scrub,
-    _terminate,
     driver_for,
 )
 from tests.e2e.parity.matrix import (
@@ -43,7 +43,6 @@ from tests.e2e.parity.scenarios import SCENARIOS, ScenarioContext, ScenarioUnsup
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-#: Environment problems refuse the whole run instead of failing host cells.
 RUN_REFUSAL_EXIT = 2
 
 
@@ -54,17 +53,27 @@ def _live_factory_db() -> Path:
     return Path(get_zerofactory_db_path()).expanduser().resolve()
 
 
-def _make_run_dir(bases: list[Path] | None = None) -> Path:
-    """Create the run dir, never below the native Hermes root (no base = refuse)."""
+def _make_run_dir(real_home: Path, bases: list[Path] | None = None) -> Path:
+    """Create the run dir in the first temp base outside both homes; bases are
+    env candidates checked before any mkdir (never ``tempfile.gettempdir()``)."""
     native = native_hermes_root()
     if bases is None:
-        bases = [Path(tempfile.gettempdir()), Path("/tmp")]
+        bases = []
+        tmps = [os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")]
+        for raw in (*tmps, "/tmp"):
+            if raw and (resolved := Path(raw).expanduser().resolve()) not in bases:
+                bases.append(resolved)
     for base in bases:
         resolved = Path(base).expanduser().resolve()
-        if not resolved.is_relative_to(native):
+        if resolved.is_relative_to(native) or resolved.is_relative_to(real_home):
+            continue
+        try:
             return Path(tempfile.mkdtemp(prefix="zf-parity-", dir=str(resolved)))
+        except OSError:
+            continue  # missing or unwritable base: the next candidate decides
     raise RunRefused(
-        f"Refusing to run: no candidate temp dir lies outside the native Hermes root ({native}); point TMPDIR outside ~/.hermes."
+        f"Refusing to run: no temp dir lies outside the native Hermes root "
+        f"({native}) and the configured home ({real_home}); point TMPDIR outside both."
     )
 
 
@@ -84,75 +93,62 @@ def _require_tooling():
     )
 
 
-def _run_dir_straggler_pids(run_dir: Path) -> list[int]:
-    """PIDs of stray processes attached to the run dir (environ, cwd or exe)."""
-    pid = os.getpid()
-    marker = str(run_dir).encode()
-    matches: list[int] = []
+def _set_child_subreaper(enable: bool) -> None:
+    """Linux child subreaper: a descendant that outlives its parent reparents
+    to this process, so teardown owns every helper however it detaches."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, int(enable), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RunRefused("this harness needs Linux prctl(PR_SET_CHILD_SUBREAPER)")
+
+
+def _owned_pids(root_pid: int) -> list[int]:
+    """Live non-zombie descendants of ``root_pid`` by PPid-chain descent."""
+    parents: dict[int, tuple[int, str]] = {}
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or int(entry.name) == pid:
+        if not entry.name.isdigit() or int(entry.name) == root_pid:
             continue
         try:
-            if marker in (entry / "environ").read_bytes():
-                matches.append(int(entry.name))
-                continue
+            raw = (entry / "status").read_text(encoding="utf-8", errors="replace")
         except OSError:
-            pass
-        for attr in ("cwd", "exe"):
-            try:
-                if marker in os.readlink(entry / attr).encode():
-                    matches.append(int(entry.name))
-                    break
-            except OSError:
-                continue
-    return matches
-
-
-def _run_dir_gateway_ppids(run_dir: Path) -> list[int]:
-    """ppids of run-dir-attached processes with a ``gateway`` argv token."""
-    marker = str(run_dir).encode()
-    ppids: list[int] = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
+        fields: dict[str, str] = {}
+        for row in raw.splitlines():
+            key, _, value = row.partition(":")
+            if key in ("State", "PPid"):
+                fields[key] = value.strip()
         try:
-            if marker not in (entry / "environ").read_bytes():
-                continue
-            if b"gateway" not in (entry / "cmdline").read_bytes().split(b"\0"):
-                continue
-            stat = (entry / "stat").read_text(encoding="utf-8")
-            ppids.append(int(stat[stat.rindex(")") + 2 :].split()[1]))
-        except (OSError, ValueError, IndexError):
+            ppid = int(fields["PPid"].split()[0])
+            parents[int(entry.name)] = (ppid, fields.get("State", ""))
+        except (KeyError, IndexError, ValueError):
             continue
-    return ppids
+    owned: list[int] = []
+    for pid, (ppid, state) in parents.items():
+        if state.startswith("Z"):
+            continue
+        cursor, seen = ppid, {pid}
+        while cursor and cursor not in seen:
+            if cursor == root_pid:
+                owned.append(pid)
+                break
+            seen.add(cursor)
+            parent = parents.get(cursor)
+            cursor = parent[0] if parent else 0
+    return owned
 
 
-def _gateway_blamed_hosts(
-    started: list[tuple[object, "HostHandle"]], seen_ppids: set[int]
-) -> set[str]:
-    """Started hosts owning a sighting; an unowned one fails closed on all."""
-    host_of_pid = {h.process.pid: h.name for _, h in started if h.process is not None}
-    blamed = {host_of_pid[p] for p in seen_ppids if p in host_of_pid}
-    if seen_ppids and not blamed:
-        blamed = {h.name for _, h in started}
-    return blamed
-
-
-def _reap_run_dir_processes(run_dir: Path) -> list[int]:
-    """One bounded TERM -> KILL pass over run-dir-attached processes;
-    already-signalled pids stay in the scan and escalate. Survivors fail."""
+def _reap_owned_processes(deadline_s: float = 15.0) -> list[int]:
+    """One bounded TERM -> KILL pass over owned descendants; already-signalled
+    pids stay in the scan and escalate, and survivors fail the run."""
+    me = os.getpid()
     signalled: dict[int, int] = {}
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + deadline_s
     while True:
-        stragglers = _run_dir_straggler_pids(run_dir)
+        stragglers = _owned_pids(me)
         if not stragglers:
             return []
         for pid in stragglers:
-            number = (
-                signal.SIGKILL
-                if signalled.get(pid) == signal.SIGTERM
-                else signal.SIGTERM
-            )
+            was_term = signalled.get(pid) == signal.SIGTERM
+            number = signal.SIGKILL if was_term else signal.SIGTERM
             try:
                 pgid = os.getpgid(pid)
             except OSError:
@@ -165,28 +161,60 @@ def _reap_run_dir_processes(run_dir: Path) -> list[int]:
                     pass
             elif pgid is not None:
                 try:
-                    # Its real group: killpg(pid) misses a non-leader.
+                    # Its real group: killpg(pid) would miss a non-leader.
                     os.killpg(pgid, number)
                 except OSError:
                     pass
             signalled[pid] = number
         if time.monotonic() >= deadline:
-            return _run_dir_straggler_pids(run_dir)
+            return _owned_pids(me)
         time.sleep(0.5)
 
 
-class _ProcessTracker:
-    """Every harness child process, terminated on exit — including SIGINT."""
+class _GatewayEvidence:
+    """Durable gateway evidence: the throwaway home's spawn ledger records
+    ``purpose: gateway`` even after exit; the baseline is the launch boundary."""
 
-    def __init__(self) -> None:
-        self.processes: list[subprocess.Popen] = []
+    def __init__(self, home: Path) -> None:
+        self.path = home / "spawn-ledger.json"
+        self.sightings: set[tuple] = self._entries()
+
+    def _entries(self) -> set[tuple]:
+        try:
+            rows = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(rows, list):
+            return set()
+        return {
+            (row.get("pid"), row.get("create_time"), row.get("registered_at"))
+            for row in rows
+            if isinstance(row, dict) and row.get("purpose") == "gateway"
+        }
+
+    def sample_new(self) -> bool:
+        """True on a newly evidenced gateway start, which is remembered."""
+        fresh = self._entries() - self.sightings
+        self.sightings.update(fresh)
+        return bool(fresh)
+
+
+def _gateway_blamed_hosts(started_names: list[str]) -> set[str]:
+    """The ledger lives in the legacy home; fail closed on every started host."""
+    if "legacy" in started_names:
+        return {"legacy"}
+    return set(started_names)
+
+
+class _ProcessTracker:
+    """Spawns harness children through the command allowlist (descent owns them)."""
 
     def spawn(
         self, argv: list[str], *, env: dict, cwd: str, log_path: Path
     ) -> subprocess.Popen:
         assert_permitted_command(argv)
         with open(log_path, "wb") as log:
-            process = subprocess.Popen(
+            return subprocess.Popen(
                 argv,
                 env=env,
                 cwd=cwd,
@@ -195,12 +223,6 @@ class _ProcessTracker:
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
-        self.processes.append(process)
-        return process
-
-    def terminate_all(self) -> None:
-        for process in self.processes:
-            _terminate(process)
 
 
 def _install_signal_teardown() -> None:
@@ -219,11 +241,9 @@ def _run_cell(
     failed: dict[str, str],
     unavailable: dict[str, str],
     cell_errors: dict[str, dict[str, str]],
-    gateway_sightings: set[int],
-    run_dir: Path,
+    evidence: _GatewayEvidence,
 ) -> str:
-    """One matrix cell: the scenario verdict, recording failures; samples
-    gateway sightings after every scenario — they outlive the process."""
+    """One matrix cell: the verdict, recording failures; samples gateway evidence."""
     if host in failed:
         return FAIL
     if host in unavailable or host not in contexts:
@@ -239,7 +259,7 @@ def _run_cell(
         ]
         return FAIL
     finally:
-        gateway_sightings.update(_run_dir_gateway_ppids(run_dir))
+        evidence.sample_new()
 
 
 def run_parity(
@@ -249,27 +269,24 @@ def run_parity(
     keep_temp: bool = False,
 ) -> int:
     """Run the matrix and return the process exit code."""
-    # No bytecode outside the run dir: this process + scrubbed-env children.
     sys.dont_write_bytecode = True
     _install_signal_teardown()
     sync_playwright, expect, chromium = _require_tooling()
-
-    run_dir = _make_run_dir()
-    report_path = run_dir / "parity-matrix.json"
-    tracker = _ProcessTracker()
-    (run_dir / "logs").mkdir(parents=True)
+    real_home = resolve_default_home()
+    run_dir: Path | None = None
+    evidence: _GatewayEvidence | None = None
     survivors: list[int] = []
     started: list[tuple[object, HostHandle]] = []
-    unavailable: dict[str, str] = {}
-    failed: dict[str, str] = {}
-    cell_errors: dict[str, dict[str, str]] = {}
-    contexts: dict[str, object] = {}
-    gateway_sightings: set[int] = set()
+    unavailable, failed, cell_errors, contexts = {}, {}, {}, {}
     try:
-        live_db = _live_factory_db()
-        real_home = resolve_default_home()
+        # Descendant ownership for teardown, enabled before the first spawn.
+        _set_child_subreaper(True)
+        run_dir = _make_run_dir(real_home)
+        tracker = _ProcessTracker()
+        (run_dir / "logs").mkdir(parents=True)
         home = guard_hermes_home(run_dir / "home", real_home)
-        db_path = guard_database_path(run_dir / "board.db", live_db)
+        db_path = guard_database_path(run_dir / "board.db", _live_factory_db())
+        evidence = _GatewayEvidence(home)
         ports = {name: guard_port_free(allocate_free_port()) for name in host_names}
 
         # Scrubbed in place: children (worker, Playwright driver, Chromium) inherit.
@@ -283,7 +300,6 @@ def run_parity(
                 fixtures.kill_fake_worker(old)
             exec_id = f"zf-parity-{time.time_ns()}"
             fresh = fixtures.spawn_fake_worker(db_path, home, execution_id=exec_id)
-            tracker.processes.append(fresh.process)
             fixtures.track_running_task(db_path, fresh)
             worker_state["worker"] = fresh
 
@@ -306,23 +322,14 @@ def run_parity(
             except DriverUnavailable as exc:
                 unavailable[name] = str(exc)
                 continue
-            except (RuntimeError, OSError) as exc:
-                # GuardRefused/DriverStartError are RuntimeErrors; OSError
-                # covers spawn and mirror-copytree failures. Fail the cells.
+            except (RuntimeError, OSError) as exc:  # spawn/mirror failures too
                 failed[name] = f"host failed to start: {exc}"
                 continue
             started.append((driver, handle))
 
         def run_cell(host: str, scenario: str) -> str:
             return _run_cell(
-                host,
-                scenario,
-                contexts,
-                failed,
-                unavailable,
-                cell_errors,
-                gateway_sightings,
-                run_dir,
+                host, scenario, contexts, failed, unavailable, cell_errors, evidence
             )
 
         if started:
@@ -349,19 +356,20 @@ def run_parity(
         else:
             matrix = build_matrix(host_names, scenario_names, run_cell)
         matrix.errors = cell_errors
-        # No gateway through the whole host lifetime (dashboard.sessions=legacy).
-        gateway_sightings.update(_run_dir_gateway_ppids(run_dir))
-        for name in sorted(_gateway_blamed_hosts(started, gateway_sightings)):
-            failed[name] = "spawned a gateway process (dashboard.sessions=legacy)"
-            for scenario in scenario_names:
-                matrix.cells[name][scenario] = FAIL
-                cell_errors.setdefault(name, {})[scenario] = failed[name]
+        # Durable ledger evidence covers the whole host lifetime through teardown.
+        evidence.sample_new()
+        if evidence.sightings:
+            for name in sorted(_gateway_blamed_hosts([h.name for _, h in started])):
+                failed[name] = "spawned a gateway process (dashboard.sessions=legacy)"
+                for scenario in scenario_names:
+                    matrix.cells[name][scenario] = FAIL
+                    cell_errors.setdefault(name, {})[scenario] = failed[name]
 
         notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
         table = format_matrix(matrix)
         report = {"cells": matrix.cells, "errors": matrix.errors, "host_notes": notes}
         report_json = json.dumps(report, indent=2)
-        # The report lives inside the run dir; stdout is the export unless --keep.
+        report_path = run_dir / "parity-matrix.json"
         report_path.write_text(report_json, encoding="utf-8")
         print(table)
         print()
@@ -382,22 +390,22 @@ def run_parity(
         for s in masked:
             signal.signal(s, signal.SIG_IGN)
         try:
-            for driver, handle in started:
-                try:
-                    driver.stop(handle)
-                except Exception:  # noqa: BLE001 - teardown never raises
-                    pass
-            tracker.terminate_all()
-            # Cleanup is separate from retention: --keep still reaps.
-            survivors = _reap_run_dir_processes(run_dir)
+            survivors = _reap_owned_processes()
             if survivors:
                 print(
-                    f"cleanup failed: {len(survivors)} harness process(es) still attached to {run_dir}: {survivors}",
+                    f"cleanup failed: {len(survivors)} harness-owned process(es) still alive: {survivors}",
                     file=sys.stderr,
                 )
-            if not keep_temp:
+            if evidence is not None and evidence.sample_new():
+                print(
+                    "cleanup failed: a gateway start was evidenced in the throwaway home during teardown",
+                    file=sys.stderr,
+                )
+                survivors = survivors or [-1]
+            if run_dir is not None and not keep_temp:
                 shutil.rmtree(run_dir, ignore_errors=True)
         finally:
+            _set_child_subreaper(False)
             for signum, handler in masked.items():
                 signal.signal(signum, handler)
     if survivors:

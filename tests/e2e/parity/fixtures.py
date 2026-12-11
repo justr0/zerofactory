@@ -1,5 +1,4 @@
-"""Throwaway database seeding and the live fake worker: a real, harness-owned
-``sleep`` process carrying the worker group-token and execution-id env."""
+"""Throwaway database seeding and the live fake ``sleep``-process worker."""
 
 from __future__ import annotations
 
@@ -44,8 +43,7 @@ def seed_database(db_path: Path) -> None:
         )
         conn.executemany(
             "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, priority, "
-            "tags, metadata, created_at, updated_at) VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, '[]', '{}', ?, ?)",
+            "tags, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '{}', ?, ?)",
             [
                 (
                     TODO_ID,

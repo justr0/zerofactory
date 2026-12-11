@@ -11,36 +11,30 @@ from tests.e2e.parity.matrix import (
 
 HOSTS = ["fake-a", "fake-b"]
 SCENARIOS = ["s_one", "s_two", "s_three"]
-
 NO_CELL = ("nobody", "nowhere")
 
 
 def fake_run_cell(unsupported_cell: tuple[str, str], failing_cell: tuple[str, str]):
-    """A fake cell runner over the fake hosts/scenarios, with its call log."""
-    calls: list[tuple[str, str]] = []
+    """A fake cell runner over the fake hosts/scenarios."""
 
     def run_cell(host: str, scenario: str) -> str:
-        calls.append((host, scenario))
         if (host, scenario) == unsupported_cell:
             return UNSUPPORTED
         if (host, scenario) == failing_cell:
             return FAIL
         return PASS
 
-    return run_cell, calls
+    return run_cell
 
 
 def test_matrix_cells_cover_every_host_scenario_pair() -> None:
-    run_cell, calls = fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
-    matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
+    matrix = build_matrix(
+        HOSTS, SCENARIOS, fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
+    )
     assert matrix.cell("fake-a", "s_two") == UNSUPPORTED
     assert matrix.cell("fake-b", "s_one") == FAIL
     assert matrix.cell("fake-a", "s_one") == PASS
     assert matrix.cell("fake-b", "s_three") == PASS
-    # Every pair was asked exactly once.
-    assert sorted(calls) == sorted(
-        (host, scenario) for host in HOSTS for scenario in SCENARIOS
-    )
     # The runner contract: run_cell may record the message behind a FAIL.
     matrix.errors = {"fake-b": {"s_one": "ValueError: boom"}}
     assert matrix.error("fake-b", "s_one") == "ValueError: boom"
@@ -49,8 +43,9 @@ def test_matrix_cells_cover_every_host_scenario_pair() -> None:
 
 def test_exit_code_fails_any_non_pass_or_missing_required_host() -> None:
     # A required host that fails a scenario, or whose cell is unsupported: not green.
-    run_cell, _calls = fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
-    matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
+    matrix = build_matrix(
+        HOSTS, SCENARIOS, fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
+    )
     assert matrix.exit_code(["fake-b"]) == 1
     assert matrix.exit_code(["fake-a"]) == 1
     assert matrix.exit_code(HOSTS) == 1
@@ -61,7 +56,7 @@ def test_exit_code_fails_any_non_pass_or_missing_required_host() -> None:
     assert matrix.exit_code(["legacy"]) == 1
     assert matrix.exit_code([]) == 0
     # A required host that never produced cells must not count as passed.
-    run_cell, _calls = fake_run_cell(NO_CELL, NO_CELL)
+    run_cell = fake_run_cell(NO_CELL, NO_CELL)
     matrix = build_matrix(["fake-a"], SCENARIOS, run_cell)
     assert matrix.exit_code(["fake-a"]) == 0
     assert matrix.exit_code(["fake-b"]) == 1

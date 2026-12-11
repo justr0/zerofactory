@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -26,8 +25,6 @@ class DriverStartError(RuntimeError):
 
 @dataclass
 class HostRuntime:
-    """Everything a driver needs; owned by the runner."""
-
     port: int
     db_path: Path
     hermes_home: Path
@@ -44,7 +41,6 @@ class HostHandle:
     base_url: str
     api_base: str = ""  # server root; base_url may carry a SPA prefix
     api_token: str | None = None
-    process: subprocess.Popen | None = None
 
 
 #: State paths the plugin reads from the environment: redirected into the run dir.
@@ -63,12 +59,20 @@ _IDENTITY_KEYS = (
     "HERMES_ENABLE_PROJECT_PLUGINS",
     "ZEROFACTORY_WORKER_GROUP_TOKEN",
 )
+#: Chromium/Playwright overrides pointing outside the run dir; CHROME_CONFIG_HOME wins over XDG.
+_BROWSER_KEYS = (
+    "CHROME_CONFIG_HOME",
+    "CHROME_USER_DATA_DIR",
+    "CHROME_LOG_FILE",
+    "CHROME_DEVEL_SANDBOX",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_NODEJS_PATH",
+)
 
 
 def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
-    """Drop identity keys; pin HOME, XDG dirs, temp overrides and state paths
-    inside the run dir."""
-    for key in (*_IDENTITY_KEYS, *_STATE_KEYS):
+    """Drop identity/browser overrides; pin HOME, XDG, temp and state paths in the run dir."""
+    for key in (*_IDENTITY_KEYS, *_STATE_KEYS, *_BROWSER_KEYS):
         env.pop(key, None)
     subs = ("home", "state", "tmp", "xdg/runtime", *(f"xdg/{n}" for n in _XDG_SUBS))
     for sub in subs:
@@ -82,12 +86,10 @@ def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
     env["ZEROFACTORY_LOCK_PATH"] = str(state / "lock")
     env["ZEROFACTORY_SCANNER_STATE"] = str(state / "scanner-state.json")
     env["ZEROFACTORY_WORKSPACES_DIR"] = str(state / "workspaces")
-    # No __pycache__ in the plugin tree under test.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
 def _scrubbed_env(run_dir: Path) -> dict[str, str]:
-    """A child environment scrubbed into the run dir (see :func:`_apply_scrub`)."""
     env = dict(os.environ)
     _apply_scrub(env, run_dir)
     return env
@@ -97,7 +99,6 @@ def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
     """True when the child itself owns a LISTEN socket on ``port``."""
     try:
         fd_dir = Path(f"/proc/{process.pid}/fd")
-        # A transient fd can vanish between listdir and readlink; skip it.
         links = []
         for name in os.listdir(fd_dir):
             try:
@@ -136,7 +137,6 @@ def wait_for_http(
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status < 400:
-                    # A vanished fd must not fail a live child; a bind race never resolves.
                     if any(_child_listens_on(port, process) for _ in range(2)):
                         return
                     raise DriverStartError(
@@ -173,8 +173,7 @@ class LegacyDriver:
         hermes = shutil.which("hermes")
         assert hermes is not None  # available() checked
         home = runtime.hermes_home
-        # The launcher execs `python -I` (implying -E): no env var stops its
-        # bytecode, so plugin imports run from a mirror inside the run dir.
+        # The launcher execs `python -I`: plugin imports/bytecode stay in the mirror.
         mirror = home.parent / "plugin-mirror"
         ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
         shutil.copytree(runtime.repo_root, mirror, ignore=ignore, symlinks=True)
@@ -226,11 +225,7 @@ class LegacyDriver:
             base_url=f"{base}/zerofactory",
             api_base=base,
             api_token=token,
-            process=process,
         )
-
-    def stop(self, handle: HostHandle) -> None:
-        _terminate(handle.process)
 
 
 class StandaloneDriver:
@@ -270,12 +265,7 @@ class StandaloneDriver:
             host_name=self.name,
             port=runtime.port,
         )
-        return HostHandle(
-            name=self.name, base_url=f"{base}/", api_base=base, process=process
-        )
-
-    def stop(self, handle: HostHandle) -> None:
-        _terminate(handle.process)
+        return HostHandle(name=self.name, base_url=f"{base}/", api_base=base)
 
 
 class WebappDriver:
@@ -291,9 +281,6 @@ class WebappDriver:
     def start(self, runtime: HostRuntime) -> HostHandle:
         raise DriverUnavailable(self.available() or "not available")
 
-    def stop(self, handle: HostHandle) -> None:
-        return None
-
 
 HOST_DRIVERS: dict[str, type] = {
     LegacyDriver.name: LegacyDriver,
@@ -307,37 +294,12 @@ def driver_for(name: str):
     return HOST_DRIVERS[name]()
 
 
-def _signal_group(pid: int, number: int) -> None:
-    """Signal a spawned child's process group, ignoring an already-dead one."""
-    try:
-        os.killpg(pid, number)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _terminate(process: subprocess.Popen | None) -> None:
-    """Terminate a harness child's whole process group (children spawn with
-    ``start_new_session=True``); unconditional, so grandchildren are reached."""
-    if process is None:
-        return
-    _signal_group(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        _signal_group(process.pid, signal.SIGKILL)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-
-
 def api_request_json(
     base_url: str,
     path: str,
     *,
     token: str | None = None,
 ) -> tuple[int, dict]:
-    """Direct API read used by scenarios that assert server-side state."""
     headers = {"X-Hermes-Session-Token": token} if token else {}
     request = urllib.request.Request(base_url.rstrip("/") + path, headers=headers)
     with urllib.request.urlopen(request, timeout=10) as response:
