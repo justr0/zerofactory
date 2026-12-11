@@ -78,10 +78,10 @@ from .git_ops import git_subprocess_env
 from .session_turns import (
     LIVE_TURN_WAIT_SECONDS,
     TURN_FENCE_KEY,
-    execution_turn_is_live,
+    ensure_previous_turn_is_over,
     fence_payload,
     read_turn_fence,
-    stop_execution_turn,
+    settle_execution_turn,
     turn_wait_expired,
 )
 from . import pipeline_observation as _pipeline
@@ -100,7 +100,7 @@ from .process_manager import (
     is_signal_safe_target,
 )
 from .reaper import _legacy_pid_evidence_agrees
-from .worker_spawner import WorkerSpawnRejected, ensure_previous_turn_is_over
+from .worker_spawner import WorkerSpawnRejected
 from . import review_cap_arbitration as _cap_arb
 from .github_pr import _AUTOMERGE_QUEUED
 from .state_machine import transition_task
@@ -3166,10 +3166,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             )
                             continue
 
-                        # The two-writers gate runs before the dispatcher's
-                        # first worktree mutation (checkout provisioning, the
-                        # pre-implementation merge, the spawn) and again at
-                        # the merge boundary; the fence identity stays.
+                        # The two-writers gate: before the dispatcher's first
+                        # worktree mutation and again at the merge boundary.
                         turn_decision = ensure_previous_turn_is_over(
                             task_id, cand_meta, assignee, now=now
                         )
@@ -3181,8 +3179,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             now,
                             cand_meta,
                             "the previous execution's session turn is still "
-                            f"live {LIVE_TURN_WAIT_SECONDS}s after its "
-                            "detection and the stop was not confirmed; parked",
+                            f"live {LIVE_TURN_WAIT_SECONDS}s after its detection and the stop was not confirmed; parked",
                         ):
                             continue
                         if turn_decision != "clear" or not _task_row_authorized(
@@ -3192,9 +3189,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "dispatch",
                                 task_id,
                                 "deferred",
-                                "the previous execution's session turn is "
-                                "still live or the task changed during the "
-                                "stop; no worker or git write until it is over",
+                                "the previous execution's session turn is still live "
+                                "or the task changed during the stop; no worker or git write until it is over",
                             )
                             continue
 
@@ -3320,9 +3316,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     if failed:
                                         continue
                                     if repo_for_task and repo_for_task.exists():
-                                        # Merge boundary: recheck the original
-                                        # fence and the authorized snapshot —
-                                        # no git write past a live turn.
+                                        # Merge boundary: recheck fence + snapshot.
                                         if ensure_previous_turn_is_over(
                                             task_id, meta, assignee, now=now
                                         ) != "clear" or not _task_row_authorized(
@@ -3332,9 +3326,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                                 "dispatch",
                                                 task_id,
                                                 "deferred",
-                                                "the previous execution's "
-                                                "session turn reopened before "
-                                                "the merge; no git write",
+                                                "the previous execution's session "
+                                                "turn reopened before the merge; no git write",
                                             )
                                             continue
                                         merged_ok, conflict_files, merge_err = (
@@ -10410,17 +10403,19 @@ def _packaging_turn_is_clear(
     assignee: str,
     now: int,
     steps: StepTracker,
+    *,
+    stop_clears: bool = True,
 ) -> tuple[bool, sqlite3.Row | dict[str, Any], dict[str, Any]]:
     """Whether packaging may touch the worktree without a live session turn.
 
-    Returns ``(clear, row, meta)`` and the caller must carry the returned
-    snapshots forward: the gate's compare-and-set writes change the stored
+    Returns ``(clear, row, meta)``; the caller must carry the returned
+    snapshots forward — the gate's compare-and-set writes change the stored
     metadata, and this pass's later guarded writes match against them. The
-    token is the accepted handoff's execution id, kept as the durable turn
-    fence with a fixed anchor across packaging retries — a clear observation
-    is not proof that a queued follow-up cannot start — and that fence is
-    also the bounded wait's anchor; past the bound the task parks with the
-    fence preserved, so no requeue resumes packaging into the live worktree.
+    token is the accepted handoff's execution id, kept as the durable fence
+    with a fixed anchor across packaging retries; past the bounded wait the
+    task parks with the fence preserved. ``stop_clears=False`` marks a
+    post-validation boundary: a turn the stop confirmed was live during that
+    validation defers the pass, so precommit reruns next pass.
     """
 
     def _abort_ownership_changed(what: str) -> tuple[bool, Any, dict[str, Any]]:
@@ -10432,10 +10427,15 @@ def _packaging_turn_is_clear(
         )
         return False, row, meta
 
-    def _cas_fence(mutate) -> tuple[bool, dict[str, Any]]:
-        """Apply ``mutate`` behind the original packaging snapshot's CAS; ``False`` means the row changed while the gate ran: this pass must abort before any worktree mutation."""
-        next_meta = dict(meta)
-        mutate(next_meta)
+    fence = read_turn_fence(meta)
+    if fence is None:
+        turn_token = meta.get("worker_execution_id") or meta.get(
+            "builder_completion_reported"
+        )
+        if not isinstance(turn_token, str) or not turn_token:
+            return True, row, meta
+        fence = fence_payload(turn_token, assignee, now)
+        next_meta = dict(meta, **{TURN_FENCE_KEY: fence})
         where, expected = _review_poll_snapshot(row)
         try:
             cursor.execute(
@@ -10446,38 +10446,20 @@ def _packaging_turn_is_clear(
         except sqlite3.Error:
             owned = False
         conn.commit()
-        return owned, (next_meta if owned else meta)
-
-    fence = read_turn_fence(meta)
-    if fence is None:
-        turn_token = meta.get("worker_execution_id") or meta.get(
-            "builder_completion_reported"
-        )
-        if not isinstance(turn_token, str) or not turn_token:
-            return True, row, meta
-        # First sight of the token: record the fence with a fixed anchor so a
-        # queued follow-up cannot start unguarded and later polls cannot idle
-        # the row under Hermes's rate-limited activity writes.
-        fence = fence_payload(turn_token, assignee, now)
-        owned, next_meta = _cas_fence(
-            lambda current: current.__setitem__(TURN_FENCE_KEY, fence)
-        )
         if not owned:
             return _abort_ownership_changed("fence record")
         meta = next_meta
         row = dict(row, metadata=json.dumps(next_meta))
     turn_token = fence["worker_execution_id"]
     turn_profile = fence["profile"] or assignee
-    if not execution_turn_is_live(turn_token, turn_profile, fence["anchor"], now=now):
-        # A clear scan is not proof no follow-up is queued: the identity
-        # stays, and every pass rechecks it at this boundary.
-        return True, row, meta
-    if stop_execution_turn(turn_token, turn_profile, anchor_ts=fence["anchor"]) is True:
-        # A confirmed stop ends the observation, not the identity (the fence
-        # stays for a later retry); an operator move mid-stop aborts the pass.
-        if not _task_row_authorized(cursor, row):
+    settled, stopped = settle_execution_turn(
+        turn_token, turn_profile, anchor_ts=fence["anchor"]
+    )
+    if settled:
+        # A clear scan is not proof no follow-up is queued: the identity stays and every pass rechecks it here; a confirmed stop ends the observation, not the identity, and an operator move mid-stop aborts.
+        if stopped and not _task_row_authorized(cursor, row):
             return _abort_ownership_changed("stop")
-        return True, row, meta
+        return (True, row, meta) if not stopped or stop_clears else (False, row, meta)
     if turn_wait_expired(fence["anchor"], now=now):
         turn_reason = (
             "The builder execution's session turn is still live "
@@ -10492,15 +10474,7 @@ def _packaging_turn_is_clear(
             task_id,
             LIVE_TURN_WAIT_SECONDS,
         )
-        _park_for_live_turn(
-            conn,
-            cursor,
-            row,
-            task_id,
-            now,
-            meta,
-            turn_reason,
-        )
+        _park_for_live_turn(conn, cursor, row, task_id, now, meta, turn_reason)
         return False, row, meta
 
     steps.end("skip", "live session turn; packaging waits for it within the bound")
@@ -10548,11 +10522,8 @@ def _package_and_open_pr(
     if _has_pending_worker_outcome(meta):
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
-    # Same two-writers rule as the failure paths, on the successful handoff:
-    # a follow-up turn can still be editing the worktree that precommit,
-    # commit, push and the review consume. The turn is stopped through the
-    # worker profile's gateway; packaging waits out any turn the stop cannot
-    # confirm within a bound and parks past it.
+    # Same two-writers rule as the failure paths, on the successful handoff: a
+    # follow-up turn can still be editing the worktree precommit/commit/push/review consume.
     turn_clear, row, meta = _packaging_turn_is_clear(
         conn, cursor, row, meta, task_id, assignee, now, steps
     )
@@ -10782,6 +10753,15 @@ def _package_and_open_pr(
             if finish_observation is not None:
                 finish_observation()
             finish_observation = replacement
+
+        # Same decision at this write boundary: a turn that reopened during precommit may have edited the validated files, so even a confirmed stop defers the pass and precommit reruns next pass.
+        turn_clear, row, meta = _packaging_turn_is_clear(
+            conn, cursor, row, meta, task_id, assignee, now, steps, stop_clears=False
+        )
+        if not turn_clear:
+            if finish_observation is not None:
+                finish_observation()
+            return False
 
         steps.start("package.commit")
         subject, commit_body = _disp.format_conventional_message(title, task_id)

@@ -337,9 +337,9 @@ def test_hermes_home_profiles_subdir_not_stripped_and_worker_env_no_yolo_reaper_
                 (now, now),
             )
             conn.execute(
-                "INSERT INTO tasks (id, board_slug, title, description, status, assignee, priority, created_at, updated_at) "
-                "VALUES ('t-yolo-check', 'b1', 'Test worker', 'Desc', 'running', 'zf-builder', 'P1', ?, ?)",
-                (now, now),
+                "INSERT INTO tasks (id, board_slug, title, description, status, assignee, priority, metadata, created_at, updated_at) "
+                "VALUES ('t-yolo-check', 'b1', 'Test worker', 'Desc', 'running', 'zf-builder', 'P1', ?, ?, ?)",
+                (json.dumps({{"worker_execution_id": execution_id}}), now, now),
             )
             conn.commit()
 

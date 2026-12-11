@@ -25,11 +25,9 @@ from .config import (
     resolve_profile_state_db,
 )
 from .session_turns import (
-    LIVE_TURN_WAIT_SECONDS,
-    execution_turn_is_live,
+    LIVE_TURN_REFUSAL,
+    ensure_previous_turn_is_over,
     read_turn_fence,
-    stop_execution_turn,
-    turn_wait_expired,
 )
 from .process_manager import (
     IS_WINDOWS,
@@ -59,53 +57,44 @@ class WorkerSpawnRejected(RuntimeError):
     """A worker spawn was safely rejected, before or after process creation."""
 
 
-#: Refusal text shared by the spawn boundaries: an unconfirmed turn must not
-#: share its worktree with the next worker.
-LIVE_TURN_REFUSAL = (
-    "the previous execution's session turn is still live in its profile "
-    "transcript; the gateway stop did not confirm it ended, and attaching "
-    "another worker would put two writers into the worktree"
+#: Refusal for a superseded claim: the stored row no longer carries the
+#: dispatch (claim token and turn fence) this spawn authorized against.
+CLAIM_SUPERSEDED_REFUSAL = (
+    "the stored task row no longer carries this dispatch's claim and turn "
+    "fence; an operator action superseded the spawn while its stop ran"
 )
 
 
-def ensure_previous_turn_is_over(
-    task_id, task_meta, assignee, steps=None, *, now=None
-) -> str:
-    """The shared fixed-anchor stop/wait/park decision at worker boundaries.
+def _launch_claim_still_owns(db_path, task_id, execution_id, authorized_meta) -> bool:
+    """The claim and fence this spawn authorized against still own the row.
 
-    Returns ``"clear"``, ``"wait"`` inside the bounded wait, or ``"park"``
-    past it. The fence is the one durable identity for the previous
-    execution's turn and stays for the life of the execution, so this guard
-    never writes task metadata.
+    A supersession the readable stored row shows refuses the launch; an
+    unreadable board leaves the decision to the attachment CAS backstop.
     """
-    fence = read_turn_fence(task_meta)
-    if fence is None:
-        return "clear"
-    execution_id = fence["worker_execution_id"]
-    profile = fence["profile"] or assignee
-    anchor = fence["anchor"]
-    if not execution_turn_is_live(execution_id, profile, anchor, now=now):
-        return "clear"
-    if stop_execution_turn(execution_id, profile, anchor_ts=anchor) is True:
-        return "clear"
-    if turn_wait_expired(anchor, now=now):
-        _log.error(
-            "Refusing to attach worker for task %s: its previous execution's "
-            "session turn outlived the %ss bounded wait (failed execution %s)",
-            task_id,
-            LIVE_TURN_WAIT_SECONDS,
-            execution_id,
-        )
-        return "park"
-    if steps is not None:
-        steps.end("blocked", LIVE_TURN_REFUSAL)
-    _log.error(
-        "Refusing to attach worker for task %s: %s (failed execution %s)",
-        task_id,
-        LIVE_TURN_REFUSAL,
-        execution_id,
-    )
-    return "wait"
+    authorized_fence = read_turn_fence(authorized_meta)
+    if not execution_id and authorized_fence is None:
+        return True  # Nothing this spawn authorized can be superseded.
+    try:
+        path = Path(db_path).expanduser().resolve()
+        with closing(
+            sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=2.0, uri=True)
+        ) as conn:
+            row = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+    except sqlite3.Error:
+        return True
+    if row is None:
+        return True
+    try:
+        stored = json.loads(row[0]) if row[0] else {}
+        if not isinstance(stored, dict):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if execution_id and stored.get("worker_execution_id") != execution_id:
+        return False
+    return read_turn_fence(stored) == authorized_fence
 
 
 class _WorkerExecFailed(OSError):
@@ -623,9 +612,6 @@ def spawn_agent_worker(
         )
     except Exception:
         task_meta = {}
-
-    if ensure_previous_turn_is_over(task_id, task_meta, assignee, steps) != "clear":
-        raise WorkerSpawnRejected(LIVE_TURN_REFUSAL)
 
     # The gateway that runs a worker's shell commands was started by an earlier
     # worker, so its environment can carry a stale dispatch token. The commands
@@ -1308,6 +1294,15 @@ def spawn_agent_worker(
             except Exception:
                 pass
             spawn_time = time.time()
+            # The shared gate runs next to the launch, then the same claim and
+            # fence are verified against the stored row; the later attachment
+            # CAS stays a backstop.
+            if ensure_previous_turn_is_over(task_id, task_meta, assignee) != "clear":
+                raise WorkerSpawnRejected(LIVE_TURN_REFUSAL)
+            if not _launch_claim_still_owns(
+                effective_db_path, task_id, execution_id, task_meta
+            ):
+                raise WorkerSpawnRejected(CLAIM_SUPERSEDED_REFUSAL)
             popen_kwargs = {
                 "cwd": str(workdir),
                 # File-backed stdin lets the worker read at its own pace after

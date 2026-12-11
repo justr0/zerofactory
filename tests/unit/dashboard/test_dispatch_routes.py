@@ -1496,6 +1496,7 @@ def test_replacing_review_park_voids_accepted_fix(
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
+        "previous_execution_turn",
         "recovered_worker_execution_id",
         "review_approval_requires_head",
         "review_cap_arbitration",

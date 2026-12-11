@@ -1,26 +1,14 @@
 """Live-turn detection, the turn fence, and the gateway stop for worker sessions.
 
 A worker session's turn can keep running after the dispatcher declared that
-worker failed (incident 2026-12-10, task zf-jz-3c534604): a follow-up turn
-from a background notification keeps editing the worktree. The supported
+worker failed (incident 2026-12-10, task zf-jz-3c534604). The supported
 interrupt is the owner-side ``session.interrupt`` RPC via ``connect_gateway``
 with the Hermes home at the worker profile directory, addressed to the owner
 id ``session.resume`` returns and confirmed by the session reporting it
-stopped.
-
-ONE definition of "may still be live" decides every check: an open row of the
-worker profile's ``sessions`` table carrying the execution-id token whose
-``last_activity_at`` is later than the anchor minus the dispatcher cycle
-interval — never the task's ``metadata.sessions`` entry; an open row with
-only older activity is idle. The lookup fails closed: a read error, an
-ambiguous transcript, or any other unverifiable state reads as live, never
-as permission to write. A positively-live turn is recorded as the durable
-turn fence (``TURN_FENCE_KEY``) — token, profile, fixed anchor — separate
-from ``last_worker_failure`` and the retry budget; its anchor bounds the
-wait. The fence survives requeues and accepted completions for the life of
-the execution: a clear scan or confirmed stop ends the observation, not the
-identity; only a later execution or a finished task replaces it. Every fence
-write is bound to the task snapshot its check was authorized against.
+stopped. ONE definition of "may still be live" decides every check
+(``scan_execution_turn``); a live turn is recorded as the durable fence
+(``TURN_FENCE_KEY``), bound to the task snapshot its check was authorized
+against.
 """
 
 from __future__ import annotations
@@ -40,22 +28,15 @@ if __package__ == "dispatcher":
 else:
     from ..paths import resolve_profile_state_db  # type: ignore
 
-#: An open row older than the anchor minus this is idle: the dispatcher cycle
-#: interval, since a failure is recorded up to one cycle after the exit.
+#: The dispatcher cycle interval: a failure is recorded up to one cycle late.
 LIVE_TURN_ACTIVITY_MARGIN_SECONDS = DISPATCH_INTERVAL_SECONDS
 
-#: Bounded wait (seconds) across dispatcher cycles before a still-live turn
-#: becomes a permanent failure instead of a delay.
 LIVE_TURN_WAIT_SECONDS = 600
 
-#: Task metadata that keeps "the previous execution's session turn may still
-#: be live" apart from ``last_worker_failure`` and the retry budget, with the
-#: payload ``{"worker_execution_id", "profile", "anchor"}`` and a fixed anchor.
+#: The turn fence: token, profile and a fixed anchor, apart from the retry budget.
 TURN_FENCE_KEY = "previous_execution_turn"
 
-#: Scan verdicts. ``live``: an open session row carries the dispatch token.
-#: ``clear``: the scan succeeded and found none. ``unverifiable``: the
-#: transcript could not be read or matches ambiguously — never permission.
+#: Scan verdicts; anything unverifiable reads as live, never permission.
 TURN_LIVE = "live"
 TURN_CLEAR = "clear"
 TURN_UNVERIFIED = "unverifiable"
@@ -75,6 +56,51 @@ def turn_wait_expired(anchor_ts: int, *, now: int | None = None) -> bool:
     return current - anchor_ts > LIVE_TURN_WAIT_SECONDS
 
 
+#: Refusal text shared by the spawn boundaries.
+LIVE_TURN_REFUSAL = (
+    "the previous execution's session turn is still live in its profile "
+    "transcript; the gateway stop did not confirm it ended, and attaching "
+    "another worker would put two writers into the worktree"
+)
+
+
+def ensure_previous_turn_is_over(
+    task_id, task_meta, assignee, *, now=None, fence=None
+) -> str:
+    """The shared fixed-anchor stop/wait/park decision at worker boundaries.
+
+    Returns ``"clear"``, ``"wait"`` inside the bounded wait, or ``"park"`` past
+    it. ``fence`` overrides the metadata's fence for callers that have already
+    ensured it against their own snapshot; this guard never writes task metadata.
+    """
+    fence = fence if fence is not None else read_turn_fence(task_meta)
+    if fence is None:
+        return "clear"
+    execution_id = fence["worker_execution_id"]
+    profile = fence["profile"] or assignee
+    settled, _stopped = settle_execution_turn(
+        execution_id, profile, anchor_ts=fence["anchor"]
+    )
+    if settled:
+        return "clear"
+    if turn_wait_expired(fence["anchor"], now=now):
+        _log.error(
+            "Refusing to attach worker for task %s: its previous execution's "
+            "session turn (failed execution %s) outlived the %ss bounded wait",
+            task_id,
+            execution_id,
+            LIVE_TURN_WAIT_SECONDS,
+        )
+        return "park"
+    _log.error(
+        "Refusing to attach worker for task %s: %s (failed execution %s)",
+        task_id,
+        LIVE_TURN_REFUSAL,
+        execution_id,
+    )
+    return "wait"
+
+
 def _open_state_db(state_db: Path | str | None) -> sqlite3.Connection | None:
     """Read-only connection to the profile transcript database, or ``None``."""
     path = Path(state_db).expanduser().resolve() if state_db is not None else None
@@ -92,12 +118,11 @@ def scan_execution_turn(
 ) -> tuple[str, dict | None]:
     """Classify the execution's session turn: live, clear, or unverifiable.
 
-    An open session whose newest valid dispatch header carries the token,
-    with the ``anchor_ts`` cutoff applied before a match counts as live and
-    before matches are called ambiguous. ``clear`` is only a successful
-    no-live-match check or an execution that cannot have a Hermes session;
-    anything unverifiable (unreadable or ambiguous transcript, a headerless
-    token-bearing candidate) reads as live.
+    An open session whose newest valid dispatch header carries the token, the
+    ``anchor_ts`` cutoff applied before a match counts as live and before
+    matches are called ambiguous. ``clear`` is only a successful no-live-match
+    check or an execution that cannot have a Hermes session; anything else is
+    unverifiable and reads as live.
     """
     if not isinstance(execution_id, str) or not execution_id:
         return TURN_CLEAR, None
@@ -126,19 +151,15 @@ def scan_execution_turn(
         if "sessions" not in tables or "messages" not in tables:
             return TURN_CLEAR, None
         candidates = conn.execute(
-            """
-            SELECT s.id FROM sessions s
-            WHERE s.ended_at IS NULL AND EXISTS (
-                SELECT 1 FROM messages m
-                WHERE m.session_id = s.id AND m.role = 'user'
-                  AND instr(m.content, ?) > 0
-            )
-            """,
+            "SELECT s.id, s.last_activity_at FROM sessions s "
+            "WHERE s.ended_at IS NULL AND EXISTS ("
+            "SELECT 1 FROM messages m WHERE m.session_id = s.id "
+            "AND m.role = 'user' AND instr(m.content, ?) > 0)",
             (execution_id,),
         ).fetchall()
-        for (session_id,) in candidates:
-            # Newest valid header wins, as the established stop lookup
-            # resolves it: malformed header-like messages never hide one.
+        for session_id, stamp in candidates:
+            # Newest valid header wins: malformed header-like messages never
+            # hide one; a headerless token-bearing candidate is unresolved.
             token = None
             for (content,) in conn.execute(
                 "SELECT content FROM messages "
@@ -150,23 +171,15 @@ def scan_execution_turn(
                 if token is not None:
                     break
             if token is None:
-                # Token without a header: unresolved, never a proven non-match.
                 return TURN_UNVERIFIED, None
             if token != execution_id:
                 continue
-            row = conn.execute(
-                "SELECT id, last_activity_at FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
-            if row is None:
-                return TURN_UNVERIFIED, None
-            stamp = row[1]
             if anchor_ts is None or (
                 isinstance(stamp, (int, float))
                 and stamp > anchor_ts - LIVE_TURN_ACTIVITY_MARGIN_SECONDS
             ):
                 fresh += 1
-                live = row
+                live = (session_id, stamp)
     except sqlite3.Error:
         return TURN_UNVERIFIED, None
     finally:
@@ -180,18 +193,6 @@ def scan_execution_turn(
             "last_activity_at": live[1],
         }
     return TURN_CLEAR, None
-
-
-def execution_turn_is_live(
-    execution_id, profile, anchor_ts, *, now=None, state_db=None
-) -> bool:
-    """The one live-turn definition every check shares; unverifiable is live."""
-    if type(anchor_ts) is not int or anchor_ts <= 0:
-        return False
-    verdict, _session = scan_execution_turn(
-        execution_id, profile, anchor_ts=anchor_ts, state_db=state_db
-    )
-    return verdict != TURN_CLEAR
 
 
 def fence_payload(execution_id: str, profile: str | None, anchor: int) -> dict:
@@ -221,27 +222,52 @@ def read_turn_fence(meta: dict | None) -> dict | None:
     )
 
 
-def stop_execution_turn(execution_id, profile, *, anchor_ts=None) -> bool | None:
-    """Stop the execution's live session turn where it runs, and confirm it.
+def ensure_retired_execution_fence(meta, execution_id, profile, now):
+    """Bind an execution the recover route retires to the turn fence.
 
-    Dials the worker profile's own gateway and issues the owner-side
-    ``session.interrupt`` RPC, then confirms the session no longer reports a
-    running turn. ``True``: confirmed over. ``None``: unknown — callers fall
-    back to the bounded wait. ``False``: delivered but the turn kept running.
+    Recovery retires the execution before the first reaper pass and its turn
+    may still be live: the fence keeps the token and original profile so no
+    worker or git write precedes its stop. Returns the fence written, or
+    ``None`` without a token or when already bound.
     """
+    if not isinstance(execution_id, str) or not execution_id:
+        return None
+    fence = read_turn_fence(meta)
+    if fence is not None and fence["worker_execution_id"] == execution_id:
+        return None
+    fence = fence_payload(
+        execution_id,
+        profile if isinstance(profile, str) and profile.startswith("zf-") else None,
+        now,
+    )
+    meta[TURN_FENCE_KEY] = fence
+    return fence
+
+
+def settle_execution_turn(
+    execution_id, profile, *, anchor_ts=None
+) -> tuple[bool, bool]:
+    """One scan per boundary: classify the execution's turn, then stop it.
+
+    Returns ``(settled, stopped)``. ``settled`` — no live turn, or the stop
+    confirmed it ended. ``stopped`` — a live turn was stopped through the
+    gateway, so the caller must recheck task ownership before its next write;
+    otherwise callers wait or park.
+    """
+    if type(anchor_ts) is not int or anchor_ts <= 0:
+        return True, False
     verdict, session = scan_execution_turn(execution_id, profile, anchor_ts=anchor_ts)
     if verdict == TURN_CLEAR:
-        return True
-    if verdict == TURN_UNVERIFIED or session is None:
-        return None
-    if not profile:
-        return None
+        return True, False
+    if verdict == TURN_UNVERIFIED or session is None or not profile:
+        return False, False
     state_db = resolve_profile_state_db(profile)
     if state_db is None:
-        return None
-    return _run_gateway_stop(
-        Path(state_db).expanduser().resolve().parent, session["id"]
-    )
+        return False, False
+    state_home = Path(state_db).expanduser().resolve().parent
+    if _run_gateway_stop(state_home, session["id"]) is True:
+        return True, True
+    return False, False
 
 
 def _run_gateway_stop(profile_home: Path, session_id: str) -> bool | None:
@@ -291,11 +317,6 @@ async def _interrupt_via_gateway(profile_home: Path, session_id: str) -> bool | 
             # id this lookup asked about.
             owner_id = snapshot.get("session_id") or session_id
             generation = snapshot.get("execution_generation")
-            _log.info(
-                "Interrupting live session turn %s (execution generation %s)",
-                owner_id,
-                generation,
-            )
             await client.rpc(
                 "session.interrupt",
                 session_id=owner_id,

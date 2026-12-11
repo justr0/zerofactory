@@ -91,7 +91,11 @@ def _reviewer_prompt(
     conn.execute(
         "INSERT INTO boards VALUES ('test-board', ?)", (1 if automerge else 0,)
     )
-    conn.execute("INSERT INTO tasks VALUES ('t1', '[]', '{}', 'main-repo')")
+    # The dispatcher's claim stores the execution identity before the spawn.
+    conn.execute(
+        "INSERT INTO tasks VALUES ('t1', '[]', ?, 'main-repo')",
+        (__import__("json").dumps(metadata or {}),),
+    )
     conn.commit()
     conn.close()
 

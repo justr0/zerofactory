@@ -1,15 +1,10 @@
 """A live session turn must not share its worktree with the next worker.
 
-A worker session's turn can outlive the worker process: a background-process
-notification starts a follow-up turn in the same gateway-hosted session after
-the turn-cap exit, and the turn keeps editing the task worktree (incident
-2026-12-10, task zf-jz-3c534604). The dispatcher stops that turn through the
-worker profile's own gateway — the owner-side ``session.interrupt`` RPC via
-``connect_gateway``, addressed to the owner id ``session.resume`` returns.
-A stop the gateway cannot confirm leaves the task waiting out the one
-live-turn definition within a bounded time, parked for a human past it; the
-durable turn fence keeps the execution's identity across requeues and
-accepted completions.
+A turn can outlive its worker process and keep editing the worktree (incident
+2026-12-10, task zf-jz-3c534604). The dispatcher stops it through the worker
+profile's own gateway (``session.interrupt`` at the owner id ``session.resume``
+returns), waits when the stop cannot confirm the end, parks past the bound,
+and keeps the durable fence across requeues and completions.
 """
 
 import json
@@ -18,7 +13,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,16 +30,47 @@ from dispatcher.reaper import reap_active_workers
 from dispatcher.session_turns import (
     LIVE_TURN_WAIT_SECONDS,
     TURN_FENCE_KEY,
-    execution_turn_is_live,
+    scan_execution_turn,
 )
 from dispatcher.worker_handoff import HEADER_INSTRUCTION, with_execution_token
-from dispatcher.worker_spawner import (
-    WorkerSpawnRejected,
-    ensure_previous_turn_is_over,
+from dispatcher.worker_spawner import WorkerSpawnRejected
+from tests.integration.test_revived_worker_reports import (
+    _persisted_task,
+    _worker_identity,
 )
 
 T0 = 1_800_000_000
 EXECUTION_ID = "a" * 32
+
+
+def _fence(anchor=T0, execution_id=EXECUTION_ID, profile="zf-builder"):
+    return {
+        "worker_execution_id": execution_id,
+        "profile": profile,
+        "anchor": anchor,
+    }
+
+
+def _rpc_hook(on_interrupt=None):
+    """A client rpc wrapper that runs ``on_interrupt`` at ``session.interrupt``."""
+    plain = _FakeGatewayClient.rpc
+
+    async def rpc(self, method, *, _timeout=None, **params):
+        if method == "session.interrupt" and on_interrupt is not None:
+            on_interrupt()
+        return await plain(self, method, _timeout=_timeout, **params)
+
+    return rpc
+
+
+def _run_cycle():
+    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
+    assert result["ok"] and not result.get("skipped"), result
+
+
+def _reap_now(now):
+    with get_db_conn() as conn, conn:
+        return reap_active_workers(conn.cursor(), now=now)
 
 
 @pytest.fixture
@@ -60,49 +86,31 @@ def create_task(api_client, default_board):
     return create
 
 
-def _persisted_task(task_id):
-    with get_db_conn() as conn:
-        return conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-
-
 def _persisted_meta(task_id):
     return json.loads(_persisted_task(task_id)["metadata"])
 
 
-def _task_comments(task_id):
+def _fence_token(task_id):
+    return _persisted_meta(task_id)[TURN_FENCE_KEY]["worker_execution_id"]
+
+
+def _task_column(column, table, task_id):
     with get_db_conn() as conn:
         return [
-            row["body"]
+            row[0]
             for row in conn.execute(
-                "SELECT body FROM task_comments WHERE task_id = ? ORDER BY id",
+                f"SELECT {column} FROM {table} WHERE task_id = ? ORDER BY id",
                 (task_id,),
             ).fetchall()
         ]
+
+
+def _task_comments(task_id):
+    return _task_column("body", "task_comments", task_id)
 
 
 def _activity_actions(task_id):
-    with get_db_conn() as conn:
-        return [
-            row["action"]
-            for row in conn.execute(
-                "SELECT action FROM task_activity WHERE task_id = ? ORDER BY id",
-                (task_id,),
-            ).fetchall()
-        ]
-
-
-def _worker_identity(pid: int) -> dict:
-    namespace = process_manager._pid_namespace_identity(os.getpid()) or (1, 2)
-    return {
-        "version": process_manager._WORKER_IDENTITY_VERSION,
-        "db_path": str(process_manager._effective_marker_db_path(None)),
-        "pid": pid,
-        "pgid": pid,
-        "start_time": 1,
-        "boot_id": process_manager._kernel_boot_id() or "test-boot",
-        "token": uuid.uuid4().hex,
-        "pid_namespace": list(namespace),
-    }
+    return _task_column("action", "task_activity", task_id)
 
 
 def _attach_builder_worker(task_id, execution_id, pid=7171, extra_metadata=None):
@@ -114,17 +122,6 @@ def _attach_builder_worker(task_id, execution_id, pid=7171, extra_metadata=None)
             "worker_execution_id": execution_id,
             "worker_pid": pid,
             "worker_process_identity": identity,
-            # Incident state: the session entry reads failed; the Hermes row stays open.
-            "sessions": [
-                {
-                    "session_id": None,
-                    "agent": "zf-builder",
-                    "status": "failed",
-                    "started_at": T0 - 3600,
-                    "ended_at": T0 - 60,
-                    "pid": pid,
-                }
-            ],
             **(extra_metadata or {}),
         },
         worker_pid=pid,
@@ -151,13 +148,10 @@ def _merge_task_metadata(
             current = json.loads(row["metadata"]) if row and row["metadata"] else {}
         except (TypeError, ValueError):
             current = {}
-        if not isinstance(current, dict):
-            current = {}
         current.update(metadata)
         conn.execute(
-            "UPDATE tasks SET status = ?, assignee = 'zf-builder', "
-            "worker_pid = ?, started_at = ?, updated_at = ?, metadata = ? "
-            "WHERE id = ?",
+            "UPDATE tasks SET status = ?, assignee = 'zf-builder', worker_pid = ?, "
+            "started_at = ?, updated_at = ?, metadata = ? WHERE id = ?",
             (
                 status,
                 worker_pid,
@@ -186,14 +180,13 @@ def _reap_builder_exit(task_id, identity, now, pid=7171, retcode=1):
     mock_proc.poll.return_value = retcode
     _active_workers[task_id] = mock_proc
     process_manager._set_active_worker_db_identity(mock_proc, None, identity)
-    with get_db_conn() as conn, conn:
-        return reap_active_workers(conn.cursor(), now=now)
+    return _reap_now(now)
 
 
 class _FakeGatewaySession:
     """A gateway whose turns outlive their worker clients: ``session.resume``
-    resolves the requested transcript id to a different logical owner, and
-    ``running`` flips only on ``session.interrupt`` to that returned owner."""
+    resolves the transcript id to a different logical owner, and ``running``
+    flips only on ``session.interrupt`` to that returned owner."""
 
     def __init__(self, generation=4):
         self.generation = generation
@@ -205,9 +198,7 @@ class _FakeGatewaySession:
     @staticmethod
     def owner_of(session_id):
         """The owner a resume reply names for a transcript segment (self for one)."""
-        if session_id.endswith("::owner"):
-            return session_id
-        return f"{session_id}::owner"
+        return session_id if session_id.endswith("::owner") else f"{session_id}::owner"
 
     def is_running(self, session_id):
         return session_id not in self.stopped
@@ -251,7 +242,6 @@ def _install_fake_gateway(monkeypatch, session):
         "hermes_cli.gateway_client",
         SimpleNamespace(connect_gateway=connect_gateway),
     )
-    monkeypatch.setitem(sys.modules, "hermes_cli", SimpleNamespace())
     monkeypatch.setitem(
         sys.modules,
         "hermes_scope",
@@ -270,8 +260,7 @@ def _fixture_session_id(db, *, last=False):
 
 
 def _interrupt_call(db, session, *, last=False):
-    """The interrupt RPC the dispatcher must deliver: aimed at the owner id
-    ``session.resume`` returns, not at the id the turn scan asked about."""
+    """The interrupt the dispatcher must deliver: at the owner id ``session.resume`` returns, not the scanned transcript id."""
     return (
         "session.interrupt",
         {
@@ -307,18 +296,16 @@ def _write_fixture_state_db(
     ended_at=None,
     last_activity_at=None,
     cwd="/task/worktree",
+    headerless=False,
 ):
     """A fixture profile state.db: sessions(id, ended_at, last_activity_at, cwd)."""
     db = tmp_path / "profiles" / "zf-builder" / "state.db"
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db)
     with conn:
-        # IF NOT EXISTS: several installs share one fixture db per test.
-        conn.execute(
+        conn.executescript(
             "CREATE TABLE IF NOT EXISTS sessions ("
-            "id TEXT PRIMARY KEY, ended_at REAL, last_activity_at REAL, cwd TEXT)"
-        )
-        conn.execute(
+            "id TEXT PRIMARY KEY, ended_at REAL, last_activity_at REAL, cwd TEXT);"
             "CREATE TABLE IF NOT EXISTS messages ("
             "session_id TEXT, role TEXT, content TEXT)"
         )
@@ -328,9 +315,14 @@ def _write_fixture_state_db(
             "VALUES (?, ?, ?, ?)",
             (session_id, ended_at, last_activity_at, cwd),
         )
+        content = (
+            execution_id
+            if headerless
+            else with_execution_token("Task prompt", execution_id)
+        )
         conn.execute(
             "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
-            (session_id, with_execution_token("Task prompt", execution_id)),
+            (session_id, content),
         )
     conn.close()
     return db
@@ -352,16 +344,39 @@ def live_turn_profile(tmp_path, monkeypatch):
     holder: dict = {}
 
     def install(execution_id, **row):
-        db = _write_fixture_state_db(tmp_path, execution_id, **row)
-        holder["db"] = db
-        return db
+        holder["db"] = _write_fixture_state_db(tmp_path, execution_id, **row)
+        return holder["db"]
 
     monkeypatch.setattr(
-        session_turns,
-        "resolve_profile_state_db",
-        lambda profile: holder.get("db"),
+        session_turns, "resolve_profile_state_db", lambda profile: holder.get("db")
     )
     return install
+
+
+def _set_workspace(task_id, tmp_path):
+    (tmp_path / "worktree").mkdir(exist_ok=True)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+            (str(tmp_path / "worktree"), task_id),
+        )
+
+
+def _recover_then_refuse(api_client, task_id, spawn, merge, setup_worktree, arm=None):
+    """Recover returns todo with the fence kept; the re-dispatch refuses
+    provisioning, the merge and the launch while the turn is still live."""
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "operator"}
+    )
+    assert response.status_code == 200, response.text
+    assert _persisted_task(task_id)["status"] == "todo"
+    if arm is not None:
+        arm()
+    _run_cycle()
+    setup_worktree.assert_not_called()
+    merge.assert_not_called()
+    spawn.assert_not_called()
+    assert _persisted_task(task_id)["status"] == "todo"
 
 
 # The one live-turn definition and its fail-closed branches (fixture sessions
@@ -370,10 +385,17 @@ def live_turn_profile(tmp_path, monkeypatch):
 
 def test_lookup_fails_closed(tmp_path, monkeypatch, live_turn_profile):
     """Open + fresh is live; idle, closed, foreign and absent are not. Two
-    fresh matches are ambiguous; 51 newer malformed header-like messages
-    cannot hide the older valid one; uncertainty never authorizes a write."""
+    fresh matches are ambiguous; 51 newer malformed header-like messages cannot
+    hide the older valid one; uncertainty never authorizes a write."""
+
+    def is_live(execution_id, anchor=T0):
+        return (
+            scan_execution_turn(execution_id, "zf-builder", anchor_ts=anchor)[0]
+            != "clear"
+        )
+
     db = live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is True
+    assert is_live(EXECUTION_ID)
     with sqlite3.connect(db) as conn:
         conn.executemany(
             "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
@@ -385,100 +407,44 @@ def test_lookup_fails_closed(tmp_path, monkeypatch, live_turn_profile):
                 for i in range(51)
             ],
         )
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is True
+    assert is_live(EXECUTION_ID)
 
-    # Two open rows carrying the token are ambiguous: fail closed, never idle.
-    _write_fixture_state_db(tmp_path, EXECUTION_ID, last_activity_at=T0 - 5)
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is True
     # The activity cutoff applies before ambiguity: idle rows do not block.
+    _write_fixture_state_db(tmp_path, EXECUTION_ID, last_activity_at=T0 - 5)
+    assert is_live(EXECUTION_ID)
     _set_row_activity(db, T0 - 300)
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is False
-    # A closed session row is a turn that is over; another dispatch's token
-    # never blocks this task either.
+    assert not is_live(EXECUTION_ID)
     _set_row_ended(db, T0 - 1)
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is False
+    assert not is_live(EXECUTION_ID)
     live_turn_profile(uuid.uuid4().hex, last_activity_at=T0 - 1)
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is False
+    assert not is_live(EXECUTION_ID)
 
-    # A candidate that carries the token without a valid dispatch header is
-    # unresolved, not clear: fail closed.
-    _write_fixture_state_db(tmp_path, EXECUTION_ID, last_activity_at=T0 - 300)
-    headerless = f"headerless-{uuid.uuid4().hex}"
-    with sqlite3.connect(db) as conn:
-        conn.execute(
-            "INSERT INTO sessions (id, ended_at, last_activity_at, cwd) VALUES (?, NULL, ?, ?)",
-            (headerless, T0 - 5, "/task/worktree"),
-        )
-        conn.execute(
-            "INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)",
-            (headerless, EXECUTION_ID),
-        )
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is True
+    # A token-bearing candidate without a valid header is unresolved, not clear.
+    _write_fixture_state_db(
+        tmp_path, EXECUTION_ID, last_activity_at=T0 - 300, headerless=True
+    )
+    assert is_live(EXECUTION_ID)
 
-    # A transcript that cannot be read is unverifiable: fail closed.
     corrupt = tmp_path / "corrupt.db"
     corrupt.write_bytes(b"not a sqlite database")
-    monkeypatch.setattr(
-        session_turns, "resolve_profile_state_db", lambda profile: corrupt
-    )
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is True
+    monkeypatch.setattr(session_turns, "resolve_profile_state_db", lambda p: corrupt)
+    assert is_live(EXECUTION_ID)
 
-    # A readable but schema-less state.db carries no dispatch evidence: clear.
+    # Schema-less state.db: clear; no readable transcript means no live turn.
     empty = tmp_path / "empty" / "state.db"
     empty.parent.mkdir(parents=True, exist_ok=True)
     sqlite3.connect(empty).close()
-    monkeypatch.setattr(
-        session_turns, "resolve_profile_state_db", lambda profile: empty
-    )
-    assert execution_turn_is_live(EXECUTION_ID, "zf-builder", T0, now=T0) is False
-    # Without any readable profile transcript there is no live turn either.
+    monkeypatch.setattr(session_turns, "resolve_profile_state_db", lambda p: empty)
+    assert not is_live(EXECUTION_ID)
     monkeypatch.setattr(
         session_turns,
         "resolve_profile_state_db",
         lambda profile: tmp_path / "absent" / "state.db",
     )
-    assert execution_turn_is_live(uuid.uuid4().hex, "zf-builder", T0, now=T0) is False
+    assert not is_live(uuid.uuid4().hex)
 
 
 # Stop before retry: the exit failure acts on the turn before the task moves
-
-
-def test_exit_failure_waits_out_the_live_turn_before_requeueing(
-    create_task,
-    _synthetic_pid_namespace,
-    _clean_worker_registry,
-    live_turn_profile,
-):
-    # Modelled on the incident at 14:26:07: the session entry reads failed, the
-    # Hermes row is open and fresh; the exit acts on the turn before todo.
-    task_id = create_task("Exit failure while a follow-up turn runs")
-    identity = _attach_builder_worker(task_id, EXECUTION_ID)
-    db = live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
-    assert _reap_builder_exit(task_id, identity, now=T0) == 0
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("running", "zf-builder")
-    meta = _persisted_meta(task_id)
-    # The fence fixes the bounded wait's anchor at the detection time.
-    assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
-    assert meta[TURN_FENCE_KEY]["profile"] == "zf-builder"
-    assert meta[TURN_FENCE_KEY]["anchor"] == T0
-    assert not any("Retrying" in body for body in _task_comments(task_id))
-    _set_row_activity(db, T0 + 30)
-    assert _reap_builder_exit(task_id, identity, now=T0 + 60) == 0
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("running", "zf-builder")
-    assert _persisted_meta(task_id)[TURN_FENCE_KEY]["anchor"] == T0
-
-    # The turn ends: only then does the failure book exactly as before.
-    _set_row_ended(db, T0 + 80)
-    assert _reap_builder_exit(task_id, identity, now=T0 + 90) == 1
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
-    assert _persisted_meta(task_id)["worker_failure_retries"] == 1
-    assert any(
-        "Retrying: Worker process exited with code 1 (attempt 1/3)" in body
-        for body in _task_comments(task_id)
-    )
 
 
 def test_confirmed_gateway_stop_books_the_failure_immediately(
@@ -488,15 +454,29 @@ def test_confirmed_gateway_stop_books_the_failure_immediately(
     live_turn_profile,
     monkeypatch,
 ):
-    """The stop reaches the running turn: the fake gateway's writer only stops
-    when the dispatcher delivers ``session.interrupt``. A fix that only wrote
-    ``ended_at`` would never send the interrupt."""
+    """Modelled on the incident at 14:26:07: with the session entry failed and
+    the Hermes row open and fresh, the exit acts on the turn before todo — it
+    waits inside the bound, and only a stop the gateway confirms (the writer
+    stops just when the dispatcher delivers ``session.interrupt``, so a fix
+    that only wrote ``ended_at`` would never send it) books the failure."""
     task_id = create_task("Exit failure stopped through the gateway")
     identity = _attach_builder_worker(task_id, EXECUTION_ID)
     db = live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
-    session = _install_fake_gateway(monkeypatch, _FakeGatewaySession())
+    # An unconfirmed stop: the task waits, the fence fixes the detection anchor.
+    unstoppable = _FakeGatewaySession()
+    unstoppable.stop = lambda session_id: None
+    _install_fake_gateway(monkeypatch, unstoppable)
+    assert _reap_builder_exit(task_id, identity, now=T0) == 0
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+    assert _persisted_meta(task_id)[TURN_FENCE_KEY] == _fence()
+    assert not any("Retrying" in body for body in _task_comments(task_id))
 
-    assert _reap_builder_exit(task_id, identity, now=T0) == 1
+    # The confirmed stop books the failure at once; the writer received the
+    # interrupt, aimed at the live row with its generation, and the fence
+    # outlives the stop: the identity stays for the life of the execution.
+    session = _install_fake_gateway(monkeypatch, _FakeGatewaySession())
+    assert _reap_builder_exit(task_id, identity, now=T0 + 60) == 1
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
     meta = _persisted_meta(task_id)
@@ -505,15 +485,9 @@ def test_confirmed_gateway_stop_books_the_failure_immediately(
         "Retrying: Worker process exited with code 1 (attempt 1/3)" in body
         for body in _task_comments(task_id)
     )
-    # The writer received the interrupt, aimed at the live row with its generation.
     assert _interrupt_call(db, session) in session.calls
     assert session.running is False
-    # The identity stays for the life of the execution: the fence outlives the stop.
-    assert meta[TURN_FENCE_KEY] == {
-        "worker_execution_id": EXECUTION_ID,
-        "profile": "zf-builder",
-        "anchor": T0,
-    }
+    assert meta[TURN_FENCE_KEY] == _fence()
 
 
 def test_closed_row_or_stale_activity_keeps_today_s_retry(
@@ -544,52 +518,15 @@ def test_closed_row_or_stale_activity_keeps_today_s_retry(
         )
 
 
-def test_live_turn_outlives_the_bounded_wait_and_parks(
-    create_task,
-    _synthetic_pid_namespace,
-    _clean_worker_registry,
-    live_turn_profile,
-):
-    task_id = create_task("Turn still live at the end of the wait")
-    identity = _attach_builder_worker(
-        task_id,
-        EXECUTION_ID,
-        extra_metadata={
-            "worker_failure_retries": 0,
-            TURN_FENCE_KEY: {
-                "worker_execution_id": EXECUTION_ID,
-                "profile": "zf-builder",
-                "anchor": T0 - LIVE_TURN_WAIT_SECONDS - 60,
-            },
-        },
-    )
-    live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
-
-    assert _reap_builder_exit(task_id, identity, now=T0) == 1
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("blocked", "human")
-    meta = _persisted_meta(task_id)
-    assert meta["permanently_blocked"] is True
-    assert meta["blocked_reason_type"] == "stuck"
-    assert meta["worker_failure_retries"] == 1
-    assert "parked for human review" in meta["blocked_reason"]
-    assert any("session turn" in body for body in _task_comments(task_id))
-    # The park keeps the fence: Recover must not re-dispatch into the worktree.
-    assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
-
-
 # Consecutive failures accumulate through the real retry and re-dispatch path
 
 
 def _redispatch(task_id, monkeypatch, session_id):
     monkeypatch.setattr(
-        dispatcher,
-        "spawn_agent_worker",
-        MagicMock(return_value=(8000, session_id)),
+        dispatcher, "spawn_agent_worker", MagicMock(return_value=(8000, session_id))
     )
     monkeypatch.setattr(dispatcher, "reap_active_workers", MagicMock(return_value=0))
-    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
-    assert result["ok"] and not result.get("skipped"), result
+    _run_cycle()
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("running", "zf-builder")
     return json.loads(row["metadata"])["worker_execution_id"]
@@ -604,6 +541,8 @@ def test_three_consecutive_exit_failures_accumulate(
     _synthetic_pid_namespace,
     _clean_worker_registry,
 ):
+    """Attempt 1/3, then 2/3, then the permanent-failure recovery outcome,
+    with the accepted builder completion report issued through the route."""
     # No fixture transcript: the turn lookup degrades to "no session".
     monkeypatch.setattr(
         session_turns,
@@ -611,13 +550,7 @@ def test_three_consecutive_exit_failures_accumulate(
         lambda profile: tmp_path / "absent" / "state.db",
     )
     task_id = create_task("Three strikes through the real re-dispatch path")
-    (tmp_path / "worktree").mkdir()
-    with get_db_conn() as conn, conn:
-        conn.execute(
-            "UPDATE tasks SET workspace_path = ? WHERE id = ?",
-            (str(tmp_path / "worktree"), task_id),
-        )
-
+    _set_workspace(task_id, tmp_path)
     identity = _attach_builder_worker(task_id, "1111" * 8)
     assert _reap_builder_exit(task_id, identity, now=T0) == 1
     assert _persisted_task(task_id)["status"] == "todo"
@@ -627,16 +560,7 @@ def test_three_consecutive_exit_failures_accumulate(
     execution_id = _redispatch(task_id, monkeypatch, "session-2")
     assert execution_id != "1111" * 8
     # The accepted completion report enters packaging without resetting the count.
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "done",
-            "actor": "zf-builder",
-            "worker_execution_id": execution_id,
-        },
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "running"
+    assert _move_done(api_client, task_id, execution_id).json()["status"] == "running"
     assert _persisted_meta(task_id)["worker_failure_retries"] == 1
     identity = _attach_builder_worker(task_id, execution_id)
     assert _reap_builder_exit(task_id, identity, now=T0 + 60) == 1
@@ -661,18 +585,20 @@ def test_three_consecutive_exit_failures_accumulate(
 # Same stop on the successful handoff, before packaging
 
 
-def _drive_packaging(task_id, tmp_path, precommit=(True, "", 0)):
+def _drive_packaging(task_id, tmp_path, precommit=(True, "", 0), on_precommit=None):
     """Run the real packaging entry with the git plumbing mocked; returns the
-    precommit calls."""
-    import dispatcher
+    precommit calls and the merge mock."""
     from dispatcher.scheduler import _package_and_open_pr
 
     calls = []
 
     def _precommit(*args, **kwargs):
         calls.append(args)
+        if on_precommit is not None:
+            on_precommit()
         return precommit
 
+    pull = MagicMock(return_value=(False, [], "stop"))
     with get_db_conn() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         meta = json.loads(row["metadata"])
@@ -685,7 +611,7 @@ def _drive_packaging(task_id, tmp_path, precommit=(True, "", 0)):
                 check_unresolved_conflicts_safe=MagicMock(return_value=(True, [], "")),
                 run_deterministic_precommit=MagicMock(side_effect=_precommit),
                 run_deterministic_slop_gate=MagicMock(return_value=(True, "", 0)),
-                pull_and_merge_main=MagicMock(return_value=(False, [], "stop")),
+                pull_and_merge_main=pull,
                 _handle_local_merge_conflict=MagicMock(),
             ),
             patch(
@@ -706,7 +632,21 @@ def _drive_packaging(task_id, tmp_path, precommit=(True, "", 0)):
                 Path(os.environ["ZEROFACTORY_DB"]),
                 T0,
             )
-    return calls
+    return calls, pull
+
+
+def _move_done(api_client, task_id, execution_id):
+    """The accepted builder completion report through the real move route."""
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move",
+        json={
+            "status": "done",
+            "actor": "zf-builder",
+            "worker_execution_id": execution_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response
 
 
 def _accepted_handoff(create_task, api_client, live_turn_profile, tmp_path, title):
@@ -721,15 +661,7 @@ def _accepted_handoff(create_task, api_client, live_turn_profile, tmp_path, titl
             "started_at = NULL WHERE id = ?",
             (str(tmp_path / "worktree"), task_id),
         )
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={
-            "status": "done",
-            "actor": "zf-builder",
-            "worker_execution_id": EXECUTION_ID,
-        },
-    )
-    assert response.status_code == 200, response.text
+    _move_done(api_client, task_id, EXECUTION_ID)
     assert _reap_builder_exit(task_id, identity, now=T0, retcode=0) == 1
     return task_id, db
 
@@ -757,15 +689,12 @@ def test_accepted_handoff_holds_packaging_until_the_turn_ends(
     assert "worker_execution_id" not in meta
     assert "builder_completion_reported" not in meta
     assert meta["awaiting_pr"] is True
-    fence = meta[TURN_FENCE_KEY]
-    assert fence["worker_execution_id"] == EXECUTION_ID
-    assert fence["profile"] == "zf-builder"
-    assert fence["anchor"] == T0
+    assert meta[TURN_FENCE_KEY] == _fence()
 
     # A follow-up turn starts on the clear-at-reap row: packaging defers.
     _set_row_ended(db, None)
     _set_row_activity(db, T0 + 30)
-    assert _drive_packaging(task_id, tmp_path) == []
+    assert _drive_packaging(task_id, tmp_path)[0] == []
     assert TURN_FENCE_KEY in _persisted_meta(task_id)
 
     # Re-armed past the bound, interrupt ignored: the pass parks.
@@ -773,23 +702,67 @@ def test_accepted_handoff_holds_packaging_until_the_turn_ends(
     session.stop = lambda session_id: None
     _install_fake_gateway(monkeypatch, session)
     _merge_task_metadata(
-        task_id,
-        {
-            TURN_FENCE_KEY: {
-                "worker_execution_id": EXECUTION_ID,
-                "profile": "zf-builder",
-                "anchor": T0 - LIVE_TURN_WAIT_SECONDS - 1,
-            }
-        },
+        task_id, {TURN_FENCE_KEY: _fence(T0 - LIVE_TURN_WAIT_SECONDS - 1)}
     )
     _set_row_ended(db, None)
     _set_row_activity(db, T0 + 30)
-    assert _drive_packaging(task_id, tmp_path) == []
+    assert _drive_packaging(task_id, tmp_path)[0] == []
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("blocked", "human")
     assert "session turn" in row["blocked_reason"]
-    meta = _persisted_meta(task_id)
-    assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
+    assert _fence_token(task_id) == EXECUTION_ID
+
+
+def test_turn_reopened_from_precommit_defers_and_reruns_it(
+    create_task,
+    api_client,
+    _synthetic_pid_namespace,
+    _clean_worker_registry,
+    live_turn_profile,
+    tmp_path,
+    monkeypatch,
+):
+    """A turn that reopens during precommit may have edited the files the
+    validation ran on: the pass defers before staging — even with the stop
+    confirmed — and precommit reruns on the next pass."""
+    task_id, db = _accepted_handoff(
+        create_task,
+        api_client,
+        live_turn_profile,
+        tmp_path,
+        "Turn reopens from precommit",
+    )
+    sequence = []
+
+    # The row reads clear at the first gate; the turn comes back from precommit.
+    _set_row_activity(db, T0 - 120)
+    with patch.object(
+        _FakeGatewayClient,
+        "rpc",
+        _rpc_hook(lambda: sequence.append("interrupt")),
+    ):
+        _install_fake_gateway(monkeypatch, _FakeGatewaySession())
+        calls, pull = _drive_packaging(
+            task_id,
+            tmp_path,
+            on_precommit=lambda: (
+                sequence.append("precommit"),
+                _set_row_ended(db, None),
+                _set_row_activity(db, T0 + 30),
+            ),
+        )
+        assert len(calls) == 1
+        pull.assert_not_called()
+    # The stop reached the writer from the post-precommit boundary, not gate 1.
+    assert sequence == ["precommit", "interrupt"]
+    assert _persisted_task(task_id)["status"] == "running"
+    assert _fence_token(task_id) == EXECUTION_ID
+
+    # The next pass reruns precommit on the fresh state and defers again.
+    calls, pull = _drive_packaging(task_id, tmp_path)
+    assert len(calls) == 1
+    pull.assert_not_called()
+    assert _persisted_task(task_id)["status"] == "running"
 
 
 def test_precommit_retry_keeps_the_fence_and_refuses_the_next_writer(
@@ -817,12 +790,13 @@ def test_precommit_retry_keeps_the_fence_and_refuses_the_next_writer(
     assert "worker_execution_id" not in meta
     assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
 
-    # A follow-up turn is live at the pass; the stop confirms it and packaging
-    # still reaches the failing precommit — the fence stays, failure recorded.
+    # Live turn at the pass; the stop confirms it and packaging still reaches
+    # the failing precommit — the fence stays, the failure is recorded.
     _set_row_ended(db, None)
     _set_row_activity(db, T0 + 30)
     session = _install_fake_gateway(monkeypatch, _FakeGatewaySession())
-    assert len(_drive_packaging(task_id, tmp_path, precommit=(False, "boom", 1))) == 1
+    calls, _pull = _drive_packaging(task_id, tmp_path, precommit=(False, "boom", 1))
+    assert len(calls) == 1
     assert _interrupt_call(db, session) in session.calls
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
@@ -835,8 +809,8 @@ def test_precommit_retry_keeps_the_fence_and_refuses_the_next_writer(
         for body in _task_comments(task_id)
     )
 
-    # The queued follow-up reopens between the gate and the merge: the merge
-    # boundary refuses with the surviving fence despite the confirmed stop.
+    # The queued follow-up reopens between gate and merge: refused despite the
+    # confirmed stop, on the surviving fence.
     _set_row_activity(db, T0 - 120)
     unstoppable = _FakeGatewaySession()
     unstoppable.stop = lambda session_id: None
@@ -851,8 +825,7 @@ def test_precommit_retry_keeps_the_fence_and_refuses_the_next_writer(
         return real_scan(execution_id, profile, **kwargs)
 
     monkeypatch.setattr(session_turns, "scan_execution_turn", scan_reopening_mid_cycle)
-    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
-    assert result["ok"] and not result.get("skipped"), result
+    _run_cycle()
     merge.assert_not_called()
     spawn.assert_not_called()
     assert _persisted_task(task_id)["status"] == "todo"
@@ -860,8 +833,7 @@ def test_precommit_retry_keeps_the_fence_and_refuses_the_next_writer(
     # Over the turn, the next dispatch runs normally.
     _set_row_ended(db, T0 - 1)
     monkeypatch.setattr(session_turns, "scan_execution_turn", real_scan)
-    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
-    assert result["ok"] and not result.get("skipped"), result
+    _run_cycle()
     merge.assert_called_once()
     spawn.assert_called_once()
     row = _persisted_task(task_id)
@@ -891,33 +863,25 @@ def test_packaging_aborts_when_the_task_changes_during_the_stop(
     _set_row_ended(db, None)
     _set_row_activity(db, T0 + 30)
     session = _FakeGatewaySession()
-    plain_rpc = _FakeGatewayClient.rpc
 
-    async def rpc_with_operator_move(self, method, *, _timeout=None, **params):
-        if method == "session.interrupt":
-            moved = api_client.post(
-                f"/api/plugins/zerofactory/tasks/{task_id}/move",
-                json={
-                    "status": "blocked",
-                    "actor": "operator",
-                    "reason": "Operator hold",
-                },
-            )
-            assert moved.status_code == 200, moved.text
-        return await plain_rpc(self, method, _timeout=_timeout, **params)
+    def operator_hold():
+        moved = api_client.post(
+            f"/api/plugins/zerofactory/tasks/{task_id}/move",
+            json={"status": "blocked", "actor": "operator", "reason": "Operator hold"},
+        )
+        assert moved.status_code == 200, moved.text
 
-    with patch.object(_FakeGatewayClient, "rpc", rpc_with_operator_move):
+    with patch.object(_FakeGatewayClient, "rpc", _rpc_hook(operator_hold)):
         _install_fake_gateway(monkeypatch, session)
-        assert _drive_packaging(task_id, tmp_path) == []
+        assert _drive_packaging(task_id, tmp_path)[0] == []
 
-    # The stop reached the writer, but the pass aborted before precommit: the
-    # operator's hold stands and the fence identity survives the boundary.
+    # The pass aborted before precommit: the operator's hold stands and the
+    # fence identity survives the boundary.
     assert _interrupt_call(db, session) in session.calls
     assert session.running is False
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("blocked", "human")
-    meta = _persisted_meta(task_id)
-    assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
+    assert _fence_token(task_id) == EXECUTION_ID
 
 
 def _git_enabled_dispatch(monkeypatch, tmp_path):
@@ -962,35 +926,20 @@ def test_recover_keeps_the_turn_fence_and_dispatch_waits(
         EXECUTION_ID,
         extra_metadata={
             "worker_failure_retries": 0,
-            TURN_FENCE_KEY: {
-                "worker_execution_id": EXECUTION_ID,
-                "profile": "zf-builder",
-                "anchor": T0 - LIVE_TURN_WAIT_SECONDS - 60,
-            },
+            TURN_FENCE_KEY: _fence(T0 - LIVE_TURN_WAIT_SECONDS - 60),
         },
     )
     db = live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
     assert _reap_builder_exit(task_id, identity, now=T0) == 1
     assert _persisted_task(task_id)["status"] == "blocked"
+    parked_meta = _persisted_meta(task_id)
+    assert parked_meta["permanently_blocked"] is True
+    assert "parked for human review" in parked_meta["blocked_reason"]
 
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "operator"}
-    )
-    assert response.status_code == 200, response.text
-    assert _persisted_task(task_id)["status"] == "todo"
+    _recover_then_refuse(api_client, task_id, spawn, merge, setup_worktree)
     meta = _persisted_meta(task_id)
     assert "last_worker_failure" not in meta
     assert meta[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
-
-    # The re-dispatch refuses at the shared gate: no provisioning, no merge,
-    # no launch while the fence holds.
-    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
-    assert result["ok"] and not result.get("skipped"), result
-    setup_worktree.assert_not_called()
-    merge.assert_not_called()
-    spawn.assert_not_called()
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
 
     # A late turn past the bound, found during dispatch: parked, fence kept.
     past = int(time.time()) - LIVE_TURN_WAIT_SECONDS - 60
@@ -1006,9 +955,7 @@ def test_recover_keeps_the_turn_fence_and_dispatch_waits(
     dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("blocked", "human")
-    assert (
-        _persisted_meta(task_id)[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
-    )
+    assert _fence_token(task_id) == EXECUTION_ID
 
     # An exit booked over a clear scan keeps the identity too: Recover deletes
     # the resettable bookkeeping, not the fence; a later turn is refused.
@@ -1019,44 +966,129 @@ def test_recover_keeps_the_turn_fence_and_dispatch_waits(
     assert _reap_builder_exit(task_id, identity, now=T0) == 1
     meta = _persisted_meta(task_id)
     assert meta["worker_failure_retries"] == 1
-    assert meta[TURN_FENCE_KEY]["worker_execution_id"] == execution_id
-    assert meta[TURN_FENCE_KEY]["anchor"] == T0
-    response = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/recover", json={"actor": "operator"}
+    assert meta[TURN_FENCE_KEY] == _fence(execution_id=execution_id)
+    _recover_then_refuse(
+        api_client,
+        task_id,
+        spawn,
+        merge,
+        setup_worktree,
+        arm=lambda: _set_row_activity(db, T0 + 30),
     )
-    assert response.status_code == 200, response.text
     meta = _persisted_meta(task_id)
     assert "last_worker_failure" not in meta
     assert meta[TURN_FENCE_KEY]["worker_execution_id"] == execution_id
-    _set_row_activity(db, T0 + 30)
-    result = dispatcher.run_dispatch_cycle(Path(os.environ["ZEROFACTORY_DB"]))
-    assert result["ok"] and not result.get("skipped"), result
-    setup_worktree.assert_not_called()
-    merge.assert_not_called()
-    spawn.assert_not_called()
-    assert _persisted_task(task_id)["status"] == "todo"
 
-    # The real spawner refuses the same fixture turn before any process launch.
-    unstoppable = _FakeGatewaySession()
-    unstoppable.stop = lambda session_id: None
-    _install_fake_gateway(monkeypatch, unstoppable)
+    # Recover before the first reaper pass: with a fresh turn and a gone
+    # worker group, Recover binds the retired execution's token and profile
+    # to the fence, so neither git nor a replacement worker writes.
+    task_id = create_task("Recover before the first reaper pass")
+    execution_id = uuid.uuid4().hex
+    _attach_builder_worker(task_id, execution_id)
+    db = live_turn_profile(execution_id, last_activity_at=T0 - 5)
+    _set_workspace(task_id, tmp_path)
+    _recover_then_refuse(api_client, task_id, spawn, merge, setup_worktree)
+    fence = _persisted_meta(task_id)[TURN_FENCE_KEY]
+    assert fence["worker_execution_id"] == execution_id
+    assert fence["profile"] == "zf-builder"
+    assert type(fence["anchor"]) is int
+
+    # Over the turn, the next dispatch runs normally.
+    _set_row_ended(db, T0 - 1)
+    _run_cycle()
+    merge.assert_called_once()
+    spawn.assert_called_once()
+    assert _persisted_task(task_id)["status"] == "running"
+
+
+def test_spawn_gate_runs_next_to_launch_and_revalidates_the_claim(
+    create_task,
+    api_client,
+    initialized_db,
+    _synthetic_pid_namespace,
+    _clean_worker_registry,
+    live_turn_profile,
+    tmp_path,
+    monkeypatch,
+):
+    """The shared gate runs immediately before the child is created, then the
+    same claim and fence are verified against the stored row: a turn that
+    reopens during launch setup and a task the operator recovered during the
+    stop both refuse before any process launch is attempted."""
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    monkeypatch.setattr(
+        dispatcher,
+        "check_unresolved_conflicts_safe",
+        MagicMock(return_value=(True, [], "")),
+    )
     launched = MagicMock(side_effect=AssertionError("a worker was launched"))
     monkeypatch.setattr("subprocess.Popen", launched)
     (tmp_path / "worktree").mkdir(exist_ok=True)
-    with pytest.raises(WorkerSpawnRejected, match="session turn"):
-        worker_spawner.spawn_agent_worker(
+
+    def _spawn(task_id, metadata):
+        return worker_spawner.spawn_agent_worker(
             task_id,
-            "Spawn refused at the real spawner",
+            "Spawn refused at the launch boundary",
             "description",
             "P2",
             "zf-builder",
             str(tmp_path / "worktree"),
             "task/spawn-refused",
-            metadata=json.dumps({TURN_FENCE_KEY: meta[TURN_FENCE_KEY]}),
+            metadata=metadata,
             db_path=Path(os.environ["ZEROFACTORY_DB"]),
         )
+
+    # The row is closed at spawn and reopens during launch setup: the gate next to the launch still refuses.
+    fence = _fence(T0 - 30)
+    task_id = create_task("Turn reopens during launch setup")
+    _merge_task_metadata(task_id, {TURN_FENCE_KEY: fence}, status="todo")
+    db = live_turn_profile(EXECUTION_ID, ended_at=T0 - 40, last_activity_at=T0 - 60)
+    unstoppable = _FakeGatewaySession()
+    unstoppable.stop = lambda session_id: None
+    _install_fake_gateway(monkeypatch, unstoppable)
+    real_write = worker_spawner._write_prompt_file
+
+    def write_reopening_mid_setup(path, payload):
+        _set_row_ended(db, None)
+        _set_row_activity(db, T0 + 30)
+        return real_write(path, payload)
+
+    monkeypatch.setattr(worker_spawner, "_write_prompt_file", write_reopening_mid_setup)
+    with pytest.raises(WorkerSpawnRejected, match="session turn"):
+        _spawn(task_id, json.dumps({TURN_FENCE_KEY: fence}))
     launched.assert_not_called()
+
+    # An operator recovery during the stop supersedes the claim: the stored row no longer carries this dispatch's token, so the launch refuses even though the gateway confirmed the turn ended.
+    monkeypatch.setattr(worker_spawner, "_write_prompt_file", real_write)
+    _set_row_ended(db, T0 - 40)
+    _set_row_activity(db, T0 - 60)  # Retire the previous phase's live row.
+    task_id = create_task("Recovered during the stop")
+    claim = uuid.uuid4().hex
+    spawn_fields = {
+        "worker_execution_id": claim,
+        "spawning_at": T0,
+        TURN_FENCE_KEY: fence,
+    }
+    _merge_task_metadata(task_id, spawn_fields, status="running")
+    live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
+    session = _FakeGatewaySession()
+
+    def recover_claim():
+        recovered = api_client.post(
+            f"/api/plugins/zerofactory/tasks/{task_id}/recover",
+            json={"actor": "operator"},
+        )
+        assert recovered.status_code == 200, recovered.text
+
+    with patch.object(_FakeGatewayClient, "rpc", _rpc_hook(recover_claim)):
+        _install_fake_gateway(monkeypatch, session)
+        with pytest.raises(WorkerSpawnRejected, match="superseded"):
+            _spawn(task_id, json.dumps(spawn_fields))
+    launched.assert_not_called()
+    assert session.running is False
+    stored = _persisted_meta(task_id)
+    assert stored.get("recovered_worker_execution_id") == claim
+    assert "worker_execution_id" not in stored
 
 
 # The workerless orphan branch shares the common stop/wait decision
@@ -1069,44 +1101,32 @@ def test_orphan_waits_on_detection_parks_past_the_bound_and_stops(
     monkeypatch,
 ):
     """The orphan recovery shares the failure paths' stop/wait decision: an
-    unconfirmed stop waits anchored on this detection, parks past the bound;
-    a confirmed stop lets recovery proceed."""
+    unconfirmed stop waits anchored on this detection, parks past the bound; a
+    confirmed stop lets recovery proceed."""
     # First detection on an old row, unconfirmed stop: anchored at detection.
     task_id = create_task("Orphan anchored on detection")
     execution_id = uuid.uuid4().hex
     _attach_orphan_worker(task_id, execution_id, updated_at=T0 - 3000)
     live_turn_profile(execution_id, last_activity_at=T0 - 5)
-    with get_db_conn() as conn, conn:
-        assert reap_active_workers(conn.cursor(), now=T0) == 0
+    assert _reap_now(T0) == 0
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("running", "zf-builder")
-    fence = _persisted_meta(task_id)[TURN_FENCE_KEY]
-    assert fence["worker_execution_id"] == execution_id
-    assert fence["anchor"] == T0
+    assert _persisted_meta(task_id)[TURN_FENCE_KEY] == _fence(execution_id=execution_id)
 
     # The same turn past the bound: parked, the fence kept for a requeue.
     task_id = create_task("Orphan past the bound")
     _attach_orphan_worker(
         task_id,
         EXECUTION_ID,
-        extra_metadata={
-            TURN_FENCE_KEY: {
-                "worker_execution_id": EXECUTION_ID,
-                "profile": "zf-builder",
-                "anchor": T0 - LIVE_TURN_WAIT_SECONDS - 60,
-            }
-        },
+        extra_metadata={TURN_FENCE_KEY: _fence(T0 - LIVE_TURN_WAIT_SECONDS - 60)},
         updated_at=T0 - 3000,
     )
     live_turn_profile(EXECUTION_ID, last_activity_at=T0 - 5)
-    with get_db_conn() as conn, conn:
-        assert reap_active_workers(conn.cursor(), now=T0) == 1
+    assert _reap_now(T0) == 1
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("blocked", "human")
     assert "session turn" in row["blocked_reason"]
-    assert (
-        _persisted_meta(task_id)[TURN_FENCE_KEY]["worker_execution_id"] == EXECUTION_ID
-    )
+    assert _fence_token(task_id) == EXECUTION_ID
 
     # A detached packaging row (fence identity only) parks, not todo.
     task_id = create_task("Detached packaging orphan parks on the fence")
@@ -1116,26 +1136,19 @@ def test_orphan_waits_on_detection_parks_past_the_bound_and_stops(
         task_id,
         {
             "awaiting_pr": True,
-            TURN_FENCE_KEY: {
-                "worker_execution_id": det_exec,
-                "profile": "zf-builder",
-                "anchor": T0 - LIVE_TURN_WAIT_SECONDS - 60,
-            },
+            TURN_FENCE_KEY: _fence(T0 - LIVE_TURN_WAIT_SECONDS - 60, det_exec),
         },
         updated_at=T0 - 3000,
     )
-    with get_db_conn() as conn, conn:
-        assert reap_active_workers(conn.cursor(), now=T0) == 1
-    row = _persisted_task(task_id)
-    assert (row["status"], row["assignee"]) == ("blocked", "human")
+    assert _reap_now(T0) == 1
+    assert _persisted_task(task_id)["status"] == "blocked"
 
     # An idle workerless row (open row, old activity) recovers immediately.
     task_id = create_task("Idle workerless row recovers immediately")
     idle_exec = uuid.uuid4().hex
     live_turn_profile(idle_exec, last_activity_at=T0 - 120)
     _attach_orphan_worker(task_id, idle_exec, updated_at=T0 - 3000)
-    with get_db_conn() as conn, conn:
-        assert reap_active_workers(conn.cursor(), now=T0) == 1
+    assert _reap_now(T0) == 1
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
 
@@ -1145,13 +1158,9 @@ def test_orphan_waits_on_detection_parks_past_the_bound_and_stops(
     _attach_orphan_worker(task_id, stop_execution_id)
     db = live_turn_profile(stop_execution_id, last_activity_at=T0 - 5)
     session = _install_fake_gateway(monkeypatch, _FakeGatewaySession())
-    with get_db_conn() as conn, conn:
-        reap_active_workers(conn.cursor(), now=T0)
+    _reap_now(T0)
     assert _interrupt_call(db, session, last=True) in session.calls
     assert session.running is False
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
-    # The confirmed stop ends the observation, not the identity: the fence stays.
-    assert _persisted_meta(task_id)[TURN_FENCE_KEY]["worker_execution_id"] == (
-        stop_execution_id
-    )
+    assert _fence_token(task_id) == stop_execution_id

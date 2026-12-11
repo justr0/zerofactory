@@ -42,11 +42,9 @@ from .process_manager import (
 from .session_turns import (
     LIVE_TURN_WAIT_SECONDS,
     TURN_FENCE_KEY,
-    execution_turn_is_live,
+    ensure_previous_turn_is_over,
     fence_payload,
     read_turn_fence,
-    stop_execution_turn,
-    turn_wait_expired,
 )
 from .state_machine import transition_task
 from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR
@@ -651,66 +649,20 @@ def _is_worker_teardown_unconfirmed(exc: Exception) -> bool:
     return getattr(exc, "is_worker_teardown_unconfirmed", False) is True
 
 
-def _park_live_turn_failure(
-    conn, task_id, meta, now, attempts, limit, failure, snapshot, worker_execution_id
-) -> bool:
-    """Park a task whose session turn outlived the bounded wait: a re-dispatch
-    would put a second writer into the worktree, so only a human park remains."""
-    reason = (
-        f"{failure} (attempt {attempts}/{limit}); the execution's session turn "
-        f"is still running {LIVE_TURN_WAIT_SECONDS}s after its detection and "
-        "the stop was not confirmed, so no retry may attach to the worktree; "
-        "task parked for human review"
-    )
-    park_meta = dict(meta, worker_failure_retries=attempts)
-    park_meta.pop("last_worker_failure", None)
-    park_meta["permanently_blocked"] = True
-    park_meta["blocked_reason_type"] = "stuck"
-    park_meta["blocked_reason"] = reason
-    if not _transition_after_worker_loss(
-        conn,
-        task_id,
-        "blocked",
-        target_assignee="human",
-        blocked_reason=reason,
-        metadata_patch=park_meta,
-        actor="dispatcher",
-        worker_teardown_done=True,
-        worker_teardown_snapshot=snapshot,
-        worker_execution_id=(
-            worker_execution_id
-            if _worker_execution_id(meta) == worker_execution_id
-            else None
-        ),
-        comment=f"Blocked: {reason}",
-        activity=("worker_failed_permanently", reason, now),
-    ):
-        return False
-    _log.warning(
-        "Task %s parked: its session turn outlived the %ss wait after a "
-        "worker failure; no retry was attached",
-        task_id,
-        LIVE_TURN_WAIT_SECONDS,
-    )
-    return True
-
-
 def _failure_turn_verdict(
     conn, task_id, meta, now, *, profile, reason, snapshot, worker_execution_id
 ) -> str:
     """Gate between a recorded worker loss and a dispatchable task.
 
-    Returns ``"proceed"`` when the failed execution has no live session turn,
-    ``"wait"`` inside the bounded wait, or ``"parked"`` past it. A live turn
-    is stopped through its profile gateway first; only a stop the gateway
-    cannot confirm waits. The fence is ensured for the execution either way —
-    a later execution replaces it, a clear scan or confirmed stop ends only
-    the current observation — and failure accounting resets on its own.
+    ``"proceed"`` when the failed execution has no live session turn,
+    ``"wait"`` inside the bounded wait, ``"parked"`` past it. A live turn is
+    stopped through its profile gateway first; the fence is ensured either
+    way — a later execution replaces it.
     """
     execution_id = worker_execution_id or _worker_execution_id(meta)
     if not execution_id:
         return "proceed"
-    # A pending timeout intent carries its own fixed anchor and holds the row.
+    # A pending timeout intent carries its own fixed detection anchor.
     pending_timeout = meta.get("pending_worker_timeout")
     intent_anchor = (
         pending_timeout.get("timed_out_at")
@@ -722,36 +674,76 @@ def _failure_turn_verdict(
     fence = read_turn_fence(meta)
     fence_is_new = fence is None or fence["worker_execution_id"] != execution_id
     if fence_is_new:
-        # First sight of this execution at risk: its anchor is fixed here.
-        fence = fence_payload(execution_id, profile, now)
+        # First sight of this execution at risk: the anchor is fixed here, at the detection the scan uses — never a late handling time.
+        fence = fence_payload(execution_id, profile, intent_anchor or now)
         meta[TURN_FENCE_KEY] = fence
-    anchor = intent_anchor or fence["anchor"]
-    if not execution_turn_is_live(execution_id, profile, anchor, now=now):
-        return "proceed"
-    # Stop the turn before anything re-queues the task; the gateway interrupt
-    # reaches the writer even with the worker process gone.
-    if stop_execution_turn(execution_id, profile, anchor_ts=anchor) is True:
+    decision = ensure_previous_turn_is_over(
+        task_id,
+        meta,
+        profile,
+        now=now,
+        fence=dict(fence, anchor=intent_anchor or fence["anchor"]),
+    )
+    if decision == "clear":
         return "proceed"
     attempts = int(meta.get("worker_failure_retries", 0)) + 1
     limit = _d().get_max_worker_retries()
-    if turn_wait_expired(anchor, now=now):
-        if _park_live_turn_failure(
-            conn, task_id, meta, now, attempts, limit, reason, snapshot, execution_id
+    if decision == "park":
+        reason = (
+            f"{reason} (attempt {attempts}/{limit}); the execution's session turn "
+            f"is still running {LIVE_TURN_WAIT_SECONDS}s after its detection and "
+            "the stop was not confirmed, so no retry may attach to the worktree; task parked for human review"
+        )
+        park_meta: dict[str, Any] = dict(meta, worker_failure_retries=attempts)
+        park_meta.pop("last_worker_failure", None)
+        park_meta["permanently_blocked"] = True
+        park_meta["blocked_reason_type"] = "stuck"
+        park_meta["blocked_reason"] = reason
+        if _transition_after_worker_loss(
+            conn,
+            task_id,
+            "blocked",
+            target_assignee="human",
+            blocked_reason=reason,
+            metadata_patch=park_meta,
+            actor="dispatcher",
+            worker_teardown_done=True,
+            worker_teardown_snapshot=snapshot,
+            worker_execution_id=(
+                worker_execution_id
+                if _worker_execution_id(meta) == worker_execution_id
+                else None
+            ),
+            comment=f"Blocked: {reason}",
+            activity=("worker_failed_permanently", reason, now),
         ):
+            _log.warning(
+                "Task %s parked: its session turn outlived the %ss wait after "
+                "a worker failure; no retry was attached",
+                task_id,
+                LIVE_TURN_WAIT_SECONDS,
+            )
             return "parked"
         return "wait"
     if fence_is_new and intent_anchor is None:
-        # The fence must survive the cycle: record behind the pre-stop CAS.
+        # The fence must survive the cycle: record behind the teardown CAS.
         try:
             raw = snapshot.get("metadata")
             current = json.loads(raw) if raw else {}
             if not isinstance(current, dict):
                 return "wait"
             current[TURN_FENCE_KEY] = fence
+            columns = ("status", "assignee", "worker_pid", "started_at")
             cursor = conn.cursor()
             cursor.execute(
-                "UPDATE tasks SET metadata = ? WHERE id = ? AND metadata IS ?",
-                (json.dumps(current), task_id, raw),
+                "UPDATE tasks SET metadata = ? WHERE id = ? AND metadata IS ?"
+                + "".join(f" AND {column} IS ?" for column in columns),
+                (
+                    json.dumps(current),
+                    task_id,
+                    raw,
+                    *(snapshot.get(column) for column in columns),
+                ),
             )
             owned = cursor.rowcount == 1
         except (sqlite3.Error, TypeError, ValueError):
@@ -763,14 +755,6 @@ def _failure_turn_verdict(
                 task_id,
             )
             return "wait"
-    _log.warning(
-        "Reaper: deferring task %s: its session turn outlived the lost worker "
-        "(attempt %s/%s, waits within %ss); no retry may attach until it is over",
-        task_id,
-        attempts,
-        limit,
-        LIVE_TURN_WAIT_SECONDS,
-    )
     return "wait"
 
 
@@ -803,12 +787,10 @@ def _apply_timeout_failure(
         snapshot=worker_teardown_snapshot,
         worker_execution_id=worker_execution_id,
     )
-    if verdict == "parked":
-        # The permanent outcome was booked (blocked for a human); the caller
-        # counts the reaped worker and cleans up its registry entry.
-        return True
     if verdict != "proceed":
-        return False
+        # "parked": the permanent outcome was booked for a human and the
+        # caller counts the reaped worker; "wait": the loss defers.
+        return verdict == "parked"
     if batch_timeout_cas is not None:
         where, values, has_worker_pid_column = batch_timeout_cas
         conn = cursor.connection
@@ -854,8 +836,6 @@ def _apply_timeout_failure(
         "retcode": -9,
         "reason": stuck_reason,
         "failed_at": now,
-        "worker_execution_id": worker_execution_id,
-        "profile": curr_asgn or None,
     }
     max_worker_retries = _d().get_max_worker_retries()
     if fail_retries >= max_worker_retries:
@@ -979,12 +959,7 @@ def _apply_exit_failure(
     meta["worker_process_identity"] = None
     attempts = int(meta.get("worker_failure_retries", 0)) + 1
     meta["worker_failure_retries"] = attempts
-    meta["last_worker_failure"] = {
-        "retcode": retcode,
-        "failed_at": now,
-        "worker_execution_id": _worker_execution_id(meta),
-        "profile": snapshot.get("assignee"),
-    }
+    meta["last_worker_failure"] = {"retcode": retcode, "failed_at": now}
     if missing_output:
         meta["last_worker_failure"]["reason"] = missing_output
     limit = _d().get_max_worker_retries()
@@ -1959,11 +1934,9 @@ def reap_active_workers(
 
                 meta = _d()._mark_task_session_ended(meta, now, "finished")
                 meta["worker_process_identity"] = None
-                # A follow-up turn can still run in the detached execution's
-                # session, even one that starts after this reap on a clear
-                # row: the fence keeps the token, profile and a fixed anchor
-                # for packaging and the next dispatch after the transition
-                # strips the lookup keys, until the turn is confirmed over.
+                # The fence keeps the detached execution's identity for
+                # packaging and the next dispatch even on a clear row: a
+                # follow-up turn can still start after this reap.
                 if worker_execution_id:
                     meta[TURN_FENCE_KEY] = fence_payload(
                         worker_execution_id, curr_asgn or None, now
@@ -2346,8 +2319,6 @@ def reap_active_workers(
                     "retcode": -1,
                     "reason": "PID not found",
                     "failed_at": now,
-                    "worker_execution_id": worker_execution_id,
-                    "profile": curr_asgn or None,
                 }
                 max_worker_retries = _d().get_max_worker_retries()
                 if fail_retries >= max_worker_retries:
@@ -2486,9 +2457,9 @@ def reap_active_workers(
                 )
                 else "todo"
             )
-            # The failure paths' stop/wait decision, keyed on the fence
-            # identity when the accepted handoff already stripped the token;
-            # the fence's fixed anchor bounds the wait, else this detection.
+            # The failure paths' stop/wait decision, keyed on the fence identity
+            # when the accepted handoff already stripped the token; the fence's
+            # fixed anchor bounds the wait, else this detection.
             fence = read_turn_fence(meta)
             turn_execution = worker_execution_id or (
                 fence["worker_execution_id"] if fence is not None else None
@@ -2532,8 +2503,7 @@ def reap_active_workers(
                     else {}
                 )
                 if turn_execution:
-                    # The verdict ensured the fence: it rides the recovery's
-                    # transition for the next dispatch after the turn ends.
+                    # The verdict ensured the fence: it rides the recovery's transition for the next dispatch.
                     orphan_patch[TURN_FENCE_KEY] = meta.get(TURN_FENCE_KEY)
                 transition_task(
                     conn,
