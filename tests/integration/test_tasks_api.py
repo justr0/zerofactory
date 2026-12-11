@@ -2407,19 +2407,27 @@ def _windows_worker_identity(initialized_db, pid=4242):
 
 
 def _seed_running_row_without_execution(
-    task_id, initialized_db, monkeypatch, *, detached, pr_url=None
+    task_id, initialized_db, monkeypatch, *, detached, pending_checkout=False
 ):
     """Seed a running row that carries no current worker execution.
 
     detached: the normal post-reap packaging row — awaiting_pr set, no PID,
-    worker identity or execution id. Otherwise the residual-evidence variant:
-    the dashboard process still holds the exited builder's registry handle
-    (pre-reap packaging handoff) while the row has no execution id.
+    worker identity or execution id. pending_checkout: the same detached
+    packaging row carrying the checkout journal the reaper preserves
+    (tests/unit/dispatcher/test_reaper.py covers this row shape). Otherwise
+    the residual-evidence variant: the dashboard process still holds the
+    exited builder's registry handle (pre-reap packaging handoff) while the
+    row has no execution id.
     """
     from dispatcher import process_manager as pm
 
     if detached:
         metadata = {"awaiting_pr": True}
+        if pending_checkout:
+            metadata.update(
+                spawning_at=1_799_999_600,
+                pending_checkout_add={"phase": "published"},
+            )
     else:
         identity = _windows_worker_identity(initialized_db)
         proc = SimpleNamespace(pid=identity["pid"])
@@ -2429,117 +2437,9 @@ def _seed_running_row_without_execution(
     with get_db_conn() as conn, conn:
         conn.execute(
             "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
-            "worker_pid = NULL, started_at = ?, metadata = ?, pr_url = ? "
-            "WHERE id = ?",
-            (1_800_000_000, json.dumps(metadata), pr_url, task_id),
+            "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+            (1_800_000_000, json.dumps(metadata), task_id),
         )
-
-
-def test_move_running_without_current_execution_returns_409(
-    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch
-):
-    """A running row with no current worker execution cannot record a stop."""
-    from dispatcher import process_manager as pm
-
-    for detached in (True, False):
-        task_id, url = create_task("Move without current execution")
-        _seed_running_row_without_execution(
-            task_id, initialized_db, monkeypatch, detached=detached
-        )
-        before = _task_snapshot(api_client, task_id, url)
-        for payload in (
-            {"status": "blocked", "assignee": "human", "actor": "user"},
-            {
-                "status": "blocked",
-                "assignee": "human",
-                "actor": "user",
-                "worker_execution_id": "execution-any",
-            },
-            {"status": "todo", "actor": "user"},
-            {
-                "status": "todo",
-                "actor": "user",
-                "worker_execution_id": "execution-any",
-            },
-            {"status": "todo", "actor": "user", "worker_execution_id": None},
-        ):
-            res = api_client.post(f"{url}/move", json=payload)
-            assert res.status_code == 409, res.text
-            detail = res.json()["detail"]
-            assert "no current worker execution" in detail
-            assert "Recover" in detail
-        after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
-        assert (after_task["status"], after_task["assignee"]) == (
-            "running",
-            "zf-builder",
-        )
-        assert (after_task, after_activity) == before[:2]
-    pm.terminate_worker_process.assert_not_called()
-
-
-def test_move_running_with_stored_execution_id_operator_contract(
-    api_client, create_task, attach_builder_execution, initialized_db
-):
-    """Operator moves of a live-worker task need no field; a supplied one must match."""
-
-    def start(title):
-        task_id, url = create_task(title)
-        terminate = attach_builder_execution(
-            task_id,
-            "execution-current",
-            worker_process_identity=_windows_worker_identity(initialized_db),
-        )
-        terminate.reset_mock()
-        return task_id, url, terminate
-
-    # Omitted field: the row's current execution id drives the move, as today.
-    task_id, url, terminate = start("Move omits the field")
-    res = api_client.post(
-        f"{url}/move",
-        json={"status": "blocked", "assignee": "human", "actor": "user"},
-    )
-    assert res.raise_for_status().json()["status"] == "blocked"
-    saved = _persisted_task(task_id)
-    assert (saved["status"], saved["assignee"]) == ("blocked", "human")
-    assert saved["worker_pid"] is None
-    terminate.assert_called_once()
-    assert terminate.call_args.kwargs["execution_id"] == "execution-current"
-
-    # The same move carrying the task's stored execution id is accepted.
-    task_id, url, terminate = start("Move carries the stored id")
-    res = api_client.post(
-        f"{url}/move",
-        json={
-            "status": "blocked",
-            "assignee": "human",
-            "actor": "user",
-            "worker_execution_id": "execution-current",
-        },
-    )
-    assert res.raise_for_status().json()["status"] == "blocked"
-    assert terminate.call_args.kwargs["execution_id"] == "execution-current"
-
-    # A wrong id is refused before any teardown or write. An empty string
-    # and an explicit JSON null are supplied values, not omitted ones.
-    for wrong_execution_id in ("execution-stale", "", None):
-        task_id, url, terminate = start("Move carries a wrong id")
-        before = _task_snapshot(api_client, task_id, url)
-        res = api_client.post(
-            f"{url}/move",
-            json={
-                "status": "blocked",
-                "assignee": "human",
-                "actor": "user",
-                "worker_execution_id": wrong_execution_id,
-            },
-        )
-        assert res.status_code == 409, res.text
-        detail = res.json()["detail"]
-        assert "does not match" in detail
-        assert "current worker execution" in detail
-        after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
-        assert (after_task, after_activity) == before[:2]
-        terminate.assert_not_called()
 
 
 CONTRACT_MATRIX_PR_URL = "https://github.com/justr0/zerofactory/pull/199"
@@ -2551,6 +2451,7 @@ CONTRACT_MATRIX_PR_URL = "https://github.com/justr0/zerofactory/pull/199"
         (row_state, target_status, field)
         for row_state, fields in (
             ("detached", ("absent", "empty", "null", "stale")),
+            ("pending-checkout", ("absent", "empty", "null", "stale")),
             ("residual", ("absent", "empty", "null", "stale")),
             ("live", ("absent", "empty", "null", "stale", "exact")),
         )
@@ -2571,10 +2472,13 @@ def test_move_running_operator_contract_matrix(
     """One operator contract for running rows, whichever path the move takes.
 
     A running row without a current worker execution answers 409 naming
-    Recover before any teardown, GitHub lookup or write, for every target and
-    every supplied value, leaving the packaging metadata intact. A live
-    worker's move is driven by the row's current execution id; every supplied
-    value must match it.
+    Recover before the checkout guard, the Done authorization, teardown or
+    any write, for every target and every supplied value, leaving the
+    packaging metadata intact. A live worker's move is driven by the row's
+    current execution id; every supplied value (an empty string or JSON null
+    included) must match it, so only an omitted or exact id reaches the
+    stubbed Done authorization. A matching move stops the worker with the
+    row's current id and persists the target row.
     """
     from dispatcher import process_manager as pm
     from dispatcher import scheduler as dispatcher_scheduler
@@ -2588,7 +2492,11 @@ def test_move_running_operator_contract_matrix(
         )
     else:
         _seed_running_row_without_execution(
-            task_id, initialized_db, monkeypatch, detached=(row_state == "detached")
+            task_id,
+            initialized_db,
+            monkeypatch,
+            detached=(row_state != "pending-checkout"),
+            pending_checkout=(row_state == "pending-checkout"),
         )
     terminate = pm.terminate_worker_process
     terminate.reset_mock()
@@ -2629,14 +2537,32 @@ def test_move_running_operator_contract_matrix(
         assert _task_snapshot(api_client, task_id, url) == before
         terminate.assert_not_called()
     elif target_status == "done":
-        # The row keeps its execution id, so the move reaches the GitHub
-        # preflight, which refuses before any teardown or write.
+        # With a live execution, only an omitted or exact id reaches the
+        # GitHub preflight; every other supplied value is refused first.
         assert res.status_code == 409, res.text
-        assert "Could not verify the linked GitHub pull request" in res.json()["detail"]
+        detail = res.json()["detail"]
+        if field in ("absent", "exact"):
+            assert "Could not verify the linked GitHub pull request" in detail
+        else:
+            assert "does not match" in detail
+            assert "current worker execution" in detail
         assert _task_snapshot(api_client, task_id, url) == before
         terminate.assert_not_called()
     elif field in ("absent", "exact"):
         assert res.raise_for_status().json()["status"] == target_status
+        if target_status in ("blocked", "todo"):
+            # The move stops the live worker with the row's current id and
+            # persists the requeued row.
+            saved = _persisted_task(task_id)
+            assert (saved["status"], saved["assignee"]) == (
+                target_status,
+                "human" if target_status == "blocked" else "zf-builder",
+            )
+            assert saved["worker_pid"] is None
+            terminate.assert_called_once()
+            assert terminate.call_args.kwargs["execution_id"] == "execution-current"
+        else:
+            terminate.assert_not_called()
     else:
         assert res.status_code == 409, res.text
         detail = res.json()["detail"]
@@ -2710,6 +2636,50 @@ def test_move_todo_stale_pending_outcome_returns_its_own_409(
     assert "worker_execution_id" not in detail
     after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
     assert (after_task, after_activity) == before[:2]
+
+
+def test_move_replacement_race_refusal_returns_its_own_409(
+    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch
+):
+    """The replacement-worker race refusal is a 409 with its own message.
+
+    The route's own stop confirms teardown, a replacement execution attaches
+    before the transition, and the transition's teardown-snapshot guard
+    refuses: the move answers 409 naming the changed row, and the replacement
+    row stays intact with no move activity.
+    """
+    import dispatcher
+
+    task_id, url = create_task("Move refused by the replacement race")
+    attach_builder_execution(task_id, "execution-current")
+    replacement_metadata = {
+        "worker_pid": 5151,
+        "worker_execution_id": "execution-replacement",
+        "worker_process_identity": {"pid": 5151},
+    }
+    real_stop = dispatcher.stop_task_worker
+
+    def attach_replacement_during_stop(task_id, *, cursor, **kwargs):
+        stopped = real_stop(task_id, cursor=cursor, **kwargs)
+        cursor.execute(
+            "UPDATE tasks SET status = 'running', worker_pid = 5151, "
+            "started_at = 2000, metadata = ? WHERE id = ?",
+            (json.dumps(replacement_metadata), task_id),
+        )
+        cursor.connection.commit()
+        return stopped
+
+    monkeypatch.setattr(dispatcher, "stop_task_worker", attach_replacement_during_stop)
+
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    assert res.status_code == 409, res.text
+    assert "changed after teardown" in res.json()["detail"]
+    saved = _persisted_task(task_id)
+    assert (saved["status"], saved["assignee"]) == ("running", "zf-builder")
+    assert (saved["worker_pid"], saved["started_at"]) == (5151, 2000)
+    assert json.loads(saved["metadata"]) == replacement_metadata
+    assert _persisted_activity(task_id) == before[1]
 
 
 def test_move_running_stop_refusal_returns_its_own_409(

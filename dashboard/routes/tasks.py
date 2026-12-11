@@ -2198,58 +2198,39 @@ def _legacy_manual_close_renewal_event(
 
 
 def _operator_running_move_execution_conflict(
-    status: object, worker_execution_id: object
+    status: object,
+    current_worker_execution_id: object,
+    supplied_worker_execution_id: object | None = None,
+    *,
+    field_supplied: bool = False,
 ) -> str | None:
-    """The missing-execution refusal for an operator move of a running row.
+    """The operator conflict for a move of a running row, from the locked row.
 
     Decided from the row's status and current execution id alone — never from
     residual worker evidence or the target status. A running row without a
     current execution id cannot record the confirmed worker stop every move
     out of it depends on (a same-status move would still rewrite packaging
     state such as ``awaiting_pr``), so the move is refused before any
-    teardown, lookup or write, naming Recover as the way to requeue.
+    teardown, lookup or write, naming Recover as the way to requeue. A
+    supplied execution id (an empty string or JSON null included) must match
+    the row's current one; only an absent field is omitted.
     """
-    if status != "running" or (
-        isinstance(worker_execution_id, str) and worker_execution_id
-    ):
+    if status != "running":
         return None
-    return (
-        "The task has no current worker execution, so this move cannot "
-        "record a confirmed worker stop; nothing was changed. Use Recover "
-        "to requeue the task."
-    )
-
-
-def _row_diverged_from_teardown_snapshot(
-    cursor: sqlite3.Cursor, task_id: str, snapshot: dict[str, Any]
-) -> bool:
-    """Whether the row moved under the route's own confirmed worker stop.
-
-    Mirrors the teardown-snapshot check inside ``transition_task``: only that
-    check refuses because the row changed after the stop (the replacement-
-    worker race), so divergence here identifies it without matching message
-    text. ``worker_pid`` and ``started_at`` are compared only when present in
-    the snapshot, exactly as the transition compares them.
-    """
-    cursor.execute(
-        "SELECT status, assignee, metadata, worker_pid, started_at "
-        "FROM tasks WHERE id = ?",
-        (task_id,),
-    )
-    row = cursor.fetchone()
-    if row is None:
-        return True
-    if (
-        row["status"] != snapshot["status"]
-        or row["assignee"] != snapshot["assignee"]
-        or row["metadata"] != snapshot["metadata"]
+    if not (
+        isinstance(current_worker_execution_id, str) and current_worker_execution_id
     ):
-        return True
-    if "worker_pid" in snapshot and row["worker_pid"] != snapshot["worker_pid"]:
-        return True
-    if "started_at" in snapshot and row["started_at"] != snapshot["started_at"]:
-        return True
-    return False
+        return (
+            "The task has no current worker execution, so this move cannot "
+            "record a confirmed worker stop; nothing was changed. Use Recover "
+            "to requeue the task."
+        )
+    if field_supplied and supplied_worker_execution_id != current_worker_execution_id:
+        return (
+            "The supplied worker_execution_id does not match the task's "
+            "current worker execution; nothing was changed."
+        )
+    return None
 
 
 @router.post("/tasks/{task_id}/move")
@@ -2329,12 +2310,16 @@ def move_task(
                 done_meta = {}
             if not isinstance(done_meta, dict):
                 done_meta = {}
-            # The locked row's execution conflict outranks the GitHub
-            # authorization below: without a current execution id the move
-            # cannot proceed at all, so report that instead of an
-            # authorization failure it would never reach.
+            # The locked row's execution conflict — no current execution
+            # first, then a supplied mismatch — outranks the checkout guard
+            # and the GitHub authorization below: the move cannot proceed
+            # past either, so report the execution conflict instead of a
+            # refusal it would never reach.
             execution_conflict = _operator_running_move_execution_conflict(
-                done_snapshot["status"], done_meta.get("worker_execution_id")
+                done_snapshot["status"],
+                done_meta.get("worker_execution_id"),
+                req.worker_execution_id,
+                field_supplied="worker_execution_id" in req.model_fields_set,
             )
             if execution_conflict is not None:
                 raise HTTPException(status_code=409, detail=execution_conflict)
@@ -2411,6 +2396,22 @@ def move_task(
             meta = json.loads(meta_raw or "{}")
         except Exception:
             pass
+        if operator_move:
+            # The operator contract for a running row, decided first from the
+            # locked row's status and execution id alone: before the
+            # pending-checkout guard, every target-specific guard and
+            # preflight, stop handling and any write. No current execution
+            # comes first, then a supplied mismatch. A tracked agent's own
+            # running report is not an operator move and is acknowledged
+            # later as a distinct case.
+            execution_conflict = _operator_running_move_execution_conflict(
+                prev_status,
+                meta.get("worker_execution_id"),
+                req.worker_execution_id,
+                field_supplied="worker_execution_id" in req.model_fields_set,
+            )
+            if execution_conflict is not None:
+                raise HTTPException(status_code=409, detail=execution_conflict)
         _require_checkout_provisioned(meta, "moving this task")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         move_t0 = log_step_start(
@@ -3011,37 +3012,6 @@ def move_task(
                 ),
             }
 
-        if operator_move and prev_status == "running":
-            # Decide the operator contract for a running row before any stop
-            # handling, teardown or write, from the locked row's status and
-            # execution ID alone — not from residual worker evidence and not
-            # from the target status: a same-status move would still rewrite
-            # packaging state such as awaiting_pr. The dashboard's
-            # drag-and-drop and the CLI send no worker_execution_id, so the
-            # row's current execution id drives the move; a supplied value
-            # (an empty string or JSON null included) must match it. A row
-            # with no current execution id — residual stop evidence or the
-            # normal post-reap packaging row (awaiting_pr set, no PID or
-            # identity) alike — cannot record a deliberate stop at all, and
-            # every move, the requeue to Todo included, answers 409 naming
-            # Recover. A tracked agent's own running report is acknowledged
-            # earlier above as a distinct case.
-            execution_conflict = _operator_running_move_execution_conflict(
-                prev_status, current_worker_execution_id
-            )
-            if execution_conflict is not None:
-                raise HTTPException(status_code=409, detail=execution_conflict)
-            if (
-                "worker_execution_id" in req.model_fields_set
-                and req.worker_execution_id != current_worker_execution_id
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The supplied worker_execution_id does not match the "
-                        "task's current worker execution; nothing was changed."
-                    ),
-                )
         if stop_handoff_for_human and (
             not has_exact_current_stop_target
             or (
@@ -3328,23 +3298,16 @@ def move_task(
                         caller_managed_transaction=worker_teardown_done,
                     )
                 except WorkerTeardownUnconfirmed as exc:
-                    # The no-current-execution state is answered above, before
-                    # any teardown or write. Every other refusal of this
-                    # running-row move (the pending-outcome guard, marker
-                    # failures) answers 409 with its own message instead of
-                    # telling callers to send an execution id, which cannot
-                    # resolve a different guard. One refusal stays loud: a row
-                    # that no longer matches the teardown snapshot of the
-                    # route's own confirmed stop is the replacement-worker
-                    # race raised by the snapshot check inside the transition.
-                    # Refusals outside a running-row move keep their raw
-                    # signal: other statuses are unchanged.
-                    if prev_status != "running" or (
-                        worker_teardown_done
-                        and _row_diverged_from_teardown_snapshot(
-                            cursor, task_id, worker_teardown_snapshot
-                        )
-                    ):
+                    # Every typed refusal of a running-row move answers 409
+                    # with its own message — the pending-outcome guard and
+                    # the teardown-snapshot check inside the transition (the
+                    # replacement-worker race) alike; the route does not
+                    # mirror the dispatcher's snapshot comparison. The
+                    # no-current-execution state is answered above, before
+                    # any teardown or write, and refusals outside a
+                    # running-row move keep their raw signal: other statuses
+                    # are unchanged.
+                    if prev_status != "running":
                         raise
                     conn.rollback()
                     raise HTTPException(
