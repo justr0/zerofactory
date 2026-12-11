@@ -24,7 +24,12 @@ from .config import (
     normalize_assignee,
     resolve_profile_state_db,
 )
-from .session_turns import execution_turn_is_live
+from .session_turns import (
+    clear_turn_fence_in_db,
+    execution_turn_is_live,
+    read_turn_fence,
+    stop_execution_turn,
+)
 from .process_manager import (
     IS_WINDOWS,
     _WORKER_GROUP_TOKEN_ENV,
@@ -58,34 +63,53 @@ def ensure_previous_turn_is_over(
     task_meta: dict,
     assignee: str,
     steps: "StepTracker | None" = None,
+    *,
+    db_path: "Path | str | None" = None,
 ) -> None:
     """Refuse to attach a worker while the previous execution's turn is live.
 
     A failed worker's session can keep a live turn after the dispatcher booked
     the failure (a background-process notification resumes the ended session in
-    the gateway). Attaching a new worker then puts two writers into one
-    worktree. Hermes v1.0.0 offers no cross-process interrupt to stop that
-    turn, so the spawn fails with a logged reason and the dispatcher requeues;
-    the claim is retried once the turn is over.
+    the gateway); the fence carries that evidence across requeues and
+    ``last_worker_failure`` is the fallback anchor for a turn that turned live
+    after its failure was booked. The guard stops the turn through the worker
+    profile's gateway and refuses — logged, retried next cycle once the turn is
+    over — only when the stop cannot confirm the turn ended.
     """
-    failure = task_meta.get("last_worker_failure")
-    if not isinstance(failure, dict):
-        return
-    execution_id = failure.get("worker_execution_id")
-    failed_at = failure.get("failed_at")
+    fence = read_turn_fence(task_meta)
+    execution_id, profile, anchor = None, None, 0
+    if fence is not None:
+        execution_id = fence["worker_execution_id"]
+        profile = fence["profile"]
+        anchor = fence["anchor"]
+    else:
+        failure = task_meta.get("last_worker_failure")
+        if isinstance(failure, dict):
+            execution_id = failure.get("worker_execution_id")
+            failed_at = failure.get("failed_at")
+            if isinstance(execution_id, str) and execution_id:
+                if type(failed_at) is int and failed_at > 0:
+                    anchor = failed_at
+                profile = failure.get("profile")
     if not isinstance(execution_id, str) or not execution_id:
         return
-    if type(failed_at) is not int or failed_at <= 0:
-        return
-    profile = failure.get("profile")
     if not isinstance(profile, str) or not profile:
         profile = assignee
-    if not execution_turn_is_live(execution_id, profile, failed_at):
+    # Idle or over: the fence has served its purpose and must not outlive the
+    # turn; a live turn is stopped first, and only a confirmed stop lets the
+    # worktree change writers.
+    if anchor <= 0 or not execution_turn_is_live(execution_id, profile, anchor):
+        stopped = True
+    else:
+        stopped = stop_execution_turn(execution_id, profile) is True
+    if stopped:
+        if fence is not None:
+            clear_turn_fence_in_db(db_path, task_id)
         return
     message = (
         "the previous execution's session turn is still live in its profile "
-        "transcript; attaching another worker would put two writers into the "
-        "worktree"
+        "transcript; the gateway stop did not confirm it ended, and attaching "
+        "another worker would put two writers into the worktree"
     )
     if steps is not None:
         steps.end("blocked", message)
@@ -614,7 +638,9 @@ def spawn_agent_worker(
     except Exception:
         task_meta = {}
 
-    ensure_previous_turn_is_over(task_id, task_meta, assignee, steps)
+    ensure_previous_turn_is_over(
+        task_id, task_meta, assignee, steps, db_path=effective_db_path
+    )
 
     # The gateway that runs a worker's shell commands was started by an earlier
     # worker, so its environment can carry a stale dispatch token. The commands

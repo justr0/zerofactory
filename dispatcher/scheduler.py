@@ -75,7 +75,14 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
-from .session_turns import LIVE_TURN_WAIT_SECONDS, execution_turn_is_live
+from .session_turns import (
+    LIVE_TURN_WAIT_SECONDS,
+    TURN_FENCE_KEY,
+    execution_turn_is_live,
+    fence_payload,
+    read_turn_fence,
+    stop_execution_turn,
+)
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
@@ -10347,24 +10354,48 @@ def _packaging_turn_is_clear(
 ) -> bool:
     """Whether packaging may touch the worktree without a live session turn.
 
-    The token is the accepted handoff's execution id. A live turn defers
-    packaging within a bounded wait (recorded as ``packaging_turn_wait_since``);
-    past the bound the task is parked for a human instead of committing over a
-    live writer.
+    The token is the accepted handoff's execution id. A live turn is recorded
+    as the durable turn fence — token, profile and a fixed anchor set once, so
+    a known-live row cannot slide back to idle while Hermes rate-limits its
+    activity writes — then stopped through the worker profile's gateway.
+    Packaging defers within a bounded wait (``packaging_turn_wait_since``)
+    until the fence clears on a confirmed stop or a scan with no live match;
+    past the bound the task parks for a human with the fence preserved, so an
+    operator requeue cannot resume packaging into the live worktree.
     """
-    turn_token = meta.get("worker_execution_id") or meta.get(
-        "builder_completion_reported"
-    )
-    if not isinstance(turn_token, str) or not turn_token:
-        return True
-    if not execution_turn_is_live(turn_token, assignee, now, now=now):
-        if meta.get("packaging_turn_wait_since") is not None:
-            _rewrite_task_metadata_cas(
-                cursor,
-                conn,
-                task_id,
-                lambda current: current.pop("packaging_turn_wait_since", None),
-            )
+    fence = read_turn_fence(meta)
+    if fence is None:
+        turn_token = meta.get("worker_execution_id") or meta.get(
+            "builder_completion_reported"
+        )
+        if not isinstance(turn_token, str) or not turn_token:
+            return True
+        if not execution_turn_is_live(turn_token, assignee, now, now=now):
+            if meta.get("packaging_turn_wait_since") is not None:
+                _rewrite_task_metadata_cas(
+                    cursor,
+                    conn,
+                    task_id,
+                    lambda current: current.pop("packaging_turn_wait_since", None),
+                )
+            return True
+        # First detection: fix the anchor so later polls cannot idle the row
+        # while Hermes rate-limits its activity writes to once a minute. The
+        # fence rides the branch's own metadata write below — a separate CAS
+        # here would invalidate the park's compare-and-set snapshot.
+        fence = fence_payload(turn_token, assignee, now)
+    turn_token = fence["worker_execution_id"]
+    turn_profile = fence["profile"] or assignee
+    if stop_execution_turn(turn_token, turn_profile) is True:
+        _rewrite_task_metadata_cas(
+            cursor,
+            conn,
+            task_id,
+            lambda current: (
+                current.pop(TURN_FENCE_KEY, None),
+                current.pop("packaging_turn_wait_since", None),
+            ),
+        )
         return True
     waited_since = meta.get("packaging_turn_wait_since")
     if type(waited_since) is not int or waited_since <= 0:
@@ -10372,9 +10403,9 @@ def _packaging_turn_is_clear(
     if now - waited_since > LIVE_TURN_WAIT_SECONDS:
         turn_reason = (
             "The builder execution's session turn is still live "
-            f"{LIVE_TURN_WAIT_SECONDS}s after the accepted handoff; no "
-            "supported cross-process interrupt exists, so packaging was "
-            "parked instead of committing over a live writer"
+            f"{LIVE_TURN_WAIT_SECONDS}s after the accepted handoff; the "
+            "gateway stop did not confirm it ended, so packaging was parked "
+            "instead of committing over a live writer"
         )
         steps.end("skip", "live session turn outlived the packaging wait")
         _log.warning(
@@ -10392,6 +10423,7 @@ def _packaging_turn_is_clear(
                         blocked_reason=turn_reason,
                         blocked_reason_type="stuck",
                     )
+                    park_meta[TURN_FENCE_KEY] = fence
                     park_meta.pop("packaging_turn_wait_since", None)
                     if _park_packaging_task(cursor, task_id, now, park_meta, previous):
                         cursor.execute(
@@ -10405,12 +10437,12 @@ def _packaging_turn_is_clear(
                 exc,
             )
         return False
-    _rewrite_task_metadata_cas(
-        cursor,
-        conn,
-        task_id,
-        lambda current: current.__setitem__("packaging_turn_wait_since", waited_since),
-    )
+
+    def _mark_packaging_wait(current: dict) -> None:
+        current["packaging_turn_wait_since"] = waited_since
+        current[TURN_FENCE_KEY] = fence
+
+    _rewrite_task_metadata_cas(cursor, conn, task_id, _mark_packaging_wait)
     steps.end("skip", "live session turn; packaging waits for it within the bound")
     _log.warning(
         "Task %s defers packaging: its session turn is still live after the "
@@ -10459,8 +10491,9 @@ def _package_and_open_pr(
     # Same two-writers rule as the failure paths, on the successful handoff:
     # a follow-up turn started around the completion report can still be
     # editing the worktree that precommit, commit, push and the review are
-    # about to consume. No cross-process interrupt exists in Hermes v1.0.0,
-    # so packaging waits out the turn within a bound and parks past it.
+    # about to consume. The turn is stopped through the worker profile's
+    # gateway; packaging waits out any turn the stop cannot confirm within a
+    # bound and parks past it.
     if not _packaging_turn_is_clear(
         conn, cursor, row, meta, task_id, assignee, now, steps
     ):
