@@ -65,16 +65,18 @@ def ensure_previous_turn_is_over(
     steps: "StepTracker | None" = None,
     *,
     db_path: "Path | str | None" = None,
+    clear_stale_fence: bool = True,
 ) -> None:
     """Refuse to attach a worker while the previous execution's turn is live.
 
-    A failed worker's session can keep a live turn after the dispatcher booked
-    the failure (a background-process notification resumes the ended session in
-    the gateway); the fence carries that evidence across requeues and
+    The fence carries the live-turn evidence across requeues and
     ``last_worker_failure`` is the fallback anchor for a turn that turned live
     after its failure was booked. The guard stops the turn through the worker
     profile's gateway and refuses — logged, retried next cycle once the turn is
     over — only when the stop cannot confirm the turn ended.
+
+    ``clear_stale_fence=False`` skips the cleanup write, for the dispatch
+    loop's gate before a compare-and-set on the scanned row.
     """
     fence = read_turn_fence(task_meta)
     execution_id, profile, anchor = None, None, 0
@@ -95,15 +97,14 @@ def ensure_previous_turn_is_over(
         return
     if not isinstance(profile, str) or not profile:
         profile = assignee
-    # Idle or over: the fence has served its purpose and must not outlive the
-    # turn; a live turn is stopped first, and only a confirmed stop lets the
-    # worktree change writers.
+    # Idle or over: the fence has served its purpose; a live turn is stopped
+    # first, and only a confirmed stop lets the worktree change writers.
     if anchor <= 0 or not execution_turn_is_live(execution_id, profile, anchor):
         stopped = True
     else:
         stopped = stop_execution_turn(execution_id, profile) is True
     if stopped:
-        if fence is not None:
+        if fence is not None and clear_stale_fence:
             clear_turn_fence_in_db(db_path, task_id)
         return
     message = (

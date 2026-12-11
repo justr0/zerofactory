@@ -82,6 +82,7 @@ from .session_turns import (
     fence_payload,
     read_turn_fence,
     stop_execution_turn,
+    turn_wait_expired,
 )
 from . import pipeline_observation as _pipeline
 from .process_manager import (
@@ -99,7 +100,7 @@ from .process_manager import (
     is_signal_safe_target,
 )
 from .reaper import _legacy_pid_evidence_agrees
-from .worker_spawner import WorkerSpawnRejected
+from .worker_spawner import WorkerSpawnRejected, ensure_previous_turn_is_over
 from . import review_cap_arbitration as _cap_arb
 from .github_pr import _AUTOMERGE_QUEUED
 from .state_machine import transition_task
@@ -3162,6 +3163,28 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 task_id,
                                 "deferred",
                                 f"board {board_key or 'global'} at running limit {board_active}/{board_cap}; will dispatch next cycle",
+                            )
+                            continue
+
+                        # The two-writers gate runs before the dispatcher's
+                        # first worktree mutation (checkout provisioning, the
+                        # pre-implementation merge, the spawn); the fence
+                        # clear stays with the spawn-level guard so the claim
+                        # below still matches the scanned metadata.
+                        try:
+                            ensure_previous_turn_is_over(
+                                task_id,
+                                cand_meta,
+                                assignee,
+                                clear_stale_fence=False,
+                            )
+                        except WorkerSpawnRejected:
+                            log_step_state(
+                                "dispatch",
+                                task_id,
+                                "deferred",
+                                "the previous execution's session turn is still "
+                                "live; no worker or git write until it is over",
                             )
                             continue
 
@@ -10351,34 +10374,60 @@ def _packaging_turn_is_clear(
     assignee: str,
     now: int,
     steps: StepTracker,
-) -> bool:
+) -> tuple[bool, sqlite3.Row | dict[str, Any], dict[str, Any]]:
     """Whether packaging may touch the worktree without a live session turn.
 
-    The token is the accepted handoff's execution id. A live turn is recorded
-    as the durable turn fence — token, profile and a fixed anchor set once, so
-    a known-live row cannot slide back to idle while Hermes rate-limits its
-    activity writes — then stopped through the worker profile's gateway.
-    Packaging defers within a bounded wait (``packaging_turn_wait_since``)
-    until the fence clears on a confirmed stop or a scan with no live match;
-    past the bound the task parks for a human with the fence preserved, so an
-    operator requeue cannot resume packaging into the live worktree.
+    Returns ``(clear, row, meta)`` and the caller must carry the returned
+    snapshots forward: the gate's own compare-and-set cleanup changes the
+    stored metadata, and this pass's later guarded writes match against them.
+    The token is the accepted handoff's execution id, kept as the durable turn
+    fence with a fixed anchor — also the bounded wait's anchor, the same
+    decision as the failure and orphan paths; past the bound the task parks
+    with the fence preserved, so an operator requeue cannot resume packaging
+    into the live worktree.
     """
+
+    def _refresh() -> tuple[sqlite3.Row | dict[str, Any], dict[str, Any]]:
+        # The CAS cleanup committed new metadata; re-read so this pass's own
+        # snapshot checks bind to what is stored now, not to the stale scan.
+        latest = cursor.execute(
+            "SELECT * FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if latest is None:
+            return row, meta
+        try:
+            latest_meta = json.loads(latest["metadata"] or "{}")
+        except (TypeError, ValueError):
+            return row, meta
+        if not isinstance(latest_meta, dict):
+            return row, meta
+        return latest, latest_meta
+
     fence = read_turn_fence(meta)
-    if fence is None:
+    if fence is not None:
+        # The fence's fixed anchor decides liveness: a row known-live at
+        # detection cannot slide back to idle on a later poll, and a row
+        # that was already idle (or closed) at detection never blocks.
+        turn_token = fence["worker_execution_id"]
+        turn_profile = fence["profile"] or assignee
+        if not execution_turn_is_live(
+            turn_token, turn_profile, fence["anchor"], now=now
+        ):
+            _rewrite_task_metadata_cas(
+                cursor,
+                conn,
+                task_id,
+                lambda current: current.pop(TURN_FENCE_KEY, None),
+            )
+            return True, *_refresh()
+    else:
         turn_token = meta.get("worker_execution_id") or meta.get(
             "builder_completion_reported"
         )
         if not isinstance(turn_token, str) or not turn_token:
-            return True
+            return True, row, meta
         if not execution_turn_is_live(turn_token, assignee, now, now=now):
-            if meta.get("packaging_turn_wait_since") is not None:
-                _rewrite_task_metadata_cas(
-                    cursor,
-                    conn,
-                    task_id,
-                    lambda current: current.pop("packaging_turn_wait_since", None),
-                )
-            return True
+            return True, row, meta
         # First detection: fix the anchor so later polls cannot idle the row
         # while Hermes rate-limits its activity writes to once a minute. The
         # fence rides the branch's own metadata write below — a separate CAS
@@ -10391,16 +10440,10 @@ def _packaging_turn_is_clear(
             cursor,
             conn,
             task_id,
-            lambda current: (
-                current.pop(TURN_FENCE_KEY, None),
-                current.pop("packaging_turn_wait_since", None),
-            ),
+            lambda current: current.pop(TURN_FENCE_KEY, None),
         )
-        return True
-    waited_since = meta.get("packaging_turn_wait_since")
-    if type(waited_since) is not int or waited_since <= 0:
-        waited_since = now
-    if now - waited_since > LIVE_TURN_WAIT_SECONDS:
+        return True, *_refresh()
+    if turn_wait_expired(fence["anchor"], now=now):
         turn_reason = (
             "The builder execution's session turn is still live "
             f"{LIVE_TURN_WAIT_SECONDS}s after the accepted handoff; the "
@@ -10424,7 +10467,6 @@ def _packaging_turn_is_clear(
                         blocked_reason_type="stuck",
                     )
                     park_meta[TURN_FENCE_KEY] = fence
-                    park_meta.pop("packaging_turn_wait_since", None)
                     if _park_packaging_task(cursor, task_id, now, park_meta, previous):
                         cursor.execute(
                             "INSERT INTO task_activity (task_id, actor, action, details, created_at) VALUES (?, 'dispatcher', 'packaging_turn_wait_expired', ?, ?)",
@@ -10436,20 +10478,21 @@ def _packaging_turn_is_clear(
                 task_id,
                 exc,
             )
-        return False
+        return False, row, meta
 
-    def _mark_packaging_wait(current: dict) -> None:
-        current["packaging_turn_wait_since"] = waited_since
-        current[TURN_FENCE_KEY] = fence
-
-    _rewrite_task_metadata_cas(cursor, conn, task_id, _mark_packaging_wait)
+    _rewrite_task_metadata_cas(
+        cursor,
+        conn,
+        task_id,
+        lambda current: current.__setitem__(TURN_FENCE_KEY, fence),
+    )
     steps.end("skip", "live session turn; packaging waits for it within the bound")
     _log.warning(
         "Task %s defers packaging: its session turn is still live after the "
         "accepted handoff; the worktree is not committed over a live writer",
         task_id,
     )
-    return False
+    return False, row, meta
 
 
 def _package_and_open_pr(
@@ -10493,10 +10536,12 @@ def _package_and_open_pr(
     # editing the worktree that precommit, commit, push and the review are
     # about to consume. The turn is stopped through the worker profile's
     # gateway; packaging waits out any turn the stop cannot confirm within a
-    # bound and parks past it.
-    if not _packaging_turn_is_clear(
+    # bound and parks past it. The gate's CAS cleanup rewrites the stored
+    # metadata, so this pass carries the returned snapshots forward.
+    turn_clear, row, meta = _packaging_turn_is_clear(
         conn, cursor, row, meta, task_id, assignee, now, steps
-    ):
+    )
+    if not turn_clear:
         return False
 
     finish_observation = None

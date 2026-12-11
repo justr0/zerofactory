@@ -1,39 +1,28 @@
 """Live-turn detection, the turn fence, and the gateway stop for worker sessions.
 
-A task's worktree must never have two writers. A worker session's turn can keep
-running after the dispatcher has declared that worker failed: Hermes delivers a
-background-process notification as a follow-up turn in the same gateway-hosted
-session, the wrapper's exit artifact reports the failure, and the turn keeps
-editing the worktree (incident 2026-12-10, task zf-jz-3c534604: the follow-up
-turn ran API calls for 35 minutes after the retry was spawned).
+A worker session's turn can keep running after the dispatcher declared that
+worker failed: a background-process notification starts a follow-up turn in the
+same gateway-hosted session and it keeps editing the worktree (incident
+2026-12-10, task zf-jz-3c534604). The supported cross-process interrupt is the
+owner-side ``session.interrupt`` RPC, dialed through ``connect_gateway`` with
+the Hermes home at the worker profile directory and confirmed by the gateway
+reporting the session no longer running (verified against a real gateway with
+a fake provider: the turn of a SIGKILLed worker client was interrupted and its
+tool process reaped). ONE definition of "may still be live" decides every
+check: a row of the worker profile's ``sessions`` table carrying the
+execution-id token, with ``ended_at`` null and ``last_activity_at`` later than
+the anchor minus the dispatcher cycle interval. Never the task's
+``metadata.sessions`` entry; an open row with only older activity is idle. The
+lookup fails closed: a read error, an ambiguous transcript, or any other
+unverifiable state reads as live, never as permission to write.
 
-Hermes v1.0.0 does have a supported cross-process interrupt for a gateway-hosted
-turn: the owner-side ``session.interrupt`` RPC, reachable through
-``connect_gateway`` with the Hermes home at the worker profile directory. The
-dispatcher dials that gateway, resumes the session with ``omit_messages`` to
-read the current ``execution_generation``, interrupts, and confirms the
-``running`` flag cleared (verified against a real gateway with a fake provider:
-the turn of a SIGKILLed worker client was interrupted and its tool process was
-reaped). When the dial is unavailable the dispatcher refuses to hand the
-worktree to another writer while the turn may still be live. ONE definition of
-"may still be live" decides that for every check (failure requeue, worker
-attachment, packaging): a row of the worker profile's ``sessions`` table
-carrying the execution-id token (the way the stopped-session lookup does it),
-with ``ended_at`` null and ``last_activity_at`` later than the recorded failure
-time minus the dispatcher cycle interval. Never the task's
-``metadata.sessions`` entry, and never an open row on its own: an open row
-whose activity is older than that is idle. The lookup fails closed: a read
-error, an ambiguous transcript, or any other unverifiable state reads as live,
-never as permission to write.
-
-Once a check has positively identified the turn as live, the task records a
-*durable turn fence* (``TURN_FENCE_KEY``) — the execution's token, profile and
-a fixed anchor, as task metadata of its own, separate from
-``last_worker_failure`` and the retry budget. It survives operator requeues and
-accepted completions, and the packaging gate keeps the lookup keys it needs
-until the fence clears. The fence clears only once the turn is confirmed over:
-a successful scan with no live match, or a gateway stop that reports the
-session no longer running.
+Once a check has positively identified the turn as live, the task records the
+durable turn fence (``TURN_FENCE_KEY``) — token, profile and a fixed anchor,
+as task metadata of its own, separate from ``last_worker_failure`` and the
+retry budget; its anchor is also the bounded wait's anchor. The fence survives
+operator requeues and accepted completions, and clears only once the turn is
+confirmed over: a successful scan with no live match, or a gateway stop that
+reports the session no longer running.
 """
 
 from __future__ import annotations
@@ -56,14 +45,12 @@ else:
     from ..paths import resolve_profile_state_db  # type: ignore
 
 #: How much older than the anchor an open row's activity may be before the row
-#: is idle. The dispatcher cycle interval: a failure is recorded up to one cycle
-#: after the worker actually exited, so activity within that window is evidence
-#: the turn was still running when the failure was booked.
+#: is idle: the dispatcher cycle interval, since a failure is recorded up to
+#: one cycle after the worker actually exited.
 LIVE_TURN_ACTIVITY_MARGIN_SECONDS = DISPATCH_INTERVAL_SECONDS
 
 #: Bounded wait (seconds) across dispatcher cycles before a still-live turn is
-#: treated as a permanent failure instead of a delay. The incident's follow-up
-#: turn ran 35 minutes; a bounded wait converts that into a park for a human.
+#: treated as a permanent failure instead of a delay.
 LIVE_TURN_WAIT_SECONDS = 600
 
 #: Task metadata that keeps "the previous execution's session turn may still be
@@ -83,11 +70,6 @@ _RPC_TIMEOUT_SECONDS = 8.0
 _STOP_CONFIRM_POLLS = 4
 
 _log = logging.getLogger(__name__)
-
-#: Candidate user messages read per session, newest first, until a valid header
-#: is parsed: a batch bound only, never a cutoff — a malformed header-like
-#: message must not push the real dispatch out of the scan.
-_HEADER_SCAN_LIMIT = 50
 
 
 def turn_wait_expired(anchor_ts: int, *, now: int | None = None) -> bool:
@@ -119,11 +101,11 @@ def scan_execution_turn(
     """Classify the execution's session turn: live, clear, or unverifiable.
 
     Mirrors the dashboard's stopped-session lookup: an open session whose
-    newest valid dispatch header carries the token. ``clear`` is reserved for a
-    successful check with no live match, or an execution that cannot have a
-    Hermes session (no profile transcript). An unreadable database, a read
-    error, or two open sessions carrying the same token is ``unverifiable`` and
-    callers must treat it as live.
+    newest valid dispatch header carries the token. ``clear`` is reserved for
+    a successful check with no live match, or an execution that cannot have a
+    Hermes session; an unreadable database, a read error, or two open sessions
+    carrying the same token is ``unverifiable`` and callers must treat it as
+    live.
     """
     if not isinstance(execution_id, str) or not execution_id:
         return TURN_CLEAR, None
@@ -136,16 +118,14 @@ def scan_execution_turn(
     conn = _open_state_db(state_db)
     if conn is None:
         # A missing transcript cannot host the execution's session; an
-        # unreadable one (corrupt/locked) leaves the answer unknown. Distinguish
-        # them by whether the file exists at all.
+        # unreadable one (corrupt/locked) leaves the answer unknown.
         if state_db is not None and not Path(state_db).expanduser().resolve().is_file():
             return TURN_CLEAR, None
         return TURN_UNVERIFIED, None
     match: tuple[str, object, object] | None = None
     try:
-        # A readable database without the transcript schema (a fresh or empty
-        # state.db) carries no evidence of any dispatch: a successful check
-        # with no live match, not an unreadable one.
+        # A readable database without the transcript schema carries no
+        # evidence of any dispatch: a successful no-match, not unreadable.
         tables = {
             row[0]
             for row in conn.execute(
@@ -166,17 +146,17 @@ def scan_execution_turn(
             (execution_id,),
         ).fetchall()
         for (session_id,) in candidates:
-            rows = conn.execute(
+            # Newest valid header wins, the way the established stop lookup
+            # resolves the execution: iterate the cursor to the first valid
+            # header — malformed header-like messages are skipped, never
+            # allowed to hide an older valid one, whatever their number.
+            token = None
+            for (content,) in conn.execute(
                 "SELECT content FROM messages "
                 "WHERE session_id = ? AND role = 'user' AND content LIKE ? "
-                "ORDER BY rowid DESC LIMIT ?",
-                (session_id, f"{HEADER_INSTRUCTION}%", _HEADER_SCAN_LIMIT),
-            ).fetchall()
-            # Newest valid header wins, the way the established stop lookup
-            # resolves the execution: malformed header-like messages are
-            # skipped, not allowed to hide an older valid one.
-            token = None
-            for (content,) in rows:
+                "ORDER BY rowid DESC",
+                (session_id, f"{HEADER_INSTRUCTION}%"),
+            ):
                 token = token_from_prompt(content)
                 if token is not None:
                     break
@@ -212,20 +192,16 @@ def execution_turn_is_live(
     now: int | None = None,
     state_db: Path | str | None = None,
 ) -> bool:
-    """The one definition of a live turn, used by every check.
-
-    An open profile session row carrying the dispatch token whose activity is
-    later than ``anchor_ts`` minus the dispatcher cycle interval. ``anchor_ts``
-    is the recorded failure time on the failure paths and the check time on the
-    packaging path. An open row with only older activity is idle and does not
-    block; an ambiguous or unreadable transcript is treated as live.
+    """The one definition of a live turn, used by every check: an open profile
+    session row carrying the dispatch token whose activity is later than
+    ``anchor_ts`` minus the dispatcher cycle interval. An open row with only
+    older activity is idle; an ambiguous or unreadable transcript is live.
     """
     if type(anchor_ts) is not int or anchor_ts <= 0:
         return False
     verdict, session = scan_execution_turn(execution_id, profile, state_db=state_db)
     if verdict == TURN_CLEAR:
-        # No readable row: either the session is closed (turn over) or the
-        # transcript carries no evidence of this dispatch. Neither blocks.
+        # No readable row: closed session or no dispatch evidence — neither blocks.
         return False
     if verdict == TURN_UNVERIFIED or session is None:
         # Fail closed: never authorize a write off an unreadable transcript.
@@ -329,9 +305,8 @@ def stop_execution_turn(execution_id: str, profile: str | None) -> bool | None:
 
     Dials the worker profile's own gateway and issues the owner-side
     ``session.interrupt`` RPC, then confirms the session no longer reports a
-    running turn. ``True``: confirmed over (no live row, or the gateway
-    confirmed the interrupt). ``None``: unknown (unreadable transcript, Hermes
-    unavailable, gateway unreachable) — callers fall back to the bounded wait.
+    running turn. ``True``: confirmed over. ``None``: unknown (unreadable
+    transcript, gateway unreachable) — callers fall back to the bounded wait.
     ``False``: delivered but the turn kept running.
     """
     verdict, session = scan_execution_turn(execution_id, profile)
