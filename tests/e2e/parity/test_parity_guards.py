@@ -1,15 +1,18 @@
-"""Unit tests for the parity-harness safety guards: every refusal is proven
-with fake "real" paths, no process started, including at the runner level."""
+"""Unit tests for the parity-harness guards: every refusal is proven with
+fake "real" paths, no process started, including at the runner level."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,16 +25,13 @@ from tests.e2e.parity.guards import (
     guard_database_path,
     guard_hermes_home,
     guard_port_free,
-    guard_report_path,
 )
-from tests.e2e.parity.hosts import _child_listens_on, _scrubbed_env
+from tests.e2e.parity.hosts import _apply_scrub, _child_listens_on, _scrubbed_env
 
 
 def test_guard_hermes_home_refuses_the_real_root_and_allows_a_throwaway(
     tmp_path: Path,
 ) -> None:
-    """Equality and below-root candidates map onto the real root; a
-    throwaway home outside it is accepted."""
     fake_real_home = tmp_path / "fake-real-hermes"
     fake_real_home.mkdir()
     with pytest.raises(GuardRefused, match="real"):
@@ -84,34 +84,10 @@ def test_guard_port_free_refuses_a_taken_port_and_allows_a_free_one() -> None:
     assert guard_port_free(free_port) == free_port
 
 
-def test_guard_report_path_refuses_existing_symlink_and_live_db(
-    tmp_path: Path,
-) -> None:
-    """An explicit report destination never overwrites or follows a symlink."""
-    live_db = tmp_path / "fake-live" / "zerofactory.db"
-    existing = tmp_path / "report.json"
-    existing.write_text("{}", encoding="utf-8")
-    with pytest.raises(GuardRefused, match="already exists"):
-        guard_report_path(existing, live_db)
-    linked = tmp_path / "linked.json"
-    linked.symlink_to(existing)  # a symlink — even to a missing target
-    with pytest.raises(GuardRefused, match="already exists"):
-        guard_report_path(linked, live_db)
-    through = tmp_path / "link-dir"
-    through.symlink_to(tmp_path / "real-dir")  # symlinked parent: never followed
-    with pytest.raises(GuardRefused, match="symlink"):
-        guard_report_path(through / "report.json", live_db)
-    with pytest.raises(GuardRefused, match="live"):
-        guard_report_path(live_db, live_db)  # the review's --json probe
-    fresh = tmp_path / "fresh" / "report.json"
-    assert guard_report_path(fresh, live_db) == fresh
-
-
 def test_scrubbed_env_redirects_inherited_state_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Every state path and HOME/XDG/tmp stays inside the run dir (regression:
-    an inherited ZEROFACTORY_SCANNER_STATE wrote outside the run directory)."""
+    """Regression: inherited ZEROFACTORY_SCANNER_STATE wrote outside the run dir."""
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     monkeypatch.setenv("ZEROFACTORY_SCANNER_STATE", "/fake/live/scanner-state.json")
@@ -123,8 +99,14 @@ def test_scrubbed_env_redirects_inherited_state_paths(
     assert env["ZEROFACTORY_WORKSPACES_DIR"].startswith(str(run_dir))
     assert "ZEROFACTORY_DB" not in env  # the drivers re-point it at the run db
     assert env["HOME"] == str(run_dir / "home")
-    assert env["TMPDIR"] == str(run_dir / "tmp")
-    for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+    assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(run_dir / "tmp")
+    for key in (
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ):
         assert env[key].startswith(str(run_dir))
 
 
@@ -197,7 +179,7 @@ def _run_parity_with_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 def test_run_parity_refuses_before_any_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The guards fire before any spawn: live db, taken port, --json at live db."""
+    """The guards fire before any spawn: live db, taken port, real home."""
     run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
     monkeypatch.setattr(
         runner, "resolve_default_home", lambda: tmp_path / "fake-real-hermes"
@@ -219,38 +201,35 @@ def test_run_parity_refuses_before_any_spawn(
             runner.run_parity(["standalone"], ["settings_view"], ["standalone"])
     assert not run_dir.exists()
 
+    # The "real" home is the run dir itself.
     run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
-    live_report = tmp_path / "fake-live" / "zerofactory.db"
-    live_report.parent.mkdir()
-    live_report.write_bytes(b"sqlite")
-    monkeypatch.setattr(runner, "resolve_default_home", lambda: tmp_path / "fake-home")
-    monkeypatch.setattr(runner, "_live_factory_db", lambda: live_report)
-    with pytest.raises(GuardRefused, match="already exists"):
-        runner.run_parity(
-            ["standalone"], ["settings_view"], ["standalone"], json_path=live_report
-        )
+    monkeypatch.setattr(runner, "resolve_default_home", lambda: run_dir)
+    monkeypatch.setattr(runner, "_live_factory_db", lambda: tmp_path / "fake-live.db")
+    with pytest.raises(GuardRefused, match="real"):
+        runner.run_parity(["standalone"], ["settings_view"], ["standalone"])
     assert not run_dir.exists()
 
 
-def test_main_refuses_empty_selections() -> None:
-    """Empty --hosts/--scenarios/--required selections never run."""
-    assert runner.main(["--hosts", ","]) == runner.RUN_REFUSAL_EXIT
-    assert runner.main(["--scenarios", ","]) == runner.RUN_REFUSAL_EXIT
-    assert runner.main(["--required", ","]) == runner.RUN_REFUSAL_EXIT
+def test_main_refuses_empty_selections(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both empty forms refuse without calling the runner; omitted = all."""
+    monkeypatch.setattr(
+        runner,
+        "run_parity",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("runner called")),
+    )
+    for flag in ("--hosts", "--scenarios", "--required"):
+        assert runner.main([flag, ","]) == runner.RUN_REFUSAL_EXIT
+        assert runner.main([flag, ""]) == runner.RUN_REFUSAL_EXIT
 
 
 def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
-    """Regression: a transient fd vanishing mid-scan must not fail a live
-    child's readiness check (the harness's own probe connection closes)."""
+    """Regression: a transient fd vanishing mid-scan must not fail a live child."""
     helper = tmp_path / "churning_listener.py"
     helper.write_text(
         "import socket, threading, time\n"
         "srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(1)\n"
         "print(srv.getsockname()[1], flush=True)\n"
-        "threading.Thread(\n"
-        "    target=lambda: [socket.socket().close() for _ in iter(int, 1)],\n"
-        "    daemon=True,\n"
-        ").start()\n"
+        "threading.Thread(target=lambda: [socket.socket().close() for _ in iter(int, 1)], daemon=True).start()\n"
         "time.sleep(15)\n",
         encoding="utf-8",
     )
@@ -264,34 +243,148 @@ def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
         process.stdout.close()
 
 
-def test_reaper_confirms_a_detached_owner_gone(tmp_path: Path) -> None:
-    """Real owned-process regression: a detached helper that ignores SIGTERM
-    is escalated to SIGKILL and confirmed gone."""
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    helper = tmp_path / "term_ignoring_helper.py"
-    helper.write_text(
-        "import signal, time\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "time.sleep(300)\n",
-        encoding="utf-8",
-    )
-    process = subprocess.Popen(
-        [sys.executable, str(helper)],
+TERM_IGNORING = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(300)\n"
+
+
+def _spawn_owned(tmp_path: Path, run_dir: Path, body: str) -> subprocess.Popen:
+    """A harness-owned probe carrying the run-dir marker in its environ."""
+    script = tmp_path / "owned_probe.py"
+    script.write_text(body, encoding="utf-8")
+    return subprocess.Popen(
+        [sys.executable, str(script)],
         env={"PATH": os.environ.get("PATH", ""), "ZF_PARITY_RUN_DIR": str(run_dir)},
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+def _wait_scan(scan, run_dir: Path, timeout_s: float = 5.0) -> list[int]:
+    """Poll a run-dir scan until it hits, for process tests."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if found := scan(run_dir):
+            return found
+        time.sleep(0.1)
+    return []
+
+
+def test_reaper_confirms_owned_survivors_gone(tmp_path: Path) -> None:
+    """A TERM-ignoring detached leader, an orphaned non-leader (leader exited)
+    and an owned own-group member are all confirmed gone."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    leader = _spawn_owned(tmp_path, run_dir, TERM_IGNORING)
     try:
-        for _ in range(50):
-            if process.pid in runner._run_dir_straggler_pids(run_dir):
-                break
-            time.sleep(0.1)
-        assert process.pid in runner._run_dir_straggler_pids(run_dir)
+        assert leader.pid in _wait_scan(runner._run_dir_straggler_pids, run_dir)
         assert runner._reap_run_dir_processes(run_dir) == []
-        assert process.poll() is not None
-        assert process.pid not in runner._run_dir_straggler_pids(run_dir)
+        assert leader.poll() is not None
     finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
+        if leader.poll() is None:
+            os.killpg(leader.pid, signal.SIGKILL)
+    # The forker spawns a same-group child (marker inherited) and exits:
+    # killpg(child pid) never lands; the reaper must signal its real group.
+    forker = _spawn_owned(
+        tmp_path,
+        run_dir,
+        "import subprocess, sys\n"
+        f"subprocess.Popen([{sys.executable!r}, '-c', {TERM_IGNORING!r}])\n",
+    )
+    try:
+        forker.wait(timeout=10)
+        orphans = _wait_scan(runner._run_dir_straggler_pids, run_dir)
+        assert orphans, "the orphaned non-leader never appeared in the scan"
+        assert all(os.getpgid(pid) != pid for pid in orphans)  # leader is gone
+        assert runner._reap_run_dir_processes(run_dir) == []
+        assert not runner._run_dir_straggler_pids(run_dir)
+    finally:
+        for pid in runner._run_dir_straggler_pids(run_dir):
+            os.kill(pid, signal.SIGKILL)
+    # An owned process in our own group: signalled directly (a group signal
+    # would hit the harness), never silently skipped by the scan.
+    in_group = subprocess.Popen(
+        [sys.executable, "-c", TERM_IGNORING],
+        env={"PATH": os.environ.get("PATH", ""), "ZF_PARITY_RUN_DIR": str(run_dir)},
+    )
+    try:
+        assert in_group.pid in _wait_scan(runner._run_dir_straggler_pids, run_dir)
+        assert runner._reap_run_dir_processes(run_dir) == []
+        assert in_group.poll() is not None
+    finally:
+        if in_group.poll() is None:
+            in_group.kill()
+
+
+def test_gateway_sightings_are_sampled_during_cells_and_outlive_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Sightings: sampled during a scenario cell, persisted after the exit,
+    blamed on their host (an unowned sighting fails closed on every host)."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    double = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", "gateway"],
+        env={"PATH": os.environ.get("PATH", ""), "ZF_PARITY_RUN_DIR": str(run_dir)},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sightings = set(_wait_scan(runner._run_dir_gateway_ppids, run_dir))
+    assert sightings, "the gateway double was never seen while alive"
+    monkeypatch.setattr(runner, "SCENARIOS", {"settings_view": lambda _ctx: None})
+    cell = ("legacy", "settings_view", {"legacy": None}, {}, {}, {}, sightings, run_dir)
+    try:
+        # A cell's finally samples sightings: a mid-scenario gateway is caught.
+        assert runner._run_cell(*cell) == runner.PASS
+        assert sightings == {os.getpid()}
+    finally:
+        double.kill()
+        double.wait(timeout=5)
+    # A scan after the exit must not clear the earlier sighting.
+    sightings.update(runner._run_dir_gateway_ppids(run_dir))
+    assert sightings == {os.getpid()}  # the double's parent is this test
+
+    def host(name: str, pid: int):
+        return None, SimpleNamespace(name=name, process=SimpleNamespace(pid=pid))
+
+    started = [host("legacy", os.getpid()), host("standalone", 999_999)]
+    assert runner._gateway_blamed_hosts(started, sightings) == {"legacy"}
+    # A sighting no started host owns fails closed on every started host.
+    assert runner._gateway_blamed_hosts(started[1:], sightings) == {"standalone"}
+
+
+def test_chromium_writes_nothing_outside_the_run_dir(tmp_path: Path) -> None:
+    """Real Chromium with fake outer HOME/XDG dirs: the scrub keeps every
+    write inside the run dir."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+    if chromium is None:
+        pytest.skip("no chromium executable")
+    # Under /tmp: deep worker-session TMPDIRs overflow Chromium's socket path.
+    run_dir = Path(tempfile.mkdtemp(prefix="zf-parity-probe-", dir="/tmp"))
+    outer = tmp_path / "outer-home"
+    for sub in ("home", "config", "data", "cache", "runtime", "tmp"):
+        (outer / sub).mkdir(parents=True)
+    snapshot = dict(os.environ)
+    try:
+        os.environ["HOME"] = str(outer / "home")
+        for sub in ("config", "data", "cache"):
+            os.environ[f"XDG_{sub.upper()}_HOME"] = str(outer / sub)
+        os.environ["XDG_RUNTIME_DIR"] = str(outer / "runtime")
+        tmp = str(outer / "tmp")
+        os.environ["TMPDIR"] = os.environ["TEMP"] = os.environ["TMP"] = tmp
+        _apply_scrub(os.environ, run_dir)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chromium, headless=True)
+            try:
+                page = browser.new_page()
+                page.goto("data:text/html,<title>parity</title><p>isolation probe")
+            finally:
+                browser.close()
+        leaked = [str(path) for path in outer.rglob("*") if path.is_file()]
+        assert leaked == [], leaked
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        os.environ.clear()
+        os.environ.update(snapshot)

@@ -1,5 +1,4 @@
-"""Parity matrix builder: scenario x host cells, table and exit code.
-Fake hosts/scenarios in ``test_parity_matrix.py`` prove it without a browser."""
+"""Parity matrix builder: scenario x host cells, table and exit code."""
 
 from __future__ import annotations
 
@@ -27,8 +26,7 @@ class MatrixResult:
 
     def exit_code(self, required_hosts: list[str]) -> int:
         """Zero only when every required host passed every cell: a FAIL, an
-        UNSUPPORTED cell, a missing required host or an empty required
-        matrix all exit non-zero. ``webapp`` is not required."""
+        UNSUPPORTED cell, a missing host or an empty matrix all exit 1."""
         if required_hosts and (not self.cells or not self.scenarios):
             return 1
         for host in required_hosts:
@@ -43,11 +41,8 @@ def build_matrix(
     scenarios: list[str],
     run_cell,
 ) -> MatrixResult:
-    """Fill the matrix by asking ``run_cell(host, scenario)`` for every cell.
-
-    ``run_cell`` returns PASS/FAIL/UNSUPPORTED and may record an error in
-    ``errors``. New hosts and scenarios are data: no change here or in drivers.
-    """
+    """Fill the matrix by asking ``run_cell(host, scenario)`` for every cell;
+    new hosts and scenarios are data: no change here or in drivers."""
     matrix = MatrixResult(hosts=list(hosts), scenarios=list(scenarios))
     for host in hosts:
         matrix.cells[host] = {}
@@ -61,11 +56,16 @@ def format_matrix(matrix: MatrixResult) -> str:
     """Render the scenario x host table printed to stdout."""
     header = ["scenario", *matrix.hosts]
     widths = [max([len(header[0]), *(len(s) for s in matrix.scenarios)])]
-    for host in matrix.hosts:
-        cells = [matrix.cell(host, s) for s in matrix.scenarios]
-        widths.append(
-            max([len(host), *(len(cell) for cell in cells), len(UNSUPPORTED)])
+    widths += [
+        max(
+            [
+                len(host),
+                *(len(matrix.cell(host, s)) for s in matrix.scenarios),
+                len(UNSUPPORTED),
+            ]
         )
+        for host in matrix.hosts
+    ]
     rows = ["  ".join(name.ljust(w) for name, w in zip(header, widths))]
     rows.append("  ".join("-" * w for w in widths))
     for scenario in matrix.scenarios:

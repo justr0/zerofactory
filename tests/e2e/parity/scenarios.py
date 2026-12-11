@@ -1,6 +1,5 @@
-"""The named, shared parity scenario set: written once, takes the host
-through :class:`ScenarioContext`; adding one is a function + registry
-entry — no driver changes."""
+"""The shared parity scenario set: written once, host as a parameter; adding
+one is a function + registry entry."""
 
 from __future__ import annotations
 
@@ -107,11 +106,8 @@ def task_detail_opens(ctx: ScenarioContext) -> None:
 
 
 def create_task(ctx: ScenarioContext) -> None:
-    """The + New Task modal creates a task that renders on the board.
-
-    Unique title per run: pass only on this run's POST (asserted 200) and
-    the card for its returned id — never an earlier host's card (shared db).
-    """
+    """Unique title per run: pass only on this run's POST (asserted 200) and
+    the card for its returned id — never an earlier host's card (shared db)."""
     ctx.open()
     ctx.page.get_by_role("button", name="+ New Task").click()
     title = f"Parity created task {ctx.host} {secrets.token_hex(4)}"

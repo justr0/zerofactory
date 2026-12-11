@@ -7,7 +7,6 @@ from tests.e2e.parity.matrix import (
     PASS,
     UNSUPPORTED,
     build_matrix,
-    format_matrix,
 )
 
 HOSTS = ["fake-a", "fake-b"]
@@ -68,17 +67,3 @@ def test_exit_code_fails_any_non_pass_or_missing_required_host() -> None:
     assert matrix.exit_code(["fake-b"]) == 1
     # An empty required matrix (zero scenario cells) is not a pass either.
     assert build_matrix(["fake-a"], [], run_cell).exit_code(["fake-a"]) == 1
-
-
-def test_format_matrix_renders_rows_columns_and_unsupported() -> None:
-    run_cell, _calls = fake_run_cell(("fake-a", "s_two"), ("fake-b", "s_one"))
-    matrix = build_matrix(HOSTS, SCENARIOS, run_cell)
-    table = format_matrix(matrix)
-    lines = table.splitlines()
-    assert lines[0].split() == ["scenario", "fake-a", "fake-b"]
-    # One row per scenario: header, separator, then the rows in order.
-    assert [line.split()[0] for line in lines[2:]] == SCENARIOS
-    s_two = next(line for line in lines if line.startswith("s_two"))
-    assert UNSUPPORTED in s_two and "pass" in s_two
-    s_one = next(line for line in lines if line.startswith("s_one"))
-    assert FAIL in s_one

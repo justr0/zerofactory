@@ -1,6 +1,4 @@
-"""Host drivers: each starts one board host on a free loopback port against
-the throwaway home and database. Adding a host means one driver class in
-``HOST_DRIVERS``; children spawn only through the runner's guarded spawner."""
+"""Host drivers: one board host per class in ``HOST_DRIVERS``, run-dir scoped."""
 
 from __future__ import annotations
 
@@ -49,8 +47,7 @@ class HostHandle:
     process: subprocess.Popen | None = None
 
 
-#: State paths the plugin reads from the environment (paths.py, dashboard/db.py):
-#: redirected into the run dir, never a default that can live outside it.
+#: State paths the plugin reads from the environment: redirected into the run dir.
 _XDG_SUBS = ("config", "cache", "data", "state")
 _STATE_KEYS = (
     "ZEROFACTORY_DB",
@@ -68,31 +65,36 @@ _IDENTITY_KEYS = (
 )
 
 
-def _scrubbed_env(run_dir: Path) -> dict[str, str]:
-    """Child env: identity dropped; HOME/XDG/tmp and the plugin state paths
-    (``ZEROFACTORY_LOCK_PATH``/`_SCANNER_STATE`/`_WORKSPACES_DIR`) inside it."""
-    env = os.environ.copy()
+def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
+    """Drop identity keys; pin HOME, XDG dirs, temp overrides and state paths
+    inside the run dir."""
     for key in (*_IDENTITY_KEYS, *_STATE_KEYS):
         env.pop(key, None)
-    state = run_dir / "state"
-    for sub in ("home", "state", "tmp", *(f"xdg/{name}" for name in _XDG_SUBS)):
+    subs = ("home", "state", "tmp", "xdg/runtime", *(f"xdg/{n}" for n in _XDG_SUBS))
+    for sub in subs:
         (run_dir / sub).mkdir(parents=True, exist_ok=True)
+    state = run_dir / "state"
     env["HOME"] = str(run_dir / "home")
-    env["TMPDIR"] = str(run_dir / "tmp")
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(run_dir / "tmp")
+    env["XDG_RUNTIME_DIR"] = str(run_dir / "xdg" / "runtime")
     for name in _XDG_SUBS:
         env[f"XDG_{name.upper()}_HOME"] = str(run_dir / "xdg" / name)
     env["ZEROFACTORY_LOCK_PATH"] = str(state / "lock")
     env["ZEROFACTORY_SCANNER_STATE"] = str(state / "scanner-state.json")
     env["ZEROFACTORY_WORKSPACES_DIR"] = str(state / "workspaces")
-    # Host children import the plugin tree under test; bytecode writes would
-    # litter it with __pycache__ dirs.
+    # No __pycache__ in the plugin tree under test.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+def _scrubbed_env(run_dir: Path) -> dict[str, str]:
+    """A child environment scrubbed into the run dir (see :func:`_apply_scrub`)."""
+    env = dict(os.environ)
+    _apply_scrub(env, run_dir)
     return env
 
 
 def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
-    """True when the child itself owns a LISTEN socket on ``port``: a bind
-    race must not let another process answer; its fd table holds it."""
+    """True when the child itself owns a LISTEN socket on ``port``."""
     try:
         fd_dir = Path(f"/proc/{process.pid}/fd")
         # A transient fd can vanish between listdir and readlink; skip it.
@@ -109,13 +111,10 @@ def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
     for row in rows:
         fields = row.split()
         try:
-            listening = (
-                int(fields[1].rsplit(":", 1)[1], 16) == port and fields[3] == "0A"
-            )
+            if int(fields[1].rsplit(":", 1)[1], 16) == port and fields[3] == "0A":
+                inodes.add(fields[9])
         except (IndexError, ValueError):
             continue
-        if listening:
-            inodes.add(fields[9])
     return any(link[8:-1] in inodes for link in links if link.startswith("socket:["))
 
 
@@ -138,12 +137,10 @@ def wait_for_http(
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status < 400:
                     # A vanished fd must not fail a live child; a bind race never resolves.
-                    if _child_listens_on(port, process) or _child_listens_on(
-                        port, process
-                    ):
+                    if any(_child_listens_on(port, process) for _ in range(2)):
                         return
                     raise DriverStartError(
-                        f"{host_name}: port {port} is not served by the host process (bind race or stale listener); log tail:\n{_tail(log_path)}"
+                        f"{host_name}: port {port} is not served by the spawned child (bind race?); log tail:\n{_tail(log_path)}"
                     )
         except OSError:
             pass
@@ -163,8 +160,7 @@ def _tail(log_path: Path, lines: int = 25) -> str:
 
 
 class LegacyDriver:
-    """A real ``hermes dashboard`` process for the throwaway home, with the
-    plugin linked from a worktree mirror inside the run dir."""
+    """A real ``hermes dashboard`` process; plugin from a mirror in the run dir."""
 
     name = "legacy"
 
@@ -177,19 +173,15 @@ class LegacyDriver:
         hermes = shutil.which("hermes")
         assert hermes is not None  # available() checked
         home = runtime.hermes_home
-        # The `hermes` launcher execs `python -I` (implying -E): no env var
-        # stops bytecode, so its plugin imports run from a byte-identical
-        # mirror inside the run dir — writes vanish with it.
+        # The launcher execs `python -I` (implying -E): no env var stops its
+        # bytecode, so plugin imports run from a mirror inside the run dir.
         mirror = home.parent / "plugin-mirror"
         ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
         shutil.copytree(runtime.repo_root, mirror, ignore=ignore, symlinks=True)
         (home / "plugins").mkdir(parents=True, exist_ok=True)
-        link = home / "plugins" / "zerofactory"
-        if not link.exists():
-            link.symlink_to(mirror)
+        (home / "plugins" / "zerofactory").symlink_to(mirror)
         (home / "config.yaml").write_text(
-            # dashboard.sessions=legacy is mandatory: the default relays
-            # sessions through a gateway child, which the contract forbids.
+            # The default relays sessions through a gateway child, forbidden here.
             "plugins:\n  enabled:\n    - zerofactory\ndashboard:\n  sessions: legacy\n",
             encoding="utf-8",
         )
@@ -211,17 +203,14 @@ class LegacyDriver:
             str(runtime.port),
             "--skip-build",
             "--no-open",
-            # Mandatory: without it Hermes routes the launch into the ONE
-            # machine-level dashboard server (real HERMES_HOME) instead.
+            # Mandatory: a named-profile re-exec would pin HERMES_HOME to the real root.
             "--isolated",
         ]
         process = runtime.spawn(
             argv,
             env=env,
-            # cwd on the mirror: the launcher puts it on sys.path, so even
-            # a cwd-relative import never reads the worktree.
             cwd=str(mirror),
-            log_path=log_path,
+            log_path=log_path,  # cwd on the mirror: the launcher puts it on sys.path
         )
         base = f"http://127.0.0.1:{runtime.port}"
         wait_for_http(
@@ -282,11 +271,7 @@ class StandaloneDriver:
             port=runtime.port,
         )
         return HostHandle(
-            name=self.name,
-            base_url=f"{base}/",
-            api_base=base,
-            api_token=None,
-            process=process,
+            name=self.name, base_url=f"{base}/", api_base=base, process=process
         )
 
     def stop(self, handle: HostHandle) -> None:
@@ -331,10 +316,8 @@ def _signal_group(pid: int, number: int) -> None:
 
 
 def _terminate(process: subprocess.Popen | None) -> None:
-    """Terminate a harness child and its whole process group: children
-    spawn with ``start_new_session=True`` so the group signal reaches
-    grandchildren; it goes out unconditionally — skipping it once the
-    leader exited would leave exactly those grandchildren alive."""
+    """Terminate a harness child's whole process group (children spawn with
+    ``start_new_session=True``); unconditional, so grandchildren are reached."""
     if process is None:
         return
     _signal_group(process.pid, signal.SIGTERM)
@@ -355,9 +338,7 @@ def api_request_json(
     token: str | None = None,
 ) -> tuple[int, dict]:
     """Direct API read used by scenarios that assert server-side state."""
-    headers = {}
-    if token:
-        headers["X-Hermes-Session-Token"] = token
+    headers = {"X-Hermes-Session-Token": token} if token else {}
     request = urllib.request.Request(base_url.rstrip("/") + path, headers=headers)
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.status, json.loads(response.read().decode() or "{}")
