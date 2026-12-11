@@ -2560,7 +2560,7 @@ var ZeroFactoryDashboard = (function(exports) {
 						},
 						{
 							cmd: "hermes zerofactory cron run <job_id>",
-							desc: "Execute a scheduled scanner or watchdog immediately"
+							desc: "Execute a scheduled scanner or watchdog immediately (the queue-check job skips with dispatcher_owned_elsewhere while a dispatcher loop owns the lock in another process)"
 						},
 						{
 							cmd: "hermes zerofactory migrate [--status]",
