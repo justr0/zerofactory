@@ -1,10 +1,6 @@
-"""Throwaway database seeding and the live fake worker used by scenarios.
-
-Everything writes only under the harness's temporary directory; the fake
-worker is a real, harness-owned ``sleep`` process carrying the worker
-group-token and execution-id environment, so the board's pipeline status
-accepts it as the task's active worker.
-"""
+"""Throwaway database seeding and the live fake worker used by scenarios:
+a real, harness-owned ``sleep`` process carrying the worker group-token
+and execution-id environment, so the pipeline status accepts it."""
 
 from __future__ import annotations
 
@@ -36,8 +32,8 @@ def seed_database(db_path: Path) -> None:
     init_db()
     now = int(time.time())
     with sqlite3.connect(str(db_path)) as conn:
-        # The worker-stop ledger is created by the dispatcher, not init_db;
-        # without it read_facts() treats every task as stopped.
+        # The dispatcher creates the worker-stop ledger, not init_db; without
+        # it read_facts() treats every task as stopped.
         _ensure_superseded_worker_stop_table(conn.cursor())
         conn.execute(
             "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, ?, ?)",
@@ -107,12 +103,8 @@ def _pid_namespace(pid: int) -> list[int]:
 def spawn_fake_worker(
     db_path: Path, hermes_home: Path, execution_id: str
 ) -> FakeWorker:
-    """Start a live process that presents a valid worker group identity.
-
-    The identity mirrors what ``dispatcher.process_manager`` persists for
-    real workers (version 2 POSIX group identity), verified against ``/proc``
-    by ``dashboard.pipeline_status.worker_active``.
-    """
+    """Start a live process with a valid v2 POSIX worker group identity,
+    verified against ``/proc`` by ``dashboard.pipeline_status.worker_active``."""
     token = secrets.token_hex(16)
     env = os.environ.copy()
     env["ZEROFACTORY_WORKER_GROUP_TOKEN"] = token

@@ -1,9 +1,5 @@
 """Parity matrix builder: scenario x host cells, table and exit code.
-
-Pure data — fake hosts and scenarios in ``test_parity_matrix.py`` prove the
-cell semantics, the unsupported rendering and the exit code without any
-process or browser.
-"""
+Fake hosts/scenarios in ``test_parity_matrix.py`` prove it without a browser."""
 
 from __future__ import annotations
 
@@ -30,13 +26,11 @@ class MatrixResult:
         return self.errors.get(host, {}).get(scenario)
 
     def exit_code(self, required_hosts: list[str]) -> int:
-        """Zero only when every required host passed every scenario cell.
-
-        Anything else on a required host exits non-zero: a ``FAIL``, an
-        ``UNSUPPORTED`` cell (e.g. the host's driver never started), or a
-        required host missing from the matrix entirely. ``webapp`` stays
-        safe because it is not a required host.
-        """
+        """Zero only when every required host passed every cell: a FAIL, an
+        UNSUPPORTED cell, a missing required host or an empty required
+        matrix all exit non-zero. ``webapp`` is not required."""
+        if required_hosts and (not self.cells or not self.scenarios):
+            return 1
         for host in required_hosts:
             cells = self.cells.get(host, {})
             if any(cells.get(scenario) != PASS for scenario in self.scenarios):
@@ -51,9 +45,8 @@ def build_matrix(
 ) -> MatrixResult:
     """Fill the matrix by asking ``run_cell(host, scenario)`` for every cell.
 
-    ``run_cell`` returns ``PASS``, ``FAIL`` or ``UNSUPPORTED`` and may record
-    an error message in ``errors``. New hosts and new scenarios need no
-    change here: both lists are data.
+    ``run_cell`` returns PASS/FAIL/UNSUPPORTED and may record an error in
+    ``errors``. New hosts and scenarios are data: no change here or in drivers.
     """
     matrix = MatrixResult(hosts=list(hosts), scenarios=list(scenarios))
     for host in hosts:
@@ -66,26 +59,22 @@ def build_matrix(
 
 def format_matrix(matrix: MatrixResult) -> str:
     """Render the scenario x host table printed to stdout."""
-    columns = list(matrix.hosts)
-    header = ["scenario", *columns]
-    widths = [len(name) for name in header]
-    for scenario in matrix.scenarios:
-        widths[0] = max(widths[0], len(scenario))
-    for index, host in enumerate(columns, start=1):
-        widest = max(
-            (len(matrix.cell(host, scenario)) for scenario in matrix.scenarios),
-            default=len(UNSUPPORTED),
+    header = ["scenario", *matrix.hosts]
+    widths = [max([len(header[0]), *(len(s) for s in matrix.scenarios)])]
+    for host in matrix.hosts:
+        cells = [matrix.cell(host, s) for s in matrix.scenarios]
+        widths.append(
+            max([len(host), *(len(cell) for cell in cells), len(UNSUPPORTED)])
         )
-        widths[index] = max(widths[index], widest)
-    rows = ["  ".join(name.ljust(widths[i]) for i, name in enumerate(header))]
-    rows.append("  ".join("-" * width for width in widths))
+    rows = ["  ".join(name.ljust(w) for name, w in zip(header, widths))]
+    rows.append("  ".join("-" * w for w in widths))
     for scenario in matrix.scenarios:
         rows.append(
             "  ".join(
                 [scenario.ljust(widths[0])]
                 + [
-                    matrix.cell(host, scenario).ljust(widths[i])
-                    for i, host in enumerate(columns, start=1)
+                    matrix.cell(host, scenario).ljust(w)
+                    for host, w in zip(matrix.hosts, widths[1:])
                 ]
             )
         )

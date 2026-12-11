@@ -1,11 +1,6 @@
-"""Host drivers for the parity harness.
-
-Each driver starts one board host on a free loopback port against the
-throwaway home and database, waits for readiness and reports its base URL.
-Adding a host means adding a driver class to ``HOST_DRIVERS``. Processes
-only spawn through the runner's guarded spawner, which refuses forbidden
-commands (``.guards``) and tracks every child for teardown.
-"""
+"""Host drivers: each starts one board host on a free loopback port against
+the throwaway home and database. Adding a host means one driver class in
+``HOST_DRIVERS``; children spawn only through the runner's guarded spawner."""
 
 from __future__ import annotations
 
@@ -40,7 +35,7 @@ class HostRuntime:
     hermes_home: Path
     repo_root: Path
     spawn: Callable[..., subprocess.Popen]
-    logs_dir: Path
+    run_dir: Path  # every child state path must stay inside it
 
 
 @dataclass
@@ -49,30 +44,79 @@ class HostHandle:
 
     name: str
     base_url: str
-    #: Server root the REST API mounts under; base_url may carry a SPA prefix.
-    api_base: str = ""
+    api_base: str = ""  # server root; base_url may carry a SPA prefix
     api_token: str | None = None
     process: subprocess.Popen | None = None
 
 
-def _scrubbed_env() -> dict[str, str]:
-    """Drop worker/profile identity and path redirects that must not leak."""
+#: State paths the plugin reads from the environment (paths.py, dashboard/db.py):
+#: redirected into the run dir, never a default that can live outside it.
+_XDG_SUBS = ("config", "cache", "data", "state")
+_STATE_KEYS = (
+    "ZEROFACTORY_DB",
+    "ZEROFACTORY_LOCK_PATH",
+    "ZEROFACTORY_SCANNER_STATE",
+    "ZEROFACTORY_WORKSPACES_DIR",
+)
+_IDENTITY_KEYS = (
+    "HERMES_PROFILE",
+    "HERMES_KANBAN_TASK",
+    "ZEROFACTORY_WORKER_EXECUTION_ID",
+    "HERMES_WEB_DIST",
+    "HERMES_ENABLE_PROJECT_PLUGINS",
+    "ZEROFACTORY_WORKER_GROUP_TOKEN",
+)
+
+
+def _scrubbed_env(run_dir: Path) -> dict[str, str]:
+    """Child env: identity dropped; HOME/XDG/tmp and the plugin state paths
+    (``ZEROFACTORY_LOCK_PATH``/`_SCANNER_STATE`/`_WORKSPACES_DIR`) inside it."""
     env = os.environ.copy()
-    for key in (
-        "HERMES_PROFILE",
-        "HERMES_KANBAN_TASK",
-        "ZEROFACTORY_WORKER_EXECUTION_ID",
-        "ZEROFACTORY_DB",
-        "ZEROFACTORY_LOCK_PATH",
-        "HERMES_WEB_DIST",
-        "HERMES_ENABLE_PROJECT_PLUGINS",
-        "ZEROFACTORY_WORKER_GROUP_TOKEN",
-    ):
+    for key in (*_IDENTITY_KEYS, *_STATE_KEYS):
         env.pop(key, None)
+    state = run_dir / "state"
+    for sub in ("home", "state", "tmp", *(f"xdg/{name}" for name in _XDG_SUBS)):
+        (run_dir / sub).mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(run_dir / "home")
+    env["TMPDIR"] = str(run_dir / "tmp")
+    for name in _XDG_SUBS:
+        env[f"XDG_{name.upper()}_HOME"] = str(run_dir / "xdg" / name)
+    env["ZEROFACTORY_LOCK_PATH"] = str(state / "lock")
+    env["ZEROFACTORY_SCANNER_STATE"] = str(state / "scanner-state.json")
+    env["ZEROFACTORY_WORKSPACES_DIR"] = str(state / "workspaces")
     # Host children import the plugin tree under test; bytecode writes would
     # litter it with __pycache__ dirs.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
+    """True when the child itself owns a LISTEN socket on ``port``: a bind
+    race must not let another process answer; its fd table holds it."""
+    try:
+        fd_dir = Path(f"/proc/{process.pid}/fd")
+        # A transient fd can vanish between listdir and readlink; skip it.
+        links = []
+        for name in os.listdir(fd_dir):
+            try:
+                links.append(os.readlink(fd_dir / name))
+            except OSError:
+                continue
+        rows = Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return False
+    inodes: set[str] = set()
+    for row in rows:
+        fields = row.split()
+        try:
+            listening = (
+                int(fields[1].rsplit(":", 1)[1], 16) == port and fields[3] == "0A"
+            )
+        except (IndexError, ValueError):
+            continue
+        if listening:
+            inodes.add(fields[9])
+    return any(link[8:-1] in inodes for link in links if link.startswith("socket:["))
 
 
 def wait_for_http(
@@ -81,8 +125,9 @@ def wait_for_http(
     deadline_s: float,
     log_path: Path,
     host_name: str,
+    port: int,
 ) -> None:
-    """Poll until ``url`` answers 2xx/3xx, or fail with the host log tail."""
+    """Poll until ``url`` answers 2xx/3xx and the listener is the child's."""
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -92,8 +137,15 @@ def wait_for_http(
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status < 400:
-                    return
-        except OSError:  # URLError and TimeoutError are OSError subclasses
+                    # A vanished fd must not fail a live child; a bind race never resolves.
+                    if _child_listens_on(port, process) or _child_listens_on(
+                        port, process
+                    ):
+                        return
+                    raise DriverStartError(
+                        f"{host_name}: port {port} is not served by the host process (bind race or stale listener); log tail:\n{_tail(log_path)}"
+                    )
+        except OSError:
             pass
         time.sleep(0.5)
     raise DriverStartError(
@@ -112,9 +164,7 @@ def _tail(log_path: Path, lines: int = 25) -> str:
 
 class LegacyDriver:
     """A real ``hermes dashboard`` process for the throwaway home, with the
-    plugin linked from a byte-identical worktree mirror and the page token
-    passed through its shell environment.
-    """
+    plugin linked from a worktree mirror inside the run dir."""
 
     name = "legacy"
 
@@ -128,8 +178,8 @@ class LegacyDriver:
         assert hermes is not None  # available() checked
         home = runtime.hermes_home
         # The `hermes` launcher execs `python -I` (implying -E): no env var
-        # can stop its bytecode writes. Its plugin imports therefore run from
-        # a byte-identical mirror inside the run dir — writes vanish with it.
+        # stops bytecode, so its plugin imports run from a byte-identical
+        # mirror inside the run dir — writes vanish with it.
         mirror = home.parent / "plugin-mirror"
         ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
         shutil.copytree(runtime.repo_root, mirror, ignore=ignore, symlinks=True)
@@ -138,18 +188,20 @@ class LegacyDriver:
         if not link.exists():
             link.symlink_to(mirror)
         (home / "config.yaml").write_text(
-            "plugins:\n  enabled:\n    - zerofactory\n", encoding="utf-8"
+            # dashboard.sessions=legacy is mandatory: the default relays
+            # sessions through a gateway child, which the contract forbids.
+            "plugins:\n  enabled:\n    - zerofactory\ndashboard:\n  sessions: legacy\n",
+            encoding="utf-8",
         )
         token = secrets.token_urlsafe(32)
-        env = _scrubbed_env()
+        env = _scrubbed_env(runtime.run_dir)
         env["HERMES_HOME"] = str(home)
         env["HERMES_DASHBOARD_SESSION_TOKEN"] = token
         env["ZEROFACTORY_DB"] = str(runtime.db_path)
         env["ZEROFACTORY_DISABLE_DISPATCHER"] = "1"
-        # Sandbox the host rendezvous away from the machine's real
-        # dashboard server (lock, record, orphan-reap ladder).
+        # Sandbox the host lock, record and orphan-reap ladder.
         env["HERMES_GATEWAY_LOCK_DIR"] = str(home / "gateway-locks")
-        log_path = runtime.logs_dir / "legacy.log"
+        log_path = runtime.run_dir / "logs" / "legacy.log"
         argv = [
             hermes,
             "dashboard",
@@ -159,17 +211,15 @@ class LegacyDriver:
             str(runtime.port),
             "--skip-build",
             "--no-open",
-            # Mandatory: without it Hermes routes a named-profile launch into
-            # the ONE machine-level dashboard server (HERMES_HOME pinned to
-            # the real root) instead of this throwaway-home server.
+            # Mandatory: without it Hermes routes the launch into the ONE
+            # machine-level dashboard server (real HERMES_HOME) instead.
             "--isolated",
         ]
         process = runtime.spawn(
             argv,
             env=env,
-            # cwd on the mirror: the launcher puts the cwd on sys.path
-            # (`python -I -c ...` keeps an empty-string entry), so even a
-            # cwd-relative import never reads the worktree.
+            # cwd on the mirror: the launcher puts it on sys.path, so even
+            # a cwd-relative import never reads the worktree.
             cwd=str(mirror),
             log_path=log_path,
         )
@@ -180,6 +230,7 @@ class LegacyDriver:
             deadline_s=150,
             log_path=log_path,
             host_name=self.name,
+            port=runtime.port,
         )
         return HostHandle(
             name=self.name,
@@ -202,11 +253,11 @@ class StandaloneDriver:
         return None
 
     def start(self, runtime: HostRuntime) -> HostHandle:
-        env = _scrubbed_env()
+        env = _scrubbed_env(runtime.run_dir)
         env["HERMES_HOME"] = str(runtime.hermes_home)
         env["ZEROFACTORY_DB"] = str(runtime.db_path)
         env["ZEROFACTORY_DISABLE_DISPATCHER"] = "1"
-        log_path = runtime.logs_dir / "standalone.log"
+        log_path = runtime.run_dir / "logs" / "standalone.log"
         process = runtime.spawn(
             [
                 sys.executable,
@@ -223,7 +274,12 @@ class StandaloneDriver:
         )
         base = f"http://127.0.0.1:{runtime.port}"
         wait_for_http(
-            base, process, deadline_s=60, log_path=log_path, host_name=self.name
+            base,
+            process,
+            deadline_s=60,
+            log_path=log_path,
+            host_name=self.name,
+            port=runtime.port,
         )
         return HostHandle(
             name=self.name,
@@ -238,9 +294,7 @@ class StandaloneDriver:
 
 
 class WebappDriver:
-    """Declared placeholder; "not available" until the Webapp driver task
-    (zf-jz-0d980a57) lands.
-    """
+    """Declared placeholder; "not available" until zf-jz-0d980a57 lands."""
 
     name = "webapp"
 
@@ -264,12 +318,8 @@ HOST_DRIVERS: dict[str, type] = {
 
 
 def driver_for(name: str):
-    try:
-        return HOST_DRIVERS[name]()
-    except KeyError as exc:
-        raise KeyError(
-            f"unknown host {name!r}; known hosts: {', '.join(sorted(HOST_DRIVERS))}"
-        ) from exc
+    """Instantiate a driver by name (main() validates names pre-spawn)."""
+    return HOST_DRIVERS[name]()
 
 
 def _signal_group(pid: int, number: int) -> None:
@@ -281,13 +331,10 @@ def _signal_group(pid: int, number: int) -> None:
 
 
 def _terminate(process: subprocess.Popen | None) -> None:
-    """Terminate a harness child and its whole process group.
-
-    Children spawn with ``start_new_session=True`` (each is its own group
-    leader), so the group signal also reaches grandchildren; it goes out
-    unconditionally, because skipping it once the leader exited would leave
-    exactly those grandchildren alive.
-    """
+    """Terminate a harness child and its whole process group: children
+    spawn with ``start_new_session=True`` so the group signal reaches
+    grandchildren; it goes out unconditionally — skipping it once the
+    leader exited would leave exactly those grandchildren alive."""
     if process is None:
         return
     _signal_group(process.pid, signal.SIGTERM)

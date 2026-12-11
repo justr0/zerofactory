@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import sys
 
-# No bytecode writes outside the temp dir: set before the first project import.
-sys.dont_write_bytecode = True
+sys.dont_write_bytecode = True  # before the first project import
 
 from tests.e2e.parity.runner import main
 

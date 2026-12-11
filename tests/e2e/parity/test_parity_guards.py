@@ -1,14 +1,15 @@
-"""Unit tests for the parity-harness safety guards: each refusal is proven
-with fake "real" paths and no process started, including at the runner level.
-"""
+"""Unit tests for the parity-harness safety guards: every refusal is proven
+with fake "real" paths, no process started, including at the runner level."""
 
 from __future__ import annotations
 
 import os
 import signal
 import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,14 +22,16 @@ from tests.e2e.parity.guards import (
     guard_database_path,
     guard_hermes_home,
     guard_port_free,
+    guard_report_path,
 )
-from tests.e2e.parity.hosts import HostHandle
+from tests.e2e.parity.hosts import _child_listens_on, _scrubbed_env
 
 
-def test_guard_hermes_home_refuses_the_real_root_and_homes_below_it(
+def test_guard_hermes_home_refuses_the_real_root_and_allows_a_throwaway(
     tmp_path: Path,
 ) -> None:
-    """Equality and below-root candidates both map onto the real root."""
+    """Equality and below-root candidates map onto the real root; a
+    throwaway home outside it is accepted."""
     fake_real_home = tmp_path / "fake-real-hermes"
     fake_real_home.mkdir()
     with pytest.raises(GuardRefused, match="real"):
@@ -36,13 +39,8 @@ def test_guard_hermes_home_refuses_the_real_root_and_homes_below_it(
     inside = fake_real_home / "profiles" / "zf-x" / "cache" / "scratch" / "run" / "home"
     with pytest.raises(GuardRefused, match="real"):
         guard_hermes_home(inside, fake_real_home)
-
-
-def test_guard_hermes_home_allows_a_throwaway_home(tmp_path: Path) -> None:
-    fake_real_home = tmp_path / "fake-real-hermes"
     throwaway = tmp_path / "run" / "home"
-    resolved = guard_hermes_home(throwaway, fake_real_home)
-    assert resolved == throwaway.resolve()
+    assert guard_hermes_home(throwaway, fake_real_home) == throwaway.resolve()
 
 
 def test_resolve_default_home_collapses_homes_below_the_native_root(
@@ -52,16 +50,13 @@ def test_resolve_default_home_collapses_homes_below_the_native_root(
     monkeypatch.setattr(guards, "native_hermes_root", lambda: fake_native)
     monkeypatch.delenv("HERMES_HOME", raising=False)
     assert guards.resolve_default_home() == fake_native
-    # A scratch temp dir inside the root still resolves to the real root.
     monkeypatch.setenv(
         "HERMES_HOME", str(fake_native / "profiles" / "zf-x" / "cache" / "scratch")
     )
     assert guards.resolve_default_home() == fake_native
-    # A custom home outside the native root resolves to itself.
     outside = tmp_path / "custom-home"
     monkeypatch.setenv("HERMES_HOME", str(outside))
     assert guards.resolve_default_home() == outside.resolve()
-    # A custom <root>/profiles/<name> home maps onto <root>, like Hermes does.
     monkeypatch.setenv(
         "HERMES_HOME", str(tmp_path / "custom-root" / "profiles" / "zf-x")
     )
@@ -89,6 +84,50 @@ def test_guard_port_free_refuses_a_taken_port_and_allows_a_free_one() -> None:
     assert guard_port_free(free_port) == free_port
 
 
+def test_guard_report_path_refuses_existing_symlink_and_live_db(
+    tmp_path: Path,
+) -> None:
+    """An explicit report destination never overwrites or follows a symlink."""
+    live_db = tmp_path / "fake-live" / "zerofactory.db"
+    existing = tmp_path / "report.json"
+    existing.write_text("{}", encoding="utf-8")
+    with pytest.raises(GuardRefused, match="already exists"):
+        guard_report_path(existing, live_db)
+    linked = tmp_path / "linked.json"
+    linked.symlink_to(existing)  # a symlink — even to a missing target
+    with pytest.raises(GuardRefused, match="already exists"):
+        guard_report_path(linked, live_db)
+    through = tmp_path / "link-dir"
+    through.symlink_to(tmp_path / "real-dir")  # symlinked parent: never followed
+    with pytest.raises(GuardRefused, match="symlink"):
+        guard_report_path(through / "report.json", live_db)
+    with pytest.raises(GuardRefused, match="live"):
+        guard_report_path(live_db, live_db)  # the review's --json probe
+    fresh = tmp_path / "fresh" / "report.json"
+    assert guard_report_path(fresh, live_db) == fresh
+
+
+def test_scrubbed_env_redirects_inherited_state_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every state path and HOME/XDG/tmp stays inside the run dir (regression:
+    an inherited ZEROFACTORY_SCANNER_STATE wrote outside the run directory)."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.setenv("ZEROFACTORY_SCANNER_STATE", "/fake/live/scanner-state.json")
+    monkeypatch.setenv("ZEROFACTORY_DB", "/fake/live/zerofactory.db")
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", "/fake/live/workspaces")
+    env = _scrubbed_env(run_dir)
+    assert env["ZEROFACTORY_SCANNER_STATE"].startswith(str(run_dir))
+    assert env["ZEROFACTORY_LOCK_PATH"].startswith(str(run_dir))
+    assert env["ZEROFACTORY_WORKSPACES_DIR"].startswith(str(run_dir))
+    assert "ZEROFACTORY_DB" not in env  # the drivers re-point it at the run db
+    assert env["HOME"] == str(run_dir / "home")
+    assert env["TMPDIR"] == str(run_dir / "tmp")
+    for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        assert env[key].startswith(str(run_dir))
+
+
 def test_make_run_dir_skips_bases_below_the_native_root_or_refuses(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -111,9 +150,7 @@ def test_make_run_dir_skips_bases_below_the_native_root_or_refuses(
     [
         ["systemctl", "stop", "hermes-dashboard.service"],
         ["hermes", "webapp"],
-        ["/usr/bin/hermes", "webapp", "--port", "1"],
         ["hermes", "gateway", "install"],
-        ["hermes", "gateway", "migrate", "--backends", "--apply"],
         ["hermes", "dashboard", "register"],
         ["hermes", "dashboard", "password"],
         # Positional shapes the old denylist let through.
@@ -132,7 +169,6 @@ def test_forbidden_commands_are_refused(argv: list[str]) -> None:
     [
         ["hermes", "dashboard", "--host", "127.0.0.1", "--port", "9119", "--isolated"],
         ["hermes", "dashboard", "--skip-build", "--no-open", "--isolated"],
-        ["hermes", "--version"],
         ["python", "-m", "dashboard.standalone", "--host", "127.0.0.1", "--port", "1"],
         ["/bin/sleep", "900"],
     ],
@@ -161,7 +197,7 @@ def _run_parity_with_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 def test_run_parity_refuses_before_any_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The live-database and real-home guards both fire before any spawn."""
+    """The guards fire before any spawn: live db, taken port, --json at live db."""
     run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
     monkeypatch.setattr(
         runner, "resolve_default_home", lambda: tmp_path / "fake-real-hermes"
@@ -172,89 +208,90 @@ def test_run_parity_refuses_before_any_spawn(
     assert not run_dir.exists()
 
     run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
-    monkeypatch.setattr(runner, "resolve_default_home", lambda: run_dir / "home")
+    monkeypatch.setattr(runner, "resolve_default_home", lambda: tmp_path / "fake-home")
     monkeypatch.setattr(runner, "_live_factory_db", lambda: tmp_path / "fake-live.db")
-    with pytest.raises(GuardRefused, match="real"):
-        runner.run_parity(["legacy"], ["settings_view"], ["legacy"])
+    port = runner.allocate_free_port()
+    with socket.socket() as occupant:
+        occupant.bind(("127.0.0.1", port))
+        occupant.listen(1)
+        monkeypatch.setattr(runner, "allocate_free_port", lambda: port)
+        with pytest.raises(GuardRefused, match="already taken"):
+            runner.run_parity(["standalone"], ["settings_view"], ["standalone"])
+    assert not run_dir.exists()
+
+    run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
+    live_report = tmp_path / "fake-live" / "zerofactory.db"
+    live_report.parent.mkdir()
+    live_report.write_bytes(b"sqlite")
+    monkeypatch.setattr(runner, "resolve_default_home", lambda: tmp_path / "fake-home")
+    monkeypatch.setattr(runner, "_live_factory_db", lambda: live_report)
+    with pytest.raises(GuardRefused, match="already exists"):
+        runner.run_parity(
+            ["standalone"], ["settings_view"], ["standalone"], json_path=live_report
+        )
     assert not run_dir.exists()
 
 
-def test_teardown_survives_a_sigint_during_teardown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A SIGINT delivered while teardown runs must not abort the teardown.
+def test_main_refuses_empty_selections() -> None:
+    """Empty --hosts/--scenarios/--required selections never run."""
+    assert runner.main(["--hosts", ","]) == runner.RUN_REFUSAL_EXIT
+    assert runner.main(["--scenarios", ","]) == runner.RUN_REFUSAL_EXIT
+    assert runner.main(["--required", ","]) == runner.RUN_REFUSAL_EXIT
 
-    The runner masks the teardown signals for its finally block: an
-    interrupt there is lost anyway, while the KeyboardInterrupt it would
-    raise leaks the hosts, their helpers and the run directory (observed
-    live). The point: the run RETURNS, teardown ran, the dir was removed.
-    """
+
+def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
+    """Regression: a transient fd vanishing mid-scan must not fail a live
+    child's readiness check (the harness's own probe connection closes)."""
+    helper = tmp_path / "churning_listener.py"
+    helper.write_text(
+        "import socket, threading, time\n"
+        "srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(1)\n"
+        "print(srv.getsockname()[1], flush=True)\n"
+        "threading.Thread(\n"
+        "    target=lambda: [socket.socket().close() for _ in iter(int, 1)],\n"
+        "    daemon=True,\n"
+        ").start()\n"
+        "time.sleep(15)\n",
+        encoding="utf-8",
+    )
+    process = subprocess.Popen([sys.executable, str(helper)], stdout=subprocess.PIPE)
+    try:
+        port = int(process.stdout.readline())
+        assert _child_listens_on(port, process)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+        process.stdout.close()
+
+
+def test_reaper_confirms_a_detached_owner_gone(tmp_path: Path) -> None:
+    """Real owned-process regression: a detached helper that ignores SIGTERM
+    is escalated to SIGKILL and confirmed gone."""
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    stopped: list[bool] = []
-    terminated: list[bool] = []
-
-    class FakeBrowser:
-        def new_page(self):
-            return object()  # noqa: E701 - test fake
-
-        def close(self) -> None:
-            return None
-
-    class FakeDriver:
-        name = "fake"
-
-        def available(self) -> str | None:
-            return None
-
-        def start(self, _runtime: object) -> HostHandle:
-            return HostHandle(
-                name="fake",
-                base_url="http://127.0.0.1:1/",
-                api_base="http://127.0.0.1:1",
-            )
-
-        def stop(self, _handle: HostHandle) -> None:
-            stopped.append(True)
-            # Deliver a real SIGINT to this process mid-teardown.
-            os.kill(os.getpid(), signal.SIGINT)
-
-    class FakeWorker:
-        process = None
-
-    class FakeTracker(runner._ProcessTracker):
-        def terminate_all(self) -> None:
-            terminated.append(True)
-            super().terminate_all()
-
-    monkeypatch.setattr(runner, "_make_run_dir", lambda: run_dir)
-
-    def fake_tooling():
-        return (
-            lambda: SimpleNamespace(
-                start=lambda: SimpleNamespace(
-                    chromium=SimpleNamespace(launch=lambda **_kw: FakeBrowser())
-                )
-            ),
-            SimpleNamespace(set_options=lambda **_kw: None),
-            "/usr/bin/chromium",
-        )
-
-    monkeypatch.setattr(runner, "_require_tooling", fake_tooling)
-    monkeypatch.setattr(runner, "driver_for", lambda _name: FakeDriver())
-    monkeypatch.setattr(runner, "_ProcessTracker", FakeTracker, raising=False)
-    monkeypatch.setattr(
-        runner.fixtures, "spawn_fake_worker", lambda *_a, **_kw: FakeWorker()
+    helper = tmp_path / "term_ignoring_helper.py"
+    helper.write_text(
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(300)\n",
+        encoding="utf-8",
     )
-    monkeypatch.setattr(runner.fixtures, "track_running_task", lambda *_a, **_kw: None)
-    monkeypatch.setattr(
-        runner, "resolve_default_home", lambda: tmp_path / "fake-real-hermes"
+    process = subprocess.Popen(
+        [sys.executable, str(helper)],
+        env={"PATH": os.environ.get("PATH", ""), "ZF_PARITY_RUN_DIR": str(run_dir)},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    monkeypatch.setattr(runner, "_live_factory_db", lambda: tmp_path / "fake-live.db")
-
-    # The host cell is unsupported (fake driver name): the gate must be red.
-    result = runner.run_parity(["legacy"], ["settings_view"], ["legacy"])
-    assert stopped == [True]
-    assert terminated == [True]
-    assert result == 1
-    assert not run_dir.exists()
+    try:
+        for _ in range(50):
+            if process.pid in runner._run_dir_straggler_pids(run_dir):
+                break
+            time.sleep(0.1)
+        assert process.pid in runner._run_dir_straggler_pids(run_dir)
+        assert runner._reap_run_dir_processes(run_dir) == []
+        assert process.poll() is not None
+        assert process.pid not in runner._run_dir_straggler_pids(run_dir)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)

@@ -14,11 +14,10 @@ import pytest
 def _plugin_route_pairs(application, api: str) -> set[tuple[str, str]]:
     """Every ``(method, path)`` the application serves below ``api``.
 
-    FastAPI <= 0.128 flattens ``include_router()`` children into the parent's
-    route list. Newer FastAPI (>= 0.167) keeps an opaque ``_IncludedRouter``
-    wrapper per include and flattens lazily, so recurse through the wrapper's
-    original router and its include prefix. Attribute access stays guarded so
-    the walk also works on generations that flatten eagerly.
+    FastAPI <= 0.128 flattens ``include_router()`` children eagerly; newer
+    FastAPI keeps an opaque ``_IncludedRouter`` wrapper per include and
+    flattens lazily, so recurse through the wrapper's original router and
+    include prefix (guarded, so both generations work).
     """
     pairs: set[tuple[str, str]] = set()
 

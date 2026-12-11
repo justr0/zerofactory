@@ -1,30 +1,26 @@
-"""The named, shared parity scenario set.
-
-Each scenario is written once and takes the host through
-:class:`ScenarioContext`; the same selectors drive every host because they
-all render the same ZeroFactory React board. Adding a scenario means one
-function and one registry entry — no driver changes.
-"""
+"""The named, shared parity scenario set: written once, takes the host
+through :class:`ScenarioContext`; adding one is a function + registry
+entry — no driver changes."""
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from tests.e2e.parity import fixtures
 from tests.e2e.parity.hosts import api_request_json
 
 
 class ScenarioUnsupported(RuntimeError):
-    """The host cannot run this scenario (renders as an unsupported cell)."""
+    """The host cannot run this scenario (renders as unsupported)."""
 
 
 def _posted_to(response, path_suffix: str) -> bool:
     """True for a POST whose URL path (query string ignored) ends in the suffix."""
-    from urllib.parse import urlparse
-
     return response.request.method == "POST" and urlparse(response.url).path.endswith(
         path_suffix
     )
@@ -42,7 +38,7 @@ class ScenarioContext:
     api_token: str | None
     worker_state: dict  # {"worker": FakeWorker | None}; refresh_worker swaps it
     refresh_worker: object  # callable: re-seeds a live fake worker for stop_task
-    #: Server root the plugin REST API is mounted under (see HostHandle).
+    #: Server root the plugin REST API is mounted under.
     api_base: str
 
     def open(self) -> None:
@@ -78,8 +74,7 @@ class ScenarioContext:
 
 def board_renders_status_badges(ctx: ScenarioContext) -> None:
     """Lanes render with stage headings and task cards carry status badges."""
-    # Re-seed first: an earlier host's stop_task parks the stoppable task.
-    ctx.refresh_worker()
+    ctx.refresh_worker()  # re-seed: an earlier host's stop_task parked it
     ctx.reset_queued_task()
     ctx.open()
     for lane in ("human", "todo", "running", "done"):
@@ -112,13 +107,22 @@ def task_detail_opens(ctx: ScenarioContext) -> None:
 
 
 def create_task(ctx: ScenarioContext) -> None:
-    """The + New Task modal creates a task that renders on the board."""
+    """The + New Task modal creates a task that renders on the board.
+
+    Unique title per run: pass only on this run's POST (asserted 200) and
+    the card for its returned id — never an earlier host's card (shared db).
+    """
     ctx.open()
     ctx.page.get_by_role("button", name="+ New Task").click()
-    title = "Parity created task"
+    title = f"Parity created task {ctx.host} {secrets.token_hex(4)}"
     ctx.page.get_by_placeholder("e.g. Implement caching layer for Redis").fill(title)
-    ctx.page.get_by_role("button", name="Create Task").click()
-    ctx.expect(ctx.page.get_by_text(title, exact=True).first).to_be_visible()
+    with ctx.page.expect_response(
+        lambda response: _posted_to(response, "/tasks")
+    ) as created:
+        ctx.page.get_by_role("button", name="Create Task").click()
+    assert created.value.status == 200, created.value.status
+    task_id = created.value.json()["id"]
+    ctx.expect(ctx.card(task_id, title)).to_be_visible()
 
 
 def move_task_between_columns(ctx: ScenarioContext) -> None:

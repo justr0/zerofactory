@@ -1,6 +1,5 @@
-"""Safety guards for the parity harness: pure checks that raise
-:class:`GuardRefused` before the harness starts any process.
-"""
+"""Safety guards: pure checks raising :class:`GuardRefused` before the
+harness starts any process."""
 
 from __future__ import annotations
 
@@ -23,12 +22,8 @@ def native_hermes_root() -> Path:
 
 
 def resolve_default_home() -> Path:
-    """The real Hermes root this process would resolve to.
-
-    Mirrors ``hermes_constants._hermes_root_of``: ``HERMES_HOME`` wins, but a
-    home below the native ``~/.hermes`` resolves to that root, and a custom
-    ``<root>/profiles/<name>`` home resolves to ``<root>``.
-    """
+    """The real Hermes root, mirroring ``hermes_constants._hermes_root_of``:
+    a home below ``~/.hermes`` resolves to that root; ``HERMES_HOME`` wins."""
     native = native_hermes_root()
     raw = os.environ.get("HERMES_HOME")
     if not raw:
@@ -42,10 +37,7 @@ def resolve_default_home() -> Path:
 
 
 def guard_hermes_home(candidate: Path, default_home: Path) -> Path:
-    """Refuse a throwaway home that is or sits below the real Hermes root.
-
-    Hermes maps any home below the root onto the root itself.
-    """
+    """Refuse a throwaway home that is or sits below the real Hermes root."""
     resolved = candidate.expanduser().resolve()
     real = default_home.expanduser().resolve()
     if resolved.is_relative_to(real):
@@ -63,6 +55,25 @@ def guard_database_path(candidate: Path, live_db: Path) -> Path:
             f"Refusing to run: the harness database {resolved} is the live Zero Factory board database. The harness must only write its own throwaway database."
         )
     return resolved
+
+
+def guard_report_path(candidate: Path, live_db: Path) -> Path:
+    """Validate an explicit ``--json`` destination before any spawn: never
+    an existing file or any symlink, never the live factory database."""
+    absolute = Path(os.path.abspath(os.path.expanduser(candidate)))
+    if os.path.lexists(absolute):
+        raise GuardRefused(
+            f"Refusing to run: the report path {absolute} already exists (file or symlink); the harness never overwrites."
+        )
+    if os.path.realpath(absolute) != str(absolute):
+        raise GuardRefused(
+            f"Refusing to run: the report path {absolute} contains a symlink; the harness never follows one to a report destination."
+        )
+    if absolute.resolve() == live_db.expanduser().resolve():
+        raise GuardRefused(
+            f"Refusing to run: the report path {absolute} is the live Zero Factory board database."
+        )
+    return absolute
 
 
 def guard_port_free(port: int, host: str = "127.0.0.1") -> int:
@@ -95,13 +106,9 @@ HERMES_DASHBOARD_FLAGS: dict[str, int] = {
 
 
 def assert_permitted_command(argv: list[str]) -> list[str]:
-    """Refuse any argv beyond the allowlisted commands, before it spawns.
-
-    ``systemctl`` is refused outright; every ``hermes ...`` argv must be a
-    plain ``hermes dashboard`` start using only the known flags above —
-    ``hermes webapp``, gateway commands, ``register``/``password``, profile
-    routing and unknown flags all refuse.
-    """
+    """Refuse any argv beyond the allowlist, before it spawns: ``hermes
+    dashboard`` with known flags only — never webapp, gateway, register/
+    password, profiles or unknown flags; ``systemctl`` is refused."""
     program = Path(str(argv[0]) if argv else "").name
     if program == "systemctl":
         raise GuardRefused(
@@ -111,12 +118,10 @@ def assert_permitted_command(argv: list[str]) -> list[str]:
         if str(token) != "hermes" and Path(str(token)).name != "hermes":
             continue
         rest = [str(item) for item in argv[index + 1 :]]
-        if rest and rest[0] in ("--version", "--help"):
-            return argv
         if not rest or rest[0] != "dashboard":
             subcommand = rest[0] if rest else "(no subcommand)"
             raise GuardRefused(
-                f"Refusing to spawn `hermes {subcommand}`; the harness only ever starts `hermes dashboard --host ... --isolated` — never `hermes webapp`, `hermes gateway install|migrate`, `hermes dashboard register|password` or anything else."
+                f"Refusing to spawn `hermes {subcommand}`; the harness only starts `hermes dashboard --isolated` — never webapp, gateway or register|password commands."
             )
         cursor = 1
         while cursor < len(rest):
