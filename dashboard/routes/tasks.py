@@ -2299,11 +2299,6 @@ def move_task(
                 raise HTTPException(
                     status_code=404, detail=f"Task '{task_id}' not found"
                 )
-            if req.no_pr and done_snapshot["pr_url"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail="--no-pr is only valid for a human closing a task without a PR",
-                )
             try:
                 done_meta = json.loads(done_snapshot["metadata"] or "{}")
             except (TypeError, ValueError):
@@ -2311,10 +2306,10 @@ def move_task(
             if not isinstance(done_meta, dict):
                 done_meta = {}
             # The locked row's execution conflict — no current execution
-            # first, then a supplied mismatch — outranks the checkout guard
-            # and the GitHub authorization below: the move cannot proceed
-            # past either, so report the execution conflict instead of a
-            # refusal it would never reach.
+            # first, then a supplied mismatch — outranks the row-dependent
+            # --no-pr guard, the checkout guard and the GitHub authorization
+            # below: the move cannot proceed past any of them, so report the
+            # execution conflict instead of a refusal it would never reach.
             execution_conflict = _operator_running_move_execution_conflict(
                 done_snapshot["status"],
                 done_meta.get("worker_execution_id"),
@@ -2323,6 +2318,11 @@ def move_task(
             )
             if execution_conflict is not None:
                 raise HTTPException(status_code=409, detail=execution_conflict)
+            if req.no_pr and done_snapshot["pr_url"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="--no-pr is only valid for a human closing a task without a PR",
+                )
             _require_checkout_provisioned(done_meta, "moving this task")
             renew_close = False
             if done_snapshot["status"] == "done" and done_snapshot["pr_url"]:
@@ -2373,6 +2373,27 @@ def move_task(
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute(move_query, (task_id,))
         curr = cursor.fetchone()
+        if curr is not None and operator_move:
+            # The operator contract for a running row, decided first from the
+            # locked row's status and execution id alone: before the Done
+            # authorization snapshot mismatch below, the pending-checkout
+            # guard, every target-specific guard and preflight, stop handling
+            # and any write. No current execution comes first, then a supplied
+            # mismatch. A tracked agent's own running report is not an
+            # operator move and is acknowledged later as a distinct case.
+            locked_meta = {}
+            try:
+                locked_meta = json.loads(curr["metadata"] or "{}")
+            except Exception:
+                pass
+            execution_conflict = _operator_running_move_execution_conflict(
+                curr["status"],
+                locked_meta.get("worker_execution_id"),
+                req.worker_execution_id,
+                field_supplied="worker_execution_id" in req.model_fields_set,
+            )
+            if execution_conflict is not None:
+                raise HTTPException(status_code=409, detail=execution_conflict)
         if done_snapshot is not None and (
             curr is None
             or tuple(curr) != tuple(done_snapshot)
@@ -2396,22 +2417,6 @@ def move_task(
             meta = json.loads(meta_raw or "{}")
         except Exception:
             pass
-        if operator_move:
-            # The operator contract for a running row, decided first from the
-            # locked row's status and execution id alone: before the
-            # pending-checkout guard, every target-specific guard and
-            # preflight, stop handling and any write. No current execution
-            # comes first, then a supplied mismatch. A tracked agent's own
-            # running report is not an operator move and is acknowledged
-            # later as a distinct case.
-            execution_conflict = _operator_running_move_execution_conflict(
-                prev_status,
-                meta.get("worker_execution_id"),
-                req.worker_execution_id,
-                field_supplied="worker_execution_id" in req.model_fields_set,
-            )
-            if execution_conflict is not None:
-                raise HTTPException(status_code=409, detail=execution_conflict)
         _require_checkout_provisioned(meta, "moving this task")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         move_t0 = log_step_start(
@@ -2996,6 +3001,8 @@ def move_task(
             and pending_worker_execution_id in quarantine_execution_ids
         )
 
+        unconfirmed_stop_detail = None
+
         def unconfirmed_worker_stop_result():
             if http_response is not None:
                 http_response.status_code = 409
@@ -3007,7 +3014,8 @@ def move_task(
                 "prev_status": prev_status,
                 "outcome": "unconfirmed",
                 "reason": (
-                    "Worker stop remains unconfirmed; task state and occupancy "
+                    unconfirmed_stop_detail
+                    or "Worker stop remains unconfirmed; task state and occupancy "
                     "evidence were preserved."
                 ),
             }
@@ -3095,6 +3103,11 @@ def move_task(
                         )
                     except WorkerTeardownUnconfirmed as exc:
                         if stop_handoff_for_human:
+                            # A Human hold keeps the unconfirmed response shape
+                            # and carries the typed refusal's own message as
+                            # its reason instead of replacing it.
+                            nonlocal unconfirmed_stop_detail
+                            unconfirmed_stop_detail = str(exc) or None
                             return False
                         if operator_move and prev_status == "running":
                             # Any typed refusal of the route's own stop (a

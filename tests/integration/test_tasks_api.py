@@ -2407,33 +2407,32 @@ def _windows_worker_identity(initialized_db, pid=4242):
 
 
 def _seed_running_row_without_execution(
-    task_id, initialized_db, monkeypatch, *, detached, pending_checkout=False
+    task_id, initialized_db, monkeypatch, *, row_state
 ):
     """Seed a running row that carries no current worker execution.
 
     detached: the normal post-reap packaging row — awaiting_pr set, no PID,
-    worker identity or execution id. pending_checkout: the same detached
+    worker identity or execution id. pending-checkout: the same detached
     packaging row carrying the checkout journal the reaper preserves
-    (tests/unit/dispatcher/test_reaper.py covers this row shape). Otherwise
-    the residual-evidence variant: the dashboard process still holds the
-    exited builder's registry handle (pre-reap packaging handoff) while the
-    row has no execution id.
+    (tests/unit/dispatcher/test_reaper.py covers this row shape). residual:
+    the dashboard process still holds the exited builder's registry handle
+    (pre-reap packaging handoff) while the row has no execution id.
     """
     from dispatcher import process_manager as pm
 
-    if detached:
-        metadata = {"awaiting_pr": True}
-        if pending_checkout:
-            metadata.update(
-                spawning_at=1_799_999_600,
-                pending_checkout_add={"phase": "published"},
-            )
-    else:
+    if row_state == "residual":
         identity = _windows_worker_identity(initialized_db)
         proc = SimpleNamespace(pid=identity["pid"])
         pm._set_active_worker_db_identity(proc, initialized_db, identity)
         monkeypatch.setitem(pm._active_workers, task_id, proc)
         metadata = {"worker_process_identity": identity}
+    else:
+        metadata = {"awaiting_pr": True}
+        if row_state == "pending-checkout":
+            metadata.update(
+                spawning_at=1_799_999_600,
+                pending_checkout_add={"phase": "published"},
+            )
     with get_db_conn() as conn, conn:
         conn.execute(
             "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
@@ -2492,12 +2491,23 @@ def test_move_running_operator_contract_matrix(
         )
     else:
         _seed_running_row_without_execution(
-            task_id,
-            initialized_db,
-            monkeypatch,
-            detached=(row_state != "pending-checkout"),
-            pending_checkout=(row_state == "pending-checkout"),
+            task_id, initialized_db, monkeypatch, row_state=row_state
         )
+        # Confirm from the persisted row that each shape activates the guard
+        # it is named for: the detached packaging row carries awaiting_pr
+        # alone; the pending-checkout row carries the checkout journal the
+        # checkout guard reads; the residual row carries worker identity the
+        # detached rows do not.
+        seeded_meta = json.loads(_persisted_task(task_id)["metadata"])
+        assert "worker_execution_id" not in seeded_meta
+        if row_state == "detached":
+            assert seeded_meta == {"awaiting_pr": True}
+        elif row_state == "pending-checkout":
+            assert "pending_checkout_add" in seeded_meta
+            assert "worker_process_identity" not in seeded_meta
+        else:
+            assert "worker_process_identity" in seeded_meta
+            assert "pending_checkout_add" not in seeded_meta
     terminate = pm.terminate_worker_process
     terminate.reset_mock()
     if target_status == "done":
@@ -2570,6 +2580,93 @@ def test_move_running_operator_contract_matrix(
         assert "current worker execution" in detail
         assert _task_snapshot(api_client, task_id, url) == before
         terminate.assert_not_called()
+
+
+def test_move_done_no_pr_guard_reports_execution_conflict_first(
+    api_client, create_task, initialized_db, monkeypatch
+):
+    """Done's row-dependent --no-pr guard cannot mask the execution conflict.
+
+    A detached packaging row with a linked PR and no_pr: true answers the
+    no-current-execution/Recover 409 instead of the --no-pr 400, and the
+    GitHub authorization is never reached.
+    """
+    from dispatcher import scheduler as dispatcher_scheduler
+
+    authorize = Mock()
+    monkeypatch.setattr(dispatcher_scheduler, "_authorize_manual_pr_close", authorize)
+    task_id, url = create_task("Done no-pr guard after the execution check")
+    _seed_running_row_without_execution(
+        task_id, initialized_db, monkeypatch, row_state="detached"
+    )
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET pr_url = ? WHERE id = ?",
+            (CONTRACT_MATRIX_PR_URL, task_id),
+        )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move", json={"status": "done", "actor": "user", "no_pr": True}
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no current worker execution" in detail
+    assert "Recover" in detail
+    authorize.assert_not_called()
+    assert _task_snapshot(api_client, task_id, url) == before
+
+
+def test_move_done_detach_during_authorization_reports_execution_conflict(
+    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch
+):
+    """A worker detaching during Done authorization still names Recover.
+
+    The locked reread checks the row's execution conflict before the
+    authorization snapshot mismatch, so the move answers the
+    no-current-execution/Recover 409 instead of the changed-during-
+    authorization refusal, and the move itself writes nothing.
+    """
+    from dispatcher import scheduler as dispatcher_scheduler
+
+    task_id, url = create_task("Done authorization observes the detach")
+    attach_builder_execution(task_id, "execution-current")
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET pr_url = ? WHERE id = ?",
+            (CONTRACT_MATRIX_PR_URL, task_id),
+        )
+
+    def authorize_and_detach(task_id, pr_url):
+        with get_db_conn() as conn, conn:
+            row = conn.execute(
+                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            meta = json.loads(row["metadata"])
+            meta.pop("worker_execution_id", None)
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps(meta), task_id),
+            )
+        return {"manual_pr_id": 199}
+
+    monkeypatch.setattr(
+        dispatcher_scheduler, "_authorize_manual_pr_close", authorize_and_detach
+    )
+
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "done", "actor": "user"})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "no current worker execution" in detail
+    assert "Recover" in detail
+    # The only change is the simulated detach itself: the move wrote nothing.
+    saved = _persisted_task(task_id)
+    assert saved["status"] == "running"
+    assert json.loads(saved["metadata"]) == {
+        "worker_process_identity": {"pid": 4242},
+        "worker_pid": 4242,
+    }
+    assert _persisted_activity(task_id) == before[1]
 
 
 def test_move_running_other_teardown_refusal_returns_its_own_409(

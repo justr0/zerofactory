@@ -2656,6 +2656,18 @@ def test_human_hold_of_unconfirmed_accepted_pr_handoff(
     if next_step in {"stop-fails", "missing-identity"}:
         assert hold.status_code == 409, hold.text
         assert hold.json()["outcome"] == "unconfirmed"
+        if next_step == "stop-fails":
+            # The unconfirmed shape carries the typed refusal's own message
+            # instead of the generic replaced reason.
+            assert (
+                hold.json()["reason"]
+                == f"Could not confirm worker process-group teardown for task {task_id}"
+            )
+        else:
+            assert hold.json()["reason"] == (
+                "Worker stop remains unconfirmed; task state and occupancy "
+                "evidence were preserved."
+            )
         assert snapshot() == before
         cleanup.assert_not_called()
         assert ended_ids("zf-builder") == set()
