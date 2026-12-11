@@ -92,6 +92,19 @@ except (ImportError, ValueError):
         transition_task = None
 
 try:
+    from ...dispatcher.process_manager import (
+        WorkerTeardownUnconfirmed as _WorkerTeardownUnconfirmed,
+    )
+except (ImportError, ValueError):
+    try:
+        from dispatcher.process_manager import (  # type: ignore
+            WorkerTeardownUnconfirmed as _WorkerTeardownUnconfirmed,
+        )
+    except (ImportError, ValueError):
+        _WorkerTeardownUnconfirmed = None
+
+
+try:
     from ...dispatcher.worker_handoff import (
         HEADER_INSTRUCTION,
         resolve_worker_execution_id,
@@ -3179,35 +3192,61 @@ def move_task(
                         **transition_metadata_patch,
                         "failure_summary": None,
                     }
-                transition_result = transition_task(
-                    conn,
-                    task_id,
-                    new_status,
-                    target_assignee=resolved_assignee,
-                    blocked_reason=requested_block_reason,
-                    metadata_patch=transition_metadata_patch,
-                    actor=req.actor or "user",
-                    worker_execution_id=(
-                        resolved_worker_execution_id
-                        if current_worker_report
-                        else (
-                            current_worker_execution_id
-                            if worker_teardown_done
-                            and _worker_cleanup_confirms_execution(
-                                worker_cleanup_targets, current_worker_execution_id
+                try:
+                    transition_result = transition_task(
+                        conn,
+                        task_id,
+                        new_status,
+                        target_assignee=resolved_assignee,
+                        blocked_reason=requested_block_reason,
+                        metadata_patch=transition_metadata_patch,
+                        actor=req.actor or "user",
+                        worker_execution_id=(
+                            resolved_worker_execution_id
+                            if current_worker_report
+                            else (
+                                current_worker_execution_id
+                                if worker_teardown_done
+                                and _worker_cleanup_confirms_execution(
+                                    worker_cleanup_targets, current_worker_execution_id
+                                )
+                                else None
                             )
-                            else None
+                        ),
+                        worker_teardown_done=worker_teardown_done,
+                        operator_action=operator_move,
+                        worker_teardown_snapshot=(
+                            worker_teardown_snapshot if worker_teardown_done else None
+                        ),
+                        finalize_worker_session=stop_handoff_for_human,
+                        expected_assignee=curr["assignee"],
+                        caller_managed_transaction=worker_teardown_done,
+                    )
+                except _WorkerTeardownUnconfirmed as exc:
+                    # Only the missing-execution-id teardown of a running task
+                    # becomes a client error: the route did not stop the worker
+                    # itself and the row records no current execution id, so the
+                    # deliberate stop could not be evidenced. Every other
+                    # teardown signal (replacement races, marker failures,
+                    # pending-outcome guards) keeps its raw exception.
+                    if (
+                        prev_status != "running"
+                        or worker_teardown_done
+                        or (
+                            isinstance(current_worker_execution_id, str)
+                            and current_worker_execution_id
                         )
-                    ),
-                    worker_teardown_done=worker_teardown_done,
-                    operator_action=operator_move,
-                    worker_teardown_snapshot=(
-                        worker_teardown_snapshot if worker_teardown_done else None
-                    ),
-                    finalize_worker_session=stop_handoff_for_human,
-                    expected_assignee=curr["assignee"],
-                    caller_managed_transaction=worker_teardown_done,
-                )
+                    ):
+                        raise
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "The running worker's stop could not be confirmed for "
+                            "this move: pass worker_execution_id set to the task's "
+                            "current execution id, then retry."
+                        ),
+                    ) from exc
             else:
                 previous_reason = curr["blocked_reason"]
                 blocked_reason = resolve_block_reason(

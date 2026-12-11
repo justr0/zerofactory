@@ -2391,6 +2391,85 @@ def test_stop_requires_current_confirmed_execution(
                 assert tuple(stopped) == ("old", "quarantined")
 
 
+def _windows_worker_identity(initialized_db, pid=4242):
+    from dispatcher import process_manager as pm
+
+    return {
+        "version": pm._WORKER_WINDOWS_IDENTITY_VERSION,
+        "platform": "windows",
+        "db_path": str(initialized_db.resolve()),
+        "pid": pid,
+        "token": "a" * 32,
+        "creation_time": 1000,
+        "boot_id": "b" * 16,
+        "job_membership_confirmed": True,
+    }
+
+
+def test_move_running_without_worker_execution_id_returns_409(
+    api_client, create_task, initialized_db, monkeypatch
+):
+    """A running task with tracked worker evidence moves only with its execution id."""
+    from dispatcher import process_manager as pm
+
+    task_id, url = create_task("Move without execution id")
+    identity = _windows_worker_identity(initialized_db)
+    # The dashboard process still holds the exited builder's registry handle
+    # (pre-reap packaging handoff), while the task row has no execution id.
+    proc = SimpleNamespace(pid=identity["pid"])
+    pm._set_active_worker_db_identity(proc, initialized_db, identity)
+    monkeypatch.setitem(pm._active_workers, task_id, proc)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+            (
+                1_800_000_000,
+                json.dumps({"worker_process_identity": identity}),
+                task_id,
+            ),
+        )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move",
+        json={"status": "blocked", "assignee": "human", "actor": "user"},
+    )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "worker_execution_id" in detail
+    assert "current execution id" in detail
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task["status"], after_task["assignee"]) == ("running", "zf-builder")
+    assert (after_task, after_activity) == before[:2]
+
+
+def test_move_running_with_worker_execution_id_succeeds(
+    api_client, create_task, attach_builder_execution, initialized_db
+):
+    """The same move carrying the task's current execution id confirms the stop."""
+    task_id, url = create_task("Move with execution id")
+    terminate = attach_builder_execution(
+        task_id,
+        "execution-current",
+        worker_process_identity=_windows_worker_identity(initialized_db),
+    )
+    res = api_client.post(
+        f"{url}/move",
+        json={
+            "status": "blocked",
+            "assignee": "human",
+            "actor": "user",
+            "worker_execution_id": "execution-current",
+        },
+    )
+    assert res.raise_for_status().json()["status"] == "blocked"
+    saved = _persisted_task(task_id)
+    assert (saved["status"], saved["assignee"]) == ("blocked", "human")
+    assert saved["worker_pid"] is None
+    terminate.assert_called_once()
+    assert terminate.call_args.kwargs["execution_id"] == "execution-current"
+
+
 def test_move_done_semantics_human_terminal_vs_agent_awaiting_pr(
     api_client, create_task, monkeypatch, attach_builder_execution
 ):
