@@ -2412,41 +2412,73 @@ def test_move_running_without_current_execution_returns_409(
     """A running row with no current worker execution cannot record a stop."""
     from dispatcher import process_manager as pm
 
-    task_id, url = create_task("Move without current execution")
-    identity = _windows_worker_identity(initialized_db)
-    # The dashboard process still holds the exited builder's registry handle
-    # (pre-reap packaging handoff), while the task row has no execution id.
-    proc = SimpleNamespace(pid=identity["pid"])
-    pm._set_active_worker_db_identity(proc, initialized_db, identity)
-    monkeypatch.setitem(pm._active_workers, task_id, proc)
-    with get_db_conn() as conn, conn:
-        conn.execute(
-            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
-            "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
-            (
-                1_800_000_000,
-                json.dumps({"worker_process_identity": identity}),
-                task_id,
-            ),
+    def seed_detached(task_id):
+        # The normal post-reap packaging row: awaiting_pr set, no PID,
+        # worker identity or execution id.
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+                "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+                (1_800_000_000, json.dumps({"awaiting_pr": True}), task_id),
+            )
+
+    def seed_residual(task_id):
+        # The dashboard process still holds the exited builder's registry
+        # handle (pre-reap packaging handoff), while the task row has no
+        # execution id.
+        identity = _windows_worker_identity(initialized_db)
+        proc = SimpleNamespace(pid=identity["pid"])
+        pm._set_active_worker_db_identity(proc, initialized_db, identity)
+        monkeypatch.setitem(pm._active_workers, task_id, proc)
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+                "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+                (
+                    1_800_000_000,
+                    json.dumps({"worker_process_identity": identity}),
+                    task_id,
+                ),
+            )
+
+    terminate = Mock()
+    monkeypatch.setattr(pm, "terminate_worker_process", terminate)
+    for seed in (seed_detached, seed_residual):
+        task_id, url = create_task("Move without current execution")
+        seed(task_id)
+        before = _task_snapshot(api_client, task_id, url)
+        for payload in (
+            {"status": "blocked", "assignee": "human", "actor": "user"},
+            {
+                "status": "blocked",
+                "assignee": "human",
+                "actor": "user",
+                "worker_execution_id": "execution-any",
+            },
+        ):
+            res = api_client.post(f"{url}/move", json=payload)
+            assert res.status_code == 409, res.text
+            detail = res.json()["detail"]
+            assert "no current worker execution" in detail
+            assert "Recover" in detail
+        after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+        assert (after_task["status"], after_task["assignee"]) == (
+            "running",
+            "zf-builder",
         )
-    before = _task_snapshot(api_client, task_id, url)
-    for payload in (
-        {"status": "blocked", "assignee": "human", "actor": "user"},
-        {
-            "status": "blocked",
-            "assignee": "human",
-            "actor": "user",
-            "worker_execution_id": "execution-any",
-        },
-    ):
-        res = api_client.post(f"{url}/move", json=payload)
-        assert res.status_code == 409, res.text
-        detail = res.json()["detail"]
-        assert "no current worker execution" in detail
-        assert "Recover" in detail
-    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
-    assert (after_task["status"], after_task["assignee"]) == ("running", "zf-builder")
-    assert (after_task, after_activity) == before[:2]
+        assert (after_task, after_activity) == before[:2]
+    terminate.assert_not_called()
+
+    # The requeue direction stays available: a bare row's Move to Todo
+    # writes no stop evidence and still requeues (legacy-handoff contract).
+    task_id, url = create_task("Move to todo requeues a bare packaging row")
+    seed_detached(task_id)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    assert res.raise_for_status().json()["status"] == "todo"
+    saved = _persisted_task(task_id)
+    assert (saved["status"], saved["assignee"]) == ("todo", "zf-builder")
+    assert json.loads(saved["metadata"]).get("awaiting_pr") is None
+    terminate.assert_not_called()
 
 
 def test_move_running_with_stored_execution_id_operator_contract(
@@ -2491,25 +2523,27 @@ def test_move_running_with_stored_execution_id_operator_contract(
     assert res.raise_for_status().json()["status"] == "blocked"
     assert terminate.call_args.kwargs["execution_id"] == "execution-current"
 
-    # A wrong id is refused before any teardown or write.
-    task_id, url, terminate = start("Move carries a wrong id")
-    before = _task_snapshot(api_client, task_id, url)
-    res = api_client.post(
-        f"{url}/move",
-        json={
-            "status": "blocked",
-            "assignee": "human",
-            "actor": "user",
-            "worker_execution_id": "execution-stale",
-        },
-    )
-    assert res.status_code == 409, res.text
-    detail = res.json()["detail"]
-    assert "does not match" in detail
-    assert "current worker execution" in detail
-    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
-    assert (after_task, after_activity) == before[:2]
-    terminate.assert_not_called()
+    # A wrong id is refused before any teardown or write. An empty string
+    # is a supplied value, not an omitted one.
+    for wrong_execution_id in ("execution-stale", ""):
+        task_id, url, terminate = start("Move carries a wrong id")
+        before = _task_snapshot(api_client, task_id, url)
+        res = api_client.post(
+            f"{url}/move",
+            json={
+                "status": "blocked",
+                "assignee": "human",
+                "actor": "user",
+                "worker_execution_id": wrong_execution_id,
+            },
+        )
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "does not match" in detail
+        assert "current worker execution" in detail
+        after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+        assert (after_task, after_activity) == before[:2]
+        terminate.assert_not_called()
 
 
 def test_move_running_other_teardown_refusal_returns_its_own_409(
@@ -2540,6 +2574,50 @@ def test_move_running_other_teardown_refusal_returns_its_own_409(
     detail = res.json()["detail"]
     assert "requires confirmed teardown" in detail
     assert "worker_execution_id" not in detail
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+
+
+def test_move_running_stop_refusal_returns_its_own_409(
+    api_client, create_task, initialized_db, monkeypatch
+):
+    """A refusal from the stop before an explicit Move to Todo is a 409."""
+    from dispatcher import process_manager as pm
+
+    task_id, url = create_task("Move to todo refuses at the stop marker")
+    identity = _windows_worker_identity(initialized_db)
+    proc = SimpleNamespace(pid=identity["pid"])
+    pm._set_active_worker_db_identity(proc, initialized_db, identity)
+    monkeypatch.setitem(pm._active_workers, task_id, proc)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
+            (
+                1_800_000_000,
+                json.dumps(
+                    {
+                        "worker_process_identity": identity,
+                        "worker_execution_id": "execution-current",
+                    }
+                ),
+                task_id,
+            ),
+        )
+    marker = Mock(side_effect=OSError("marker unavailable"))
+    monkeypatch.setattr(pm, "mark_deliberate_stop", marker)
+    is_alive = Mock(return_value=True)
+    monkeypatch.setattr(pm, "is_pid_alive", is_alive)
+    terminate_group = Mock(return_value=True)
+    monkeypatch.setattr(pm, "terminate_process_group", terminate_group)
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "stop marker" in detail
+    marker.assert_called_once()
+    is_alive.assert_not_called()
+    terminate_group.assert_not_called()
     after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
     assert (after_task, after_activity) == before[:2]
 

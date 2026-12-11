@@ -2984,18 +2984,25 @@ def move_task(
             return unconfirmed_worker_stop_result()
         if operator_move and prev_status == "running":
             # Decide the operator contract for a running row before any
-            # teardown or write. The dashboard's drag-and-drop and the CLI
-            # send no worker_execution_id, so the row's current execution id
-            # drives the move; a supplied value must match it. A row carrying
-            # worker stop evidence (a PID or identity) but no current
-            # execution id (the packaging phase after its worker exited)
-            # cannot record a deliberate stop at all.
+            # teardown or write, from the locked row's status and execution
+            # ID alone. The dashboard's drag-and-drop and the CLI send no
+            # worker_execution_id, so the row's current execution id drives
+            # the move; a supplied value (an empty string included) must
+            # match it. A row with no current execution id — residual stop
+            # evidence or the normal post-reap packaging row (awaiting_pr
+            # set, no PID or identity) alike — cannot record a deliberate
+            # stop at all.
             has_current_execution = isinstance(
                 current_worker_execution_id, str
             ) and bool(current_worker_execution_id)
+            # The requeue direction is exempt: an operator Move to Todo of a
+            # bare row writes no stop evidence at all (the todo transition
+            # cleans the row), which the legacy-packaging-handoff requeue
+            # contract pins. Every other status/assignee change needs a
+            # confirmed stop this row cannot record.
             if (
                 (new_status != "running" or resolved_assignee != curr["assignee"])
-                and current_worker_is_tracked
+                and new_status != "todo"
                 and not has_current_execution
             ):
                 raise HTTPException(
@@ -3007,7 +3014,7 @@ def move_task(
                     ),
                 )
             if (
-                req.worker_execution_id
+                req.worker_execution_id is not None
                 and has_current_execution
                 and req.worker_execution_id != current_worker_execution_id
             ):
@@ -3073,10 +3080,32 @@ def move_task(
                             worker_teardown_snapshot=worker_teardown_snapshot,
                             defer_cleanup=True,
                         )
-                    except WorkerTeardownUnconfirmed:
-                        if not stop_handoff_for_human:
-                            raise
-                        return False
+                    except WorkerTeardownUnconfirmed as exc:
+                        if stop_handoff_for_human:
+                            return False
+                        if (
+                            operator_move
+                            and prev_status == "running"
+                            and getattr(exc, "is_stop_marker_error", False)
+                        ):
+                            # The route's own stop refused at its stop-marker
+                            # write, before any signal, transition or write;
+                            # answer 409 with the refusal's own message
+                            # instead of a raw server error. Narrow: a
+                            # refusal outside this running-row move (a
+                            # triage move's marker failure), or one raised
+                            # after the signal attempt (the worker remained
+                            # alive; a race after a confirmed stop), keeps
+                            # its raw signal.
+                            raise HTTPException(
+                                status_code=409,
+                                detail=str(exc)
+                                or (
+                                    "The worker stop for this move was "
+                                    "refused; nothing was changed."
+                                ),
+                            ) from exc
+                        raise
 
                 if pending_worker_stop is not None or quarantine_execution_ids:
                     if pending_worker_stop is not None and (
