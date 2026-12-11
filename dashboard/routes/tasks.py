@@ -27,10 +27,16 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BeforeValidator
 
 try:
-    from ...dispatcher.process_manager import database_path_for_connection
+    from ...dispatcher.process_manager import (
+        WorkerTeardownUnconfirmed,
+        database_path_for_connection,
+    )
     from ..pipeline_status import apply_status, read_facts, worker_active
 except ImportError:
-    from dispatcher.process_manager import database_path_for_connection
+    from dispatcher.process_manager import (  # type: ignore
+        WorkerTeardownUnconfirmed,
+        database_path_for_connection,
+    )
     from dashboard.pipeline_status import apply_status, read_facts, worker_active
 
 try:
@@ -90,19 +96,6 @@ except (ImportError, ValueError):
         from dispatcher import transition_task  # type: ignore
     except (ImportError, ValueError):
         transition_task = None
-
-try:
-    from ...dispatcher.process_manager import (
-        WorkerTeardownUnconfirmed as _WorkerTeardownUnconfirmed,
-    )
-except (ImportError, ValueError):
-    try:
-        from dispatcher.process_manager import (  # type: ignore
-            WorkerTeardownUnconfirmed as _WorkerTeardownUnconfirmed,
-        )
-    except (ImportError, ValueError):
-        _WorkerTeardownUnconfirmed = None
-
 
 try:
     from ...dispatcher.worker_handoff import (
@@ -2204,6 +2197,61 @@ def _legacy_manual_close_renewal_event(
     return None
 
 
+def _operator_running_move_execution_conflict(
+    status: object, worker_execution_id: object
+) -> str | None:
+    """The missing-execution refusal for an operator move of a running row.
+
+    Decided from the row's status and current execution id alone — never from
+    residual worker evidence or the target status. A running row without a
+    current execution id cannot record the confirmed worker stop every move
+    out of it depends on (a same-status move would still rewrite packaging
+    state such as ``awaiting_pr``), so the move is refused before any
+    teardown, lookup or write, naming Recover as the way to requeue.
+    """
+    if status != "running" or (
+        isinstance(worker_execution_id, str) and worker_execution_id
+    ):
+        return None
+    return (
+        "The task has no current worker execution, so this move cannot "
+        "record a confirmed worker stop; nothing was changed. Use Recover "
+        "to requeue the task."
+    )
+
+
+def _row_diverged_from_teardown_snapshot(
+    cursor: sqlite3.Cursor, task_id: str, snapshot: dict[str, Any]
+) -> bool:
+    """Whether the row moved under the route's own confirmed worker stop.
+
+    Mirrors the teardown-snapshot check inside ``transition_task``: only that
+    check refuses because the row changed after the stop (the replacement-
+    worker race), so divergence here identifies it without matching message
+    text. ``worker_pid`` and ``started_at`` are compared only when present in
+    the snapshot, exactly as the transition compares them.
+    """
+    cursor.execute(
+        "SELECT status, assignee, metadata, worker_pid, started_at "
+        "FROM tasks WHERE id = ?",
+        (task_id,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return True
+    if (
+        row["status"] != snapshot["status"]
+        or row["assignee"] != snapshot["assignee"]
+        or row["metadata"] != snapshot["metadata"]
+    ):
+        return True
+    if "worker_pid" in snapshot and row["worker_pid"] != snapshot["worker_pid"]:
+        return True
+    if "started_at" in snapshot and row["started_at"] != snapshot["started_at"]:
+        return True
+    return False
+
+
 @router.post("/tasks/{task_id}/move")
 def move_task(
     task_id: str,
@@ -2281,6 +2329,15 @@ def move_task(
                 done_meta = {}
             if not isinstance(done_meta, dict):
                 done_meta = {}
+            # The locked row's execution conflict outranks the GitHub
+            # authorization below: without a current execution id the move
+            # cannot proceed at all, so report that instead of an
+            # authorization failure it would never reach.
+            execution_conflict = _operator_running_move_execution_conflict(
+                done_snapshot["status"], done_meta.get("worker_execution_id")
+            )
+            if execution_conflict is not None:
+                raise HTTPException(status_code=409, detail=execution_conflict)
             _require_checkout_provisioned(done_meta, "moving this task")
             renew_close = False
             if done_snapshot["status"] == "done" and done_snapshot["pr_url"]:
@@ -2957,32 +3014,25 @@ def move_task(
         if operator_move and prev_status == "running":
             # Decide the operator contract for a running row before any stop
             # handling, teardown or write, from the locked row's status and
-            # execution ID alone — not from residual worker evidence. The
-            # dashboard's drag-and-drop and the CLI send no
-            # worker_execution_id, so the row's current execution id drives
-            # the move; a supplied value (an empty string or JSON null
-            # included) must match it. A row with no current execution id —
-            # residual stop evidence or the normal post-reap packaging row
-            # (awaiting_pr set, no PID or identity) alike — cannot record a
-            # deliberate stop at all, and every move out of the row, the
-            # requeue to Todo included, answers 409 naming Recover.
-            has_current_execution = isinstance(
-                current_worker_execution_id, str
-            ) and bool(current_worker_execution_id)
-            if (
-                new_status != "running" or resolved_assignee != curr["assignee"]
-            ) and not has_current_execution:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The task has no current worker execution, so this "
-                        "move cannot record a confirmed worker stop; nothing "
-                        "was changed. Use Recover to requeue the task."
-                    ),
-                )
+            # execution ID alone — not from residual worker evidence and not
+            # from the target status: a same-status move would still rewrite
+            # packaging state such as awaiting_pr. The dashboard's
+            # drag-and-drop and the CLI send no worker_execution_id, so the
+            # row's current execution id drives the move; a supplied value
+            # (an empty string or JSON null included) must match it. A row
+            # with no current execution id — residual stop evidence or the
+            # normal post-reap packaging row (awaiting_pr set, no PID or
+            # identity) alike — cannot record a deliberate stop at all, and
+            # every move, the requeue to Todo included, answers 409 naming
+            # Recover. A tracked agent's own running report is acknowledged
+            # earlier above as a distinct case.
+            execution_conflict = _operator_running_move_execution_conflict(
+                prev_status, current_worker_execution_id
+            )
+            if execution_conflict is not None:
+                raise HTTPException(status_code=409, detail=execution_conflict)
             if (
                 "worker_execution_id" in req.model_fields_set
-                and has_current_execution
                 and req.worker_execution_id != current_worker_execution_id
             ):
                 raise HTTPException(
@@ -3031,7 +3081,6 @@ def move_task(
                 try:
                     from ...dispatcher import stop_task_worker
                     from ...dispatcher.process_manager import (
-                        WorkerTeardownUnconfirmed,
                         cleanup_stopped_task_worker,
                         resolve_quarantined_worker_stop,
                     )
@@ -3039,7 +3088,6 @@ def move_task(
                     try:
                         from dispatcher import stop_task_worker  # type: ignore
                         from dispatcher.process_manager import (  # type: ignore
-                            WorkerTeardownUnconfirmed,
                             cleanup_stopped_task_worker,
                             resolve_quarantined_worker_stop,
                         )
@@ -3279,17 +3327,24 @@ def move_task(
                         expected_assignee=curr["assignee"],
                         caller_managed_transaction=worker_teardown_done,
                     )
-                except _WorkerTeardownUnconfirmed as exc:
+                except WorkerTeardownUnconfirmed as exc:
                     # The no-current-execution state is answered above, before
                     # any teardown or write. Every other refusal of this
                     # running-row move (the pending-outcome guard, marker
                     # failures) answers 409 with its own message instead of
                     # telling callers to send an execution id, which cannot
-                    # resolve a different guard. Refusals outside that move
-                    # keep their raw signal: other statuses are unchanged, and
-                    # a refusal after the route stopped the worker itself is a
-                    # race that must stay loud.
-                    if prev_status != "running" or worker_teardown_done:
+                    # resolve a different guard. One refusal stays loud: a row
+                    # that no longer matches the teardown snapshot of the
+                    # route's own confirmed stop is the replacement-worker
+                    # race raised by the snapshot check inside the transition.
+                    # Refusals outside a running-row move keep their raw
+                    # signal: other statuses are unchanged.
+                    if prev_status != "running" or (
+                        worker_teardown_done
+                        and _row_diverged_from_teardown_snapshot(
+                            cursor, task_id, worker_teardown_snapshot
+                        )
+                    ):
                         raise
                     conn.rollback()
                     raise HTTPException(

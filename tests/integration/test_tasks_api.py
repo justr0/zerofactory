@@ -2406,46 +2406,46 @@ def _windows_worker_identity(initialized_db, pid=4242):
     }
 
 
-def test_move_running_without_current_execution_returns_409(
-    api_client, create_task, initialized_db, monkeypatch
+def _seed_running_row_without_execution(
+    task_id, initialized_db, monkeypatch, *, detached, pr_url=None
 ):
-    """A running row with no current worker execution cannot record a stop."""
+    """Seed a running row that carries no current worker execution.
+
+    detached: the normal post-reap packaging row — awaiting_pr set, no PID,
+    worker identity or execution id. Otherwise the residual-evidence variant:
+    the dashboard process still holds the exited builder's registry handle
+    (pre-reap packaging handoff) while the row has no execution id.
+    """
     from dispatcher import process_manager as pm
 
-    def seed_detached(task_id):
-        # The normal post-reap packaging row: awaiting_pr set, no PID,
-        # worker identity or execution id.
-        with get_db_conn() as conn, conn:
-            conn.execute(
-                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
-                "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
-                (1_800_000_000, json.dumps({"awaiting_pr": True}), task_id),
-            )
-
-    def seed_residual(task_id):
-        # The dashboard process still holds the exited builder's registry
-        # handle (pre-reap packaging handoff), while the task row has no
-        # execution id.
+    if detached:
+        metadata = {"awaiting_pr": True}
+    else:
         identity = _windows_worker_identity(initialized_db)
         proc = SimpleNamespace(pid=identity["pid"])
         pm._set_active_worker_db_identity(proc, initialized_db, identity)
         monkeypatch.setitem(pm._active_workers, task_id, proc)
-        with get_db_conn() as conn, conn:
-            conn.execute(
-                "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
-                "worker_pid = NULL, started_at = ?, metadata = ? WHERE id = ?",
-                (
-                    1_800_000_000,
-                    json.dumps({"worker_process_identity": identity}),
-                    task_id,
-                ),
-            )
+        metadata = {"worker_process_identity": identity}
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', assignee = 'zf-builder', "
+            "worker_pid = NULL, started_at = ?, metadata = ?, pr_url = ? "
+            "WHERE id = ?",
+            (1_800_000_000, json.dumps(metadata), pr_url, task_id),
+        )
 
-    terminate = Mock()
-    monkeypatch.setattr(pm, "terminate_worker_process", terminate)
-    for seed in (seed_detached, seed_residual):
+
+def test_move_running_without_current_execution_returns_409(
+    api_client, create_task, attach_builder_execution, initialized_db, monkeypatch
+):
+    """A running row with no current worker execution cannot record a stop."""
+    from dispatcher import process_manager as pm
+
+    for detached in (True, False):
         task_id, url = create_task("Move without current execution")
-        seed(task_id)
+        _seed_running_row_without_execution(
+            task_id, initialized_db, monkeypatch, detached=detached
+        )
         before = _task_snapshot(api_client, task_id, url)
         for payload in (
             {"status": "blocked", "assignee": "human", "actor": "user"},
@@ -2474,7 +2474,7 @@ def test_move_running_without_current_execution_returns_409(
             "zf-builder",
         )
         assert (after_task, after_activity) == before[:2]
-    terminate.assert_not_called()
+    pm.terminate_worker_process.assert_not_called()
 
 
 def test_move_running_with_stored_execution_id_operator_contract(
@@ -2542,6 +2542,110 @@ def test_move_running_with_stored_execution_id_operator_contract(
         terminate.assert_not_called()
 
 
+CONTRACT_MATRIX_PR_URL = "https://github.com/justr0/zerofactory/pull/199"
+
+
+@pytest.mark.parametrize(
+    ("row_state", "target_status", "field"),
+    [
+        (row_state, target_status, field)
+        for row_state, fields in (
+            ("detached", ("absent", "empty", "null", "stale")),
+            ("residual", ("absent", "empty", "null", "stale")),
+            ("live", ("absent", "empty", "null", "stale", "exact")),
+        )
+        for target_status in ("blocked", "todo", "done", "running")
+        for field in fields
+    ],
+)
+def test_move_running_operator_contract_matrix(
+    api_client,
+    create_task,
+    attach_builder_execution,
+    initialized_db,
+    monkeypatch,
+    row_state,
+    target_status,
+    field,
+):
+    """One operator contract for running rows, whichever path the move takes.
+
+    A running row without a current worker execution answers 409 naming
+    Recover before any teardown, GitHub lookup or write, for every target and
+    every supplied value, leaving the packaging metadata intact. A live
+    worker's move is driven by the row's current execution id; every supplied
+    value must match it.
+    """
+    from dispatcher import process_manager as pm
+    from dispatcher import scheduler as dispatcher_scheduler
+
+    task_id, url = create_task("Operator move contract matrix")
+    if row_state == "live":
+        attach_builder_execution(
+            task_id,
+            "execution-current",
+            worker_process_identity=_windows_worker_identity(initialized_db),
+        )
+    else:
+        _seed_running_row_without_execution(
+            task_id, initialized_db, monkeypatch, detached=(row_state == "detached")
+        )
+    terminate = pm.terminate_worker_process
+    terminate.reset_mock()
+    if target_status == "done":
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET pr_url = ? WHERE id = ?",
+                (CONTRACT_MATRIX_PR_URL, task_id),
+            )
+        # The linked PR cannot be verified; authorization fails for every
+        # request that reaches it.
+        monkeypatch.setattr(
+            dispatcher_scheduler,
+            "_authorize_manual_pr_close",
+            lambda task_id, pr_url: None,
+        )
+
+    payload = {"status": target_status, "actor": "user"}
+    if target_status == "blocked":
+        payload["assignee"] = "human"
+    if field != "absent":
+        payload["worker_execution_id"] = {
+            "empty": "",
+            "null": None,
+            "stale": "execution-stale",
+            "exact": "execution-current",
+        }[field]
+
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json=payload)
+    if row_state != "live":
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "no current worker execution" in detail
+        assert "Recover" in detail
+        # Nothing about the row changes: status, assignee, packaging
+        # metadata such as awaiting_pr, and no activity row for the move.
+        assert _task_snapshot(api_client, task_id, url) == before
+        terminate.assert_not_called()
+    elif target_status == "done":
+        # The row keeps its execution id, so the move reaches the GitHub
+        # preflight, which refuses before any teardown or write.
+        assert res.status_code == 409, res.text
+        assert "Could not verify the linked GitHub pull request" in res.json()["detail"]
+        assert _task_snapshot(api_client, task_id, url) == before
+        terminate.assert_not_called()
+    elif field in ("absent", "exact"):
+        assert res.raise_for_status().json()["status"] == target_status
+    else:
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert "does not match" in detail
+        assert "current worker execution" in detail
+        assert _task_snapshot(api_client, task_id, url) == before
+        terminate.assert_not_called()
+
+
 def test_move_running_other_teardown_refusal_returns_its_own_409(
     api_client, create_task, attach_builder_execution, initialized_db
 ):
@@ -2566,6 +2670,40 @@ def test_move_running_other_teardown_refusal_returns_its_own_409(
         f"{url}/move",
         json={"status": "blocked", "assignee": "human", "actor": "user"},
     )
+    assert res.status_code == 409, res.text
+    detail = res.json()["detail"]
+    assert "requires confirmed teardown" in detail
+    assert "worker_execution_id" not in detail
+    after_task, after_activity, _ = _task_snapshot(api_client, task_id, url)
+    assert (after_task, after_activity) == before[:2]
+
+
+def test_move_todo_stale_pending_outcome_returns_its_own_409(
+    api_client, create_task, attach_builder_execution, initialized_db
+):
+    """A stale pending outcome refuses Move to Todo with its own 409, not 500.
+
+    The route's stop succeeds, so the refusal comes from the transition's
+    pending-outcome guard: the stored outcome no longer belongs to the
+    current execution. The row and its activity are unchanged.
+    """
+    task_id, url = create_task("Move to todo refused by the stale pending outcome")
+    attach_builder_execution(
+        task_id,
+        "execution-current",
+        worker_process_identity=_windows_worker_identity(initialized_db),
+        pending_worker_transition={
+            "status": "blocked",
+            "blocked_reason": None,
+            "target_assignee": "human",
+            "metadata_patch": {},
+            "actor": "zf-builder",
+            "comment": None,
+            "worker_execution_id": "execution-stale",
+        },
+    )
+    before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(f"{url}/move", json={"status": "todo", "actor": "user"})
     assert res.status_code == 409, res.text
     detail = res.json()["detail"]
     assert "requires confirmed teardown" in detail
