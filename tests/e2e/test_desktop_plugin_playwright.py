@@ -84,8 +84,14 @@ HOST_HTML = r"""<!doctype html>
     window.__HERMES_PLUGIN_SDK__ = {
       ROUTES_AREA: "routes",
       SIDEBAR_NAV_AREA: "sidebar.nav",
+      host: {
+        navigate(path) {
+          window.__ZF_TEST__.navigations.push(path);
+        },
+      },
     };
     window.__ZF_TEST__ = {
+      navigations: [],
       restCalls: [],
       contributions: [],
       disposers: [],

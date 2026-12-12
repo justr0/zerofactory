@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { timeAgo } from "../utils/formatters.js";
 import { AGENT_META, API_BASE } from "../constants.js";
-import { fetchJSON } from "../sdk.js";
+import { fetchJSON, navigate } from "../sdk.js";
+import { createChatLink } from "../host/chatLink.mjs";
 
 export function SessionsView(props) {
   const {
@@ -526,10 +527,7 @@ export function SessionsView(props) {
                     }
                   }
 
-                  const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
-                    ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
-                    : "";
-                  const chatUrl = basePath + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : "");
+                  const chatLink = createChatLink(s.session_id, s.agent, navigate);
 
                   return React.createElement(
                     "div",
@@ -693,12 +691,13 @@ export function SessionsView(props) {
                           "• updated " + lastUpdateStr
                         )
                       ),
-                      React.createElement(
+                      chatLink && React.createElement(
                         "a",
                         {
-                          href: chatUrl,
-                          target: "_blank",
-                          rel: "noreferrer",
+                          href: chatLink.href,
+                          onClick: chatLink.onClick,
+                          target: chatLink.target,
+                          rel: chatLink.rel,
                           className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
                         },
                         "Open Chat ↗"
