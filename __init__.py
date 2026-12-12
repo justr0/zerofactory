@@ -1338,14 +1338,25 @@ def register(ctx: Any):
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
             reason = getattr(args, "reason", None)
             assignee = getattr(args, "assignee", None)
+            supplied_execution_id = getattr(args, "execution_id", None)
+            resolved_execution_id = (
+                resolve_worker_execution_id(supplied_execution_id, actor=actor)
+                if actor.startswith("zf-")
+                else supplied_execution_id
+            )
+            # Operator values are compared verbatim; only a flagless request
+            # leaves the field unset. Agent reports keep token fallback.
+            execution_id_kwargs = (
+                {"worker_execution_id": resolved_execution_id}
+                if resolved_execution_id is not None
+                else {}
+            )
             req = TaskMove(
                 status=args.status,
                 actor=actor,
                 reason=reason,
                 assignee=assignee,
-                worker_execution_id=resolve_worker_execution_id(
-                    getattr(args, "execution_id", None), actor=actor
-                ),
+                **execution_id_kwargs,
                 no_pr=bool(getattr(args, "no_pr", False)),
             )
             res = _move_task(args.task_id, req)
@@ -1496,13 +1507,24 @@ def register(ctx: Any):
                 if getattr(args, "reason_file", None) is not None
                 else args.reason
             )
+            supplied_execution_id = getattr(args, "execution_id", None)
+            resolved_execution_id = (
+                resolve_worker_execution_id(supplied_execution_id, actor=actor)
+                if actor.startswith("zf-")
+                else supplied_execution_id
+            )
+            # Operator values are compared verbatim; only a flagless request
+            # leaves the field unset. Agent reports keep token fallback.
+            execution_id_kwargs = (
+                {"worker_execution_id": resolved_execution_id}
+                if resolved_execution_id is not None
+                else {}
+            )
             req = TaskMove(
                 status="blocked",
                 actor=actor,
                 reason=reason,
-                worker_execution_id=resolve_worker_execution_id(
-                    getattr(args, "execution_id", None), actor=actor
-                ),
+                **execution_id_kwargs,
             )
             res = _move_task(args.task_id, req)
             if res.get("ignored"):

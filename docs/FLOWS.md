@@ -86,6 +86,15 @@ Only a matching `active_session_id` marks a session ongoing. Fresh
 packaging does not. `POST /tasks/{task_id}/stop` accepts that ID as optional
 `expected_execution_id`. A stale or unconfirmed execution returns 409 without
 stopping it; refresh before retrying. Omission retains legacy behavior.
+`POST /tasks/{task_id}/move` answers 409 without changing anything when the
+target is a `running` row that has no current worker execution (the packaging
+phase after its worker exited): the message says so and names **Recover** as
+the way to requeue it, whether or not the request carries
+`worker_execution_id`. For a task with a live worker, operator moves need no
+`worker_execution_id` (the row's current ID is used, and a supplied value must
+match it); agents keep sending theirs. Any other teardown refusal, such as the
+pending-outcome guard, answers 409 with its own message instead of a server
+error.
 Existing lanes, session history and auto-merge badges do not prove activity
 or merge readiness; **Check PR** asks the operator to verify GitHub state.
 
