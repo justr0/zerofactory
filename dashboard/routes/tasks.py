@@ -2355,67 +2355,72 @@ def move_task(
                         status_code=400,
                         detail="--no-pr is only valid for a human closing a task without a PR",
                     )
-                if no_pr_error is None and preflight_refusal is None:
+                if preflight_refusal is None:
                     try:
                         _require_checkout_provisioned(done_meta, "moving this task")
                     except HTTPException as exc:
                         # This refusal is returned only after the locked
                         # execution check below.
                         preflight_refusal = exc
-                renew_close = False
-                if (
-                    done_snapshot is not None
-                    and done_snapshot["status"] == "done"
-                    and done_snapshot["pr_url"]
-                ):
-                    close_request = done_meta.get("close_pr")
-                    pending = done_meta.get("terminal_pr_cleanup")
-                    authorization = (
-                        pending
-                        if isinstance(pending, dict) and pending.get("manual") is True
-                        else close_request
-                    )
-                    pin = (
-                        authorization.get("manual_pr_id")
-                        if isinstance(authorization, dict)
-                        else None
-                    )
-                    renew_close = bool(close_request) and not (
-                        isinstance(pin, str) and pin.strip()
-                    )
-                    if not close_request and pending is False:
-                        if "manual_close_renewal_pr" in done_meta:
-                            renew_close = (
-                                done_meta["manual_close_renewal_pr"]
-                                == done_snapshot["pr_url"]
+                    else:
+                        renew_close = False
+                        if (
+                            done_snapshot["status"] == "done"
+                            and done_snapshot["pr_url"]
+                        ):
+                            close_request = done_meta.get("close_pr")
+                            pending = done_meta.get("terminal_pr_cleanup")
+                            authorization = (
+                                pending
+                                if isinstance(pending, dict)
+                                and pending.get("manual") is True
+                                else close_request
                             )
-                        else:
-                            legacy_renewal_event = _legacy_manual_close_renewal_event(
-                                cursor, task_id
+                            pin = (
+                                authorization.get("manual_pr_id")
+                                if isinstance(authorization, dict)
+                                else None
                             )
-                            renew_close = legacy_renewal_event is not None
-                if (
-                    no_pr_error is None
-                    and preflight_refusal is None
-                    and done_snapshot["pr_url"]
-                    and (done_snapshot["status"] != "done" or renew_close)
-                ):
-                    try:
-                        from ...dispatcher.scheduler import _authorize_manual_pr_close
-                    except (ImportError, ValueError):
-                        from dispatcher.scheduler import _authorize_manual_pr_close
+                            renew_close = bool(close_request) and not (
+                                isinstance(pin, str) and pin.strip()
+                            )
+                            if not close_request and pending is False:
+                                if "manual_close_renewal_pr" in done_meta:
+                                    renew_close = (
+                                        done_meta["manual_close_renewal_pr"]
+                                        == done_snapshot["pr_url"]
+                                    )
+                                else:
+                                    legacy_renewal_event = (
+                                        _legacy_manual_close_renewal_event(
+                                            cursor, task_id
+                                        )
+                                    )
+                                    renew_close = legacy_renewal_event is not None
+                        if done_snapshot["pr_url"] and (
+                            done_snapshot["status"] != "done" or renew_close
+                        ):
+                            try:
+                                from ...dispatcher.scheduler import (
+                                    _authorize_manual_pr_close,
+                                )
+                            except (ImportError, ValueError):
+                                from dispatcher.scheduler import (
+                                    _authorize_manual_pr_close,
+                                )
 
-                    close_authorization = _authorize_manual_pr_close(
-                        task_id, done_snapshot["pr_url"]
-                    )
-                    if close_authorization is None:
-                        # Defer the out-of-lock GitHub refusal until after the
-                        # locked execution check, which may observe a detach.
-                        preflight_refusal = HTTPException(
-                            status_code=409,
-                            detail="Could not verify the linked GitHub pull request. "
-                            "Check the PR link and GitHub access, then move to Done again.",
-                        )
+                            close_authorization = _authorize_manual_pr_close(
+                                task_id, done_snapshot["pr_url"]
+                            )
+                            if close_authorization is None:
+                                # Defer the out-of-lock GitHub refusal until
+                                # after the locked execution check, which may
+                                # observe a detach.
+                                preflight_refusal = HTTPException(
+                                    status_code=409,
+                                    detail="Could not verify the linked GitHub pull request. "
+                                    "Check the PR link and GitHub access, then move to Done again.",
+                                )
         # Serialize the ownership check with checkout provisioning and the move.
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute(move_query, (task_id,))
@@ -2850,7 +2855,7 @@ def move_task(
             meta_updated = True
 
         if effective_status == "done":
-            if wants_packaging:
+            if is_packaging_completion_report:
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
                     meta_updated = True

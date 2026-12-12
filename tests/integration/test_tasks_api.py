@@ -2510,18 +2510,15 @@ def test_move_running_operator_contract_matrix(
             assert "pending_checkout_add" not in seeded_meta
     terminate = pm.terminate_worker_process
     terminate.reset_mock()
+    authorize = Mock(return_value=None)
     if target_status == "done":
         with get_db_conn() as conn, conn:
             conn.execute(
                 "UPDATE tasks SET pr_url = ? WHERE id = ?",
                 (CONTRACT_MATRIX_PR_URL, task_id),
             )
-        # The linked PR cannot be verified; authorization fails for every
-        # request that reaches it.
         monkeypatch.setattr(
-            dispatcher_scheduler,
-            "_authorize_manual_pr_close",
-            lambda task_id, pr_url: None,
+            dispatcher_scheduler, "_authorize_manual_pr_close", authorize
         )
 
     payload = {"status": target_status, "actor": "user"}
@@ -2558,6 +2555,10 @@ def test_move_running_operator_contract_matrix(
             assert "current worker execution" in detail
         assert _task_snapshot(api_client, task_id, url) == before
         terminate.assert_not_called()
+        if row_state == "live" and field in ("absent", "exact"):
+            authorize.assert_called_once_with(task_id, CONTRACT_MATRIX_PR_URL)
+        else:
+            authorize.assert_not_called()
     elif field in ("absent", "exact"):
         assert res.raise_for_status().json()["status"] == target_status
         if target_status in ("blocked", "todo"):
@@ -2815,37 +2816,34 @@ def test_move_done_detach_during_authorization_reports_execution_conflict(
             (CONTRACT_MATRIX_PR_URL, task_id),
         )
 
+    detached_snapshot = []
+
     def authorize_and_detach(task_id, pr_url):
         with get_db_conn() as conn, conn:
-            row = conn.execute(
-                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()
-            meta = json.loads(row["metadata"])
-            meta.pop("worker_execution_id", None)
             conn.execute(
-                "UPDATE tasks SET metadata = ? WHERE id = ?",
-                (json.dumps(meta), task_id),
+                "UPDATE tasks SET worker_pid = NULL, started_at = ?, metadata = ? "
+                "WHERE id = ?",
+                (1_800_000_000, json.dumps({"awaiting_pr": True}), task_id),
             )
+        detached_snapshot.append(_task_snapshot(api_client, task_id, url))
         return {"manual_pr_id": 199} if authorized else None
 
     monkeypatch.setattr(
         dispatcher_scheduler, "_authorize_manual_pr_close", authorize_and_detach
     )
 
-    before = _task_snapshot(api_client, task_id, url)
     res = api_client.post(f"{url}/move", json={"status": "done", "actor": "user"})
     assert res.status_code == 409, res.text
     detail = res.json()["detail"]
     assert "no current worker execution" in detail
     assert "Recover" in detail
     # The only change is the simulated detach itself: the move wrote nothing.
-    saved = _persisted_task(task_id)
-    assert saved["status"] == "running"
-    assert json.loads(saved["metadata"]) == {
-        "worker_process_identity": {"pid": 4242},
-        "worker_pid": 4242,
-    }
-    assert _persisted_activity(task_id) == before[1]
+    assert len(detached_snapshot) == 1
+    detached_task = detached_snapshot[0][0]
+    assert detached_task["status"] == "running"
+    assert detached_task["worker_pid"] is None
+    assert json.loads(detached_task["metadata"]) == {"awaiting_pr": True}
+    assert _task_snapshot(api_client, task_id, url) == detached_snapshot[0]
 
 
 def test_move_running_other_teardown_refusal_returns_its_own_409(
