@@ -2534,6 +2534,11 @@ def test_move_running_operator_contract_matrix(
 
     before = _task_snapshot(api_client, task_id, url)
     res = api_client.post(f"{url}/move", json=payload)
+    if target_status == "done":
+        if row_state == "live" and field in ("absent", "exact"):
+            authorize.assert_called_once_with(task_id, CONTRACT_MATRIX_PR_URL)
+        else:
+            authorize.assert_not_called()
     if row_state != "live":
         assert res.status_code == 409, res.text
         detail = res.json()["detail"]
@@ -2555,10 +2560,6 @@ def test_move_running_operator_contract_matrix(
             assert "current worker execution" in detail
         assert _task_snapshot(api_client, task_id, url) == before
         terminate.assert_not_called()
-        if row_state == "live" and field in ("absent", "exact"):
-            authorize.assert_called_once_with(task_id, CONTRACT_MATRIX_PR_URL)
-        else:
-            authorize.assert_not_called()
     elif field in ("absent", "exact"):
         assert res.raise_for_status().json()["status"] == target_status
         if target_status in ("blocked", "todo"):
