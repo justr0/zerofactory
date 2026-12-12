@@ -1854,6 +1854,11 @@ def test_batch_timeout_wins_over_later_worker_transition(
                 assert saved["operator_note"] == "patched during teardown"
             assert row["blocked_reason"] == saved["blocked_reason"] == reason
             assert saved["blocked_reason_type"] == "stuck"
+            assert saved["previous_execution_turn"] == {
+                "worker_execution_id": execution_id,
+                "profile": "zf-orchestrator",
+                "anchor": now,
+            }
             assert saved["sessions"][0]["status"] == "timed_out"
             assert "pending_worker_timeout" not in saved
             assert "pending_worker_transition" not in saved

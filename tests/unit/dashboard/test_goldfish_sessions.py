@@ -263,7 +263,7 @@ def test_profile_resolver_failure_preserves_worker_cleanup_and_dispatch(monkeypa
         "human-rollback",
     ],
 )
-def test_stop_and_human_hold_finalize_only_a_late_session_of_the_confirmed_execution(
+def test_stop_and_human_hold_leave_token_bound_late_sessions_open(
     api_client, default_board, initialized_db, tmp_path, monkeypatch, result
 ):
     import dispatcher
@@ -456,9 +456,7 @@ def test_stop_and_human_hold_finalize_only_a_late_session_of_the_confirmed_execu
         assert response.status_code == 200, response.text
         assert response.json()["ok"] is True
         assert task_state()[:2] == ("blocked", None)
-        assert profile_reads == (
-            ["zf-goldfish"] if has_attachment else list(tasks_routes.AGENT_ROLES)
-        )
+        assert profile_reads == []
         cleanup_worker.assert_called_once()
         assert cleanup_worker.call_args.kwargs["execution_id"] == execution_id
 
@@ -481,8 +479,6 @@ def test_stop_and_human_hold_finalize_only_a_late_session_of_the_confirmed_execu
                 "SELECT id FROM sessions WHERE ended_at IS NOT NULL"
             )
         }
-    assert ended == (
-        {"current"} if result in ("confirmed", "reassigned", "fallback") else set()
-    )
+    assert ended == set()
     with sqlite3.connect(other_state_db) as conn:
         assert conn.execute("SELECT ended_at FROM sessions").fetchone()[0] is None

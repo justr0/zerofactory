@@ -43,7 +43,8 @@ from .session_turns import (
     LIVE_TURN_WAIT_SECONDS,
     TURN_FENCE_KEY,
     ensure_previous_turn_is_over,
-    fence_payload,
+    ensure_retired_execution_fence,
+    execution_may_have_started,
     read_turn_fence,
 )
 from .state_machine import transition_task
@@ -578,8 +579,20 @@ def _write_reaped_task(
     block: bool,
     batch_timeout: bool,
     has_worker_pid_column: bool,
+    profile: str | None,
 ) -> bool:
     """Record a non-retrying reap against the exact worker snapshot."""
+    execution_id = _worker_execution_id(meta)
+    pending_timeout = meta.get("pending_worker_timeout")
+    anchor = (
+        pending_timeout.get("timed_out_at")
+        if isinstance(pending_timeout, dict)
+        and pending_timeout.get("worker_execution_id") == execution_id
+        and type(pending_timeout.get("timed_out_at")) is int
+        else now
+    )
+    if execution_may_have_started(meta):
+        ensure_retired_execution_fence(meta, execution_id, profile, anchor)
     # A running or triage task has no active reason, even if it has a stale value.
     next_reason = None
     if block:
@@ -674,15 +687,20 @@ def _failure_turn_verdict(
     fence = read_turn_fence(meta)
     fence_is_new = fence is None or fence["worker_execution_id"] != execution_id
     if fence_is_new:
-        # First sight of this execution at risk: the anchor is fixed here, at the detection the scan uses — never a late handling time.
-        fence = fence_payload(execution_id, profile, intent_anchor or now)
-        meta[TURN_FENCE_KEY] = fence
+        # The first sight of a timed-out execution uses its persisted detection
+        # time; otherwise the original fence anchor never moves.
+        ensure_retired_execution_fence(
+            meta, execution_id, profile, intent_anchor or now
+        )
+        fence = read_turn_fence(meta)
+    if fence is None:
+        return "wait"
     decision = ensure_previous_turn_is_over(
         task_id,
         meta,
         profile,
         now=now,
-        fence=dict(fence, anchor=intent_anchor or fence["anchor"]),
+        fence=fence,
     )
     if decision == "clear":
         return "proceed"
@@ -813,6 +831,7 @@ def _apply_timeout_failure(
                 block=True,
                 batch_timeout=True,
                 has_worker_pid_column=has_worker_pid_column,
+                profile=curr_asgn or None,
             )
             if caller_transaction:
                 conn.execute("RELEASE reaper_timeout_block")
@@ -1938,8 +1957,8 @@ def reap_active_workers(
                 # packaging and the next dispatch even on a clear row: a
                 # follow-up turn can still start after this reap.
                 if worker_execution_id:
-                    meta[TURN_FENCE_KEY] = fence_payload(
-                        worker_execution_id, curr_asgn or None, now
+                    ensure_retired_execution_fence(
+                        meta, worker_execution_id, curr_asgn, now
                     )
                 if egm_spec_pending:
                     meta["awaiting_interview"] = None
@@ -2461,8 +2480,21 @@ def reap_active_workers(
             # when the accepted handoff already stripped the token; the fence's
             # fixed anchor bounds the wait, else this detection.
             fence = read_turn_fence(meta)
-            turn_execution = worker_execution_id or (
-                fence["worker_execution_id"] if fence is not None else None
+            claim_may_have_started = bool(worker_execution_id) and (
+                execution_may_have_started(
+                    meta, column_pid, teardown_snapshot.get("started_at")
+                )
+                or meta.get("spawning_at") is None
+            )
+            turn_execution = (
+                worker_execution_id
+                if claim_may_have_started
+                else (fence["worker_execution_id"] if fence is not None else None)
+            )
+            turn_profile = (
+                curr_asgn or None
+                if claim_may_have_started or fence is None
+                else fence["profile"]
             )
             if turn_execution:
                 turn_verdict = _failure_turn_verdict(
@@ -2470,7 +2502,7 @@ def reap_active_workers(
                     task_id,
                     meta,
                     now,
-                    profile=curr_asgn or None,
+                    profile=turn_profile,
                     reason="Orphaned running task (no active worker process or session)",
                     snapshot=teardown_snapshot,
                     worker_execution_id=turn_execution,
@@ -3585,6 +3617,9 @@ def reap_stuck_tasks(
                                 block=row_status == "running",
                                 batch_timeout=batch_timeout,
                                 has_worker_pid_column=has_worker_pid_column,
+                                profile=(
+                                    str(_row["assignee"]) if _row["assignee"] else None
+                                ),
                             ):
                                 conn.rollback()
                                 deferred_tasks.append(

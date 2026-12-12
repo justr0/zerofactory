@@ -5095,14 +5095,15 @@ def _owns_committed_snapshot(
 
 
 def _task_row_authorized(cursor: sqlite3.Cursor, row: sqlite3.Row | dict) -> bool:
-    """The scanned snapshot still owns the row: no operator move mid-gate."""
+    """Require the full scanned checkout and ownership snapshot to remain current."""
+    where, expected = _review_poll_snapshot(row)
     try:
-        stored = cursor.execute(
-            "SELECT metadata FROM tasks WHERE id = ?", (str(row["id"]),)
-        ).fetchone()
+        return (
+            cursor.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone()
+            is not None
+        )
     except sqlite3.Error:
         return False
-    return stored is not None and stored[0] == row["metadata"]
 
 
 _CHECKOUT_FENCE_ERROR = "task checkout refresh in progress"

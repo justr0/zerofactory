@@ -1578,6 +1578,20 @@ def stop_task_session(
             meta.pop("reviewer_handoff_worker_stop_unconfirmed", None)
             meta.pop("worker_teardown_unconfirmed", None)
 
+        if callable(ensure_retired_execution_fence) and callable(
+            execution_may_have_started
+        ):
+            ensure_retired_execution_fence(
+                meta,
+                stop_execution_id,
+                task.get("assignee"),
+                now,
+                may_have_started=execution_may_have_started(
+                    meta,
+                    worker_teardown_snapshot.get("worker_pid"),
+                    worker_teardown_snapshot.get("started_at"),
+                ),
+            )
         # Finalize ongoing sessions in metadata
         if _mark_task_session_ended is not None:
             meta = _mark_task_session_ended(meta, now, "aborted")
@@ -1748,15 +1762,16 @@ def stop_task_session(
                     "Quarantined worker stop record changed before it could be removed"
                 )
         conn.commit()
-        # The profile database is independent of the task transaction. Only
-        # finalize its session after the task transition has committed.
-        if active_sid:
-            for prof in AGENT_ROLES:
-                _finalize_stopped_profile_session(prof, active_sid, now)
-        elif current_execution_id:
-            _finalize_stopped_execution_session(
-                current_execution_id, stopped_profile, now
-            )
+        # A process stop does not prove the profile's gateway turn stopped.
+        # Keep token-bound transcript rows open for the dispatch turn fence.
+        if stop_execution_id is None:
+            if active_sid:
+                for prof in AGENT_ROLES:
+                    _finalize_stopped_profile_session(prof, active_sid, now)
+            elif current_execution_id:
+                _finalize_stopped_execution_session(
+                    current_execution_id, stopped_profile, now
+                )
 
         for cleanup_pid, cleanup_identity, cleanup_execution_id in stop_cleanup_targets:
             try:
@@ -2735,6 +2750,15 @@ def move_task(
                     meta_updated = True
                 if req.actor == "zf-builder":
                     meta["builder_completion_reported"] = meta["worker_execution_id"]
+                    if current_worker_report and callable(
+                        ensure_retired_execution_fence
+                    ):
+                        ensure_retired_execution_fence(
+                            meta,
+                            current_worker_execution_id,
+                            curr["assignee"],
+                            now,
+                        )
                 # Keep the dispatch token while the worker PID remains attached.
                 # The reaper clears both after confirming the worker has detached.
                 if "close_pr" in meta:
@@ -2988,7 +3012,6 @@ def move_task(
         ):
             return unconfirmed_worker_stop_result()
         worker_cleanup_targets = []
-        stopped_profile = None
         if should_stop_worker:
             if (
                 current_worker_is_tracked
@@ -3134,12 +3157,22 @@ def move_task(
                 worker_cleanup_targets, current_worker_execution_id
             ):
                 return unconfirmed_worker_stop_result()
-            if stop_handoff_for_human:
-                stopped_profile = _attached_worker_profile(
-                    dict(curr), meta, worker_identity_pid
-                )
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
+            if callable(ensure_retired_execution_fence) and callable(
+                execution_may_have_started
+            ):
+                ensure_retired_execution_fence(
+                    meta,
+                    current_worker_execution_id,
+                    curr["assignee"],
+                    now,
+                    may_have_started=execution_may_have_started(
+                        meta,
+                        worker_teardown_snapshot.get("worker_pid"),
+                        worker_teardown_snapshot.get("started_at"),
+                    ),
+                )
             meta.pop("worker_process_identity", None)
             meta.pop("worker_execution_id", None)
             if unconfirmed_worker_occupancy:
@@ -3427,12 +3460,6 @@ def move_task(
                     "Quarantined worker stop record changed before it could be removed"
                 )
         conn.commit()
-        if stop_handoff_for_human:
-            # A linked session ID is only a discovery hint, not proof that
-            # Hermes opened it for this builder execution.
-            _finalize_stopped_execution_session(
-                current_worker_execution_id, stopped_profile, now
-            )
         if worker_teardown_done:
             for (
                 cleanup_pid,

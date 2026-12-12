@@ -2668,7 +2668,7 @@ def test_human_hold_of_unconfirmed_accepted_pr_handoff(
     held_meta = json.loads(held["metadata"])
     just_stopped = held_meta["sessions"][1]
     assert just_stopped["ended_at"] >= started_at
-    assert ended_ids("zf-builder") == {exact_id}
+    assert ended_ids("zf-builder") == set()
     assert ended_ids("zf-reviewer") == set()
     fence = held_meta.pop("previous_execution_turn")
     assert fence["worker_execution_id"] == execution_id

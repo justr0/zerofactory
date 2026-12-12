@@ -70,8 +70,15 @@ def _run_cycle():
 
 
 def _reap_now(now):
-    with get_db_conn() as conn, conn:
-        return reap_active_workers(conn.cursor(), now=now)
+    callbacks = []
+    with get_db_conn() as conn:
+        result = reap_active_workers(
+            conn.cursor(), now=now, post_commit_callbacks=callbacks
+        )
+        conn.commit()
+        for callback in callbacks:
+            callback()
+        return result
 
 
 @pytest.fixture
@@ -584,7 +591,12 @@ def _accepted_handoff(create_task, api_client, live_turn_profile, tmp_path, titl
             (str(tmp_path / "worktree"), task_id),
         )
     _move_done(api_client, task_id, EXECUTION_ID)
+    handoff_fence = _persisted_meta(task_id)[TURN_FENCE_KEY]
+    assert handoff_fence["worker_execution_id"] == EXECUTION_ID
+    assert handoff_fence["profile"] == "zf-builder"
+    assert type(handoff_fence["anchor"]) is int
     assert _reap_builder_exit(task_id, identity, now=T0, retcode=0) == 1
+    assert _persisted_meta(task_id)[TURN_FENCE_KEY] == handoff_fence
     return task_id, db
 
 
@@ -765,22 +777,91 @@ def test_recover_keeps_the_turn_fence_and_dispatch_waits(
     setup_worktree.reset_mock()
     merge.reset_mock()
     spawn.reset_mock()
-    task_id = create_task("Operator requeue records the previous writer")
-    execution_id = uuid.uuid4().hex
-    _attach_builder_worker(task_id, execution_id)
-    db = live_turn_profile(execution_id, last_activity_at=T0 - 5)
-    _set_workspace(task_id, tmp_path)
-    monkeypatch.setattr(dispatcher, "stop_task_worker", MagicMock(return_value=True))
-    moved = api_client.post(
-        f"/api/plugins/zerofactory/tasks/{task_id}/move",
-        json={"status": "todo", "actor": "operator"},
-    )
-    assert moved.status_code == 200, moved.text
-    assert _fence_token(task_id) == execution_id
-
     unstoppable = _FakeGatewaySession()
     unstoppable.stop = lambda session_id: None
     _install_fake_gateway(monkeypatch, unstoppable)
+    for route in ("move", "stop-todo", "stop-recover"):
+        task_id, execution_id = create_task(route), uuid.uuid4().hex
+        _attach_builder_worker(task_id, execution_id)
+        live_turn_profile(execution_id, last_activity_at=T0 - 5)
+        _set_workspace(task_id, tmp_path)
+        monkeypatch.setattr(
+            dispatcher, "stop_task_worker", MagicMock(return_value=True)
+        )
+        monkeypatch.setattr(process_manager, "cleanup_stopped_task_worker", MagicMock())
+        url = (
+            f"/api/plugins/zerofactory/tasks/{task_id}/move"
+            if route == "move"
+            else f"/api/plugins/zerofactory/tasks/{task_id}/stop?to_status="
+            f"{'blocked' if route == 'stop-recover' else 'todo'}"
+        )
+        payload = {"status": "todo", "actor": "operator"} if route == "move" else None
+        response = api_client.post(url, json=payload)
+        assert response.status_code == 200, response.text
+        if route == "stop-recover":
+            assert (
+                api_client.post(
+                    f"/api/plugins/zerofactory/tasks/{task_id}/recover",
+                    json={"actor": "operator"},
+                ).status_code
+                == 200
+            )
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', assignee = 'human' "
+                "WHERE status = 'todo' AND id != ?",
+                (task_id,),
+            )
+        _run_cycle()
+        assert unstoppable.running
+        setup_worktree.assert_not_called()
+        merge.assert_not_called()
+        spawn.assert_not_called()
+        assert _persisted_task(task_id)["status"] == "todo"
+
+    task_id = create_task("Recover preserves a predecessor behind a reserved claim")
+    predecessor_id, reserved_id = uuid.uuid4().hex, uuid.uuid4().hex
+    _attach_orphan_worker(
+        task_id,
+        reserved_id,
+        extra_metadata={
+            "spawning_at": T0 - 300,
+            TURN_FENCE_KEY: _fence(T0 - 10, predecessor_id),
+        },
+        updated_at=T0 - 300,
+    )
+    live_turn_profile(predecessor_id, last_activity_at=T0 - 5)
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/recover",
+        json={"actor": "operator"},
+    )
+    assert response.status_code == 200, response.text
+    assert _fence_token(task_id) == predecessor_id
+    _run_cycle()
+    setup_worktree.assert_not_called()
+    merge.assert_not_called()
+    spawn.assert_not_called()
+    assert _persisted_task(task_id)["status"] == "todo"
+    assert _fence_token(task_id) == predecessor_id
+
+    task_id = create_task("Checkout snapshot changes during stop")
+    execution_id = uuid.uuid4().hex
+    _merge_task_metadata(
+        task_id, {TURN_FENCE_KEY: _fence(execution_id=execution_id)}, status="todo"
+    )
+    _set_workspace(task_id, tmp_path)
+    live_turn_profile(execution_id, last_activity_at=T0 - 5)
+    changed_path = str(tmp_path / "operator-replacement-checkout")
+    session = _install_fake_gateway(monkeypatch, _FakeGatewaySession())
+
+    def move_checkout():
+        response = api_client.patch(
+            f"/api/plugins/zerofactory/tasks/{task_id}",
+            json={"workspace_path": changed_path},
+        )
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setattr(_FakeGatewayClient, "rpc", _rpc_hook(move_checkout))
     with get_db_conn() as conn, conn:
         conn.execute(
             "UPDATE tasks SET status = 'blocked', assignee = 'human' "
@@ -788,18 +869,11 @@ def test_recover_keeps_the_turn_fence_and_dispatch_waits(
             (task_id,),
         )
     _run_cycle()
-    assert (
-        session_turns.scan_execution_turn(
-            execution_id,
-            "zf-builder",
-            anchor_ts=_persisted_meta(task_id)[TURN_FENCE_KEY]["anchor"],
-        )[0]
-        != "clear"
-    )
+    assert not session.running
+    assert _persisted_task(task_id)["workspace_path"] == changed_path
     setup_worktree.assert_not_called()
     merge.assert_not_called()
     spawn.assert_not_called()
-    assert _persisted_task(task_id)["status"] == "todo"
 
 
 def test_spawn_gate_runs_next_to_launch_and_revalidates_the_claim(
@@ -1007,6 +1081,28 @@ def test_orphan_waits_on_detection_parks_past_the_bound_and_stops(
     assert _reap_now(T0) == 1
     row = _persisted_task(task_id)
     assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+
+    task_id = create_task("Orphan reservation preserves the predecessor fence")
+    predecessor_id, reserved_id = uuid.uuid4().hex, uuid.uuid4().hex
+    _attach_orphan_worker(
+        task_id,
+        reserved_id,
+        extra_metadata={
+            "spawning_at": T0 - 300,
+            TURN_FENCE_KEY: _fence(T0 - 10, predecessor_id),
+        },
+        updated_at=T0 - 300,
+    )
+    db = live_turn_profile(predecessor_id, last_activity_at=T0 - 5)
+    unstoppable = _FakeGatewaySession()
+    unstoppable.stop = lambda session_id: None
+    _install_fake_gateway(monkeypatch, unstoppable)
+    assert _reap_now(T0) == 0
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+    assert _fence_token(task_id) == predecessor_id
+    assert _interrupt_call(db, unstoppable, last=True) in unstoppable.calls
+    assert unstoppable.running
 
     # A confirmed stop lets the normal recovery proceed instead of waiting.
     task_id = create_task("Orphan with a stoppable live turn")
