@@ -5,6 +5,7 @@
 // `register(ctx)` runs. So unlike `sdk.js`, this module does not read the
 // global: `fetchJSON` is bound to `ctx.rest` inside `register(ctx)`.
 import { API_BASE } from "./constants.js";
+import { host } from "@hermes/plugin-sdk";
 
 let rest = null;
 
@@ -67,3 +68,7 @@ export const fetchJSON = async (url, options = {}) => {
 // No host utils on Desktop; formatters.js falls back to its local helpers the
 // same way the standalone host does.
 export const utils = {};
+
+// Delegate SPA navigation to the Desktop/Webapp renderer instead of loading a
+// legacy /chat page that those hosts do not serve.
+export const navigate = (path) => host.navigate(path);
