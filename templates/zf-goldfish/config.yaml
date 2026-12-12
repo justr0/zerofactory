@@ -3,7 +3,7 @@ toolsets:
   - file
   - terminal
 agent:
-  max_turns: 30
+  max_turns: 60
   gateway_timeout: 1800
   restart_drain_timeout: 180
   api_max_retries: 3
