@@ -7,15 +7,12 @@ const profile = "zf builder";
 const encodedId = encodeURIComponent(sessionId);
 const encodedProfile = encodeURIComponent(profile);
 
-test("legacy and standalone links preserve the legacy chat URL", () => {
+test("unprefixed legacy links preserve the chat URL", () => {
   delete globalThis.window;
   const legacy = createChatLink(sessionId, profile, null);
   assert.equal(legacy.href, `/chat?resume=${encodedId}&profile=${encodedProfile}`);
   assert.equal(legacy.target, "_blank");
   assert.equal(legacy.rel, "noreferrer");
-
-  // Standalone has no Hermes base path and keeps the same legacy URL.
-  assert.equal(createChatLink(sessionId, profile, null).href, legacy.href);
 });
 
 test("legacy links preserve the Hermes base path", () => {
@@ -30,7 +27,7 @@ test("Desktop links navigate to the encoded session route with its profile", () 
   let destination = null;
   const desktop = createChatLink(sessionId, profile, (path) => { destination = path; });
   const expectedRoute = `/${encodedId}?${new URLSearchParams({ profile }).toString()}`;
-  assert.equal(desktop.href, expectedRoute);
+  assert.equal(desktop.href, `#${expectedRoute}`);
 
   let prevented = false;
   desktop.onClick({ preventDefault() { prevented = true; } });

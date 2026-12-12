@@ -659,3 +659,79 @@ def test_desktop_plugin_host_loads_board_playwright(
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def test_desktop_session_link_uses_native_hash_and_host_navigation_playwright(
+    api_client, default_board, monkeypatch
+):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    if not PLUGIN_JS.is_file():
+        pytest.skip("desktop/plugin.js not built (run npm run build:desktop)")
+
+    monkeypatch.setenv("ZEROFACTORY_DISABLE_DISPATCHER", "1")
+    import profile_manager
+    from dashboard.routes import tasks
+
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
+    session_id = "desktop-session-42"
+    task = api_client.post(
+        "/api/plugins/zerofactory/tasks",
+        json={
+            "title": "Desktop session link",
+            "board_slug": default_board,
+            "status": "running",
+            "assignee": "zf-builder",
+        },
+    ).raise_for_status()
+    task_id = task.json()["id"]
+    seeded_progress = {
+        "has_session": True,
+        "is_alive": True,
+        "sessions": [
+            {
+                "session_id": session_id,
+                "agent": "zf-reviewer",
+                "status": "ongoing",
+                "pid": 12345,
+                "started_at": 1,
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        tasks,
+        "resolve_task_session_progress",
+        lambda row, backfill=False: (
+            seeded_progress
+            if row.get("id") == task_id
+            else {"has_session": False, "sessions": []}
+        ),
+    )
+
+    httpd, thread, port = _start_http_bridge(_build_desktop_host_app())
+    try:
+        with sync_api.sync_playwright() as playwright:
+            launch_kwargs: dict[str, object] = {"headless": True}
+            chromium_bin = _find_chromium_executable()
+            if chromium_bin:
+                launch_kwargs["executable_path"] = chromium_bin
+            browser = playwright.chromium.launch(**launch_kwargs)
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{port}/desktop")
+            page.get_by_text("Desktop session link", exact=True).wait_for(timeout=15000)
+            page.get_by_role("button", name=f"Open task {task_id}:").click()
+            link = page.get_by_role("dialog").get_by_role("link", name="Open Chat ↗")
+            expect = sync_api.expect
+            expect(link).to_have_attribute(
+                "href", f"#/{session_id}?profile=zf-reviewer"
+            )
+            link.click()
+            assert page.evaluate("() => window.__ZF_TEST__.navigations") == [
+                f"/{session_id}?profile=zf-reviewer"
+            ]
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)

@@ -1358,12 +1358,12 @@ var ZeroFactoryDashboard = (function(exports) {
 		const encodedSessionId = encodeURIComponent(sessionId);
 		if (typeof navigate === "function") {
 			const query = agentRole ? "?" + new URLSearchParams({ profile: agentRole }).toString() : "";
-			const href = "/" + encodedSessionId + query;
+			const destination = "/" + encodedSessionId + query;
 			return {
-				href,
+				href: "#" + destination,
 				onClick: (event) => {
 					event.preventDefault();
-					navigate(href);
+					navigate(destination);
 				}
 			};
 		}

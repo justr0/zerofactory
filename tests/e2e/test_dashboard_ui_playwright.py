@@ -578,6 +578,42 @@ def make_dashboard_task(api_client, default_board):
     return create
 
 
+@pytest.mark.parametrize("playwright_dashboard", ["standalone"], indirect=True)
+def test_standalone_session_chat_link_uses_legacy_url(
+    api_client, make_dashboard_task, monkeypatch, playwright_dashboard
+):
+    from dashboard.routes import tasks
+
+    session_id = "standalone-session-42"
+    task_id = make_dashboard_task(
+        "Standalone session link", status="running", assignee="zf-builder"
+    )
+    seeded_progress = {
+        "has_session": True,
+        "sessions": [
+            {"session_id": session_id, "agent": "zf-reviewer", "status": "ongoing"}
+        ],
+    }
+    monkeypatch.setattr(
+        tasks,
+        "resolve_task_session_progress",
+        lambda task, backfill=False: (
+            seeded_progress
+            if task.get("id") == task_id
+            else {"has_session": False, "sessions": []}
+        ),
+    )
+
+    page, expect, url = playwright_dashboard
+    dialog = _open_paused_dashboard(page, url)
+    page.get_by_role("button", name=f"Open task {task_id}:").click()
+    link = dialog.get_by_role("link", name="Open Chat ↗")
+    expect(link).to_have_attribute(
+        "href", f"/chat?resume={session_id}&profile=zf-reviewer"
+    )
+    expect(link).to_have_attribute("target", "_blank")
+
+
 def _expect_response(page, path, method="GET", *, status=None):
     return page.expect_response(
         lambda response: (

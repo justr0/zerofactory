@@ -5,20 +5,21 @@ function legacyBasePath() {
 }
 
 // Hermes v1.0.0 sessionRoute() is `/<encoded-session-id>?profile=...`
-// (apps/desktop/src/app/routes.ts:256-277); its SDK exposes host.navigate for
-// hash-route navigation (apps/desktop/src/sdk/index.ts:630-642).
+// (apps/desktop/src/app/routes.ts:256-277). The renderer uses HashRouter, so
+// native links need `#` while host.navigate receives the bare route
+// (apps/desktop/src/sdk/index.ts:630-642).
 export function createChatLink(sessionId, agentRole, navigate, basePath = legacyBasePath()) {
   if (!sessionId) return null;
 
   const encodedSessionId = encodeURIComponent(sessionId);
   if (typeof navigate === "function") {
     const query = agentRole ? "?" + new URLSearchParams({ profile: agentRole }).toString() : "";
-    const href = "/" + encodedSessionId + query;
+    const destination = "/" + encodedSessionId + query;
     return {
-      href,
+      href: "#" + destination,
       onClick: (event) => {
         event.preventDefault();
-        navigate(href);
+        navigate(destination);
       }
     };
   }
