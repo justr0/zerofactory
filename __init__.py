@@ -1338,12 +1338,14 @@ def register(ctx: Any):
             actor = getattr(args, "actor", None) or get_active_profile() or "user"
             reason = getattr(args, "reason", None)
             assignee = getattr(args, "assignee", None)
-            resolved_execution_id = resolve_worker_execution_id(
-                getattr(args, "execution_id", None), actor=actor
+            supplied_execution_id = getattr(args, "execution_id", None)
+            resolved_execution_id = (
+                resolve_worker_execution_id(supplied_execution_id, actor=actor)
+                if actor.startswith("zf-")
+                else supplied_execution_id
             )
-            # Leave the field unset when the CLI has no execution id: an
-            # explicitly supplied null counts as a provided value at the move
-            # route, not as an omitted one.
+            # Operator values are compared verbatim; only a flagless request
+            # leaves the field unset. Agent reports keep token fallback.
             execution_id_kwargs = (
                 {"worker_execution_id": resolved_execution_id}
                 if resolved_execution_id is not None
@@ -1505,12 +1507,14 @@ def register(ctx: Any):
                 if getattr(args, "reason_file", None) is not None
                 else args.reason
             )
-            resolved_execution_id = resolve_worker_execution_id(
-                getattr(args, "execution_id", None), actor=actor
+            supplied_execution_id = getattr(args, "execution_id", None)
+            resolved_execution_id = (
+                resolve_worker_execution_id(supplied_execution_id, actor=actor)
+                if actor.startswith("zf-")
+                else supplied_execution_id
             )
-            # Leave the field unset when the CLI has no execution id: an
-            # explicitly supplied null counts as a provided value at the move
-            # route, not as an omitted one.
+            # Operator values are compared verbatim; only a flagless request
+            # leaves the field unset. Agent reports keep token fallback.
             execution_id_kwargs = (
                 {"worker_execution_id": resolved_execution_id}
                 if resolved_execution_id is not None

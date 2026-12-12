@@ -2694,6 +2694,64 @@ def test_move_done_no_pr_guard_reports_execution_conflict_first(
     assert "pending checkout provisioning" in res.json()["detail"]
     assert _task_snapshot(api_client, task_id, url) == before
 
+    from dashboard.routes import tasks as task_routes
+
+    real_execution_conflict = task_routes._running_move_execution_conflict
+    for request_shape_invalid in (True, False):
+        attach_builder_execution(task_id, "execution-current")
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET pr_url = ? WHERE id = ?",
+                (CONTRACT_MATRIX_PR_URL, task_id),
+            )
+        detached = {}
+
+        def conflict_then_detach(status, current_id, supplied_id=None, **kwargs):
+            result = real_execution_conflict(status, current_id, supplied_id, **kwargs)
+            if not detached:
+                with get_db_conn() as conn, conn:
+                    conn.execute(
+                        "UPDATE tasks SET worker_pid = NULL, started_at = NULL, "
+                        "metadata = ? WHERE id = ?",
+                        (json.dumps({"awaiting_pr": True}), task_id),
+                    )
+                detached["snapshot"] = _task_snapshot(api_client, task_id, url)
+            return result
+
+        authorize.reset_mock()
+        with monkeypatch.context() as patcher:
+            patcher.setattr(
+                task_routes, "_running_move_execution_conflict", conflict_then_detach
+            )
+            patcher.setattr(task_routes, "get_active_profile", lambda: None)
+            if request_shape_invalid:
+                patcher.setenv("ZEROFACTORY_WORKER_EXECUTION_ID", "a" * 32)
+            else:
+                patcher.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+            payload = {"status": "done", "actor": "user", "no_pr": True}
+            res = api_client.post(f"{url}/move", json=payload)
+        assert res.status_code == 409, res.text
+        assert "no current worker execution" in res.json()["detail"]
+        assert "Recover" in res.json()["detail"]
+        assert _task_snapshot(api_client, task_id, url) == detached["snapshot"]
+        authorize.assert_not_called()
+
+    attach_builder_execution(task_id, "execution-current")
+    linked_pr_before = _task_snapshot(api_client, task_id, url)
+    res = api_client.post(
+        f"{url}/move",
+        json={
+            "status": "done",
+            "actor": "user",
+            "no_pr": True,
+            "worker_execution_id": "execution-current",
+        },
+    )
+    assert res.status_code == 400, res.text
+    assert "--no-pr is only valid" in res.json()["detail"]
+    assert _task_snapshot(api_client, task_id, url) == linked_pr_before
+    authorize.assert_not_called()
+
 
 @pytest.mark.parametrize("authorized", [True, False], ids=["authorized", "unverified"])
 def test_move_done_detach_during_authorization_reports_execution_conflict(
@@ -3569,6 +3627,46 @@ def test_agent_running_or_done_report_requires_current_worker_execution(
     )
     assert response.status_code == 200, response.text
     assert response.json()["ignored"] is True
+
+    # With the current execution attached, both the Human alias and explicit
+    # triage use the effective target and assignee for token resolution and
+    # record the same pending worker transition.
+    for status in ("human", "triage"):
+        task_id, url = create_task(
+            f"Tracked drafting {status} report",
+            status="running",
+            assignee="zf-orchestrator",
+        )
+        metadata = {
+            "triage_phase": "elephant_drafting",
+            "worker_execution_id": "execution-current",
+            "worker_pid": 4242,
+            "worker_process_identity": {"pid": 4242},
+        }
+        with get_db_conn() as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET worker_pid = ?, started_at = ?, metadata = ? "
+                "WHERE id = ?",
+                (4242, 1_800_000_000, json.dumps(metadata), task_id),
+            )
+        payload = {
+            "status": status,
+            "actor": "zf-orchestrator",
+            "worker_execution_id": "execution-current",
+        }
+        if status == "triage":
+            payload["assignee"] = "human"
+        response = api_client.post(f"{url}/move", json=payload)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["outcome"] == "pending"
+        assert body["pending_transition"] is True
+        task = api_client.get(url).json()["task"]
+        assert task["status"] == "running"
+        assert task["metadata"]["pending_worker_transition"]["status"] == "triage"
+        assert (
+            task["metadata"]["pending_worker_transition"]["target_assignee"] == "human"
+        )
 
 
 def test_recovered_reviewer_marker_clears_when_task_ownership_changes(

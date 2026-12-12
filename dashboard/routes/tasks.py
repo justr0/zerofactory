@@ -2279,10 +2279,10 @@ def move_task(
     )
     human_lane_move = req.status == "human"
     operator_human_move = operator_move and human_lane_move
-    # The Human lane's effective target is decided once from the locked row
-    # (at the report-path classification below) and reused by the remap and
-    # the request-shape guards; before the row is read it is the raw target.
+    # The Done preflight uses the request target; after locking, classify the
+    # effective target and assignee once for all move guards.
     effective_status = req.status
+    effective_assignee = req.assignee
 
     now = int(time.time())
     try:
@@ -2321,98 +2321,97 @@ def move_task(
             move_query = "SELECT * FROM tasks WHERE id = ?"
             done_snapshot = cursor.execute(move_query, (task_id,)).fetchone()
             if done_snapshot is None:
-                raise HTTPException(
+                preflight_refusal = HTTPException(
                     status_code=404, detail=f"Task '{task_id}' not found"
                 )
-            try:
-                done_meta = json.loads(done_snapshot["metadata"] or "{}")
-            except (TypeError, ValueError):
                 done_meta = {}
-            if not isinstance(done_meta, dict):
-                done_meta = {}
-            # The execution conflict outranks the row-dependent guards below
-            # (--no-pr, checkout, GitHub authorization): the move cannot
-            # proceed past any of them.
-            execution_conflict = _running_move_execution_conflict(
-                done_snapshot["status"],
-                done_meta.get("worker_execution_id"),
-                req.worker_execution_id,
-                field_supplied="worker_execution_id" in req.model_fields_set,
-            )
-            if execution_conflict is not None:
-                raise HTTPException(status_code=409, detail=execution_conflict)
-            # The request-shape --no-pr guard runs here too, after execution
-            # validation and before any checkout or GitHub work: an invalid
-            # request answers the human-only 400 ahead of the checkout
-            # refusal, as it does on the locked path.
-            no_pr_error = _no_pr_request_error(
-                req, operator_move=operator_move, target_status=req.status
-            )
-            if no_pr_error is not None:
-                raise HTTPException(status_code=400, detail=no_pr_error)
-            if req.no_pr and done_snapshot["pr_url"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail="--no-pr is only valid for a human closing a task without a PR",
-                )
-            try:
-                _require_checkout_provisioned(done_meta, "moving this task")
-            except HTTPException as exc:
-                # The checkout preflight runs outside the writer lock; its
-                # refusal is returned only after the locked execution check
-                # below, so a worker detaching first still names Recover.
-                preflight_refusal = exc
-            renew_close = False
-            if done_snapshot["status"] == "done" and done_snapshot["pr_url"]:
-                close_request = done_meta.get("close_pr")
-                pending = done_meta.get("terminal_pr_cleanup")
-                authorization = (
-                    pending
-                    if isinstance(pending, dict) and pending.get("manual") is True
-                    else close_request
-                )
-                pin = (
-                    authorization.get("manual_pr_id")
-                    if isinstance(authorization, dict)
-                    else None
-                )
-                renew_close = bool(close_request) and not (
-                    isinstance(pin, str) and pin.strip()
-                )
-                if not close_request and pending is False:
-                    if "manual_close_renewal_pr" in done_meta:
-                        renew_close = (
-                            done_meta["manual_close_renewal_pr"]
-                            == done_snapshot["pr_url"]
-                        )
-                    else:
-                        legacy_renewal_event = _legacy_manual_close_renewal_event(
-                            cursor, task_id
-                        )
-                        renew_close = legacy_renewal_event is not None
-            if (
-                preflight_refusal is None
-                and done_snapshot["pr_url"]
-                and (done_snapshot["status"] != "done" or renew_close)
-            ):
+            else:
                 try:
-                    from ...dispatcher.scheduler import _authorize_manual_pr_close
-                except (ImportError, ValueError):
-                    from dispatcher.scheduler import _authorize_manual_pr_close
-
-                close_authorization = _authorize_manual_pr_close(
-                    task_id, done_snapshot["pr_url"]
+                    done_meta = json.loads(done_snapshot["metadata"] or "{}")
+                except (TypeError, ValueError):
+                    done_meta = {}
+                if not isinstance(done_meta, dict):
+                    done_meta = {}
+            snapshot_execution_conflict = (
+                _running_move_execution_conflict(
+                    done_snapshot["status"],
+                    done_meta.get("worker_execution_id"),
+                    req.worker_execution_id,
+                    field_supplied="worker_execution_id" in req.model_fields_set,
                 )
-                if close_authorization is None:
-                    # The GitHub lookup also runs outside the writer lock; its
-                    # refusal is returned only after the locked execution
-                    # check below, so a worker detaching during the lookup
-                    # still names Recover instead of this refusal.
+                if done_snapshot is not None
+                else None
+            )
+            if done_snapshot is not None and snapshot_execution_conflict is None:
+                no_pr_error = _no_pr_request_error(
+                    req, operator_move=operator_move, target_status=req.status
+                )
+                if no_pr_error is None and req.no_pr and done_snapshot["pr_url"]:
                     preflight_refusal = HTTPException(
-                        status_code=409,
-                        detail="Could not verify the linked GitHub pull request. "
-                        "Check the PR link and GitHub access, then move to Done again.",
+                        status_code=400,
+                        detail="--no-pr is only valid for a human closing a task without a PR",
                     )
+                if no_pr_error is None and preflight_refusal is None:
+                    try:
+                        _require_checkout_provisioned(done_meta, "moving this task")
+                    except HTTPException as exc:
+                        # This refusal is returned only after the locked
+                        # execution check below.
+                        preflight_refusal = exc
+                renew_close = False
+                if (
+                    done_snapshot is not None
+                    and done_snapshot["status"] == "done"
+                    and done_snapshot["pr_url"]
+                ):
+                    close_request = done_meta.get("close_pr")
+                    pending = done_meta.get("terminal_pr_cleanup")
+                    authorization = (
+                        pending
+                        if isinstance(pending, dict) and pending.get("manual") is True
+                        else close_request
+                    )
+                    pin = (
+                        authorization.get("manual_pr_id")
+                        if isinstance(authorization, dict)
+                        else None
+                    )
+                    renew_close = bool(close_request) and not (
+                        isinstance(pin, str) and pin.strip()
+                    )
+                    if not close_request and pending is False:
+                        if "manual_close_renewal_pr" in done_meta:
+                            renew_close = (
+                                done_meta["manual_close_renewal_pr"]
+                                == done_snapshot["pr_url"]
+                            )
+                        else:
+                            legacy_renewal_event = _legacy_manual_close_renewal_event(
+                                cursor, task_id
+                            )
+                            renew_close = legacy_renewal_event is not None
+                if (
+                    no_pr_error is None
+                    and preflight_refusal is None
+                    and done_snapshot["pr_url"]
+                    and (done_snapshot["status"] != "done" or renew_close)
+                ):
+                    try:
+                        from ...dispatcher.scheduler import _authorize_manual_pr_close
+                    except (ImportError, ValueError):
+                        from dispatcher.scheduler import _authorize_manual_pr_close
+
+                    close_authorization = _authorize_manual_pr_close(
+                        task_id, done_snapshot["pr_url"]
+                    )
+                    if close_authorization is None:
+                        # Defer the out-of-lock GitHub refusal until after the
+                        # locked execution check, which may observe a detach.
+                        preflight_refusal = HTTPException(
+                            status_code=409,
+                            detail="Could not verify the linked GitHub pull request. "
+                            "Check the PR link and GitHub access, then move to Done again.",
+                        )
         # Serialize the ownership check with checkout provisioning and the move.
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute(move_query, (task_id,))
@@ -2431,9 +2430,6 @@ def move_task(
             is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
             is_orchestrator_actor = req.actor == "zf-orchestrator"
             wants_packaging = is_agent_actor and not is_orchestrator_actor
-            # The Human lane's effective target is decided once from the
-            # locked row — in the drafting lanes a Move to Human lands on
-            # triage, elsewhere on blocked — and the remap below reuses it.
             if human_lane_move:
                 effective_status = (
                     "triage"
@@ -2446,28 +2442,13 @@ def move_task(
                     )
                     else "blocked"
                 )
-            # A request is a worker report by the branch it enters, never by
-            # the actor label or the raw status alone: the report shapes are
-            # classified from the effective target, so the drafting lane's
-            # human alias lands in the orchestrator triage report like an
-            # explicit triage request. Only these shapes reach the
-            # ownership-report branches below (a block report, an
-            # orchestrator triage report, a builder/reviewer completion or
-            # running report), which park the row unchanged. Every other
-            # agent-labelled request is an ordinary move and gets the row's
-            # execution conflict like every other actor.
+                effective_assignee = "human"
             is_worker_report_shape = is_agent_actor and (
                 effective_status == "blocked"
                 or (is_orchestrator_actor and effective_status == "triage")
                 or (wants_packaging and effective_status in ("done", "running"))
             )
             if not is_worker_report_shape:
-                # The row's execution conflict is decided first from the
-                # locked row's status and execution id alone, before the
-                # --no-pr guard and the snapshot mismatch below, the
-                # pending-checkout guard, every target-specific guard and
-                # preflight, stop handling and any write. A supplied
-                # mismatch is an operator check.
                 execution_conflict = _running_move_execution_conflict(
                     curr["status"],
                     locked_meta.get("worker_execution_id"),
@@ -2477,21 +2458,14 @@ def move_task(
                 )
                 if execution_conflict is not None:
                     raise HTTPException(status_code=409, detail=execution_conflict)
-        # The Done preflight's out-of-lock refusals (the checkout preflight,
-        # the GitHub lookup) are returned only after the row's execution
-        # check: a worker detaching during either still names Recover.
+        if curr is not None:
+            no_pr_error = _no_pr_request_error(
+                req, operator_move=operator_move, target_status=effective_status
+            )
+            if no_pr_error is not None:
+                raise HTTPException(status_code=400, detail=no_pr_error)
         if preflight_refusal is not None:
             raise preflight_refusal
-        # The request-shape --no-pr guard runs after the row's execution
-        # conflict: a running row without a current execution id answers the
-        # Recover 409 ahead of it, and a request that passes execution
-        # validation keeps the existing 400. GitHub authorization above
-        # never runs for a request this guard refuses.
-        no_pr_error = _no_pr_request_error(
-            req, operator_move=operator_move, target_status=effective_status
-        )
-        if no_pr_error is not None:
-            raise HTTPException(status_code=400, detail=no_pr_error)
         if done_snapshot is not None and (
             curr is None
             or tuple(curr) != tuple(done_snapshot)
@@ -2507,7 +2481,6 @@ def move_task(
             )
         if not curr:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-
         prev_status = curr["status"]
         # The locked row's metadata was parsed once above, with the same
         # object check as the Done preflight; reuse it here.
@@ -2517,7 +2490,7 @@ def move_task(
         move_t0 = log_step_start(
             "move",
             task_id,
-            f"{prev_status} -> {req.status} by {req.actor or 'user'}",
+            f"{prev_status} -> {effective_status} by {req.actor or 'user'}",
             logger=_log,
         )
 
@@ -2585,11 +2558,11 @@ def move_task(
                 and prev_status == "running"
                 and (curr["assignee"] or "") == req.actor
                 and (
-                    req.status in ("blocked", "done", "running")
+                    effective_status in ("blocked", "done", "running")
                     or (
                         req.actor == "zf-orchestrator"
-                        and req.status == "triage"
-                        and req.assignee == "human"
+                        and effective_status == "triage"
+                        and effective_assignee == "human"
                     )
                 )
             ):
@@ -2604,10 +2577,6 @@ def move_task(
             meta["no_pr_decision"] = {"actor": req.actor or "user", "at": now}
             meta_updated = True
         if human_lane_move:
-            # The effective target was decided once from the locked row at
-            # the report-path classification; the remap reuses it.
-            req.status = effective_status
-            req.assignee = "human"
             if not pending_spec and meta.get("triage_phase") in (
                 "elephant_drafting",
                 "goldfish_auditing",
@@ -2627,8 +2596,8 @@ def move_task(
         # late "done" report or a reviewer's late "block" call is stale once the
         # task has been handed to the other profile.
         stale_stage = None
-        is_stage_report = (req.status == "done" and wants_packaging) or (
-            req.status == "blocked" and req.actor == "zf-reviewer"
+        is_stage_report = (effective_status == "done" and wants_packaging) or (
+            effective_status == "blocked" and req.actor == "zf-reviewer"
         )
         if is_stage_report and req.actor in ("zf-builder", "zf-reviewer"):
             assignee_row = conn.execute(
@@ -2647,7 +2616,7 @@ def move_task(
                 stale_stage = curr_assignee
         if stale_stage:
             stale_reason = (
-                f"task now belongs to {stale_stage}; a late {req.status} report from "
+                f"task now belongs to {stale_stage}; a late {effective_status} report from "
                 f"{req.actor} belongs to an earlier stage"
             )
             log_step_state(
@@ -2671,11 +2640,13 @@ def move_task(
         current_worker_report = _matches_current_worker(
             curr, meta, req.actor, resolved_worker_execution_id
         )
-        orchestrator_triage_request = is_orchestrator_actor and req.status == "triage"
+        orchestrator_triage_request = (
+            is_orchestrator_actor and effective_status == "triage"
+        )
         if orchestrator_triage_request and (
             prev_status != "running"
             or (curr["assignee"] or "") != "zf-orchestrator"
-            or req.assignee != "human"
+            or effective_assignee != "human"
             or not current_worker_report
         ):
             reject_reason = (
@@ -2711,7 +2682,7 @@ def move_task(
             }
 
         if (
-            req.status == "blocked"
+            effective_status == "blocked"
             and is_agent_actor
             and prev_status == "running"
             and not current_worker_report
@@ -2746,7 +2717,7 @@ def move_task(
             }
         worker_report_rejected = (
             wants_packaging
-            and req.status in ("done", "running")
+            and effective_status in ("done", "running")
             and not current_worker_report
         )
 
@@ -2761,7 +2732,7 @@ def move_task(
             park_reason = "no matching dispatcher-tracked worker execution"
         elif (
             wants_packaging
-            and req.status == "done"
+            and effective_status == "done"
             and (
                 prev_status == "done"
                 or (
@@ -2816,7 +2787,9 @@ def move_task(
             }
 
         new_status = (
-            "running" if (req.status == "done" and wants_packaging) else req.status
+            "running"
+            if (effective_status == "done" and wants_packaging)
+            else effective_status
         )
         release_operator_pr_hold = (
             operator_move
@@ -2838,11 +2811,11 @@ def move_task(
         # `last_worker_failure`, `awaiting_pr`), silently resetting the live
         # worker's retry budget as if a fresh dispatch had started.
         if (
-            req.status == "running"
+            effective_status == "running"
             and prev_status == "running"
             and current_worker_report
             and not pending_spec
-            and not req.assignee
+            and not effective_assignee
         ):
             conn.commit()
             log_step_end(
@@ -2877,7 +2850,7 @@ def move_task(
                 meta.pop(key, None)
             meta_updated = True
 
-        if req.status == "done":
+        if effective_status == "done":
             if wants_packaging:
                 if not meta.get("awaiting_pr"):
                     meta["awaiting_pr"] = True
@@ -2904,12 +2877,12 @@ def move_task(
             meta.pop("awaiting_pr", None)
             meta.pop("close_pr", None)
             meta_updated = True
-        if req.status != "done" and "no_pr_decision" in meta:
+        if effective_status != "done" and "no_pr_decision" in meta:
             meta.pop("no_pr_decision", None)
             meta_updated = True
 
         requested_block_reason = (
-            (req.reason or None) if req.status == "blocked" else None
+            (req.reason or None) if effective_status == "blocked" else None
         )
         if requested_block_reason is not None:
             if requested_block_reason != meta.get("blocked_reason"):
@@ -2947,7 +2920,7 @@ def move_task(
             meta["blocked_reason_type"] = "human-gate"
         should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
-        if req.status in ("todo", "running", "done") and not pending_spec:
+        if effective_status in ("todo", "running", "done") and not pending_spec:
             if "last_worker_failure" in meta:
                 meta.pop("last_worker_failure", None)
                 meta_updated = True
@@ -2964,7 +2937,9 @@ def move_task(
             if "conflict_retries" in meta:
                 meta.pop("conflict_retries", None)
                 meta_updated = True
-            if req.status == "todo" or (req.status == "done" and not is_agent_actor):
+            if effective_status == "todo" or (
+                effective_status == "done" and not is_agent_actor
+            ):
                 if "worker_pid" in meta or "session_id" in meta or "started_at" in meta:
                     meta.pop("worker_pid", None)
                     meta.pop("session_id", None)
@@ -2984,7 +2959,7 @@ def move_task(
         resolved_assignee = resolve_status_assignee(
             new_status,
             current_assignee=curr["assignee"],
-            target_assignee=getattr(req, "assignee", None),
+            target_assignee=effective_assignee,
             metadata=meta,
         )
         if pending_spec:
@@ -3126,7 +3101,7 @@ def move_task(
             return unconfirmed_worker_stop_result()
 
         if (
-            req.status == "done"
+            effective_status == "done"
             and not should_stop_worker
             and unconfirmed_worker_occupancy
             and not has_exact_current_stop_target
@@ -3345,9 +3320,9 @@ def move_task(
             worker_teardown_done = True
 
         transition_result: dict[str, Any] | None = None
-        if prev_status != req.status or meta_updated or assignee_changed:
+        if prev_status != effective_status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
-                if req.status != "done":
+                if effective_status != "done":
                     # transition_task merges metadata patches; send a tombstone so
                     # a prior explicit no-PR decision is removed when the task revives.
                     transition_metadata_patch = {
@@ -3533,15 +3508,15 @@ def move_task(
                 isinstance(transition_result, dict)
                 and transition_result.get("pending_transition")
             )
-            if prev_status != req.status:
+            if prev_status != effective_status:
                 move_actor = req.actor or "user"
                 move_detail = (
                     "Block verdict recorded pending worker teardown"
                     if pending_transition
                     else (
                         "Agent reported completion; awaiting PR packaging"
-                        if new_status != req.status
-                        else f"Moved from {prev_status} to {req.status}"
+                        if new_status != effective_status
+                        else f"Moved from {prev_status} to {effective_status}"
                     )
                 )
                 log_activity(
@@ -3662,7 +3637,7 @@ def move_task(
         )
 
         if (
-            req.status in ("todo", "done")
+            effective_status in ("todo", "done")
             and not os.environ.get("ZEROFACTORY_SKIP_DISPATCHER")
             and not os.environ.get("ZEROFACTORY_DISABLE_DISPATCHER")
         ):
