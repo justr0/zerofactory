@@ -652,6 +652,14 @@ flowchart TD
 | Idle improvement scanner (per board) | dispatcher cycle / on idle | agent (`zf-orchestrator`) | scanning disabled, global capacity exhausted, board at running/todo limit, scanner already active, or cooldown active | dispatcher spawns the agent in the selected repository; it audits the codebase and may file a `Todo` task |
 | `zero-factory-openwiki-update-{slug}` | daily | **no-agent** (0 tokens) | docs fresh across all repos / task already queued | exactly **1 job per board** runs `scripts/zf_openwiki_gate.py` to synchronize the OpenWiki workspace, evaluate repositories, and file targeted refresh tasks |
 
+Manual queue-check triggers — dashboard **Run Now** (`POST /cron/{job_id}/run`) and the CLI
+(`hermes zerofactory cron run zero-factory-task-queue-check`) — run one dispatch cycle only when
+no other process owns the dispatch loop; when a loop is already cycling elsewhere they return a
+successful skip (`{"ok": true, "skipped": true, "reason": "dispatcher_owned_elsewhere"}`, CLI
+prints `Dispatch skipped: dispatcher_owned_elsewhere`) instead of spawning workers as children of
+the web server or caller. With no other owner, both run exactly one cycle as the schedule does.
+The deliberate manual trigger `POST /dispatch/run` is separate and unchanged.
+
 Global LLM capacity (`max_concurrent_llm_workers`) counts scanners and cron LLM jobs together
 with agent-running stages, excluding deterministic packaging (`running` + `awaiting_pr`). Packaging
 still counts toward task WIP and per-board running limits; busy boards suppress scans automatically.
