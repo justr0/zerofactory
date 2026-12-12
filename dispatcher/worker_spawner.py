@@ -24,6 +24,11 @@ from .config import (
     normalize_assignee,
     resolve_profile_state_db,
 )
+from .session_turns import (
+    LIVE_TURN_REFUSAL,
+    ensure_previous_turn_is_over,
+    read_turn_fence,
+)
 from .process_manager import (
     IS_WINDOWS,
     _WORKER_GROUP_TOKEN_ENV,
@@ -50,6 +55,44 @@ from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR, with_execution_token
 
 class WorkerSpawnRejected(RuntimeError):
     """A worker spawn was safely rejected, before or after process creation."""
+
+
+#: Refusal for a superseded claim: the stored row no longer carries the
+#: dispatch (claim token and turn fence) this spawn authorized against.
+CLAIM_SUPERSEDED_REFUSAL = (
+    "the stored task row no longer carries this dispatch's claim and turn "
+    "fence; an operator action superseded the spawn while its stop ran"
+)
+
+
+def _launch_claim_still_owns(
+    db_path, task_id, execution_id, assignee, authorized_meta
+) -> bool:
+    """Require a claimed launch to match its stored status, role, token and fence."""
+    authorized_fence = read_turn_fence(authorized_meta)
+    if not execution_id and authorized_fence is None:
+        return True  # Nothing this spawn authorized can be superseded.
+    try:
+        path = Path(db_path).expanduser().resolve()
+        with closing(
+            sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=2.0, uri=True)
+        ) as conn:
+            row = conn.execute(
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    if row is None or row[0] != "running" or row[1] != assignee:
+        return False
+    try:
+        stored = json.loads(row[2]) if row[2] else {}
+        if not isinstance(stored, dict):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if execution_id and stored.get("worker_execution_id") != execution_id:
+        return False
+    return read_turn_fence(stored) == authorized_fence
 
 
 class _WorkerExecFailed(OSError):
@@ -1249,6 +1292,15 @@ def spawn_agent_worker(
             except Exception:
                 pass
             spawn_time = time.time()
+            # The shared gate runs next to the launch, then the same claim and
+            # fence are verified against the stored row; the later attachment
+            # CAS stays a backstop.
+            if ensure_previous_turn_is_over(task_id, task_meta, assignee) != "clear":
+                raise WorkerSpawnRejected(LIVE_TURN_REFUSAL)
+            if not _launch_claim_still_owns(
+                effective_db_path, task_id, execution_id, assignee, task_meta
+            ):
+                raise WorkerSpawnRejected(CLAIM_SUPERSEDED_REFUSAL)
             popen_kwargs = {
                 "cwd": str(workdir),
                 # File-backed stdin lets the worker read at its own pace after

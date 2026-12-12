@@ -75,6 +75,13 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
+from .session_turns import (
+    LIVE_TURN_WAIT_SECONDS,
+    TURN_FENCE_KEY,
+    ensure_previous_turn_is_over,
+    fence_payload,
+    read_turn_fence,
+)
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
@@ -3157,6 +3164,53 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             )
                             continue
 
+                        # The two-writers gate: before the dispatcher's first
+                        # worktree mutation and again at the merge boundary.
+                        turn_decision = ensure_previous_turn_is_over(
+                            task_id, cand_meta, assignee, now=now
+                        )
+                        if turn_decision == "park":
+                            reason = (
+                                "the previous execution's session turn is still "
+                                f"live {LIVE_TURN_WAIT_SECONDS}s after its detection "
+                                "and the stop was not confirmed; parked"
+                            )
+                            try:
+                                transition_task(
+                                    conn,
+                                    task_id,
+                                    "blocked",
+                                    target_assignee="human",
+                                    blocked_reason=reason,
+                                    metadata_patch={
+                                        "blocked_reason": reason,
+                                        "blocked_reason_type": "stuck",
+                                        "permanently_blocked": True,
+                                    },
+                                    actor="dispatcher",
+                                    worker_teardown_done=True,
+                                    worker_teardown_snapshot=dict(row),
+                                    expected_assignee=assignee,
+                                )
+                            except (WorkerTeardownUnconfirmed, ValueError) as exc:
+                                _log.warning(
+                                    "Task %s live-turn park was superseded: %s",
+                                    task_id,
+                                    exc,
+                                )
+                            continue
+                        if turn_decision != "clear" or not _task_row_authorized(
+                            cursor, row
+                        ):
+                            log_step_state(
+                                "dispatch",
+                                task_id,
+                                "deferred",
+                                "the previous execution's session turn is still live "
+                                "or the task changed during the stop; no worker or git write until it is over",
+                            )
+                            continue
+
                         needs_fresh_checkout = _LEGACY_REVIEW_CAP_CHECKOUT in cand_meta
                         if "pending_checkout_add" in cand_meta:
                             conn.commit()
@@ -3279,6 +3333,20 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     if failed:
                                         continue
                                     if repo_for_task and repo_for_task.exists():
+                                        # Merge boundary: recheck fence + snapshot.
+                                        if ensure_previous_turn_is_over(
+                                            task_id, meta, assignee, now=now
+                                        ) != "clear" or not _task_row_authorized(
+                                            cursor, row
+                                        ):
+                                            log_step_state(
+                                                "dispatch",
+                                                task_id,
+                                                "deferred",
+                                                "the previous execution's session "
+                                                "turn reopened before the merge; no git write",
+                                            )
+                                            continue
                                         merged_ok, conflict_files, merge_err = (
                                             _disp.pull_and_merge_main(
                                                 Path(workspace_path), repo_for_task
@@ -5024,6 +5092,17 @@ def _owns_committed_snapshot(
         and conn.execute(f"SELECT 1 FROM tasks WHERE {where}", expected).fetchone()
         is not None
     )
+
+
+def _task_row_authorized(cursor: sqlite3.Cursor, row: sqlite3.Row | dict) -> bool:
+    """The scanned snapshot still owns the row: no operator move mid-gate."""
+    try:
+        stored = cursor.execute(
+            "SELECT metadata FROM tasks WHERE id = ?", (str(row["id"]),)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return stored is not None and stored[0] == row["metadata"]
 
 
 _CHECKOUT_FENCE_ERROR = "task checkout refresh in progress"
@@ -10338,6 +10417,27 @@ def _package_and_open_pr(
     if _has_pending_worker_outcome(meta):
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
+    # Preserve the accepted builder identity for the next dispatch, without
+    # gating packaging; the follow-up owns packaging's live-turn boundaries.
+    if read_turn_fence(meta) is None:
+        execution_id = meta.get("worker_execution_id") or meta.get(
+            "builder_completion_reported"
+        )
+        if isinstance(execution_id, str) and execution_id:
+            next_meta = dict(
+                meta, **{TURN_FENCE_KEY: fence_payload(execution_id, assignee, now)}
+            )
+            where, expected = _review_poll_snapshot(row)
+            cursor.execute(
+                f"UPDATE tasks SET metadata = ? WHERE {where}",
+                (json.dumps(next_meta), *expected),
+            )
+            conn.commit()
+            if cursor.rowcount != 1:
+                steps.end("skip", "task changed while recording the handoff fence")
+                return False
+            meta = next_meta
+            row = dict(row, metadata=json.dumps(next_meta))
 
     finish_observation = None
 

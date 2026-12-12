@@ -645,7 +645,8 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
         draft = f"Draft {round_no}" if round_no < 4 else draft
         task.save_draft(meta["worker_execution_id"], draft)
         task.reap()
-        audit_prompt = task.prompt(GOLDFISH, task.assert_state("todo", GOLDFISH))
+        audit_meta = task.start(GOLDFISH, pid=8001)
+        audit_prompt = task.prompt(GOLDFISH, audit_meta)
         assert f"Revision Round {round_no}" in audit_prompt
         assert f"```markdown\n{draft}\n```" in audit_prompt
         assert_revision_feedback(audit_prompt, body)
@@ -654,7 +655,7 @@ def test_repeated_human_revisions_are_redrafted_and_audited(egm_task):
                 assert rendered.count(marker) == (round_no == 3)
                 if round_no == 3:
                     assert comment["body"] in rendered
-        execution_id = task.start(GOLDFISH, pid=8001)["worker_execution_id"]
+        execution_id = audit_meta["worker_execution_id"]
         task.audit(
             execution_id,
             "revision-requested",
@@ -887,7 +888,17 @@ def test_goldfish_prompt_command_carries_dispatch_token(tmp_path: Path):
     """The gateway runs a worker's shell commands with an earlier worker's environment."""
     token = "e" * 32
     meta = json.dumps({"specification": "Draft", "worker_execution_id": token})
-    with mock_native_worker(tmp_path / "zf.db", pid=9999) as mock_popen:
+    db_path = tmp_path / "zf.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT, "
+            "tags TEXT, metadata TEXT, repo_alias TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO tasks VALUES (?, 'running', 'zf-goldfish', '[]', ?, NULL)",
+            ("task-gold-t", meta),
+        )
+    with mock_native_worker(db_path, pid=9999) as mock_popen:
         spawn_agent_worker(
             task_id="task-gold-t",
             title="Gateway",

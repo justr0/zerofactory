@@ -40,6 +40,16 @@ def _prompt_from_spawn(mock_popen) -> str:
     return Path(stdin.name).read_bytes().decode("utf-8")
 
 
+def _seed_dispatch_claim(db_path, task_id, assignee, token):
+    """Model the dispatcher-persisted claim required before a worker launch."""
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS tasks(id, status, assignee, metadata)")
+        conn.execute(
+            "INSERT OR REPLACE INTO tasks VALUES (?, 'running', ?, ?)",
+            (task_id, assignee, json.dumps({"worker_execution_id": token})),
+        )
+
+
 @pytest.fixture(autouse=True)
 def _assume_managed_identity_backend(monkeypatch):
     monkeypatch.setattr(worker_spawner, "IS_WINDOWS", False)
@@ -145,6 +155,10 @@ def _spawn_triage_prompt(
         metadata = metadata or dict(
             egm=True, specification="Draft specification", revision_count=1
         )
+        if metadata.get("worker_execution_id"):
+            _seed_dispatch_claim(
+                db_path, "task-context", role, metadata["worker_execution_id"]
+            )
         spawn_agent_worker(
             task_id="task-context",
             title="Context task",
@@ -558,7 +572,9 @@ def test_large_native_prompt_spawn_returns_before_stdin_is_read(tmp_path, monkey
         return proc
 
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
-    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    db_path = tmp_path / "missing.db"
+    monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
+    _seed_dispatch_claim(db_path, "large-prompt", "zf-builder", "exec-large-prompt")
     monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
     with (
         contextlib.ExitStack() as inherited,
@@ -861,7 +877,9 @@ def test_spawn_returns_while_real_worker_is_running_and_stop_cleans_tree(
         check_unresolved_conflicts_safe=lambda *args, **kwargs: (True, [], ""),
     )
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
-    monkeypatch.setenv("ZEROFACTORY_DB", str(tmp_path / "missing.db"))
+    db_path = tmp_path / "missing.db"
+    monkeypatch.setenv("ZEROFACTORY_DB", str(db_path))
+    _seed_dispatch_claim(db_path, task_id, "zf-builder", execution_id)
     monkeypatch.setenv("ZEROFACTORY_WORKER_COMMAND", sys.executable)
     monkeypatch.setenv(
         "ZEROFACTORY_WORKER_ARGS",
@@ -1097,6 +1115,7 @@ def test_spawn_agent_worker_cmd_and_session_isolation(tmp_path, monkeypatch):
         )
         conn.commit()
         conn.close()
+        _seed_dispatch_claim(db_path, "zf-mine", "zf-reviewer", "exec-current")
 
         import dispatcher
 
@@ -1402,6 +1421,12 @@ def test_profile_state_discovery_failure_preserves_registered_child(
         proc.pid = 43211
         proc.poll.return_value = None
         mock_popen.return_value = proc
+        _seed_dispatch_claim(
+            explicit_db,
+            "profile-discovery-task",
+            "zf-reviewer",
+            "exec-profile-discovery",
+        )
         pid, session_id = spawn_agent_worker(
             "profile-discovery-task",
             "Profile discovery",

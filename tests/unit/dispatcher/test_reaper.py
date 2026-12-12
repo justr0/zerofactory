@@ -3312,6 +3312,13 @@ def test_timeout_retry_is_accounted_after_delayed_worker_exit(
             "reason": "timed out",
             "failed_at": now + 1,
         }
+        # The turn fence keeps the detection anchor (the timeout at `now`),
+        # not the late handling time (`now + 1`).
+        assert saved_metadata["previous_execution_turn"] == {
+            "worker_execution_id": "exec-t-delayed-timeout-exit",
+            "profile": "zf-builder",
+            "anchor": now,
+        }
         assert "pending_worker_timeout" not in saved_metadata
         assert saved_metadata["sessions"][0]["status"] == "timed_out"
         actions = [

@@ -86,12 +86,17 @@ def _reviewer_prompt(
     conn = sqlite3.connect(str(db_file))
     conn.execute("CREATE TABLE boards (slug TEXT PRIMARY KEY, automerge INTEGER)")
     conn.execute(
-        "CREATE TABLE tasks (id TEXT PRIMARY KEY, tags TEXT, metadata TEXT, repo_alias TEXT)"
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, assignee TEXT, "
+        "tags TEXT, metadata TEXT, repo_alias TEXT)"
     )
     conn.execute(
         "INSERT INTO boards VALUES ('test-board', ?)", (1 if automerge else 0,)
     )
-    conn.execute("INSERT INTO tasks VALUES ('t1', '[]', '{}', 'main-repo')")
+    # The dispatcher's claim stores the execution identity before the spawn.
+    conn.execute(
+        "INSERT INTO tasks VALUES ('t1', 'running', 'zf-reviewer', '[]', ?, 'main-repo')",
+        (__import__("json").dumps(metadata or {}),),
+    )
     conn.commit()
     conn.close()
 
