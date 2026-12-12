@@ -114,17 +114,40 @@ auxiliary profiles such as `zf-gatekeeper`). If the dashboard itself is running
 under a `zf-*` profile, `POST /dispatch/run` skips the shared board without
 changing tasks and returns `skipped: true` with reason `dispatcher_disabled`.
 
-Workers run with normal profile approval settings by default (`allow_unattended_approvals: false`). Start the Hermes Gateway or dashboard in another terminal:
-```bash
-hermes dashboard
-```
-Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
+Workers run with normal profile approval settings by default (`allow_unattended_approvals: false`).
 
-Board cards and task details in both dashboards show the same pipeline status,
-reason, and suggested next action. The Running lane does not prove that a
-worker is active, and an approval or auto-merge policy does not prove a PR is
-ready. Expired worker or packaging activity becomes unconfirmed; expired merge
-observations fall back to **Check PR**. Verify the current PR on GitHub.
+#### Opening the board
+
+Choose the host that fits your Hermes setup:
+
+- **Legacy Hermes dashboard** (deprecated upstream): run `hermes dashboard` and open
+  **`http://localhost:9119/zerofactory`**. It remains supported until the Zero Factory
+  host-parity gate passes.
+- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp`; it normally
+  opens the Webapp in your browser. If no browser opens, or you want terminal output,
+  run `hermes webapp --no-open`; it prints a one-use launch link unless sign-in is active,
+  when it prints the regular sign-in URL. Configure password sign-in with
+  `hermes webapp password`; restart a running gateway with `hermes gateway restart` to apply it.
+- **Hermes Desktop** (Hermes v1.0.0 or newer): launch `hermes desktop`. This requires
+  a Hermes release with the Desktop Plugin SDK; the host uses that SDK rather than the
+  legacy dashboard UI.
+- **Standalone server**: from the repository root, run
+  `python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires FastAPI and
+  Uvicorn) and open `http://127.0.0.1:9119/`. It binds only to loopback, has no login,
+  and is not affected by the upstream legacy-dashboard deprecation.
+
+In the redesigned shell (the default in Hermes v1.0.0), open **Hermes Market**; its
+**Plugins** tab opens by default. In the classic shell, open **Capabilities → Plugins**.
+In either shell, enable **Zero Factory**, then select **Zero Factory** in the sidebar/rail.
+For Webapp and Desktop, use the Hermes home where the Zero Factory plugin is installed.
+The standalone server's request boundary is described in [Standalone dashboard and
+external worker adapter](#standalone-dashboard-and-external-worker-adapter).
+
+The legacy and standalone dashboards show the same pipeline status, reason, and
+suggested next action. The Running lane does not prove that a worker is active, and
+an approval or auto-merge policy does not prove a PR is ready. Expired worker or
+packaging activity becomes unconfirmed; expired merge observations fall back to
+**Check PR**. Verify the current PR on GitHub.
 
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
@@ -147,16 +170,22 @@ arbitration verdicts still require a complete conversation read.
 
 ### Standalone dashboard and external worker adapter
 
-The API and a lightweight task dashboard can run without the Hermes dashboard:
-`python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires the project's
-FastAPI and Uvicorn runtime dependencies). The standalone page is available at `/`
-and the REST API at `/api/plugins/zerofactory`. Standalone mode only binds to a
-loopback IP address; non-loopback `--host` values are rejected because the API
-does not provide authentication. For state-changing browser requests, standalone
-mode rejects cross-site/same-site Fetch Metadata, validates the HTTP Host as
-`localhost` or a loopback IP, and requires any supplied `Origin` to be a valid
-origin matching the request scheme, host, and port. Headerless non-browser API
-clients remain supported, so this is a browser CSRF boundary, not authentication.
+The standalone server provides a lightweight task dashboard and API without the Hermes
+gateway. From the repository root (requires the project's FastAPI and Uvicorn runtime
+dependencies), run:
+
+```bash
+python -m dashboard.standalone --host 127.0.0.1 --port 9119
+```
+
+Then open `http://127.0.0.1:9119/`. The page is at `/` and the REST API at
+`/api/plugins/zerofactory`. Standalone binds only to a loopback IP address; non-loopback
+`--host` values are rejected. It has no login and is not affected by the upstream
+deprecation of the legacy Hermes dashboard. For state-changing browser requests, it
+rejects cross-site/same-site Fetch Metadata, validates the HTTP Host as `localhost` or
+a loopback IP, and requires any supplied `Origin` to be a valid origin matching the
+request scheme, host, and port. Headerless non-browser API clients remain supported,
+so this is a browser CSRF boundary, not authentication.
 GitHub issue sync is POST-only (`/boards/{slug}/sync-gh-issues`); the legacy GET
 form is no longer available.
 
@@ -581,6 +610,10 @@ zerofactory/
 │   └── dist/
 │       ├── index.js             # React Kanban UI
 │       └── style.css            # Dark glassmorphic theme (committed build output)
+├── desktop/                     # Desktop Plugin SDK host bundle
+│   └── plugin.js                # Packaged at $HERMES_HOME/plugins/zerofactory/desktop/
+│                                # copied to $HERMES_HOME/desktop-plugins/zerofactory/plugin.js
+├── vite.desktop.config.mjs      # Builds the Desktop Plugin SDK ESM bundle
 ├── skills/
 │   ├── zerofactory-orchestration/  # Multi-agent coordination skill
 │   ├── ponytail/                   # Canonical Ladder of Laziness (LADDER.md)
@@ -614,11 +647,22 @@ pytest tests/e2e/
 The committed `dashboard/dist/style.css` is generated from `dashboard/input.css`
 by `dashboard/build_css.mjs` (Tailwind CSS v4). It is portable — no machine-
 specific paths — resolving `tailwindcss` from the project's `node_modules` or
-the `ZEROFACTORY_TAILWIND_DIR` env override. To regenerate after editing the UI:
+the `ZEROFACTORY_TAILWIND_DIR` env override. Install build dependencies only if
+`node_modules` is absent:
 ```bash
 npm install            # if node_modules is not present (fresh clone)
-node dashboard/build_css.mjs
 ```
+
+After any change under `dashboard/src/`, run `npm run build` and require an empty
+`git status` so all committed bundles are current. The `build` script in
+`package.json` runs, in order: the legacy `vite build`,
+`node dashboard/build_css.mjs`, `vite build --config vite.standalone.config.mjs`,
+and `vite build --config vite.desktop.config.mjs`. The final Desktop build is
+also available as `npm run build:desktop`; `vite.desktop.config.mjs` writes the
+ESM bundle to `desktop/plugin.js`. The installed unified package includes it at
+`$HERMES_HOME/plugins/zerofactory/desktop/plugin.js`, and Hermes Desktop copies
+it to `$HERMES_HOME/desktop-plugins/zerofactory/plugin.js`.
+
 `tests/unit/dashboard/test_dashboard_css.py` guards reproducibility and asserts
 the stylesheet carries selectors for every variant-prefixed class the UI references
 (hover/focus/active/disabled).
