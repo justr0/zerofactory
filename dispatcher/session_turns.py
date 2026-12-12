@@ -222,7 +222,21 @@ def read_turn_fence(meta: dict | None) -> dict | None:
     )
 
 
-def ensure_retired_execution_fence(meta, execution_id, profile, now):
+def execution_may_have_started(meta, worker_pid=None, started_at=None) -> bool:
+    """A reservation alone is not evidence that this execution could write."""
+    return (
+        worker_pid is not None
+        or started_at is not None
+        or any(
+            meta.get(key) not in (None, "")
+            for key in ("worker_pid", "worker_process_identity", "session_id")
+        )
+    )
+
+
+def ensure_retired_execution_fence(
+    meta, execution_id, profile, now, *, may_have_started=True
+):
     """Bind an execution the recover route retires to the turn fence.
 
     Recovery retires the execution before the first reaper pass and its turn
@@ -230,7 +244,7 @@ def ensure_retired_execution_fence(meta, execution_id, profile, now):
     worker or git write precedes its stop. Returns the fence written, or
     ``None`` without a token or when already bound.
     """
-    if not isinstance(execution_id, str) or not execution_id:
+    if not may_have_started or not isinstance(execution_id, str) or not execution_id:
         return None
     fence = read_turn_fence(meta)
     if fence is not None and fence["worker_execution_id"] == execution_id:

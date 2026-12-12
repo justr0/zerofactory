@@ -65,12 +65,10 @@ CLAIM_SUPERSEDED_REFUSAL = (
 )
 
 
-def _launch_claim_still_owns(db_path, task_id, execution_id, authorized_meta) -> bool:
-    """The claim and fence this spawn authorized against still own the row.
-
-    A supersession the readable stored row shows refuses the launch; an
-    unreadable board leaves the decision to the attachment CAS backstop.
-    """
+def _launch_claim_still_owns(
+    db_path, task_id, execution_id, assignee, authorized_meta
+) -> bool:
+    """Require a claimed launch to match its stored status, role, token and fence."""
     authorized_fence = read_turn_fence(authorized_meta)
     if not execution_id and authorized_fence is None:
         return True  # Nothing this spawn authorized can be superseded.
@@ -80,14 +78,14 @@ def _launch_claim_still_owns(db_path, task_id, execution_id, authorized_meta) ->
             sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=2.0, uri=True)
         ) as conn:
             row = conn.execute(
-                "SELECT metadata FROM tasks WHERE id = ?", (task_id,)
+                "SELECT status, assignee, metadata FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
-    except sqlite3.Error:
-        return True
-    if row is None:
-        return True
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    if row is None or row[0] != "running" or row[1] != assignee:
+        return False
     try:
-        stored = json.loads(row[0]) if row[0] else {}
+        stored = json.loads(row[2]) if row[2] else {}
         if not isinstance(stored, dict):
             return False
     except (TypeError, ValueError):
@@ -1300,7 +1298,7 @@ def spawn_agent_worker(
             if ensure_previous_turn_is_over(task_id, task_meta, assignee) != "clear":
                 raise WorkerSpawnRejected(LIVE_TURN_REFUSAL)
             if not _launch_claim_still_owns(
-                effective_db_path, task_id, execution_id, task_meta
+                effective_db_path, task_id, execution_id, assignee, task_meta
             ):
                 raise WorkerSpawnRejected(CLAIM_SUPERSEDED_REFUSAL)
             popen_kwargs = {

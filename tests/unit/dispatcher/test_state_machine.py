@@ -965,6 +965,11 @@ def test_finalize_unattached_builder_verdict_binds_exact_teardown(db_conn, proof
     assert row["worker_pid"] is row["started_at"] is None
     assert json.loads(row["metadata"]) == {
         **patch_meta,
+        "previous_execution_turn": {
+            "worker_execution_id": execution_id,
+            "profile": "zf-builder",
+            "anchor": row["updated_at"],
+        },
         "sessions": [
             {
                 "agent": "zf-builder",

@@ -25,6 +25,7 @@ from .block_reason import (
     take_terminal_checkout_cleanup,
 )
 from .config import resolve_status_assignee
+from .session_turns import ensure_retired_execution_fence, execution_may_have_started
 from .process_manager import (
     WorkerTeardownUnconfirmed,
     _identity_pid,
@@ -657,6 +658,20 @@ def transition_task(
             meta.pop("blocked_reason_type", None)
 
     now = int(time.time())
+    if previous_worker_execution_id and (
+        target_status != "running"
+        or worker_pid is None
+        or (target_assignee is not None and target_assignee != current_assignee)
+    ):
+        ensure_retired_execution_fence(
+            meta,
+            previous_worker_execution_id,
+            current_assignee,
+            now,
+            may_have_started=execution_may_have_started(
+                current_meta, current_worker_pid, current_started_at
+            ),
+        )
     retired_terminal_cleanup = (
         is_operator
         and current_status != target_status

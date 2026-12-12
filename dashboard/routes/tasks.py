@@ -85,16 +85,21 @@ except (ImportError, ValueError):
 
 try:
     from ...dispatcher import transition_task
-    from ...dispatcher.session_turns import ensure_retired_execution_fence
+    from ...dispatcher.session_turns import (
+        ensure_retired_execution_fence,
+        execution_may_have_started,
+    )
 except (ImportError, ValueError):
     try:
         from dispatcher import transition_task  # type: ignore
         from dispatcher.session_turns import (  # type: ignore
             ensure_retired_execution_fence,
+            execution_may_have_started,
         )
     except (ImportError, ValueError):
         transition_task = None
         ensure_retired_execution_fence = None
+        execution_may_have_started = None
 
 try:
     from ...dispatcher.worker_handoff import (
@@ -4520,8 +4525,18 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
 
         # Retiring this execution binds its token and original profile to the
         # turn fence before the first reaper pass; the token keeps its anchor.
-        if callable(ensure_retired_execution_fence):
-            ensure_retired_execution_fence(meta, execution_id, task["assignee"], now)
+        if callable(ensure_retired_execution_fence) and callable(
+            execution_may_have_started
+        ):
+            ensure_retired_execution_fence(
+                meta,
+                execution_id,
+                task["assignee"],
+                now,
+                may_have_started=execution_may_have_started(
+                    meta, task.get("worker_pid"), task.get("started_at")
+                ),
+            )
 
         target_status = "todo"
         assignee = "zf-builder"

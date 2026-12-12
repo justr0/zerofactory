@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from contextvars import copy_context
 from importlib import import_module
 
@@ -81,8 +81,6 @@ from .session_turns import (
     ensure_previous_turn_is_over,
     fence_payload,
     read_turn_fence,
-    settle_execution_turn,
-    turn_wait_expired,
 )
 from . import pipeline_observation as _pipeline
 from .process_manager import (
@@ -3171,16 +3169,35 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         turn_decision = ensure_previous_turn_is_over(
                             task_id, cand_meta, assignee, now=now
                         )
-                        if turn_decision == "park" and _park_for_live_turn(
-                            conn,
-                            cursor,
-                            row,
-                            task_id,
-                            now,
-                            cand_meta,
-                            "the previous execution's session turn is still "
-                            f"live {LIVE_TURN_WAIT_SECONDS}s after its detection and the stop was not confirmed; parked",
-                        ):
+                        if turn_decision == "park":
+                            reason = (
+                                "the previous execution's session turn is still "
+                                f"live {LIVE_TURN_WAIT_SECONDS}s after its detection "
+                                "and the stop was not confirmed; parked"
+                            )
+                            try:
+                                transition_task(
+                                    conn,
+                                    task_id,
+                                    "blocked",
+                                    target_assignee="human",
+                                    blocked_reason=reason,
+                                    metadata_patch={
+                                        "blocked_reason": reason,
+                                        "blocked_reason_type": "stuck",
+                                        "permanently_blocked": True,
+                                    },
+                                    actor="dispatcher",
+                                    worker_teardown_done=True,
+                                    worker_teardown_snapshot=dict(row),
+                                    expected_assignee=assignee,
+                                )
+                            except (WorkerTeardownUnconfirmed, ValueError) as exc:
+                                _log.warning(
+                                    "Task %s live-turn park was superseded: %s",
+                                    task_id,
+                                    exc,
+                                )
                             continue
                         if turn_decision != "clear" or not _task_row_authorized(
                             cursor, row
@@ -9635,36 +9652,6 @@ def _park_packaging_task(
     )
 
 
-def _park_for_live_turn(
-    conn: sqlite3.Connection,
-    cursor: sqlite3.Cursor,
-    row: sqlite3.Row | dict[str, Any],
-    task_id: str,
-    now: int,
-    meta: dict[str, Any],
-    reason: str,
-) -> bool:
-    """Park past the bounded live-turn wait; the fence rides ``meta``."""
-    try:
-        previous = _lock_packaging_snapshot(cursor, row)
-        if previous is None:
-            return False
-        parked = _park_packaging_task(
-            cursor,
-            task_id,
-            now,
-            dict(meta, blocked_reason=reason, blocked_reason_type="stuck"),
-            previous,
-        )
-        conn.commit()
-        return parked
-    except sqlite3.Error as exc:
-        with suppress(sqlite3.Error):
-            conn.rollback()
-        _log.warning("Task %s could not record the live-turn park: %s", task_id, exc)
-        return False
-
-
 def _worker_log_tail(task_id: str, max_chars: int = 4000) -> str:
     """Return a bounded tail of the worker log for blocked-task context."""
     try:
@@ -10394,98 +10381,6 @@ def _route_pr_to_reviewer(
     return True
 
 
-def _packaging_turn_is_clear(
-    conn: sqlite3.Connection,
-    cursor: sqlite3.Cursor,
-    row: sqlite3.Row | dict[str, Any],
-    meta: dict[str, Any],
-    task_id: str,
-    assignee: str,
-    now: int,
-    steps: StepTracker,
-    *,
-    stop_clears: bool = True,
-) -> tuple[bool, sqlite3.Row | dict[str, Any], dict[str, Any]]:
-    """Whether packaging may touch the worktree without a live session turn.
-
-    Returns ``(clear, row, meta)``; the caller must carry the returned
-    snapshots forward — the gate's compare-and-set writes change the stored
-    metadata, and this pass's later guarded writes match against them. The
-    token is the accepted handoff's execution id, kept as the durable fence
-    with a fixed anchor across packaging retries; past the bounded wait the
-    task parks with the fence preserved. ``stop_clears=False`` marks a
-    post-validation boundary: a turn the stop confirmed was live during that
-    validation defers the pass, so precommit reruns next pass.
-    """
-
-    def _abort_ownership_changed(what: str) -> tuple[bool, Any, dict[str, Any]]:
-        steps.end("skip", f"task ownership changed while the turn {what} ran")
-        _log.warning(
-            "Task %s packaging aborted: the task changed while the turn %s ran",
-            task_id,
-            what,
-        )
-        return False, row, meta
-
-    fence = read_turn_fence(meta)
-    if fence is None:
-        turn_token = meta.get("worker_execution_id") or meta.get(
-            "builder_completion_reported"
-        )
-        if not isinstance(turn_token, str) or not turn_token:
-            return True, row, meta
-        fence = fence_payload(turn_token, assignee, now)
-        next_meta = dict(meta, **{TURN_FENCE_KEY: fence})
-        where, expected = _review_poll_snapshot(row)
-        try:
-            cursor.execute(
-                f"UPDATE tasks SET metadata = ? WHERE {where}",
-                (json.dumps(next_meta), *expected),
-            )
-            owned = cursor.rowcount == 1
-        except sqlite3.Error:
-            owned = False
-        conn.commit()
-        if not owned:
-            return _abort_ownership_changed("fence record")
-        meta = next_meta
-        row = dict(row, metadata=json.dumps(next_meta))
-    turn_token = fence["worker_execution_id"]
-    turn_profile = fence["profile"] or assignee
-    settled, stopped = settle_execution_turn(
-        turn_token, turn_profile, anchor_ts=fence["anchor"]
-    )
-    if settled:
-        # A clear scan is not proof no follow-up is queued: the identity stays and every pass rechecks it here; a confirmed stop ends the observation, not the identity, and an operator move mid-stop aborts.
-        if stopped and not _task_row_authorized(cursor, row):
-            return _abort_ownership_changed("stop")
-        return (True, row, meta) if not stopped or stop_clears else (False, row, meta)
-    if turn_wait_expired(fence["anchor"], now=now):
-        turn_reason = (
-            "The builder execution's session turn is still live "
-            f"{LIVE_TURN_WAIT_SECONDS}s after the accepted handoff; the "
-            "gateway stop did not confirm it ended, so packaging was parked "
-            "instead of committing over a live writer"
-        )
-        steps.end("skip", "live session turn outlived the packaging wait")
-        _log.warning(
-            "Task %s parked before packaging: its session turn is still live "
-            "%ss after the accepted handoff",
-            task_id,
-            LIVE_TURN_WAIT_SECONDS,
-        )
-        _park_for_live_turn(conn, cursor, row, task_id, now, meta, turn_reason)
-        return False, row, meta
-
-    steps.end("skip", "live session turn; packaging waits for it within the bound")
-    _log.warning(
-        "Task %s defers packaging: its session turn is still live after the "
-        "accepted handoff; the worktree is not committed over a live writer",
-        task_id,
-    )
-    return False, row, meta
-
-
 def _package_and_open_pr(
     conn: sqlite3.Connection,
     cursor: sqlite3.Cursor,
@@ -10522,13 +10417,27 @@ def _package_and_open_pr(
     if _has_pending_worker_outcome(meta):
         steps.end("skip", "waiting for the reaper to process the worker outcome")
         return False
-    # Same two-writers rule as the failure paths, on the successful handoff: a
-    # follow-up turn can still be editing the worktree precommit/commit/push/review consume.
-    turn_clear, row, meta = _packaging_turn_is_clear(
-        conn, cursor, row, meta, task_id, assignee, now, steps
-    )
-    if not turn_clear:
-        return False
+    # Preserve the accepted builder identity for the next dispatch, without
+    # gating packaging; the follow-up owns packaging's live-turn boundaries.
+    if read_turn_fence(meta) is None:
+        execution_id = meta.get("worker_execution_id") or meta.get(
+            "builder_completion_reported"
+        )
+        if isinstance(execution_id, str) and execution_id:
+            next_meta = dict(
+                meta, **{TURN_FENCE_KEY: fence_payload(execution_id, assignee, now)}
+            )
+            where, expected = _review_poll_snapshot(row)
+            cursor.execute(
+                f"UPDATE tasks SET metadata = ? WHERE {where}",
+                (json.dumps(next_meta), *expected),
+            )
+            conn.commit()
+            if cursor.rowcount != 1:
+                steps.end("skip", "task changed while recording the handoff fence")
+                return False
+            meta = next_meta
+            row = dict(row, metadata=json.dumps(next_meta))
 
     finish_observation = None
 
@@ -10753,15 +10662,6 @@ def _package_and_open_pr(
             if finish_observation is not None:
                 finish_observation()
             finish_observation = replacement
-
-        # Same decision at this write boundary: a turn that reopened during precommit may have edited the validated files, so even a confirmed stop defers the pass and precommit reruns next pass.
-        turn_clear, row, meta = _packaging_turn_is_clear(
-            conn, cursor, row, meta, task_id, assignee, now, steps, stop_clears=False
-        )
-        if not turn_clear:
-            if finish_observation is not None:
-                finish_observation()
-            return False
 
         steps.start("package.commit")
         subject, commit_body = _disp.format_conventional_message(title, task_id)

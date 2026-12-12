@@ -2670,6 +2670,10 @@ def test_human_hold_of_unconfirmed_accepted_pr_handoff(
     assert just_stopped["ended_at"] >= started_at
     assert ended_ids("zf-builder") == {exact_id}
     assert ended_ids("zf-reviewer") == set()
+    fence = held_meta.pop("previous_execution_turn")
+    assert fence["worker_execution_id"] == execution_id
+    assert fence["profile"] == "zf-builder"
+    assert type(fence["anchor"]) is int and fence["anchor"] > 0
     assert held_meta == {
         "pr_number": 164,
         "operator_pr_hold": True,

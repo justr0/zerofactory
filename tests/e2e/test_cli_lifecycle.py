@@ -257,7 +257,8 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
                 "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT)"
             )
             conn.execute(
-                "CREATE TABLE sessions (id TEXT, started_at REAL, title TEXT, cwd TEXT)"
+                "CREATE TABLE sessions (id TEXT, started_at REAL, ended_at REAL, "
+                "last_activity_at REAL, title TEXT, cwd TEXT)"
             )
 
         # Keep this test's synthetic children out of the shared registry.
@@ -294,8 +295,9 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             # Hermes persists the prompt read from stdin as the first user message.
             with sqlite3.connect(str(profile_db)) as conn:
                 conn.execute(
-                    "INSERT INTO sessions VALUES (?, ?, '', ?)",
-                    (starting["session"], time.time(), cwd),
+                    "INSERT INTO sessions (id, started_at, ended_at, last_activity_at, title, cwd) "
+                    "VALUES (?, ?, NULL, ?, '', ?)",
+                    (starting["session"], time.time(), time.time(), cwd),
                 )
                 conn.execute(
                     "INSERT INTO messages VALUES (?, 'user', ?)",
@@ -319,6 +321,11 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             starts and persists the launched prompt as its first user message."""
             if tracked()[0] == "running":
                 spawner_mod._active_workers[task_id].poll.return_value = 0
+                with sqlite3.connect(str(profile_db)) as conn:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = ? WHERE id = ?",
+                        (time.time(), starting["session"]),
+                    )
                 # Requeue through the real stop-and-transition path; the last
                 # synthetic child has already exited and has no descendants.
                 self.assertEqual(
