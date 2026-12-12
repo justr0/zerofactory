@@ -227,7 +227,7 @@ hermes zerofactory dispatch                       # Trigger an immediate dispatc
 hermes zerofactory check-stuck                    # Audit long-running or hung worker processes
 hermes zerofactory cron list                      # View active periodic health & scanner jobs
 hermes zerofactory cron sync                      # Sync cron jobs with Hermes scheduler
-hermes zerofactory cron run <job_id>              # Run a cron scanner immediately
+hermes zerofactory cron run <job_id>              # Run a cron scanner immediately (queue-check skips while the dispatcher loop owns the lock elsewhere)
 ```
 
 `sync-profiles` refreshes profile prompts and bundled skill copies; profile setup
@@ -238,6 +238,11 @@ links; existing live skill symlinks, including noncanonical links, are left unch
 Human closure without a PR requires the explicit `move <task_id> done --no-pr`
 decision (or confirmation when moving a task to Done in the dashboard). Workers
 cannot close without a PR.
+
+`hermes zerofactory cron run zero-factory-task-queue-check` and the dashboard Run Now route
+(`POST /cron/{job_id}/run`) report a successful skip (`dispatcher_owned_elsewhere`) instead of
+running a cycle when another process owns the dispatch loop; with no other owner, both run one
+cycle as before. The deliberate manual `POST /dispatch/run` trigger is separate and unchanged.
 
 ---
 
