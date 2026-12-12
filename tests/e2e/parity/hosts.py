@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class DriverUnavailable(RuntimeError):
+    pass
+
+
+class DriverStartError(RuntimeError):
+    pass
+
+
+@dataclass
+class HostRuntime:
+    port: int
+    db_path: Path
+    hermes_home: Path
+    repo_root: Path
+    spawn: Callable[..., subprocess.Popen]
+    run_dir: Path  # every child state path must stay inside it
+
+
+@dataclass
+class HostHandle:
+    name: str
+    base_url: str
+    api_base: str = ""  # server root; base_url may carry a SPA prefix
+    api_token: str | None = None
+
+
+#: The caller environment is NOT inherited. Children (hosts, fixture worker,
+#: Playwright driver, Chromium) get only these caller variables; everything
+#: else — identity keys, Chromium/Playwright overrides, NODE_V8_COVERAGE and
+#: any unknown variable — is dropped, and the run-local state below is pinned.
+_INHERITED_KEYS = ("PATH", "LANG", "LC_ALL")
+_XDG_SUBS = ("config", "cache", "data", "state")
+
+
+def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
+    """Replace ``env`` with a minimal allowlisted environment: keep only
+    ``_INHERITED_KEYS`` from the caller, pin HOME, XDG, temp and the plugin
+    state paths inside the run dir."""
+    keep = {key: env[key] for key in _INHERITED_KEYS if key in env}
+    env.clear()
+    env.update(keep)
+    subs = ("home", "state", "tmp", "xdg/runtime", *(f"xdg/{n}" for n in _XDG_SUBS))
+    for sub in subs:
+        (run_dir / sub).mkdir(parents=True, exist_ok=True)
+    state = run_dir / "state"
+    env["HOME"] = str(run_dir / "home")
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(run_dir / "tmp")
+    env["XDG_RUNTIME_DIR"] = str(run_dir / "xdg" / "runtime")
+    for name in _XDG_SUBS:
+        env[f"XDG_{name.upper()}_HOME"] = str(run_dir / "xdg" / name)
+    env["ZEROFACTORY_LOCK_PATH"] = str(state / "lock")
+    env["ZEROFACTORY_SCANNER_STATE"] = str(state / "scanner-state.json")
+    env["ZEROFACTORY_WORKSPACES_DIR"] = str(state / "workspaces")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+def _scrubbed_env(run_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    _apply_scrub(env, run_dir)
+    return env
+
+
+def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
+    try:
+        fd_dir = Path(f"/proc/{process.pid}/fd")
+        links = []
+        for name in os.listdir(fd_dir):
+            try:
+                links.append(os.readlink(fd_dir / name))
+            except OSError:
+                continue
+        rows = Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return False
+    inodes: set[str] = set()
+    for row in rows:
+        fields = row.split()
+        try:
+            if int(fields[1].rsplit(":", 1)[1], 16) == port and fields[3] == "0A":
+                inodes.add(fields[9])
+        except (IndexError, ValueError):
+            continue
+    return any(link[8:-1] in inodes for link in links if link.startswith("socket:["))
+
+
+def wait_for_http(
+    url: str,
+    process: subprocess.Popen,
+    deadline_s: float,
+    log_path: Path,
+    host_name: str,
+    port: int,
+) -> None:
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise DriverStartError(
+                f"{host_name} host process exited early (code {process.returncode}); log tail:\n{_tail(log_path)}"
+            )
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                if response.status < 400:
+                    if any(_child_listens_on(port, process) for _ in range(2)):
+                        return
+                    raise DriverStartError(
+                        f"{host_name}: port {port} is not served by the spawned child (bind race?); log tail:\n{_tail(log_path)}"
+                    )
+        except OSError:
+            pass
+        time.sleep(0.5)
+    raise DriverStartError(
+        f"host did not become ready within {deadline_s:.0f}s; log tail:\n{_tail(log_path)}"
+    )
+
+
+def _tail(log_path: Path, lines: int = 25) -> str:
+    try:
+        return "\n".join(
+            log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        )
+    except OSError:
+        return "(log unavailable)"
+
+
+class LegacyDriver:
+    name = "legacy"
+
+    def available(self) -> str | None:
+        if shutil.which("hermes") is None:
+            return "the `hermes` executable is not on PATH"
+        return None
+
+    def start(self, runtime: HostRuntime) -> HostHandle:
+        hermes = shutil.which("hermes")
+        assert hermes is not None  # available() checked
+        home = runtime.hermes_home
+        # The launcher execs `python -I`: plugin imports/bytecode stay in the mirror.
+        mirror = home.parent / "plugin-mirror"
+        ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
+        shutil.copytree(runtime.repo_root, mirror, ignore=ignore, symlinks=True)
+        (home / "plugins").mkdir(parents=True, exist_ok=True)
+        (home / "plugins" / "zerofactory").symlink_to(mirror)
+        (home / "config.yaml").write_text(
+            # The default relays sessions through a gateway child, forbidden here.
+            "plugins:\n  enabled:\n    - zerofactory\ndashboard:\n  sessions: legacy\n",
+            encoding="utf-8",
+        )
+        token = secrets.token_urlsafe(32)
+        env = _scrubbed_env(runtime.run_dir)
+        env["HERMES_HOME"] = str(home)
+        env["HERMES_DASHBOARD_SESSION_TOKEN"] = token
+        env["ZEROFACTORY_DB"] = str(runtime.db_path)
+        env["ZEROFACTORY_DISABLE_DISPATCHER"] = "1"
+        # Sandbox the host lock, record and orphan-reap ladder.
+        env["HERMES_GATEWAY_LOCK_DIR"] = str(home / "gateway-locks")
+        log_path = runtime.run_dir / "logs" / "legacy.log"
+        argv = [
+            hermes,
+            "dashboard",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(runtime.port),
+            "--skip-build",
+            "--no-open",
+            # Mandatory: a named-profile re-exec would pin HERMES_HOME to the real root.
+            "--isolated",
+        ]
+        process = runtime.spawn(
+            argv,
+            env=env,
+            cwd=str(mirror),
+            log_path=log_path,  # cwd on the mirror: the launcher puts it on sys.path
+        )
+        base = f"http://127.0.0.1:{runtime.port}"
+        wait_for_http(
+            f"{base}/dashboard-plugins/zerofactory/dist/index.js",
+            process,
+            deadline_s=150,
+            log_path=log_path,
+            host_name=self.name,
+            port=runtime.port,
+        )
+        return HostHandle(
+            name=self.name,
+            base_url=f"{base}/zerofactory",
+            api_base=base,
+            api_token=token,
+        )
+
+
+class StandaloneDriver:
+    name = "standalone"
+
+    def available(self) -> str | None:
+        return None
+
+    def start(self, runtime: HostRuntime) -> HostHandle:
+        env = _scrubbed_env(runtime.run_dir)
+        env["HERMES_HOME"] = str(runtime.hermes_home)
+        env["ZEROFACTORY_DB"] = str(runtime.db_path)
+        env["ZEROFACTORY_DISABLE_DISPATCHER"] = "1"
+        log_path = runtime.run_dir / "logs" / "standalone.log"
+        process = runtime.spawn(
+            [
+                sys.executable,
+                "-m",
+                "dashboard.standalone",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(runtime.port),
+            ],
+            env=env,
+            cwd=str(runtime.repo_root),
+            log_path=log_path,
+        )
+        base = f"http://127.0.0.1:{runtime.port}"
+        wait_for_http(
+            base,
+            process,
+            deadline_s=60,
+            log_path=log_path,
+            host_name=self.name,
+            port=runtime.port,
+        )
+        return HostHandle(name=self.name, base_url=f"{base}/", api_base=base)
+
+
+class WebappDriver:
+    name = "webapp"
+
+    def available(self) -> str | None:
+        return (
+            "not available: the Webapp host driver task (zf-jz-0d980a57) has not landed"
+        )
+
+    def start(self, runtime: HostRuntime) -> HostHandle:
+        raise DriverUnavailable(self.available() or "not available")
+
+
+HOST_DRIVERS: dict[str, type] = {
+    LegacyDriver.name: LegacyDriver,
+    StandaloneDriver.name: StandaloneDriver,
+    WebappDriver.name: WebappDriver,
+}
+
+
+def driver_for(name: str):
+    return HOST_DRIVERS[name]()
+
+
+def api_request_json(
+    base_url: str,
+    path: str,
+    *,
+    token: str | None = None,
+) -> tuple[int, dict]:
+    headers = {"X-Hermes-Session-Token": token} if token else {}
+    request = urllib.request.Request(base_url.rstrip("/") + path, headers=headers)
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.status, json.loads(response.read().decode() or "{}")
