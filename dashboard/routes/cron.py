@@ -256,9 +256,26 @@ def trigger_builtin_job(job_id: str) -> Dict[str, Any]:
     if job_id == "zero-factory-task-queue-check":
         try:
             if _FLAT_IMPORTS:
-                from dispatcher.scheduler import run_dispatch_cycle
+                from dispatcher.scheduler import (
+                    dispatcher_owned_elsewhere,
+                    run_dispatch_cycle,
+                )
             else:
-                from ...dispatcher.scheduler import run_dispatch_cycle
+                from ...dispatcher.scheduler import (
+                    dispatcher_owned_elsewhere,
+                    run_dispatch_cycle,
+                )
+
+            if dispatcher_owned_elsewhere():
+                # A dispatch loop in another process (or another thread in this
+                # one) already cycles; running a cycle here would spawn workers
+                # as children of the web server or of the calling process.
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "dispatcher_owned_elsewhere",
+                    "message": "Dispatch skipped: dispatcher_owned_elsewhere",
+                }
 
             res = run_dispatch_cycle(prepare=init_db)
             if not res["ok"]:
