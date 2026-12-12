@@ -2346,7 +2346,11 @@ def move_task(
                 no_pr_error = _no_pr_request_error(
                     req, operator_move=operator_move, target_status=req.status
                 )
-                if no_pr_error is None and req.no_pr and done_snapshot["pr_url"]:
+                if no_pr_error is not None:
+                    preflight_refusal = HTTPException(
+                        status_code=400, detail=no_pr_error
+                    )
+                elif req.no_pr and done_snapshot["pr_url"]:
                     preflight_refusal = HTTPException(
                         status_code=400,
                         detail="--no-pr is only valid for a human closing a task without a PR",
@@ -2443,10 +2447,24 @@ def move_task(
                     else "blocked"
                 )
                 effective_assignee = "human"
-            is_worker_report_shape = is_agent_actor and (
-                effective_status == "blocked"
-                or (is_orchestrator_actor and effective_status == "triage")
-                or (wants_packaging and effective_status in ("done", "running"))
+            is_agent_block_report = is_agent_actor and effective_status == "blocked"
+            is_agent_running_report = is_agent_actor and effective_status == "running"
+            is_orchestrator_triage_report = (
+                is_orchestrator_actor and effective_status == "triage"
+            )
+            is_packaging_completion_report = (
+                wants_packaging and effective_status == "done"
+            )
+            is_stage_completion_report = (
+                req.actor in ("zf-builder", "zf-reviewer")
+                and is_packaging_completion_report
+            )
+            is_stage_block_report = req.actor == "zf-reviewer" and is_agent_block_report
+            is_worker_report_shape = (
+                is_agent_block_report
+                or is_agent_running_report
+                or is_orchestrator_triage_report
+                or is_packaging_completion_report
             )
             if not is_worker_report_shape:
                 execution_conflict = _running_move_execution_conflict(
@@ -2553,18 +2571,10 @@ def move_task(
             resolved_worker_execution_id = None
             if (
                 resolve_worker_execution_id is not None
-                and req.actor
-                and req.actor.startswith("zf-")
+                and is_worker_report_shape
                 and prev_status == "running"
                 and (curr["assignee"] or "") == req.actor
-                and (
-                    effective_status in ("blocked", "done", "running")
-                    or (
-                        req.actor == "zf-orchestrator"
-                        and effective_status == "triage"
-                        and effective_assignee == "human"
-                    )
-                )
+                and (not is_orchestrator_triage_report or effective_assignee == "human")
             ):
                 resolved_worker_execution_id = resolve_worker_execution_id(
                     req.worker_execution_id, actor=req.actor
@@ -2596,10 +2606,8 @@ def move_task(
         # late "done" report or a reviewer's late "block" call is stale once the
         # task has been handed to the other profile.
         stale_stage = None
-        is_stage_report = (effective_status == "done" and wants_packaging) or (
-            effective_status == "blocked" and req.actor == "zf-reviewer"
-        )
-        if is_stage_report and req.actor in ("zf-builder", "zf-reviewer"):
+        is_stage_report = is_stage_completion_report or is_stage_block_report
+        if is_stage_report:
             assignee_row = conn.execute(
                 "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
@@ -2640,10 +2648,7 @@ def move_task(
         current_worker_report = _matches_current_worker(
             curr, meta, req.actor, resolved_worker_execution_id
         )
-        orchestrator_triage_request = (
-            is_orchestrator_actor and effective_status == "triage"
-        )
-        if orchestrator_triage_request and (
+        if is_orchestrator_triage_report and (
             prev_status != "running"
             or (curr["assignee"] or "") != "zf-orchestrator"
             or effective_assignee != "human"
@@ -2682,8 +2687,7 @@ def move_task(
             }
 
         if (
-            effective_status == "blocked"
-            and is_agent_actor
+            is_agent_block_report
             and prev_status == "running"
             and not current_worker_report
         ):
@@ -2716,10 +2720,8 @@ def move_task(
                 "reason": f"Worker block report ignored: {reject_reason}",
             }
         worker_report_rejected = (
-            wants_packaging
-            and effective_status in ("done", "running")
-            and not current_worker_report
-        )
+            is_agent_running_report or is_packaging_completion_report
+        ) and not current_worker_report
 
         # A completion report from a stale/zombie worker must never clobber a
         # parked state: 'done' is strictly terminal and 'blocked' is a
@@ -2730,19 +2732,15 @@ def move_task(
         park_reason = None
         if worker_report_rejected:
             park_reason = "no matching dispatcher-tracked worker execution"
-        elif (
-            wants_packaging
-            and effective_status == "done"
-            and (
-                prev_status == "done"
-                or (
-                    prev_status == "blocked"
-                    and str(meta.get("blocked_reason_type") or "human-gate")
-                    != "changes-requested"
-                )
-                or (curr["assignee"] or "") != (req.actor or "")
-                or bool(meta.get("awaiting_pr"))
+        elif is_packaging_completion_report and (
+            prev_status == "done"
+            or (
+                prev_status == "blocked"
+                and str(meta.get("blocked_reason_type") or "human-gate")
+                != "changes-requested"
             )
+            or (curr["assignee"] or "") != (req.actor or "")
+            or bool(meta.get("awaiting_pr"))
         ):
             park_reason = (
                 "task is already done (terminal)"
@@ -2760,10 +2758,15 @@ def move_task(
                 )
             )
         if park_reason:
+            report_label = (
+                "Worker running report" if is_agent_running_report else "Completion"
+            )
             log_step_state(
                 "move",
                 task_id,
-                "stale_completion_ignored",
+                "worker_report_ignored"
+                if is_agent_running_report
+                else "stale_completion_ignored",
                 f"{park_reason}; keeping {prev_status}",
                 logger=_log,
             )
@@ -2773,7 +2776,7 @@ def move_task(
                 task_id,
                 req.actor or "user",
                 "move_rejected",
-                f"Stale completion report ignored: {park_reason}",
+                f"{report_label} ignored: {park_reason}",
             )
             conn.commit()
             return {
@@ -2783,14 +2786,10 @@ def move_task(
                 "prev_status": prev_status,
                 "ignored": True,
                 "outcome": "ignored",
-                "reason": f"Completion ignored: {park_reason}",
+                "reason": f"{report_label} ignored: {park_reason}",
             }
 
-        new_status = (
-            "running"
-            if (effective_status == "done" and wants_packaging)
-            else effective_status
-        )
+        new_status = "running" if is_packaging_completion_report else effective_status
         release_operator_pr_hold = (
             operator_move
             and new_status in ("todo", "done")
@@ -2811,7 +2810,7 @@ def move_task(
         # `last_worker_failure`, `awaiting_pr`), silently resetting the live
         # worker's retry budget as if a fresh dispatch had started.
         if (
-            effective_status == "running"
+            is_agent_running_report
             and prev_status == "running"
             and current_worker_report
             and not pending_spec
@@ -2975,7 +2974,7 @@ def move_task(
             if to_human and new_status == "blocked":
                 allowed = same_assignment or not human_lane_move
             elif to_human and new_status == "triage":
-                allowed = same_assignment or orchestrator_triage_request
+                allowed = same_assignment or is_orchestrator_triage_report
             if cancel_spec:
                 should_stop_worker = True
             elif not allowed:

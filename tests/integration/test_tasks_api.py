@@ -2752,6 +2752,41 @@ def test_move_done_no_pr_guard_reports_execution_conflict_first(
     assert _task_snapshot(api_client, task_id, url) == linked_pr_before
     authorize.assert_not_called()
 
+    # Preserve the preflight request-shape refusal even if ambient actor
+    # classification changes before the locked reread. Otherwise the linked
+    # task could be closed without either that refusal or GitHub authorization.
+    from dashboard.routes import tasks as task_routes
+
+    terminate = attach_builder_execution(task_id, "execution-current")
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET pr_url = ? WHERE id = ?",
+            (CONTRACT_MATRIX_PR_URL, task_id),
+        )
+    before = _task_snapshot(api_client, task_id, url)
+    actor_classes = iter(("dispatcher", "user"))
+    authorize.reset_mock()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            task_routes,
+            "_spec_actor",
+            lambda requested, **kwargs: next(actor_classes),
+        )
+        res = api_client.post(
+            f"{url}/move",
+            json={
+                "status": "done",
+                "actor": "user",
+                "no_pr": True,
+                "worker_execution_id": "execution-current",
+            },
+        )
+    assert res.status_code == 400, res.text
+    assert "--no-pr is only valid" in res.json()["detail"]
+    assert _task_snapshot(api_client, task_id, url) == before
+    terminate.assert_not_called()
+    authorize.assert_not_called()
+
 
 @pytest.mark.parametrize("authorized", [True, False], ids=["authorized", "unverified"])
 def test_move_done_detach_during_authorization_reports_execution_conflict(
@@ -3542,7 +3577,7 @@ def test_late_builder_completion_rejected_after_reviewer_handoff(
 
 
 def test_agent_running_or_done_report_requires_current_worker_execution(
-    api_client, create_task
+    api_client, create_task, monkeypatch
 ):
     """Only the execution currently tracked for a running assignee can report completion."""
 
@@ -3577,6 +3612,62 @@ def test_agent_running_or_done_report_requires_current_worker_execution(
     assert task["status"] == "running"
     assert task["metadata"] == original_metadata
     assert any(item["action"] == "move_rejected" for item in task["activity"])
+
+    # Orchestrator running reports share the worker-report branch: without a
+    # current execution they are rejected instead of silently acknowledged.
+    task_id, url = create_task(
+        "Untracked orchestrator running report",
+        status="running",
+        assignee="zf-orchestrator",
+        metadata={"worker_failure_retries": 2},
+    )
+    before_row = _persisted_task(task_id)
+    before_activity = _persisted_activity(task_id)
+    with monkeypatch.context() as no_token:
+        no_token.delenv("ZEROFACTORY_WORKER_EXECUTION_ID", raising=False)
+        no_token.delenv("HERMES_SESSION_ID", raising=False)
+        response = api_client.post(
+            f"{url}/move", json={"status": "running", "actor": "zf-orchestrator"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["ignored"] is True
+    assert (
+        "no matching dispatcher-tracked worker execution" in response.json()["reason"]
+    )
+    after_row = _persisted_task(task_id)
+    assert tuple(after_row) == tuple(before_row)
+    assert _persisted_activity(task_id) != before_activity
+    assert _persisted_activity(task_id)[-1]["action"] == "move_rejected"
+
+    # The same ownership probe is acknowledged without a write when the
+    # orchestrator supplies its current execution ID.
+    task_id, url = create_task(
+        "Tracked orchestrator running report",
+        status="running",
+        assignee="zf-orchestrator",
+    )
+    _set_block_reason(
+        task_id,
+        None,
+        {
+            "worker_execution_id": "execution-orchestrator",
+            "worker_failure_retries": 2,
+        },
+    )
+    before_row = _persisted_task(task_id)
+    before_activity = _persisted_activity(task_id)
+    response = api_client.post(
+        f"{url}/move",
+        json={
+            "status": "running",
+            "actor": "zf-orchestrator",
+            "worker_execution_id": "execution-orchestrator",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "moved"
+    assert tuple(_persisted_task(task_id)) == tuple(before_row)
+    assert _persisted_activity(task_id) == before_activity
 
     # A replacement builder has the same role but a different dispatcher execution id.
     task_id, url = create_task(
