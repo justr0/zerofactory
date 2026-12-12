@@ -123,17 +123,25 @@ Choose the host that fits your Hermes setup:
 - **Legacy Hermes dashboard** (deprecated upstream): run `hermes dashboard` and open
   **`http://localhost:9119/zerofactory`**. It remains supported until the Zero Factory
   host-parity gate passes.
-- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp` and open the
-  one-use link it prints. For password sign-in, configure it with
-  `hermes webapp password`. Enable Zero Factory under **Capabilities → Plugins** to
-  show its page in the full Hermes workspace.
-- **Hermes Desktop** (Hermes v1.0.0 or newer): launch `hermes desktop`, then enable Zero
-  Factory under **Capabilities → Plugins** and open its page in the workspace. This
-  host uses the Desktop Plugin SDK, not the legacy dashboard UI.
+- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp`; it normally
+  opens the Webapp in your browser. If no browser opens, or you want terminal output,
+  run `hermes webapp --no-open`; it prints a one-use launch link unless sign-in is active,
+  when it prints the regular sign-in URL. Configure password sign-in with
+  `hermes webapp password`; restart a running gateway with `hermes gateway restart` to apply it.
+- **Hermes Desktop** (Hermes v1.0.0 or newer): launch `hermes desktop`. This requires
+  a Hermes release with the Desktop Plugin SDK; the host uses that SDK rather than the
+  legacy dashboard UI.
+- **Standalone server**: from the repository root, run
+  `python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires FastAPI and
+  Uvicorn) and open `http://127.0.0.1:9119/`. It binds only to loopback, has no login,
+  and is not affected by the upstream legacy-dashboard deprecation.
 
-For Webapp and Desktop, use the Hermes home where the Zero Factory plugin is
-installed. The standalone server is described in [Standalone dashboard and external
-worker adapter](#standalone-dashboard-and-external-worker-adapter).
+In the redesigned shell (the default in Hermes v1.0.0), open **Hermes Market**; its
+**Plugins** tab opens by default. In the classic shell, open **Capabilities → Plugins**.
+In either shell, enable **Zero Factory**, then select **Zero Factory** in the sidebar/rail.
+For Webapp and Desktop, use the Hermes home where the Zero Factory plugin is installed.
+The standalone server's request boundary is described in [Standalone dashboard and
+external worker adapter](#standalone-dashboard-and-external-worker-adapter).
 
 The legacy and standalone dashboards show the same pipeline status, reason, and
 suggested next action. The Running lane does not prove that a worker is active, and

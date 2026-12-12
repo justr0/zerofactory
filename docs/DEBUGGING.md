@@ -10,18 +10,26 @@
 - **Legacy Hermes dashboard** (deprecated upstream, still supported until the Zero Factory
   host-parity gate passes): run `hermes dashboard` and open
   `http://localhost:9119/zerofactory`.
-- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp` and open its
-  printed one-use link. Configure password sign-in with `hermes webapp password` if
-  needed; enable Zero Factory under **Capabilities → Plugins** to open its page.
-- **Hermes Desktop** (Hermes v1.0.0 or newer): run `hermes desktop`, enable Zero Factory
-  under **Capabilities → Plugins**, and open its page in the workspace.
+- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp`; it normally
+  opens the Webapp in your browser. If no browser opens, or you want terminal output,
+  run `hermes webapp --no-open`; it prints a one-use launch link unless sign-in is active,
+  when it prints the regular sign-in URL. Configure password sign-in with
+  `hermes webapp password`; restart a running gateway with `hermes gateway restart` to apply it.
+- **Hermes Desktop** (Hermes v1.0.0 or newer): run `hermes desktop`; this requires a
+  Hermes release with the Desktop Plugin SDK.
 - **Standalone server**: from the repository root, run
   `python -m dashboard.standalone --host 127.0.0.1 --port 9119` and open
   `http://127.0.0.1:9119/`. It requires FastAPI and Uvicorn, binds only to loopback,
   and has no login; upstream dashboard deprecation does not affect it.
 
-The Desktop Plugin SDK build writes `desktop/plugin.js`. In the unified plugin package it
-is at `$HERMES_HOME/plugins/zerofactory/desktop/plugin.js`; Hermes Desktop copies it to
+In the redesigned shell (the default in Hermes v1.0.0), open **Hermes Market**; its
+**Plugins** tab opens by default. In the classic shell, open **Capabilities → Plugins**.
+In either shell, enable **Zero Factory**, then select **Zero Factory** in the sidebar/rail.
+Use the Hermes home where the Zero Factory plugin is installed for Webapp and Desktop.
+
+The `desktop/` folder contains the Desktop Plugin SDK entry, built as `desktop/plugin.js`.
+In the unified plugin package, it is installed at
+`$HERMES_HOME/plugins/zerofactory/desktop/plugin.js`; Hermes Desktop copies it to
 `$HERMES_HOME/desktop-plugins/zerofactory/plugin.js`. The build uses
 `vite.desktop.config.mjs` and is exposed as `npm run build:desktop`. After any change
 under `dashboard/src/`, run `npm run build`; it runs the legacy build,
