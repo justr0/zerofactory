@@ -1,7 +1,6 @@
-"""Guard refusals proven with fake "real" paths, no process started (runner level included)."""
-
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -11,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,22 +76,26 @@ def test_guard_database_and_port_refuse_the_live_paths(tmp_path: Path) -> None:
     assert guard_port_free(free_port) == free_port
 
 
-def test_scrubbed_env_redirects_inherited_state_paths(
+def test_scrubbed_env_is_a_minimal_allowlist(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Regression: inherited ZEROFACTORY_SCANNER_STATE wrote outside the run dir."""
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    monkeypatch.setenv("ZEROFACTORY_SCANNER_STATE", "/fake/live/scanner-state.json")
-    monkeypatch.setenv("ZEROFACTORY_DB", "/fake/live/zerofactory.db")
-    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", "/fake/live/workspaces")
-    monkeypatch.setenv("CHROME_CONFIG_HOME", "/fake/outer/chrome-config")
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/fake/outer/pw-browsers")
+    caller = {
+        "PATH": "/usr/bin",
+        "ZEROFACTORY_SCANNER_STATE": "/fake/live/scanner-state.json",
+        "ZEROFACTORY_DB": "/fake/live/zerofactory.db",
+        "ZEROFACTORY_WORKSPACES_DIR": "/fake/live/workspaces",
+        "CHROME_CONFIG_HOME": "/fake/outer/chrome-config",
+        "PLAYWRIGHT_BROWSERS_PATH": "/fake/outer/pw-browsers",
+        "NODE_V8_COVERAGE": "/fake/outer/coverage",
+        "HERMES_PROFILE": "zf-reviewer",
+        "SOME_CALLER_VAR": "leak",
+    }
+    for key, value in caller.items():
+        monkeypatch.setenv(key, value)
     env = _scrubbed_env(run_dir)
-    assert env["ZEROFACTORY_SCANNER_STATE"].startswith(str(run_dir))
-    assert env["ZEROFACTORY_LOCK_PATH"].startswith(str(run_dir))
-    assert env["ZEROFACTORY_WORKSPACES_DIR"].startswith(str(run_dir))
-    assert "ZEROFACTORY_DB" not in env  # the drivers re-point it at the run db
+    assert env["PATH"] == "/usr/bin"
     assert env["HOME"] == str(run_dir / "home")
     assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(run_dir / "tmp")
     for key in (
@@ -102,15 +106,23 @@ def test_scrubbed_env_redirects_inherited_state_paths(
         "XDG_RUNTIME_DIR",
     ):
         assert env[key].startswith(str(run_dir))
-    assert "CHROME_CONFIG_HOME" not in env  # Chromium prefers it over XDG
-    assert "PLAYWRIGHT_BROWSERS_PATH" not in env
+    assert env["ZEROFACTORY_SCANNER_STATE"].startswith(str(run_dir))
+    assert env["ZEROFACTORY_LOCK_PATH"].startswith(str(run_dir))
+    assert env["ZEROFACTORY_WORKSPACES_DIR"].startswith(str(run_dir))
+    for key in (
+        "ZEROFACTORY_DB",
+        "CHROME_CONFIG_HOME",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "NODE_V8_COVERAGE",
+        "HERMES_PROFILE",
+        "SOME_CALLER_VAR",
+    ):
+        assert key not in env
 
 
 def test_make_run_dir_skips_unsafe_bases_or_refuses_without_touching_them(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A worker's TMPDIR sits below ~/.hermes: unsafe bases are skipped before
-    anything is created inside them; a refusal leaves the fake home untouched."""
     fake_native = (tmp_path / "fake-native-hermes").resolve()
     monkeypatch.setattr(runner, "native_hermes_root", lambda: fake_native)
     scratch = fake_native / "profiles" / "zf-x" / "cache" / "scratch"
@@ -173,7 +185,6 @@ def test_harness_commands_are_permitted(argv: list[str]) -> None:
 
 
 def _run_parity_with_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Patch run_parity's tooling seams; any spawn fails the test."""
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     no_spawn = lambda *_a, **_kw: (_ for _ in ()).throw(
@@ -191,7 +202,6 @@ def _run_parity_with_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 def test_run_parity_refuses_before_any_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The guards fire before any spawn: live db, taken port, real home."""
     run_dir = _run_parity_with_recorder(monkeypatch, tmp_path)
     monkeypatch.setattr(
         runner, "resolve_default_home", lambda: tmp_path / "fake-real-hermes"
@@ -233,7 +243,6 @@ def test_main_refuses_empty_selections(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
-    """Regression: a transient fd vanishing mid-scan must not fail a live child."""
     helper = tmp_path / "churning_listener.py"
     helper.write_text(
         "import socket, threading, time\n"
@@ -337,42 +346,149 @@ def test_reaper_confirms_owned_survivors_gone(tmp_path: Path) -> None:
         _kill_leftovers()
 
 
-def test_gateway_evidence_catches_a_start_that_exits_within_a_scenario(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A gateway double that starts and exits inside a scenario leaves a durable
-    ledger entry; the cell's finally sample detects the NEW (not pre-seeded) start."""
-    home = tmp_path / "home"
-    home.mkdir()
-    evidence = runner._GatewayEvidence(home)
-    assert evidence.sightings == set()  # baseline: the start is not pre-seeded
-    writer = tmp_path / "gateway_double.py"
-    writer.write_text(
-        "import json, os\n"
-        "path = os.environ['ZF_PARITY_LEDGER']\n"
-        "try:\n"
-        "    rows = json.loads(open(path, encoding='utf-8').read())\n"
-        "except (OSError, ValueError):\n"
-        "    rows = []\n"
-        "rows.append({'pid': os.getpid(), 'purpose': 'gateway', 'create_time': 1.0, 'registered_at': 1.0})\n"
-        "open(path, 'w', encoding='utf-8').write(json.dumps(rows))\n",
-        encoding="utf-8",
+def _run_gateway_probe(mp, tmp_path, capsys, scenario, teardown=None):
+    from contextlib import nullcontext
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    before = dict(os.environ)
+    patches = (
+        (runner, "_make_run_dir", lambda _home: run_dir),
+        (runner, "resolve_default_home", lambda: tmp_path / "real"),
+        (runner, "_live_factory_db", lambda: tmp_path / "live.db"),
+        (runner.fixtures, "seed_database", lambda *_: None),
+        (runner.fixtures, "spawn_fake_worker", lambda *_a, **_k: object()),
+        (runner.fixtures, "track_running_task", lambda *_: None),
+        (runner.fixtures, "kill_fake_worker", lambda *_: None),
+        (runner, "SCENARIOS", {"probe": scenario}),
+    )
+    for target, name, value in patches:
+        mp.setattr(target, name, value)
+    handle = SimpleNamespace(
+        name="legacy",
+        base_url="http://127.0.0.1/",
+        api_base="http://127.0.0.1",
+        api_token=None,
+    )
+    mp.setattr(
+        runner,
+        "driver_for",
+        lambda _: SimpleNamespace(
+            available=lambda: None, start=lambda _runtime: handle
+        ),
+    )
+    browser = SimpleNamespace(new_page=lambda: object(), close=lambda: None)
+    pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: browser))
+    expect = SimpleNamespace(set_options=lambda **_: None)
+    mp.setattr(
+        runner,
+        "_require_tooling",
+        lambda: (lambda: nullcontext(pw), expect, "/chromium"),
+    )
+    if teardown:
+        mp.setattr(runner, "_reap_owned_processes", teardown)
+    try:
+        code = runner.run_parity(["legacy"], ["probe"], ["legacy"], keep_temp=True)
+        return code, run_dir, capsys.readouterr().out
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
+def _gateway_double() -> None:
+    subprocess.run(
+        [sys.executable, "-c", "import time; time.sleep(.15)", "gateway"],
+        env=os.environ.copy(),
+        check=True,
     )
 
-    def scenario(_ctx: object) -> None:
-        subprocess.run(
-            [sys.executable, str(writer)],
-            env={**os.environ, "ZF_PARITY_LEDGER": str(evidence.path)},
-            check=True,
-            timeout=10,
-        )
 
-    monkeypatch.setattr(runner, "SCENARIOS", {"settings_view": scenario})
-    cell = ("legacy", "settings_view", {"legacy": None}, {}, {}, {}, evidence)
-    assert runner._run_cell(*cell) == runner.PASS
-    assert evidence.sightings, "the cell never detected the gateway start"
-    assert runner._gateway_blamed_hosts(["legacy", "standalone"]) == {"legacy"}
-    assert runner._gateway_blamed_hosts(["standalone"]) == {"standalone"}
+def test_runner_gateway_exec_survives_a_replaced_ledger_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+
+    def scenario(_ctx):
+        ledger = tmp_path / "run" / "home" / "spawn-ledger.json"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(
+            '[{"pid":999999,"purpose":"gateway","create_time":1,"registered_at":1}]'
+        )
+        _gateway_double()
+        ledger.write_text('[{"pid":999999,"purpose":"worker"}]')
+
+    code, run_dir, output = _run_gateway_probe(monkeypatch, tmp_path, capsys, scenario)
+    report = json.loads((run_dir / "parity-matrix.json").read_text())
+    assert code == 1
+    assert any(line.split() == ["probe", "fail"] for line in output.splitlines())
+    assert report["cells"]["legacy"]["probe"] == runner.FAIL
+
+
+def test_runner_gateway_during_teardown_is_in_report_and_table(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A teardown-time exec is included before table and JSON output."""
+
+    def reap():
+        _gateway_double()
+        return []
+
+    code, run_dir, output = _run_gateway_probe(
+        monkeypatch, tmp_path, capsys, lambda _ctx: None, reap
+    )
+    report = json.loads((run_dir / "parity-matrix.json").read_text())
+    assert code == 1
+    assert any(line.split() == ["probe", "fail"] for line in output.splitlines())
+    assert report["cells"]["legacy"]["probe"] == runner.FAIL
+
+
+def test_cleanup_survivor_suppresses_matrix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    code, run_dir, output = _run_gateway_probe(
+        monkeypatch, tmp_path, capsys, lambda _ctx: None, lambda: [999]
+    )
+    assert code == 1 and "scenario" not in output
+    assert not (run_dir / "parity-matrix.json").exists()
+
+
+def test_reaper_does_not_signal_unowned_sibling_in_shared_group(tmp_path: Path) -> None:
+    """Pidfd teardown kills the owned child, not its unrelated group sibling."""
+    runner._set_child_subreaper(True)
+    script = tmp_path / "sibling.py"
+    script.write_text(TERM_IGNORING, encoding="utf-8")
+    sibling = subprocess.Popen(
+        [sys.executable, str(script)],
+        env={"PATH": os.environ.get("PATH", "")},
+        process_group=0,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    owner_code = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([{sys.executable!r},'-c',{TERM_IGNORING!r}]); "
+        "time.sleep(300)"
+    )
+    owner = subprocess.Popen(
+        [sys.executable, "-c", owner_code],
+        env={"PATH": os.environ.get("PATH", "")},
+        process_group=sibling.pid,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not runner._owned_pids(owner.pid):
+            time.sleep(0.05)
+        owned = runner._owned_pids(owner.pid)
+        assert len(owned) == 1
+        assert runner._reap_owned_processes(root_pid=owner.pid) == []
+        assert sibling.poll() is None
+    finally:
+        owner.kill()
+        owner.wait(timeout=5)
+        sibling.kill()
+        sibling.wait(timeout=5)
+        runner._set_child_subreaper(False)
 
 
 def test_runner_launches_chromium_writing_nothing_outside_the_run_dir(
@@ -395,21 +511,33 @@ def test_runner_launches_chromium_writing_nothing_outside_the_run_dir(
         runner, "_require_tooling", lambda: (sync_playwright, expect, chromium)
     )
     outer = tmp_path / "outer"
-    for sub in ("home", "chrome", "pwb", "config", "data", "cache", "runtime", "tmp"):
+    for sub in (
+        "home",
+        "chrome",
+        "pwb",
+        "coverage",
+        "config",
+        "data",
+        "cache",
+        "runtime",
+        "tmp",
+    ):
         (outer / sub).mkdir(parents=True)
     snapshot = dict(os.environ)
     try:
         os.environ["HOME"] = str(outer / "home")
         os.environ["CHROME_CONFIG_HOME"] = str(outer / "chrome")
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(outer / "pwb")
+        os.environ["NODE_V8_COVERAGE"] = str(outer / "coverage")
         for sub in ("config", "data", "cache"):
             os.environ[f"XDG_{sub.upper()}_HOME"] = str(outer / sub)
         os.environ["XDG_RUNTIME_DIR"] = str(outer / "runtime")
         outer_tmp = str(outer / "tmp")
         os.environ["TMPDIR"] = os.environ["TEMP"] = os.environ["TMP"] = outer_tmp
-        assert runner.run_parity(["standalone"], ["settings_view"], []) == 0
+        assert runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
         assert "CHROME_CONFIG_HOME" not in os.environ
         assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
+        assert "NODE_V8_COVERAGE" not in os.environ
         assert os.environ["HOME"].startswith("/tmp/zf-parity-probe-")
         assert os.environ["XDG_CONFIG_HOME"].startswith("/tmp/zf-parity-probe-")
         assert [str(p) for p in outer.rglob("*") if p.is_file()] == []

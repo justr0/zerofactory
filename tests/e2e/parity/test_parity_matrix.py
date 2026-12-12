@@ -1,5 +1,3 @@
-"""Unit tests for the parity matrix builder: cell semantics and exit code."""
-
 from __future__ import annotations
 
 from tests.e2e.parity.matrix import (
@@ -15,7 +13,6 @@ NO_CELL = ("nobody", "nowhere")
 
 
 def fake_run_cell(unsupported_cell: tuple[str, str], failing_cell: tuple[str, str]):
-    """A fake cell runner over the fake hosts/scenarios."""
 
     def run_cell(host: str, scenario: str) -> str:
         if (host, scenario) == unsupported_cell:

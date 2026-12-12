@@ -1,6 +1,3 @@
-"""The shared parity scenario set: written once, host as a parameter; adding
-one is a function + registry entry."""
-
 from __future__ import annotations
 
 import secrets
@@ -15,11 +12,10 @@ from tests.e2e.parity.hosts import api_request_json
 
 
 class ScenarioUnsupported(RuntimeError):
-    """The host cannot run this scenario (renders as unsupported)."""
+    pass
 
 
 def _posted_to(response, path_suffix: str) -> bool:
-    """True for a POST whose URL path (query string ignored) ends in the suffix."""
     return response.request.method == "POST" and urlparse(response.url).path.endswith(
         path_suffix
     )
@@ -27,25 +23,21 @@ def _posted_to(response, path_suffix: str) -> bool:
 
 @dataclass
 class ScenarioContext:
-    """Per-host runtime handed to every scenario."""
-
     host: str
     base_url: str
     page: object  # playwright.sync_api.Page
     expect: object  # playwright.sync_api.expect
     db_path: Path
     api_token: str | None
-    worker_state: dict  # {"worker": FakeWorker | None}; refresh_worker swaps it
-    refresh_worker: object  # callable: re-seeds a live fake worker for stop_task
+    worker_state: dict  # {"worker": FakeWorker | None}
+    refresh_worker: object  # re-seeds a live fake worker for stop_task
     #: Server root the plugin REST API is mounted under.
     api_base: str
 
     def open(self) -> None:
-        """Load the host's board fresh for a scenario."""
         self.page.goto(self.base_url)
 
     def reset_queued_task(self) -> None:
-        """Return the move-scenario fixture task to the Todo lane."""
         with sqlite3.connect(str(self.db_path)) as conn:
             conn.execute(
                 "UPDATE tasks SET status = 'todo', worker_pid = NULL, "
@@ -72,7 +64,6 @@ class ScenarioContext:
 
 
 def board_renders_status_badges(ctx: ScenarioContext) -> None:
-    """Lanes render with stage headings and task cards carry status badges."""
     ctx.refresh_worker()  # re-seed: an earlier host's stop_task parked it
     ctx.reset_queued_task()
     ctx.open()
@@ -90,7 +81,6 @@ def board_renders_status_badges(ctx: ScenarioContext) -> None:
 
 
 def task_detail_opens(ctx: ScenarioContext) -> None:
-    """Clicking a card opens the task detail dialog."""
     ctx.reset_queued_task()
     ctx.open()
     card = ctx.card(fixtures.TODO_ID, fixtures.QUEUED_TITLE)
@@ -106,8 +96,8 @@ def task_detail_opens(ctx: ScenarioContext) -> None:
 
 
 def create_task(ctx: ScenarioContext) -> None:
-    """Unique title per run: pass only on this run's POST (asserted 200) and
-    the card for its returned id — never an earlier host's card (shared db)."""
+    """Pass only on this run's POST (asserted 200) and the card for its
+    returned id — never an earlier host's card (unique title, shared db)."""
     ctx.open()
     ctx.page.get_by_role("button", name="+ New Task").click()
     title = f"Parity created task {ctx.host} {secrets.token_hex(4)}"
@@ -122,7 +112,6 @@ def create_task(ctx: ScenarioContext) -> None:
 
 
 def move_task_between_columns(ctx: ScenarioContext) -> None:
-    """Advancing the queued card moves it from Todo into Running."""
     ctx.reset_queued_task()
     ctx.open()
     card = ctx.card(fixtures.TODO_ID, fixtures.QUEUED_TITLE)
@@ -148,7 +137,6 @@ def move_task_between_columns(ctx: ScenarioContext) -> None:
 
 
 def stop_task(ctx: ScenarioContext) -> None:
-    """Stopping the live-worker task confirms and terminates its process."""
     ctx.refresh_worker()
     ctx.open()
     card = ctx.card(fixtures.STOP_ID, fixtures.STOP_TITLE)
@@ -167,7 +155,6 @@ def stop_task(ctx: ScenarioContext) -> None:
 
 
 def settings_view(ctx: ScenarioContext) -> None:
-    """The settings modal renders the global settings surface."""
     ctx.open()
     ctx.page.get_by_role("button", name="⚙️ Settings").click()
     ctx.expect(ctx.page.get_by_text("Zero Factory Global Settings")).to_be_visible()
@@ -176,7 +163,6 @@ def settings_view(ctx: ScenarioContext) -> None:
 
 
 def sessions_view(ctx: ScenarioContext) -> None:
-    """The agents view exposes the AI Sessions sub-tab."""
     ctx.open()
     ctx.page.get_by_role("button", name="🤖 Agents").click()
     sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
@@ -186,7 +172,6 @@ def sessions_view(ctx: ScenarioContext) -> None:
 
 
 def instructions_view(ctx: ScenarioContext) -> None:
-    """The instructions view renders the architecture guide."""
     ctx.open()
     ctx.page.get_by_role("button", name="📖 Instructions").click()
     ctx.expect(
@@ -195,7 +180,6 @@ def instructions_view(ctx: ScenarioContext) -> None:
 
 
 def activities_view(ctx: ScenarioContext) -> None:
-    """The activities view renders the timeline feed."""
     ctx.open()
     ctx.page.get_by_role("button", name="⚡ Activities").click()
     timeline = ctx.page.get_by_role("button", name="📋 Timeline")

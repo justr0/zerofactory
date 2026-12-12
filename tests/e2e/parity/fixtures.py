@@ -1,11 +1,8 @@
-"""Throwaway database seeding and the live fake ``sleep``-process worker."""
-
 from __future__ import annotations
 
 import json
 import os
 import secrets
-import signal
 import sqlite3
 import subprocess
 import time
@@ -22,7 +19,6 @@ BLOCKED_ID = "zf-parity-blocked"
 
 
 def seed_database(db_path: Path) -> None:
-    """Create the schema and the fixture board and tasks in the throwaway DB."""
     os.environ["ZEROFACTORY_DB"] = str(db_path)
     from dashboard.db import init_db  # lazy: needs the plugin tree on sys.path
     from dispatcher.scheduler import _ensure_superseded_worker_stop_table
@@ -99,8 +95,6 @@ def _pid_namespace(pid: int) -> list[int]:
 def spawn_fake_worker(
     db_path: Path, hermes_home: Path, execution_id: str
 ) -> FakeWorker:
-    """A live process with a valid v2 POSIX worker group identity, verified
-    against ``/proc`` by ``dashboard.pipeline_status.worker_active``."""
     token = secrets.token_hex(16)
     env = os.environ.copy()
     env["ZEROFACTORY_WORKER_GROUP_TOKEN"] = token
@@ -136,7 +130,6 @@ def spawn_fake_worker(
 
 
 def track_running_task(db_path: Path, worker: FakeWorker) -> None:
-    """Turn the stop-scenario fixture task into a running task on ``worker``."""
     now = int(time.time())
     metadata = {
         "worker_execution_id": worker.execution_id,
@@ -167,10 +160,7 @@ def track_running_task(db_path: Path, worker: FakeWorker) -> None:
 def kill_fake_worker(worker: FakeWorker) -> None:
     if worker.process.poll() is None:
         try:
-            os.killpg(worker.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
+            worker.process.kill()
             worker.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
             pass

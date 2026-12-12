@@ -1,5 +1,3 @@
-"""Safety guards: pure checks raising :class:`GuardRefused` before any spawn."""
-
 from __future__ import annotations
 
 import os
@@ -8,21 +6,18 @@ from pathlib import Path
 
 
 class GuardRefused(RuntimeError):
-    """The harness refused to start before spawning any process."""
+    pass
 
 
 class RunRefused(RuntimeError):
-    """The environment cannot run the harness (missing tooling)."""
+    pass
 
 
 def native_hermes_root() -> Path:
-    """The native Hermes root: Hermes collapses any home below it onto it."""
     return (Path.home() / ".hermes").resolve()
 
 
 def resolve_default_home() -> Path:
-    """The real Hermes root, mirroring ``hermes_constants._hermes_root_of``:
-    a home below ``~/.hermes`` resolves to that root; ``HERMES_HOME`` wins."""
     native = native_hermes_root()
     raw = os.environ.get("HERMES_HOME")
     if not raw:
@@ -36,7 +31,6 @@ def resolve_default_home() -> Path:
 
 
 def guard_hermes_home(candidate: Path, default_home: Path) -> Path:
-    """Refuse a throwaway home that is or sits below the real Hermes root."""
     resolved = candidate.expanduser().resolve()
     real = default_home.expanduser().resolve()
     if resolved.is_relative_to(real):
@@ -47,7 +41,6 @@ def guard_hermes_home(candidate: Path, default_home: Path) -> Path:
 
 
 def guard_database_path(candidate: Path, live_db: Path) -> Path:
-    """Refuse a run whose board database is the live factory database."""
     resolved = candidate.expanduser().resolve()
     if resolved == live_db.expanduser().resolve():
         raise GuardRefused(
@@ -57,7 +50,6 @@ def guard_database_path(candidate: Path, live_db: Path) -> Path:
 
 
 def guard_port_free(port: int, host: str = "127.0.0.1") -> int:
-    """Refuse a run when a host port the harness needs is already taken."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         try:
             probe.bind((host, port))
@@ -69,7 +61,6 @@ def guard_port_free(port: int, host: str = "127.0.0.1") -> int:
 
 
 def allocate_free_port(host: str = "127.0.0.1") -> int:
-    """Reserve a fresh loopback port the OS reports as free."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
@@ -86,7 +77,6 @@ HERMES_DASHBOARD_FLAGS: dict[str, int] = {
 
 
 def assert_permitted_command(argv: list[str]) -> list[str]:
-    """Refuse any argv beyond the allowlist, before it spawns."""
     program = Path(str(argv[0]) if argv else "").name
     if program == "systemctl":
         raise GuardRefused(

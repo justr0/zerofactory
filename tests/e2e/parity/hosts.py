@@ -1,5 +1,3 @@
-"""Host drivers: one board host per class in ``HOST_DRIVERS``, run-dir scoped."""
-
 from __future__ import annotations
 
 import json
@@ -16,11 +14,11 @@ from pathlib import Path
 
 
 class DriverUnavailable(RuntimeError):
-    """The host is declared but its driver cannot run yet."""
+    pass
 
 
 class DriverStartError(RuntimeError):
-    """The host process failed to become ready."""
+    pass
 
 
 @dataclass
@@ -35,45 +33,27 @@ class HostRuntime:
 
 @dataclass
 class HostHandle:
-    """What the runner and scenarios need once the host is up."""
-
     name: str
     base_url: str
     api_base: str = ""  # server root; base_url may carry a SPA prefix
     api_token: str | None = None
 
 
-#: State paths the plugin reads from the environment: redirected into the run dir.
+#: The caller environment is NOT inherited. Children (hosts, fixture worker,
+#: Playwright driver, Chromium) get only these caller variables; everything
+#: else — identity keys, Chromium/Playwright overrides, NODE_V8_COVERAGE and
+#: any unknown variable — is dropped, and the run-local state below is pinned.
+_INHERITED_KEYS = ("PATH", "LANG", "LC_ALL")
 _XDG_SUBS = ("config", "cache", "data", "state")
-_STATE_KEYS = (
-    "ZEROFACTORY_DB",
-    "ZEROFACTORY_LOCK_PATH",
-    "ZEROFACTORY_SCANNER_STATE",
-    "ZEROFACTORY_WORKSPACES_DIR",
-)
-_IDENTITY_KEYS = (
-    "HERMES_PROFILE",
-    "HERMES_KANBAN_TASK",
-    "ZEROFACTORY_WORKER_EXECUTION_ID",
-    "HERMES_WEB_DIST",
-    "HERMES_ENABLE_PROJECT_PLUGINS",
-    "ZEROFACTORY_WORKER_GROUP_TOKEN",
-)
-#: Chromium/Playwright overrides pointing outside the run dir; CHROME_CONFIG_HOME wins over XDG.
-_BROWSER_KEYS = (
-    "CHROME_CONFIG_HOME",
-    "CHROME_USER_DATA_DIR",
-    "CHROME_LOG_FILE",
-    "CHROME_DEVEL_SANDBOX",
-    "PLAYWRIGHT_BROWSERS_PATH",
-    "PLAYWRIGHT_NODEJS_PATH",
-)
 
 
 def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
-    """Drop identity/browser overrides; pin HOME, XDG, temp and state paths in the run dir."""
-    for key in (*_IDENTITY_KEYS, *_STATE_KEYS, *_BROWSER_KEYS):
-        env.pop(key, None)
+    """Replace ``env`` with a minimal allowlisted environment: keep only
+    ``_INHERITED_KEYS`` from the caller, pin HOME, XDG, temp and the plugin
+    state paths inside the run dir."""
+    keep = {key: env[key] for key in _INHERITED_KEYS if key in env}
+    env.clear()
+    env.update(keep)
     subs = ("home", "state", "tmp", "xdg/runtime", *(f"xdg/{n}" for n in _XDG_SUBS))
     for sub in subs:
         (run_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -96,7 +76,6 @@ def _scrubbed_env(run_dir: Path) -> dict[str, str]:
 
 
 def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
-    """True when the child itself owns a LISTEN socket on ``port``."""
     try:
         fd_dir = Path(f"/proc/{process.pid}/fd")
         links = []
@@ -127,7 +106,6 @@ def wait_for_http(
     host_name: str,
     port: int,
 ) -> None:
-    """Poll until ``url`` answers 2xx/3xx and the listener is the child's."""
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -160,8 +138,6 @@ def _tail(log_path: Path, lines: int = 25) -> str:
 
 
 class LegacyDriver:
-    """A real ``hermes dashboard`` process; plugin from a mirror in the run dir."""
-
     name = "legacy"
 
     def available(self) -> str | None:
@@ -229,8 +205,6 @@ class LegacyDriver:
 
 
 class StandaloneDriver:
-    """``python -m dashboard.standalone`` from the worktree under test."""
-
     name = "standalone"
 
     def available(self) -> str | None:
@@ -269,8 +243,6 @@ class StandaloneDriver:
 
 
 class WebappDriver:
-    """Declared placeholder; "not available" until zf-jz-0d980a57 lands."""
-
     name = "webapp"
 
     def available(self) -> str | None:
@@ -290,7 +262,6 @@ HOST_DRIVERS: dict[str, type] = {
 
 
 def driver_for(name: str):
-    """Instantiate a driver by name (main() validates names pre-spawn)."""
     return HOST_DRIVERS[name]()
 
 

@@ -1,5 +1,3 @@
-"""Parity run orchestration: guards, isolation, hosts, scenarios, teardown."""
-
 from __future__ import annotations
 
 import ctypes
@@ -7,9 +5,12 @@ import json
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from tests.e2e.parity.matrix import (
     FAIL,
     PASS,
     UNSUPPORTED,
+    MatrixResult,
     build_matrix,
     format_matrix,
 )
@@ -47,7 +49,6 @@ RUN_REFUSAL_EXIT = 2
 
 
 def _live_factory_db() -> Path:
-    """The live factory database path this environment would resolve to."""
     from paths import get_zerofactory_db_path
 
     return Path(get_zerofactory_db_path()).expanduser().resolve()
@@ -78,7 +79,6 @@ def _make_run_dir(real_home: Path, bases: list[Path] | None = None) -> Path:
 
 
 def _require_tooling():
-    """The Playwright API and a Chromium executable, or refuse the run."""
     try:
         from playwright.sync_api import expect, sync_playwright
     except ImportError as exc:
@@ -93,33 +93,29 @@ def _require_tooling():
     )
 
 
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
 def _set_child_subreaper(enable: bool) -> None:
-    """Linux child subreaper: a descendant that outlives its parent reparents
-    to this process, so teardown owns every helper however it detaches."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(36, int(enable), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    if _LIBC.prctl(36, int(enable), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise RunRefused("this harness needs Linux prctl(PR_SET_CHILD_SUBREAPER)")
 
 
 def _owned_pids(root_pid: int) -> list[int]:
-    """Live non-zombie descendants of ``root_pid`` by PPid-chain descent."""
     parents: dict[int, tuple[int, str]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == root_pid:
             continue
         try:
             raw = (entry / "status").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        fields: dict[str, str] = {}
-        for row in raw.splitlines():
-            key, _, value = row.partition(":")
-            if key in ("State", "PPid"):
-                fields[key] = value.strip()
-        try:
+            fields = {}
+            for row in raw.splitlines():
+                key, _, value = row.partition(":")
+                if key in ("State", "PPid"):
+                    fields[key] = value.strip()
             ppid = int(fields["PPid"].split()[0])
             parents[int(entry.name)] = (ppid, fields.get("State", ""))
-        except (KeyError, IndexError, ValueError):
+        except (OSError, KeyError, IndexError, ValueError):
             continue
     owned: list[int] = []
     for pid, (ppid, state) in parents.items():
@@ -136,79 +132,119 @@ def _owned_pids(root_pid: int) -> list[int]:
     return owned
 
 
-def _reap_owned_processes(deadline_s: float = 15.0) -> list[int]:
-    """One bounded TERM -> KILL pass over owned descendants; already-signalled
-    pids stay in the scan and escalate, and survivors fail the run."""
-    me = os.getpid()
+def _owned_handles(root_pid: int) -> list[tuple[int, int]]:
+    """Open stable handles, then confirm each PID is still a descendant."""
+    handles = []
+    for pid in _owned_pids(root_pid):
+        try:
+            handles.append((pid, os.pidfd_open(pid)))
+        except OSError:
+            pass
+    still_owned = set(_owned_pids(root_pid))
+    kept = [(pid, fd) for pid, fd in handles if pid in still_owned]
+    for pid, fd in handles:
+        if pid not in still_owned:
+            os.close(fd)
+    return kept
+
+
+def _reap_owned_processes(
+    deadline_s: float = 15.0, root_pid: int | None = None
+) -> list[int]:
+    me = root_pid or os.getpid()
     signalled: dict[int, int] = {}
     deadline = time.monotonic() + deadline_s
     while True:
-        stragglers = _owned_pids(me)
-        if not stragglers:
-            return []
-        for pid in stragglers:
-            was_term = signalled.get(pid) == signal.SIGTERM
-            number = signal.SIGKILL if was_term else signal.SIGTERM
-            try:
-                pgid = os.getpgid(pid)
-            except OSError:
-                pgid = None
-            if pgid == os.getpgrp():
+        handles = _owned_handles(me)
+        if not handles:
+            return _owned_pids(me)
+        for pid, fd in handles:
+            prior = signalled.get(pid)
+            if prior != signal.SIGKILL:
+                number = signal.SIGKILL if prior == signal.SIGTERM else signal.SIGTERM
                 try:
-                    # Own group: a group signal would hit us; signal the pid.
-                    os.kill(pid, number)
+                    signal.pidfd_send_signal(fd, number)
                 except OSError:
                     pass
-            elif pgid is not None:
-                try:
-                    # Its real group: killpg(pid) would miss a non-leader.
-                    os.killpg(pgid, number)
-                except OSError:
-                    pass
-            signalled[pid] = number
+                signalled[pid] = number
+            os.close(fd)
         if time.monotonic() >= deadline:
             return _owned_pids(me)
         time.sleep(0.5)
 
 
 class _GatewayEvidence:
-    """Durable gateway evidence: the throwaway home's spawn ledger records
-    ``purpose: gateway`` even after exit; the baseline is the launch boundary."""
+    def __init__(self) -> None:
+        self.sightings: set[tuple] = set()
+        self._descendants: set[int] = set()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._socket: socket.socket | None = None
 
-    def __init__(self, home: Path) -> None:
-        self.path = home / "spawn-ledger.json"
-        self.sightings: set[tuple] = self._entries()
-
-    def _entries(self) -> set[tuple]:
+    def start(self, root_pid: int) -> None:
         try:
-            rows = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return set()
-        if not isinstance(rows, list):
-            return set()
-        return {
-            (row.get("pid"), row.get("create_time"), row.get("registered_at"))
-            for row in rows
-            if isinstance(row, dict) and row.get("purpose") == "gateway"
-        }
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 11)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            sock.bind((os.getpid(), 1))
+            payload = struct.pack("=IIIIHHI", 1, 1, 0, 0, 4, 0, 1)
+            sock.send(
+                struct.pack("=IHHII", 16 + len(payload), 3, 0, os.getpid(), os.getpid())
+                + payload
+            )
+            sock.settimeout(0.1)
+        except OSError as exc:
+            raise RunRefused(f"process-start monitoring unavailable: {exc}") from exc
+        self._socket = sock
+        self._descendants.add(root_pid)
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
 
-    def sample_new(self) -> bool:
-        """True on a newly evidenced gateway start, which is remembered."""
-        fresh = self._entries() - self.sightings
-        self.sightings.update(fresh)
-        return bool(fresh)
+    def _watch(self) -> None:
+        assert self._socket is not None
+        while True:
+            try:
+                packet = self._socket.recv(65536)
+            except TimeoutError:
+                if self._stop.is_set():
+                    return
+                continue
+            except OSError:
+                if not self._stop.is_set():
+                    self.sightings.add(("event-monitor-error",))
+                return
+            if len(packet) < 68:
+                continue
+            what = struct.unpack_from("=I", packet, 36)[0]
+            if what == 1:  # PROC_EVENT_FORK
+                _, parent, _, child = struct.unpack_from("=IIII", packet, 52)
+                if parent in self._descendants:
+                    self._descendants.add(child)
+            elif what == 2:  # PROC_EVENT_EXEC
+                _, tgid = struct.unpack_from("=II", packet, 52)
+                if tgid in self._descendants:
+                    try:
+                        argv = Path(f"/proc/{tgid}/cmdline").read_bytes().split(b"\0")
+                    except OSError:
+                        argv = []
+                    if b"gateway" in argv:
+                        self.sightings.add(("exec", tgid, argv[0]))
+            elif what == 0x80000000:
+                pid, tgid, _, _ = struct.unpack_from("=IIII", packet, 52)
+                if pid == tgid:
+                    self._descendants.discard(tgid)
 
-
-def _gateway_blamed_hosts(started_names: list[str]) -> set[str]:
-    """The ledger lives in the legacy home; fail closed on every started host."""
-    if "legacy" in started_names:
-        return {"legacy"}
-    return set(started_names)
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            if self._thread.is_alive():
+                self.sightings.add(("event-monitor-error",))
+                if self._socket is not None:
+                    self._socket.close()
+                self._thread.join(timeout=1)
 
 
 class _ProcessTracker:
-    """Spawns harness children through the command allowlist (descent owns them)."""
-
     def spawn(
         self, argv: list[str], *, env: dict, cwd: str, log_path: Path
     ) -> subprocess.Popen:
@@ -241,9 +277,7 @@ def _run_cell(
     failed: dict[str, str],
     unavailable: dict[str, str],
     cell_errors: dict[str, dict[str, str]],
-    evidence: _GatewayEvidence,
 ) -> str:
-    """One matrix cell: the verdict, recording failures; samples gateway evidence."""
     if host in failed:
         return FAIL
     if host in unavailable or host not in contexts:
@@ -258,8 +292,6 @@ def _run_cell(
             :500
         ]
         return FAIL
-    finally:
-        evidence.sample_new()
 
 
 def run_parity(
@@ -268,7 +300,6 @@ def run_parity(
     required_hosts: list[str],
     keep_temp: bool = False,
 ) -> int:
-    """Run the matrix and return the process exit code."""
     sys.dont_write_bytecode = True
     _install_signal_teardown()
     sync_playwright, expect, chromium = _require_tooling()
@@ -278,20 +309,22 @@ def run_parity(
     survivors: list[int] = []
     started: list[tuple[object, HostHandle]] = []
     unavailable, failed, cell_errors, contexts = {}, {}, {}, {}
+    matrix: MatrixResult | None = None
     try:
-        # Descendant ownership for teardown, enabled before the first spawn.
         _set_child_subreaper(True)
         run_dir = _make_run_dir(real_home)
         tracker = _ProcessTracker()
         (run_dir / "logs").mkdir(parents=True)
         home = guard_hermes_home(run_dir / "home", real_home)
         db_path = guard_database_path(run_dir / "board.db", _live_factory_db())
-        evidence = _GatewayEvidence(home)
+        evidence = _GatewayEvidence()
         ports = {name: guard_port_free(allocate_free_port()) for name in host_names}
 
         # Scrubbed in place: children (worker, Playwright driver, Chromium) inherit.
         _apply_scrub(os.environ, run_dir)
 
+        # Subscribe before any child process starts.
+        evidence.start(os.getpid())
         fixtures.seed_database(db_path)
         worker_state: dict = {}
 
@@ -328,9 +361,7 @@ def run_parity(
             started.append((driver, handle))
 
         def run_cell(host: str, scenario: str) -> str:
-            return _run_cell(
-                host, scenario, contexts, failed, unavailable, cell_errors, evidence
-            )
+            return _run_cell(host, scenario, contexts, failed, unavailable, cell_errors)
 
         if started:
             # Context manager: the driver stops even when the launch raises.
@@ -356,61 +387,63 @@ def run_parity(
         else:
             matrix = build_matrix(host_names, scenario_names, run_cell)
         matrix.errors = cell_errors
-        # Durable ledger evidence covers the whole host lifetime through teardown.
-        evidence.sample_new()
-        if evidence.sightings:
-            for name in sorted(_gateway_blamed_hosts([h.name for _, h in started])):
-                failed[name] = "spawned a gateway process (dashboard.sessions=legacy)"
-                for scenario in scenario_names:
-                    matrix.cells[name][scenario] = FAIL
-                    cell_errors.setdefault(name, {})[scenario] = failed[name]
-
-        notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
-        table = format_matrix(matrix)
-        report = {"cells": matrix.cells, "errors": matrix.errors, "host_notes": notes}
-        report_json = json.dumps(report, indent=2)
-        report_path = run_dir / "parity-matrix.json"
-        report_path.write_text(report_json, encoding="utf-8")
-        print(table)
-        print()
-        for name in host_names:
-            if notes.get(name):
-                print(f"{name}: {notes[name]}")
-        if keep_temp:
-            print(f"JSON report: {report_path}")
-        else:
-            print("--- parity matrix JSON ---\n" + report_json)
-        exit_code = matrix.exit_code(required_hosts)
     finally:
         # Mask teardown signals: a second interrupt mid-teardown would leak children.
-        masked = {
-            s: signal.getsignal(s)
-            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-        }
+        teardown_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        masked = {s: signal.getsignal(s) for s in teardown_signals}
         for s in masked:
             signal.signal(s, signal.SIG_IGN)
         try:
             survivors = _reap_owned_processes()
-            if survivors:
-                print(
-                    f"cleanup failed: {len(survivors)} harness-owned process(es) still alive: {survivors}",
-                    file=sys.stderr,
-                )
-            if evidence is not None and evidence.sample_new():
-                print(
-                    "cleanup failed: a gateway start was evidenced in the throwaway home during teardown",
-                    file=sys.stderr,
-                )
-                survivors = survivors or [-1]
-            if run_dir is not None and not keep_temp:
-                shutil.rmtree(run_dir, ignore_errors=True)
+            if evidence is not None:
+                evidence.stop()
+            # Merge launch evidence before writing or rendering any result.
+            if evidence is not None and matrix is not None and evidence.sightings:
+                for name in {h.name for _, h in started}:
+                    failed[name] = "gateway spawned; dashboard.sessions=legacy"
+                    for scenario in scenario_names:
+                        matrix.cells[name][scenario] = FAIL
+                        cell_errors.setdefault(name, {})[scenario] = failed[name]
         finally:
             _set_child_subreaper(False)
             for signum, handler in masked.items():
                 signal.signal(signum, handler)
+        if matrix is None and run_dir is not None and not keep_temp:
+            shutil.rmtree(run_dir, ignore_errors=True)
+    # Do not publish cells if cleanup could not prove ownership is gone.
     if survivors:
+        print(
+            f"cleanup failed: {len(survivors)} survivor(s): {survivors}",
+            file=sys.stderr,
+        )
+        if run_dir is not None and not keep_temp:
+            shutil.rmtree(run_dir, ignore_errors=True)
         return 1
-    return exit_code
+    assert matrix is not None and run_dir is not None
+    notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
+    report = {"cells": matrix.cells, "errors": matrix.errors, "host_notes": notes}
+    report_json = json.dumps(report, indent=2)
+    report_path = run_dir / "parity-matrix.json"
+    try:
+        report_path.write_text(report_json, encoding="utf-8")
+        print(format_matrix(matrix))
+        print()
+        for name in host_names:
+            if notes.get(name):
+                print(f"{name}: {notes[name]}")
+        if survivors:
+            print(
+                f"cleanup failed: {len(survivors)} survivor(s): {survivors}",
+                file=sys.stderr,
+            )
+        if keep_temp:
+            print(f"JSON report: {report_path}")
+        else:
+            print("--- parity matrix JSON ---\n" + report_json)
+        return 1 if survivors else matrix.exit_code(required_hosts)
+    finally:
+        if not keep_temp:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

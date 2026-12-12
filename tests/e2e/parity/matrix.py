@@ -1,5 +1,3 @@
-"""Parity matrix builder: scenario x host cells, table and exit code."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -11,8 +9,6 @@ UNSUPPORTED = "unsupported"
 
 @dataclass
 class MatrixResult:
-    """One verdict per (host, scenario) cell plus the errors behind fails."""
-
     hosts: list[str]
     scenarios: list[str]
     cells: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -25,7 +21,6 @@ class MatrixResult:
         return self.errors.get(host, {}).get(scenario)
 
     def exit_code(self, required_hosts: list[str]) -> int:
-        """Zero only when every required host passed every cell."""
         if required_hosts and (not self.cells or not self.scenarios):
             return 1
         for host in required_hosts:
@@ -40,8 +35,6 @@ def build_matrix(
     scenarios: list[str],
     run_cell,
 ) -> MatrixResult:
-    """Fill the matrix by asking ``run_cell(host, scenario)`` for every cell;
-    new hosts and scenarios are data: no change here or in drivers."""
     matrix = MatrixResult(hosts=list(hosts), scenarios=list(scenarios))
     for host in hosts:
         matrix.cells[host] = {}
@@ -52,7 +45,6 @@ def build_matrix(
 
 
 def format_matrix(matrix: MatrixResult) -> str:
-    """Render the scenario x host table printed to stdout."""
     header = ["scenario", *matrix.hosts]
     widths = [max([len(header[0]), *(len(s) for s in matrix.scenarios)])]
     for host in matrix.hosts:
