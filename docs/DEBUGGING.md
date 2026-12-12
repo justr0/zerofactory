@@ -5,6 +5,29 @@
 > Companion to [`FLOWS.md`](FLOWS.md) (how things *should* work) — this is how to find
 > out why they didn't.
 
+## Opening the board
+
+- **Legacy Hermes dashboard** (deprecated upstream, still supported until the Zero Factory
+  host-parity gate passes): run `hermes dashboard` and open
+  `http://localhost:9119/zerofactory`.
+- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp` and open its
+  printed one-use link. Configure password sign-in with `hermes webapp password` if
+  needed; enable Zero Factory under **Capabilities → Plugins** to open its page.
+- **Hermes Desktop** (Hermes v1.0.0 or newer): run `hermes desktop`, enable Zero Factory
+  under **Capabilities → Plugins**, and open its page in the workspace.
+- **Standalone server**: from the repository root, run
+  `python -m dashboard.standalone --host 127.0.0.1 --port 9119` and open
+  `http://127.0.0.1:9119/`. It requires FastAPI and Uvicorn, binds only to loopback,
+  and has no login; upstream dashboard deprecation does not affect it.
+
+The Desktop Plugin SDK build writes `desktop/plugin.js`. In the unified plugin package it
+is at `$HERMES_HOME/plugins/zerofactory/desktop/plugin.js`; Hermes Desktop copies it to
+`$HERMES_HOME/desktop-plugins/zerofactory/plugin.js`. The build uses
+`vite.desktop.config.mjs` and is exposed as `npm run build:desktop`. After any change
+under `dashboard/src/`, run `npm run build`; it runs the legacy build,
+`node dashboard/build_css.mjs`, then the standalone and Desktop builds. Require an empty
+`git status` after the build to catch generated-bundle drift.
+
 ---
 
 ## 1. Three-layer triage

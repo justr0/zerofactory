@@ -62,11 +62,22 @@ hermes plugins install hotcode-dev/zerofactory
 # 2. Verify or pre-create the zf-* profiles (bootstraps on first run, inheriting
 #    the default LLM settings from ~/.hermes/config.yaml)
 hermes zerofactory setup
-
-# 3. Open the Kanban dashboard
-hermes dashboard
-# → open http://localhost:9119/zerofactory
 ```
+
+### Opening the board
+
+- **Legacy Hermes dashboard** (deprecated upstream, supported until the Zero Factory
+  host-parity gate passes): run `hermes dashboard` and open
+  `http://localhost:9119/zerofactory`.
+- **Hermes gateway Webapp** (Hermes v1.0.0 or newer): run `hermes webapp` and open its
+  printed one-use link. For password sign-in, configure it with
+  `hermes webapp password` first. Enable Zero Factory under **Capabilities → Plugins**.
+- **Hermes Desktop** (Hermes v1.0.0 or newer): run `hermes desktop`, enable Zero Factory
+  under **Capabilities → Plugins**, and open its page in the workspace.
+- **Standalone server**: from the repository root, run
+  `python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires FastAPI and
+  Uvicorn); open `http://127.0.0.1:9119/`. It binds only to loopback and has no login;
+  upstream dashboard deprecation does not affect it.
 
 ## Add a codebase board
 
