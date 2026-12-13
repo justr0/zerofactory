@@ -26,6 +26,7 @@ from tests.e2e.parity.guards import (
     resolve_default_home,
 )
 from tests.e2e.parity.hosts import (
+    HOST_DRIVERS,
     DriverUnavailable,
     HostHandle,
     HostRuntime,
@@ -339,14 +340,6 @@ class _ProcessTracker:
         return process
 
 
-def _install_signal_teardown() -> None:
-    def _raise_exit(signum, _frame):  # noqa: ANN001 - signal handler signature
-        raise SystemExit(128 + signum)
-
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, _raise_exit)
-
-
 def _run_cell(
     host: str,
     scenario: str,
@@ -377,11 +370,24 @@ def _run_parity_supervised(
     keep_temp: bool,
     startup_mask: set[int],
 ) -> int:
+    stopping = False
+    cancelled = 0
+
+    def cancel(signum, _frame):
+        nonlocal stopping, cancelled
+        cancelled = cancelled or 128 + signum
+        if not stopping:
+            stopping = True
+            raise SystemExit(cancelled)
+
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, cancel)
     sys.dont_write_bytecode = True
     sync_playwright, expect, chromium = _require_tooling()
     real_home = resolve_default_home()
     run_dir: Path | None = None
     exec_log: Path | None = None
+    code = 1
     survivors: list[int] = []
     supervising = False
     started: list[tuple[object, HostHandle]] = []
@@ -459,18 +465,23 @@ def _run_parity_supervised(
                             worker_state,
                             refresh_worker,
                         )
-                    matrix = build_matrix(host_names, scenario_names, run_cell)
+                    result = build_matrix(host_names, scenario_names, run_cell)
                 finally:
                     browser.close()
         else:
-            matrix = build_matrix(host_names, scenario_names, run_cell)
-        matrix.errors = cell_errors
+            result = build_matrix(host_names, scenario_names, run_cell)
+        result.errors = cell_errors
+        matrix = result
     finally:
-        teardown_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-        masked = {s: signal.signal(s, signal.SIG_IGN) for s in teardown_signals}
         try:
-            if supervising:
-                survivors = _reap_owned_processes()
+            try:
+                stopping = True
+            finally:
+                if supervising:
+                    try:
+                        survivors = _reap_owned_processes()
+                    finally:
+                        _set_child_subreaper(False)
             if (
                 matrix is not None
                 and exec_log is not None
@@ -483,41 +494,32 @@ def _run_parity_supervised(
                 for scenario in scenario_names:
                     matrix.cells["legacy"][scenario] = FAIL
                     cell_errors.setdefault("legacy", {})[scenario] = failed["legacy"]
+            if survivors:
+                message = f"cleanup failed: {len(survivors)} survivor(s): {survivors}"
+                print(message, file=sys.stderr)
+            elif matrix is not None and not cancelled:
+                assert run_dir is not None
+                notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
+                cells = matrix.cells
+                report = {"cells": cells, "errors": cell_errors, "host_notes": notes}
+                report_json = json.dumps(report, indent=2)
+                if not cancelled:
+                    report_path = run_dir / "parity-matrix.json"
+                    report_path.write_text(report_json, encoding="utf-8")
+                    print(format_matrix(matrix), "", sep="\n")
+                    for name in host_names:
+                        if notes.get(name):
+                            print(f"{name}: {notes[name]}")
+                    if keep_temp:
+                        print(f"JSON report: {report_path}")
+                    else:
+                        print("--- parity matrix JSON ---\n" + report_json)
+                    sys.stdout.flush()
+                    code = matrix.exit_code(required_hosts)
         finally:
-            if supervising:
-                _set_child_subreaper(False)
-            for signum, handler in masked.items():
-                signal.signal(signum, handler)
-        if matrix is None and run_dir is not None and not keep_temp:
-            shutil.rmtree(run_dir, ignore_errors=True)
-    if survivors:
-        print(
-            f"cleanup failed: {len(survivors)} survivor(s): {survivors}",
-            file=sys.stderr,
-        )
-        if run_dir is not None and not keep_temp:
-            shutil.rmtree(run_dir, ignore_errors=True)
-        return 1
-    assert matrix is not None and run_dir is not None
-    notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
-    report = {"cells": matrix.cells, "errors": matrix.errors, "host_notes": notes}
-    report_json = json.dumps(report, indent=2)
-    report_path = run_dir / "parity-matrix.json"
-    try:
-        report_path.write_text(report_json, encoding="utf-8")
-        print(format_matrix(matrix))
-        print()
-        for name in host_names:
-            if notes.get(name):
-                print(f"{name}: {notes[name]}")
-        if keep_temp:
-            print(f"JSON report: {report_path}")
-        else:
-            print("--- parity matrix JSON ---\n" + report_json)
-        return matrix.exit_code(required_hosts)
-    finally:
-        if not keep_temp:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            if run_dir is not None and not keep_temp:
+                shutil.rmtree(run_dir, ignore_errors=True)
+    return cancelled or code
 
 
 def run_parity(
@@ -528,7 +530,7 @@ def run_parity(
 ) -> int:
     if not hasattr(os, "fork"):
         raise RunRefused("the parity harness requires Linux process supervision")
-    blocked = {signal.SIGINT, signal.SIGTERM}
+    blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
     sys.stdout.flush()
     sys.stderr.flush()
@@ -540,7 +542,6 @@ def run_parity(
     if pid == 0:
         code = 1
         try:
-            _install_signal_teardown()
             code = _run_parity_supervised(
                 host_names, scenario_names, required_hosts, keep_temp, old_mask
             )
@@ -588,9 +589,6 @@ def run_parity(
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-
-    from tests.e2e.parity.hosts import HOST_DRIVERS
-    from tests.e2e.parity.scenarios import SCENARIOS
 
     def refuse(message: str) -> int:
         print(message, file=sys.stderr)

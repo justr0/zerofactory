@@ -111,16 +111,17 @@ def wait_for_http(
             raise RuntimeError(
                 f"{host_name} exited early ({process.returncode}); log tail:\n{_tail(log_path)}"
             )
-        try:
-            with urllib.request.urlopen(url, timeout=2) as response:
-                if response.status < 400:
-                    if any(_child_listens_on(port, process) for _ in range(2)):
-                        return
-                    raise RuntimeError(
-                        f"{host_name} port {port} mismatch; {_tail(log_path)}"
-                    )
-        except OSError:
-            pass
+        if _child_listens_on(port, process):
+            try:
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    if response.status < 400:
+                        if any(_child_listens_on(port, process) for _ in range(2)):
+                            return
+                        raise RuntimeError(
+                            f"{host_name} port {port} mismatch; {_tail(log_path)}"
+                        )
+            except OSError:
+                pass
         time.sleep(0.5)
     raise RuntimeError(
         f"host did not become ready within {deadline_s:.0f}s; log tail:\n{_tail(log_path)}"

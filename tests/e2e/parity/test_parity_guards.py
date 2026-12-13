@@ -25,7 +25,7 @@ from tests.e2e.parity.guards import (
     guard_hermes_home,
     guard_port_free,
 )
-from tests.e2e.parity.hosts import _child_listens_on, _host_env
+from tests.e2e.parity.hosts import _child_listens_on, _host_env, wait_for_http
 
 
 def test_hermes_home_resolution_and_guard_refuse_real_root(
@@ -55,12 +55,6 @@ def test_hermes_home_resolution_and_guard_refuse_real_root(
         guard_database_path(fake_live_db, fake_live_db)
     run_db = tmp_path / "run" / "board.db"
     assert guard_database_path(run_db, fake_live_db) == run_db.resolve()
-    assert guard_port_free(port := allocate_free_port()) == port
-    with socket.socket() as occupant:
-        occupant.bind(("127.0.0.1", port))
-        occupant.listen(1)
-        with pytest.raises(GuardRefused, match="already taken"):
-            guard_port_free(port)
 
 
 def test_make_run_dir_skips_unsafe_bases_or_refuses_without_touching_them(
@@ -152,6 +146,25 @@ def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
         process.stdout.close()
 
 
+def test_readiness_never_requests_unowned_listener(tmp_path, monkeypatch):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    assert guard_port_free(port := allocate_free_port()) == port
+    with socket.socket() as occupant:
+        occupant.bind(("127.0.0.1", port))
+        with pytest.raises(GuardRefused, match="already taken"):
+            guard_port_free(port)
+        occupant.listen()
+        child = _spawn_probe("import time; time.sleep(300)")
+        try:
+            url = f"http://127.0.0.1:{port}/dashboard-plugins/zerofactory/dist/index.js"
+            with pytest.raises(RuntimeError, match="did not become ready"):
+                wait_for_http(url, child, 0.1, tmp_path / "host.log", "legacy", port)
+            assert not select.select([occupant], [], [], 0)[0]
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+
 TERM_IGNORING = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(300)\n"
 
 
@@ -237,10 +250,10 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def exercise() -> None:
         try:
-            late_pid = tmp_path / "late-child.pid"
-            parent_code = f"import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); signal.signal(signal.SIGUSR1,lambda *_: (lambda p: (open({str(late_pid)!r},'w').write(str(p)) if p else None, time.sleep(300) if p==0 else None))(os.fork())); time.sleep(300)"
+            late_pid, ready = tmp_path / "late-child.pid", tmp_path / "parent-ready"
+            parent_code = f"import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); signal.signal(signal.SIGUSR1,lambda *_: (lambda p: (open({str(late_pid)!r},'w').write(str(p)) if p else None, time.sleep(300) if p==0 else None))(os.fork())); open({str(ready)!r},'w').close(); time.sleep(300)"
             late_parent = _spawn_probe(parent_code)
-            assert late_parent.pid in _wait_owned()
+            _wait_for_file(ready, late_parent)
             send_signal = signal.pidfd_send_signal
             forked = False
 
@@ -249,10 +262,7 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 if signum == signal.SIGKILL and not forked:
                     forked = True
                     os.kill(late_parent.pid, signal.SIGUSR1)
-                    deadline = time.monotonic() + 5
-                    while not late_pid.exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    assert late_pid.exists()
+                    _wait_for_file(late_pid, late_parent)
                 send_signal(fd, signum, *args)
 
             monkeypatch.setattr(signal, "pidfd_send_signal", fork_after_snapshot)
@@ -308,52 +318,48 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             sibling.wait(timeout=5)
 
 
-def _signal_probe(tmp_path: Path, mode: str) -> subprocess.Popen:
+def _signal_probe(
+    tmp_path: Path, mode: str, signum: signal.Signals
+) -> subprocess.Popen:
     script = tmp_path / "signal-probe.py"
     script.write_text(
-        "import os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode=Path(sys.argv[2]),sys.argv[3]; ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef paused(*a,**k):\n path=real(*a,**k); ready.write_text(str(path))\n while signal.SIGTERM not in signal.sigpending(): time.sleep(.005)\n return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _:((base/'run').mkdir(),base/'run')[1]\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300))}\ndef start(runtime): p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pidfile.write_text(str(p.pid)); return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start); caller_pid=os.getpid(); result=0\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=caller_pid: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _:((base/'run').mkdir(),base/'run')[1]\nreap,dumps=runner._reap_owned_processes,runner.json.dumps\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime): p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pidfile.write_text(str(p.pid)); return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start); caller_pid=os.getpid(); result=0\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=caller_pid: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
+    args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
     return subprocess.Popen(
-        [sys.executable, "-B", str(script), str(runner.REPO_ROOT), str(tmp_path), mode],
+        [sys.executable, "-B", str(script), *args],
         cwd=runner.REPO_ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
     )
 
 
-def _wait_for_file(path: Path, process: subprocess.Popen) -> None:
+def _wait_for_file(path: Path, process: subprocess.Popen | None = None) -> None:
     deadline = time.monotonic() + 10
     while not path.exists() and time.monotonic() < deadline:
-        assert process.poll() is None, "CLI exited before reaching the signal probe"
+        assert process is None or process.poll() is None, f"{path.name}: child exited"
         time.sleep(0.01)
-    assert path.exists(), f"signal probe did not create {path.name}"
+    assert path.exists(), f"child did not create {path.name}"
 
 
-@pytest.mark.parametrize(
-    ("mode", "signum"),
-    [
-        ("running", signal.SIGINT),
-        ("running", signal.SIGTERM),
-        ("early", signal.SIGTERM),
-    ],
-)
+@pytest.mark.parametrize("mode", "running early transition reaping publishing".split())
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_cli_signal_waits_for_supervisor_cleanup(
     tmp_path: Path, mode: str, signum: signal.Signals
 ) -> None:
-    process = _signal_probe(tmp_path, mode)
+    process = _signal_probe(tmp_path, mode, signum)
     pidfd = None
     try:
-        _wait_for_file(tmp_path / ("ready" if mode == "early" else "started"), process)
-        if mode != "early":
-            _wait_for_file(tmp_path / "helper.pid", process)
+        ready = "started" if mode == "running" else "ready"
+        _wait_for_file(tmp_path / ready, process)
+        if mode in ("running", "transition", "reaping"):
             pidfd = os.pidfd_open(int((tmp_path / "helper.pid").read_text()))
         process.send_signal(signum)
-        assert process.wait(timeout=20) == 128 + signum
+        stdout, _ = process.communicate(timeout=20)
+        assert process.returncode == 128 + signum
+        assert b"--- parity matrix JSON ---" not in stdout
         if pidfd is not None:
-            poller = select.poll()
-            poller.register(pidfd, select.POLLIN)
-            assert poller.poll(0)
+            assert select.select([pidfd], [], [], 0)[0]
         run_dir = (
             Path((tmp_path / "ready").read_text())
             if mode == "early"
@@ -418,10 +424,7 @@ def _run_gateway_probe(
             cwd=str(run_dir),
             log_path=run_dir / "logs" / "legacy-double.log",
         )
-        deadline = time.monotonic() + 5
-        while not (run_dir / "ready").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert (run_dir / "ready").exists()
+        _wait_for_file(run_dir / "ready", process)
         context.process_pid = int(
             getattr(process, "_parity_listener_pid_file").read_text()
         )
@@ -474,10 +477,7 @@ def test_gateway_exec_and_cleanup_fail_closed(
             '[{"pid":999999,"purpose":"gateway","create_time":1,"registered_at":1}]'
         )
         os.kill(ctx.process_pid, signal.SIGUSR1)
-        deadline = time.monotonic() + 5
-        while not ctx.gateway_marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ctx.gateway_marker.exists(), "the gateway double did not exit"
+        _wait_for_file(ctx.gateway_marker)
         assert not Path(f"/proc/{ctx.gateway_marker.read_text()}").exists()
         ledger.write_text('[{"pid":999999,"purpose":"worker"}]')
 
@@ -606,7 +606,9 @@ def test_runner_chromium_isolation(monkeypatch, tmp_path):
         )
     )  # type: ignore[arg-type]
     assert env["PATH"] == os.environ["PATH"]
-    assert {"HERMES_PROFILE", "PARITY_CALLER_ONLY", "NODE_V8_COVERAGE"}.isdisjoint(env)
+    absent = "HERMES_PROFILE PARITY_CALLER_ONLY NODE_V8_COVERAGE"
+    assert all(key not in env for key in absent.split())
+    assert {"CHROME_CONFIG_HOME", "PLAYWRIGHT_BROWSERS_PATH"}.isdisjoint(env)
     for key, relative in zip(
         "HOME HERMES_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME ZEROFACTORY_DB ZEROFACTORY_LOCK_PATH ZEROFACTORY_SCANNER_STATE ZEROFACTORY_WORKSPACES_DIR".split(),
         "home hermes xdg/runtime xdg/config xdg/data xdg/cache xdg/state board.db state/lock state/scanner-state.json state/workspaces".split(),
