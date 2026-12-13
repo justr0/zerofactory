@@ -1,0 +1,619 @@
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.e2e.parity import guards, runner
+from tests.e2e.parity.guards import (
+    GuardRefused,
+    RunRefused,
+    allocate_free_port,
+    assert_permitted_command,
+    guard_database_path,
+    guard_hermes_home,
+    guard_port_free,
+)
+from tests.e2e.parity.hosts import _child_listens_on, _host_env
+
+
+def test_hermes_home_resolution_and_guard_refuse_real_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_real_home = tmp_path / "fake-real-hermes"
+    fake_real_home.mkdir()
+    inside = fake_real_home / "profiles" / "zf-x" / "cache" / "scratch" / "run" / "home"
+    for candidate in (fake_real_home, inside):
+        with pytest.raises(GuardRefused, match="real"):
+            guard_hermes_home(candidate, fake_real_home)
+    throwaway = tmp_path / "run" / "home"
+    assert guard_hermes_home(throwaway, fake_real_home) == throwaway.resolve()
+    monkeypatch.setattr(guards, "native_hermes_root", lambda: fake_real_home)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert guards.resolve_default_home() == fake_real_home
+    scratch = fake_real_home / "profiles" / "zf-x" / "cache" / "scratch"
+    for home, root in (
+        (scratch, fake_real_home),
+        (tmp_path / "custom-home", None),
+        (tmp_path / "custom-root" / "profiles" / "zf-x", tmp_path / "custom-root"),
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        assert guards.resolve_default_home() == (root or home).resolve()
+    fake_live_db = tmp_path / "fake-live" / "zerofactory.db"
+    with pytest.raises(GuardRefused, match="live"):
+        guard_database_path(fake_live_db, fake_live_db)
+    run_db = tmp_path / "run" / "board.db"
+    assert guard_database_path(run_db, fake_live_db) == run_db.resolve()
+    assert guard_port_free(port := allocate_free_port()) == port
+    with socket.socket() as occupant:
+        occupant.bind(("127.0.0.1", port))
+        occupant.listen(1)
+        with pytest.raises(GuardRefused, match="already taken"):
+            guard_port_free(port)
+
+
+def test_make_run_dir_skips_unsafe_bases_or_refuses_without_touching_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_native = (tmp_path / "fake-native-hermes").resolve()
+    monkeypatch.setattr(runner, "native_hermes_root", lambda: fake_native)
+    scratch = fake_native / "profiles" / "zf-x" / "cache" / "scratch"
+    scratch.mkdir(parents=True)
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    run_dir = runner._make_run_dir(tmp_path / "configured", bases=[scratch, safe])
+    assert not run_dir.is_relative_to(fake_native)
+    assert run_dir.is_relative_to(safe.resolve())
+    configured = tmp_path / "configured-home"
+    configured.mkdir()
+    unsafe_bases = [configured, configured / "sub", scratch]
+    with pytest.raises(RunRefused):
+        runner._make_run_dir(configured, bases=unsafe_bases)
+    assert list(configured.iterdir()) == []
+    monkeypatch.setenv("TMPDIR", str(configured))
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    run_dir = runner._make_run_dir(configured)
+    assert run_dir.is_relative_to(Path("/tmp"))
+    assert list(configured.iterdir()) == []
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def test_command_and_cli_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    for command in "systemctl stop hermes-dashboard.service\nhermes webapp\nhermes gateway install\nhermes dashboard register\nhermes dashboard password\nhermes -p zf-orchestrator webapp\nhermes --profile x dashboard register\nhermes dashboard --port 1 register".splitlines():
+        with pytest.raises(GuardRefused):
+            assert_permitted_command(command.split())
+    allowed = "hermes dashboard --host 127.0.0.1 --port 9119 --skip-build --no-open --isolated".split()
+    assert assert_permitted_command(allowed) == allowed
+    monkeypatch.setattr(
+        runner, "run_parity", lambda *_a, **_kw: pytest.fail("runner called")
+    )
+    for flag in ("--hosts", "--scenarios", "--required"):
+        assert runner.main([flag, ","]) == runner.RUN_REFUSAL_EXIT
+        assert runner.main([flag, ""]) == runner.RUN_REFUSAL_EXIT
+
+
+def test_runner_refusal_keeps_caller_child(monkeypatch, tmp_path, capfd, request):
+    sentinel = _spawn_probe(TERM_IGNORING)
+    request.addfinalizer(
+        lambda: (sentinel.kill(), sentinel.wait()) if sentinel.poll() is None else None
+    )
+    real_spawn = runner._ProcessTracker.spawn
+    no_spawn = lambda *_a, **_kw: pytest.fail("spawn before guards")
+    monkeypatch.setattr(
+        runner, "_require_tooling", lambda: (None, None, "/usr/bin/chromium")
+    )
+    monkeypatch.setattr(runner._ProcessTracker, "spawn", no_spawn)
+    monkeypatch.setattr(runner.fixtures, "spawn_fake_worker", no_spawn)
+
+    def refuse(home: Path, live_db: Path, hosts: list[str]) -> None:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        monkeypatch.setattr(runner, "_make_run_dir", lambda _home: run_dir)
+        monkeypatch.setattr(runner, "resolve_default_home", lambda: home)
+        monkeypatch.setattr(runner, "_live_factory_db", lambda: live_db)
+        assert runner.run_parity(hosts, ["settings_view"], hosts) == 2
+        assert sentinel.poll() is None and not run_dir.exists()
+
+    refuse(tmp_path / "fake-real", tmp_path / "run" / "board.db", ["legacy"])
+    port = runner.allocate_free_port()
+    with socket.socket() as occupant:
+        occupant.bind(("127.0.0.1", port))
+        occupant.listen(1)
+        monkeypatch.setattr(runner, "allocate_free_port", lambda: port)
+        refuse(tmp_path / "fake-home", tmp_path / "fake-live.db", ["standalone"])
+    refuse(tmp_path / "run", tmp_path / "fake-live.db", ["standalone"])
+    monkeypatch.setattr(runner._ProcessTracker, "spawn", real_spawn)
+    code, _, output = _run_gateway_probe(monkeypatch, tmp_path, capfd, lambda _: None)
+    assert code == 0, output
+    assert sentinel.poll() is None
+
+
+def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
+    code = "import socket,threading,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); threading.Thread(target=lambda:[socket.socket().close() for _ in iter(int,1)],daemon=True).start(); time.sleep(15)"
+    process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    try:
+        port = int(process.stdout.readline())
+        assert _child_listens_on(port, process)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+        process.stdout.close()
+
+
+TERM_IGNORING = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(300)\n"
+
+
+def _spawn_probe(
+    body: str,
+    *,
+    process_group: int | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", body],
+        env=env if env is not None else {"PATH": os.environ.get("PATH", "")},
+        cwd=cwd,
+        start_new_session=process_group is None,
+        process_group=process_group,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _wait_owned(timeout_s: float = 5.0) -> list[int]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if found := runner._live_owned_pids(os.getpid()):
+            return found
+        time.sleep(0.1)
+    return []
+
+
+def _zombie_leader_has_live_thread(pid: int) -> bool:
+    try:
+        task = Path(f"/proc/{pid}/task")
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        return state == "Z" and any(
+            Path(f"{task}/{tid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+            for tid in os.listdir(task)
+            if int(tid) != pid
+        )
+    except OSError:
+        return False
+
+
+def _pidfd_exited(pid: int, kill: bool = False) -> bool:
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if kill:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        return bool(poller.poll(5000 if kill else 0))
+    finally:
+        os.close(fd)
+
+
+def _kill_leftovers() -> None:
+    for pid in runner._owned_pids(os.getpid()):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _run_dedicated_supervisor(body: Callable, process_group: int) -> None:
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.setpgid(0, process_group)
+            runner._set_child_subreaper(True)
+            body()
+            code = 0
+        except BaseException:
+            sys.excepthook(*sys.exc_info())
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sibling = _spawn_probe(TERM_IGNORING, process_group=0)
+
+    def exercise() -> None:
+        try:
+            late_pid = tmp_path / "late-child.pid"
+            parent_code = f"import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); signal.signal(signal.SIGUSR1,lambda *_: (lambda p: (open({str(late_pid)!r},'w').write(str(p)) if p else None, time.sleep(300) if p==0 else None))(os.fork())); time.sleep(300)"
+            late_parent = _spawn_probe(parent_code)
+            assert late_parent.pid in _wait_owned()
+            send_signal = signal.pidfd_send_signal
+            forked = False
+
+            def fork_after_snapshot(fd: int, signum: int, *args) -> None:
+                nonlocal forked
+                if signum == signal.SIGKILL and not forked:
+                    forked = True
+                    os.kill(late_parent.pid, signal.SIGUSR1)
+                    deadline = time.monotonic() + 5
+                    while not late_pid.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert late_pid.exists()
+                send_signal(fd, signum, *args)
+
+            monkeypatch.setattr(signal, "pidfd_send_signal", fork_after_snapshot)
+            assert runner._reap_owned_processes(deadline_s=0) == []
+            assert late_parent.poll() is not None
+            threaded = _spawn_probe(
+                "import ctypes,threading,time; threading.Thread(target=lambda:time.sleep(300)).start(); ctypes.CDLL(None).pthread_exit(None)"
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not _zombie_leader_has_live_thread(
+                threaded.pid
+            ):
+                time.sleep(0.01)
+            assert _zombie_leader_has_live_thread(threaded.pid), (
+                "test process did not reach a zombie-leader/live-thread state"
+            )
+            assert threaded.pid in runner._owned_pids(os.getpid())
+            assert runner._reap_owned_processes(deadline_s=1) == []
+            threaded.wait(timeout=5)
+            forker = _spawn_probe(
+                f"import subprocess,sys; subprocess.Popen([{sys.executable!r},'-c',{TERM_IGNORING!r}])"
+            )
+            forker.wait(timeout=10)
+            assert (orphans := _wait_owned()) and all(
+                os.getpgid(pid) != pid for pid in orphans
+            )
+            assert runner._reap_owned_processes(deadline_s=1) == []
+            spawner = _spawn_probe(
+                f"import os,subprocess,sys; os.chdir('/'); subprocess.Popen([{sys.executable!r},'-c',{TERM_IGNORING!r}], env=dict(PATH=os.environ.get('PATH','')), start_new_session=True)"
+            )
+            spawner.wait(timeout=10)
+            tmp_marker = str(tmp_path).encode()
+            assert (helpers := _wait_owned()) and all(
+                tmp_marker not in Path(f"/proc/{pid}/environ").read_bytes()
+                and os.readlink(f"/proc/{pid}/cwd") == "/"
+                for pid in helpers
+            )
+            assert runner._reap_owned_processes(deadline_s=1) == []
+            assert not runner._live_owned_pids(os.getpid())
+            owner = _spawn_probe(TERM_IGNORING, process_group=os.getpgrp())
+            assert owner.pid in _wait_owned()
+            assert runner._reap_owned_processes(deadline_s=1) == []
+        finally:
+            runner._reap_owned_processes(deadline_s=0)
+            _kill_leftovers()
+
+    try:
+        _run_dedicated_supervisor(exercise, process_group=sibling.pid)
+        assert sibling.poll() is None
+    finally:
+        if sibling.poll() is None:
+            sibling.kill()
+            sibling.wait(timeout=5)
+
+
+def _signal_probe(tmp_path: Path, mode: str) -> subprocess.Popen:
+    script = tmp_path / "signal-probe.py"
+    script.write_text(
+        "import os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode=Path(sys.argv[2]),sys.argv[3]; ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef paused(*a,**k):\n path=real(*a,**k); ready.write_text(str(path))\n while signal.SIGTERM not in signal.sigpending(): time.sleep(.005)\n return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _:((base/'run').mkdir(),base/'run')[1]\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300))}\ndef start(runtime): p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pidfile.write_text(str(p.pid)); return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start); caller_pid=os.getpid(); result=0\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=caller_pid: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        encoding="utf-8",
+    )
+    return subprocess.Popen(
+        [sys.executable, "-B", str(script), str(runner.REPO_ROOT), str(tmp_path), mode],
+        cwd=runner.REPO_ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _wait_for_file(path: Path, process: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists() and time.monotonic() < deadline:
+        assert process.poll() is None, "CLI exited before reaching the signal probe"
+        time.sleep(0.01)
+    assert path.exists(), f"signal probe did not create {path.name}"
+
+
+@pytest.mark.parametrize(
+    ("mode", "signum"),
+    [
+        ("running", signal.SIGINT),
+        ("running", signal.SIGTERM),
+        ("early", signal.SIGTERM),
+    ],
+)
+def test_cli_signal_waits_for_supervisor_cleanup(
+    tmp_path: Path, mode: str, signum: signal.Signals
+) -> None:
+    process = _signal_probe(tmp_path, mode)
+    pidfd = None
+    try:
+        _wait_for_file(tmp_path / ("ready" if mode == "early" else "started"), process)
+        if mode != "early":
+            _wait_for_file(tmp_path / "helper.pid", process)
+            pidfd = os.pidfd_open(int((tmp_path / "helper.pid").read_text()))
+        process.send_signal(signum)
+        assert process.wait(timeout=20) == 128 + signum
+        if pidfd is not None:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            assert poller.poll(0)
+        run_dir = (
+            Path((tmp_path / "ready").read_text())
+            if mode == "early"
+            else tmp_path / "run"
+        )
+        assert not run_dir.exists()
+        assert not (tmp_path / "child-continued").exists()
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def _run_gateway_probe(
+    mp,
+    tmp_path,
+    capfd,
+    scenario,
+    launch_during_teardown=False,
+    host="legacy",
+    start_host=True,
+    worker_factory=None,
+):
+    from contextlib import nullcontext
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    mp.setattr(runner, "_make_run_dir", lambda _home: run_dir)
+    mp.setattr(runner, "resolve_default_home", lambda: tmp_path / "real")
+    mp.setattr(runner, "_live_factory_db", lambda: tmp_path / "live.db")
+    mp.setattr(runner.fixtures, "seed_database", lambda *_: None)
+    mp.setattr(
+        runner.fixtures,
+        "spawn_fake_worker",
+        worker_factory or (lambda *_a, **_k: object()),
+    )
+    mp.setattr(runner.fixtures, "track_running_task", lambda *_: None)
+    mp.setattr(runner, "SCENARIOS", {"probe": scenario})
+    marker = run_dir / "gateway-finished"
+    context = SimpleNamespace(process_pid=0, gateway_marker=marker)
+    handle = SimpleNamespace(name=host, base_url="http://127.0.0.1/")
+
+    def start(runtime):
+        if not start_host:
+            return handle
+        script = run_dir / "legacy-double.py"
+        script.write_text(
+            "import os,signal,sys,threading,time; m,t,r=sys.argv[1:]\ndef gateway(): p=os.fork(); threading.Thread(target=lambda:os.execv(sys.executable,[sys.executable,'-c','pass','gateway'])).start() if p==0 else os.waitpid(p,0); open(m,'w').write(str(p)) if p else None\nsignal.signal(signal.SIGUSR1,lambda *_:gateway()); signal.signal(signal.SIGTERM,lambda *_:(gateway() if t=='yes' else None,sys.exit(0)))\ntime.sleep(.4); open(r,'w').close(); time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        process = runtime.spawn(
+            [
+                sys.executable,
+                str(script),
+                str(marker),
+                "yes" if launch_during_teardown else "no",
+                str(run_dir / "ready"),
+            ],
+            env=os.environ.copy(),
+            cwd=str(run_dir),
+            log_path=run_dir / "logs" / "legacy-double.log",
+        )
+        deadline = time.monotonic() + 5
+        while not (run_dir / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (run_dir / "ready").exists()
+        context.process_pid = int(
+            getattr(process, "_parity_listener_pid_file").read_text()
+        )
+        return handle
+
+    driver = SimpleNamespace(available=lambda: None, start=start)
+    mp.setattr(runner, "driver_for", lambda _: driver)
+    mp.setattr(runner, "ScenarioContext", lambda *_a, **_k: context)
+    browser = SimpleNamespace(new_page=lambda: object(), close=lambda: None)
+    pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: browser))
+    expect = SimpleNamespace(set_options=lambda **_: None)
+    mp.setattr(
+        runner,
+        "_require_tooling",
+        lambda: (lambda: nullcontext(pw), expect, "/chromium"),
+    )
+    code = runner.run_parity([host], ["probe"], [host], keep_temp=True)
+    captured = capfd.readouterr()
+    return code, run_dir, captured.out + captured.err
+
+
+def _assert_exec_record(run_dir: Path, pid: int) -> None:
+    assert any(
+        (row := json.loads(line))["pid"] == pid
+        and isinstance(row["argv"], list)
+        and "gateway" in row["argv"]
+        for line in (run_dir / "legacy-execs.jsonl").read_text().splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("launch_during_teardown", "cleanup_survivor"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_gateway_exec_and_cleanup_fail_closed(
+    monkeypatch, tmp_path, capfd, launch_during_teardown, cleanup_survivor
+):
+    bad_log = tmp_path / "missing-execs.jsonl"
+    assert runner._gateway_evidence_failed(bad_log)
+    invalid_rows = '{"event":"exec","argv":null}\n{"event":"complete","lost":false}'
+    bad_log.write_text(invalid_rows)
+    assert runner._gateway_evidence_failed(bad_log)
+
+    def scenario(ctx):
+        if launch_during_teardown or cleanup_survivor:
+            return
+        ledger = tmp_path / "run" / "home" / "spawn-ledger.json"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(
+            '[{"pid":999999,"purpose":"gateway","create_time":1,"registered_at":1}]'
+        )
+        os.kill(ctx.process_pid, signal.SIGUSR1)
+        deadline = time.monotonic() + 5
+        while not ctx.gateway_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ctx.gateway_marker.exists(), "the gateway double did not exit"
+        assert not Path(f"/proc/{ctx.gateway_marker.read_text()}").exists()
+        ledger.write_text('[{"pid":999999,"purpose":"worker"}]')
+
+    if cleanup_survivor:
+        real_reap = runner._reap_owned_processes
+        monkeypatch.setattr(
+            runner, "_reap_owned_processes", lambda: real_reap() or [999]
+        )
+    code, run_dir, output = _run_gateway_probe(
+        monkeypatch, tmp_path, capfd, scenario, launch_during_teardown
+    )
+    if cleanup_survivor:
+        assert code == 1 and "scenario" not in output
+        assert not (run_dir / "parity-matrix.json").exists()
+        return
+    report = json.loads((run_dir / "parity-matrix.json").read_text())
+    gateway_pid = int((run_dir / "gateway-finished").read_text())
+    _assert_exec_record(run_dir, gateway_pid)
+    assert (
+        code == 1
+        and any(line.split() == ["probe", "fail"] for line in output.splitlines())
+        and report["cells"]["legacy"]["probe"] == runner.FAIL
+    )
+
+
+def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):
+    run_dir = tmp_path / "run"
+    child_path, ready = run_dir / "late-child.pid", run_dir / "worker-ready"
+    owner = {}
+    code = (
+        f"import os,signal,time; child={str(child_path)!r}; ready={str(ready)!r}; "
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+        "signal.signal(signal.SIGUSR1,lambda *_: (lambda p: (open(child,'w').write(str(p)),os._exit(0)) if p else (os.chdir('/'),time.sleep(300)))(os.fork())); "
+        "open(ready,'w').close(); time.sleep(300)"
+    )
+    armed = triggered = False
+
+    class ForkAtPidfdPoll:
+        def __init__(self, poll=select.poll):
+            self.poller = poll()
+
+        def register(self, fd, event):
+            self.poller.register(fd, event)
+
+        def poll(self, timeout=-1):
+            nonlocal triggered
+            if armed and not triggered:
+                triggered = True
+                os.kill(owner["pid"], signal.SIGUSR1)
+                deadline = time.monotonic() + 5
+                while not child_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if child_path.exists() and self.poller.poll(5000):
+                    (run_dir / "handshake").touch()
+            return self.poller.poll(timeout)
+
+    monkeypatch.setattr(runner.select, "poll", ForkAtPidfdPoll)
+    real_reap = runner._reap_owned_processes
+    monkeypatch.setattr(runner, "_reap_owned_processes", lambda: real_reap(0.3))
+
+    def worker_factory(*_args, **_kwargs):
+        process = _spawn_probe(code, cwd=run_dir, env=os.environ.copy())
+        _wait_for_file(ready, process)
+        owner["pid"] = process.pid
+        return SimpleNamespace(process=process)
+
+    def scenario(_ctx):
+        nonlocal armed
+        armed = True
+
+    child = None
+    try:
+        result, run_dir, output = _run_gateway_probe(
+            monkeypatch,
+            tmp_path,
+            capfd,
+            scenario,
+            host="standalone",
+            start_host=False,
+            worker_factory=worker_factory,
+        )
+        child = int(child_path.read_text()) if child_path.exists() else None
+        report = json.loads((run_dir / "parity-matrix.json").read_text())
+        assert (run_dir / "handshake").exists()
+        assert result == 0 and report["cells"]["standalone"]["probe"] == runner.PASS
+        assert any(line.split() == ["probe", "pass"] for line in output.splitlines())
+        assert child is not None and _pidfd_exited(child), "late child survived cleanup"
+    finally:
+        if child is None and child_path.exists():
+            child = int(child_path.read_text())
+        if child is not None and not _pidfd_exited(child):
+            assert _pidfd_exited(child, kill=True), (
+                "test cleanup could not kill late child"
+            )
+
+
+def test_runner_chromium_isolation(monkeypatch, tmp_path):
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+    if chromium is None:
+        pytest.skip("no chromium executable")
+    # Chromium's Unix socket path must stay below sun_path's length limit.
+    run_dir = tmp_path.parents[2] / f"run-{os.getpid()}"
+    run_dir.mkdir()
+    monkeypatch.setattr(runner, "_make_run_dir", lambda _home: run_dir)
+    monkeypatch.setattr(
+        runner, "_require_tooling", lambda: (sync_playwright, expect, chromium)
+    )
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    for key in "HOME CHROME_CONFIG_HOME PLAYWRIGHT_BROWSERS_PATH NODE_V8_COVERAGE XDG_RUNTIME_DIR TMPDIR TEMP TMP XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME".split():
+        path = outer / key.lower()
+        path.mkdir()
+        monkeypatch.setenv(key, str(path))
+    for key in "ZEROFACTORY_SCANNER_STATE ZEROFACTORY_LOCK_PATH ZEROFACTORY_WORKSPACES_DIR ZEROFACTORY_DB".split():
+        monkeypatch.setenv(key, str(outer / key.lower()))
+    monkeypatch.setenv("HERMES_PROFILE", "zf-builder")
+    monkeypatch.setenv("PARITY_CALLER_ONLY", "secret")
+    env = _host_env(
+        SimpleNamespace(
+            run_dir=run_dir,
+            db_path=run_dir / "board.db",
+            hermes_home=run_dir / "hermes",
+        )
+    )  # type: ignore[arg-type]
+    assert env["PATH"] == os.environ["PATH"]
+    assert {"HERMES_PROFILE", "PARITY_CALLER_ONLY", "NODE_V8_COVERAGE"}.isdisjoint(env)
+    for key, relative in zip(
+        "HOME HERMES_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME ZEROFACTORY_DB ZEROFACTORY_LOCK_PATH ZEROFACTORY_SCANNER_STATE ZEROFACTORY_WORKSPACES_DIR".split(),
+        "home hermes xdg/runtime xdg/config xdg/data xdg/cache xdg/state board.db state/lock state/scanner-state.json state/workspaces".split(),
+    ):
+        assert Path(env[key]) == run_dir / relative
+    assert {env[key] for key in ("TMPDIR", "TEMP", "TMP")} == {str(run_dir / "tmp")}
+    before = set(outer.rglob("*"))
+    assert runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
+    assert not run_dir.exists()
+    assert set(outer.rglob("*")) == before

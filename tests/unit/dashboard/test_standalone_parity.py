@@ -9,7 +9,28 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
-from fastapi.routing import APIRoute
+
+
+def _plugin_route_pairs(application, api: str) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+    pending = [("", application.routes)]
+    while pending:
+        prefix, routes = pending.pop()
+        for route in routes:
+            if type(route).__name__ == "_IncludedRouter":
+                context = getattr(route, "include_context", None)
+                nested = getattr(getattr(route, "original_router", None), "routes", ())
+                pending.append(
+                    (prefix + (getattr(context, "prefix", "") or ""), nested)
+                )
+            elif isinstance(path := getattr(route, "path", None), str):
+                full = prefix + path
+                methods = getattr(route, "methods", None)
+                if methods and full.startswith(api):
+                    pairs.update((method, full.removeprefix(api)) for method in methods)
+                elif nested := getattr(route, "routes", None):
+                    pending.append((full, nested))
+    return pairs
 
 
 def test_standalone_ui_wires_every_management_surface(initialized_db, default_board):
@@ -50,12 +71,6 @@ def test_standalone_ui_wires_every_management_surface(initialized_db, default_bo
     for path in ui_routes:
         assert path in script or path in html, path
 
-    routes = {
-        (method, route.path.removeprefix(api))
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith(api)
-        for method in route.methods
-    }
     required = {
         ("GET", "/tasks"),
         ("POST", "/tasks"),
@@ -94,6 +109,7 @@ def test_standalone_ui_wires_every_management_surface(initialized_db, default_bo
         ("POST", "/cron/{job_id}/run"),
         ("POST", "/cron/{job_id}/reset"),
     }
+    routes = _plugin_route_pairs(app, api)
     assert required <= routes
 
     created = client.post(

@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+BOARD = "parity"
+REPO_ALIAS = "main"
+TODO_ID = "zf-parity-todo"
+STOP_ID = "zf-parity-stoppable"
+STOP_TITLE = "Parity stoppable task"
+QUEUED_TITLE = "Parity queued task"
+BLOCKED_ID = "zf-parity-blocked"
+
+
+def seed_database(db_path: Path) -> None:
+    os.environ["ZEROFACTORY_DB"] = str(db_path)
+    from dashboard.db import init_db  # lazy: needs the plugin tree on sys.path
+    from dispatcher.scheduler import _ensure_superseded_worker_stop_table
+
+    init_db()
+    now = int(time.time())
+    with sqlite3.connect(str(db_path)) as conn:
+        _ensure_superseded_worker_stop_table(conn.cursor())
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, ?, ?)",
+            (BOARD, now, now),
+        )
+        conn.execute(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url, created_at, updated_at) "
+            "VALUES (?, ?, 'https://example.com/parity.git', ?, ?)",
+            (BOARD, REPO_ALIAS, now, now),
+        )
+        tasks = (
+            (TODO_ID, QUEUED_TITLE, "todo", "zf-builder", "P2"),
+            (BLOCKED_ID, "Parity blocked task", "blocked", "human", "P3"),
+        )
+        conn.executemany(
+            "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, priority, "
+            "tags, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '{}', ?, ?)",
+            [(*task[:1], BOARD, REPO_ALIAS, *task[1:], now, now) for task in tasks],
+        )
+
+
+@dataclass
+class FakeWorker:
+    process: subprocess.Popen
+    identity: dict
+    execution_id: str
+
+
+def spawn_fake_worker(
+    db_path: Path, hermes_home: Path, execution_id: str
+) -> FakeWorker:
+    token = secrets.token_hex(16)
+    env = os.environ.copy()
+    env["ZEROFACTORY_WORKER_GROUP_TOKEN"] = token
+    env["ZEROFACTORY_WORKER_EXECUTION_ID"] = execution_id
+    env["HERMES_HOME"] = str(hermes_home)
+    process = subprocess.Popen(
+        ["sleep", "900"],
+        env=env,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    from dispatcher.process_manager import _worker_identity_for_process
+
+    deadline = time.monotonic() + 5
+    while True:
+        identity = _worker_identity_for_process(process, db_path, token)
+        if identity is not None:
+            identity["job_membership_confirmed"] = True
+            break
+        if time.monotonic() > deadline or process.poll() is not None:
+            raise RuntimeError("could not capture fake worker identity")
+        time.sleep(0.05)
+    return FakeWorker(process=process, identity=identity, execution_id=execution_id)
+
+
+def track_running_task(db_path: Path, worker: FakeWorker) -> None:
+    now = int(time.time())
+    metadata = {
+        "worker_execution_id": worker.execution_id,
+        "worker_pid": worker.process.pid,
+        "started_at": now,
+        "worker_process_identity": worker.identity,
+    }
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO tasks (id, board_slug, repo_alias, title, status, assignee, priority, "
+            "worker_pid, started_at, tags, metadata, created_at, updated_at) VALUES "
+            "(?, ?, ?, ?, 'running', 'zf-builder', 'P1', ?, ?, '[]', ?, ?, ?)",
+            (
+                STOP_ID,
+                BOARD,
+                REPO_ALIAS,
+                STOP_TITLE,
+                worker.process.pid,
+                now,
+                json.dumps(metadata),
+                now,
+                now,
+            ),
+        )
