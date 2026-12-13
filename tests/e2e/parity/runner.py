@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 
 from tests.e2e.parity import fixtures
@@ -92,58 +94,45 @@ def _set_child_subreaper(enable: bool) -> None:
 def _owned_pids(root_pid: int) -> list[int]:
     parents: dict[int, int] = {}
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or int(entry.name) == root_pid:
-            continue
-        try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            parents[int(entry.name)] = int(fields[1])
-        except (OSError, IndexError, ValueError):
-            continue
+        if entry.name.isdigit():
+            with suppress(OSError, IndexError, ValueError):
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                parents[int(entry.name)] = int(fields[1])
     owned = {root_pid}
-    while True:
-        descendants = {pid for pid, parent in parents.items() if parent in owned}
-        if descendants <= owned:
-            return sorted(owned - {root_pid})
-        owned.update(descendants)
+    while more := {p for p, pp in parents.items() if pp in owned} - owned:
+        owned.update(more)
+    return sorted(owned - {root_pid})
 
 
-def _owned_handles(root_pid: int) -> list[tuple[int, int]]:
-    handles = []
-    for pid in _owned_pids(root_pid):
-        try:
-            handles.append((pid, os.pidfd_open(pid)))
-        except OSError:
-            pass
-    still_owned = set(_owned_pids(root_pid))
-    kept = [(pid, fd) for pid, fd in handles if pid in still_owned]
-    for pid, fd in handles:
-        if pid not in still_owned:
+@contextmanager
+def _owned_handles(root_pid: int):
+    handles = {}
+    try:
+        for pid in _owned_pids(root_pid):
+            with suppress(OSError):
+                handles[pid] = os.pidfd_open(pid)
+        owned = set(_owned_pids(root_pid))
+        yield {pid: fd for pid, fd in handles.items() if pid in owned}
+    finally:
+        for fd in handles.values():
             os.close(fd)
-    return kept
 
 
 def _signal_owned(root_pid: int, signum: int) -> None:
-    for _, fd in _owned_handles(root_pid):
-        try:
-            signal.pidfd_send_signal(fd, signum)
-        except OSError:
-            pass
-        os.close(fd)
+    with _owned_handles(root_pid) as handles:
+        for fd in handles.values():
+            with suppress(OSError):
+                signal.pidfd_send_signal(fd, signum)
 
 
 def _live_owned_pids(root_pid: int) -> list[int]:
-    handles = _owned_handles(root_pid)
-    opened = {pid for pid, _ in handles}
-    live = set(_owned_pids(root_pid)) - opened
-    try:
-        for pid, fd in handles:
+    with _owned_handles(root_pid) as handles:
+        live = set(_owned_pids(root_pid)) - handles.keys()
+        for pid, fd in handles.items():
             poller = select.poll()
             poller.register(fd, select.POLLIN)
             if not poller.poll(0):
                 live.add(pid)
-    finally:
-        for _, fd in handles:
-            os.close(fd)
     return sorted(live)
 
 
@@ -159,16 +148,22 @@ def _children_gone() -> bool:
 
 def _reap_owned_processes(deadline_s: float = 15.0) -> list[int]:
     me = os.getpid()
-    _signal_owned(me, signal.SIGTERM)
-    for signum, timeout in ((None, deadline_s), (signal.SIGKILL, 5)):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if signum is not None:
-                _signal_owned(me, signum)
-            if not _live_owned_pids(me) and _children_gone():
-                return []
+    live = []
+    for signum, timeout in ((signal.SIGTERM, deadline_s), (signal.SIGKILL, 5)):
+        deadline, send = time.monotonic() + timeout, True
+        while True:
+            try:
+                if send:
+                    _signal_owned(me, signum)
+                    send = signum == signal.SIGKILL
+                if not (live := _live_owned_pids(me)) and _children_gone():
+                    return []
+            except OSError:
+                pass  # retry a failed /proc scan within the same reaper deadline
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.1)
-    return _live_owned_pids(me) or [me]
+    return live or [me]
 
 
 _LIBC.ptrace.restype = ctypes.c_long
@@ -228,11 +223,8 @@ def _trace_exec() -> int:
         if os.WIFEXITED(status) or os.WIFSIGNALED(status):
             tracees.discard(pid)
             if pid == child:
-                root_code = (
-                    os.WEXITSTATUS(status)
-                    if os.WIFEXITED(status)
-                    else 128 + os.WTERMSIG(status)
-                )
+                code = os.waitstatus_to_exitcode(status)
+                root_code = 128 - code if code < 0 else code
             continue
         if not os.WIFSTOPPED(status):
             continue
@@ -274,7 +266,10 @@ def _trace_exec() -> int:
                 state = None
             shutdown_stop = stopping and stopped in (signal.SIGTERM, signal.SIGSTOP)
             owned_stop = state is not None and state[2] == str(os.getpid())
-            known_stop = owned_stop and (shutdown_stop or state[0] in ("R", "S", "D"))
+            # An already-zombie task at PTRACE_EVENT_EXIT can no longer exec.
+            known_stop = owned_stop and (
+                shutdown_stop or state[0] in "RSD" or (event, state[0]) == (6, "Z")
+            )
             if not isinstance(exc, ProcessLookupError) or not known_stop:
                 lost.append(("cont", pid, event, stopped, exc.errno, state, stopping))
     record({"event": "complete", "lost": bool(lost), "losses": lost})
@@ -316,15 +311,8 @@ class _ProcessTracker:
             exec_record.touch(mode=0o600, exist_ok=False)
             pid_path = exec_record.with_suffix(".pid")
             code = f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); from tests.e2e.parity.runner import _trace_exec; raise SystemExit(_trace_exec())"
-            command = [
-                sys.executable,
-                "-B",
-                "-c",
-                code,
-                str(exec_record),
-                str(pid_path),
-                *argv,
-            ]
+            records = [str(exec_record), str(pid_path)]
+            command = [sys.executable, "-B", "-c", code, *records, *argv]
         with open(log_path, "wb") as log:
             process = subprocess.Popen(
                 command,
@@ -340,35 +328,13 @@ class _ProcessTracker:
         return process
 
 
-def _run_cell(
-    host: str,
-    scenario: str,
-    contexts: dict[str, object],
-    failed: dict[str, str],
-    unavailable: dict[str, str],
-    cell_errors: dict[str, dict[str, str]],
-) -> str:
-    if host in failed:
-        return FAIL
-    if host in unavailable or host not in contexts:
-        return UNSUPPORTED
-    try:
-        SCENARIOS[scenario](contexts[host])
-        return PASS
-    except Exception as exc:  # noqa: BLE001 - the cell records it
-        if isinstance(exc, ScenarioUnsupported):
-            return UNSUPPORTED
-        message = f"{type(exc).__name__}: {exc}"
-        cell_errors.setdefault(host, {})[scenario] = message[:500]
-        return FAIL
-
-
 def _run_parity_supervised(
     host_names: list[str],
     scenario_names: list[str],
     required_hosts: list[str],
     keep_temp: bool,
     startup_mask: set[int],
+    output,
 ) -> int:
     stopping = False
     cancelled = 0
@@ -386,13 +352,12 @@ def _run_parity_supervised(
     sync_playwright, expect, chromium = _require_tooling()
     real_home = resolve_default_home()
     run_dir: Path | None = None
-    exec_log: Path | None = None
-    code = 1
     survivors: list[int] = []
     supervising = False
-    started: list[tuple[object, HostHandle]] = []
+    started: list[HostHandle] = []
     unavailable, failed, cell_errors, contexts = {}, {}, {}, {}
     matrix: MatrixResult | None = None
+    report_json = None
     try:
         run_dir = _make_run_dir(real_home)
         signal.pthread_sigmask(signal.SIG_SETMASK, startup_mask)
@@ -416,46 +381,43 @@ def _run_parity_supervised(
 
         refresh_worker()
 
-        def spawn_for(name: str):
-            def spawn(*args, **kwargs):
-                if name == "legacy":
-                    assert exec_log is not None
-                    kwargs["exec_record"] = exec_log
-                return tracker.spawn(*args, **kwargs)
+        def run_cell(host: str, scenario: str) -> str:
+            if host in failed:
+                return FAIL
+            if host not in contexts:
+                return UNSUPPORTED
+            try:
+                SCENARIOS[scenario](contexts[host])
+                return PASS
+            except ScenarioUnsupported:
+                return UNSUPPORTED
+            except Exception as exc:  # noqa: BLE001 - the cell records it
+                message = f"{type(exc).__name__}: {exc}"
+                cell_errors.setdefault(host, {})[scenario] = message[:500]
+                return FAIL
 
-            return spawn
-
-        runtime_by_host = {
-            name: HostRuntime(
-                ports[name], db_path, home, REPO_ROOT, spawn_for(name), run_dir
-            )
-            for name in host_names
-        }
         for name in host_names:
             driver = driver_for(name)
             reason = driver.available()
             if reason:
                 unavailable[name] = reason
                 continue
+            record = exec_log if name == "legacy" else None
+            spawn = partial(tracker.spawn, exec_record=record)
+            runtime = HostRuntime(ports[name], db_path, home, REPO_ROOT, spawn, run_dir)
             try:
-                handle = driver.start(runtime_by_host[name])
+                started.append(driver.start(runtime))
             except DriverUnavailable as exc:
                 unavailable[name] = str(exc)
-                continue
-            except (RuntimeError, OSError) as exc:  # spawn/mirror failures too
+            except (RuntimeError, OSError) as exc:
                 failed[name] = f"host failed to start: {exc}"
-                continue
-            started.append((driver, handle))
-
-        def run_cell(host: str, scenario: str) -> str:
-            return _run_cell(host, scenario, contexts, failed, unavailable, cell_errors)
 
         if started:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=chromium, headless=True)
                 try:
                     expect.set_options(timeout=15_000)
-                    for _, handle in started:
+                    for handle in started:
                         contexts[handle.name] = ScenarioContext(
                             handle.name,
                             handle.base_url,
@@ -470,7 +432,6 @@ def _run_parity_supervised(
                     browser.close()
         else:
             result = build_matrix(host_names, scenario_names, run_cell)
-        result.errors = cell_errors
         matrix = result
     finally:
         try:
@@ -478,14 +439,10 @@ def _run_parity_supervised(
                 stopping = True
             finally:
                 if supervising:
-                    try:
-                        survivors = _reap_owned_processes()
-                    finally:
-                        _set_child_subreaper(False)
+                    survivors = _reap_owned_processes()
             if (
                 matrix is not None
-                and exec_log is not None
-                and any(handle.name == "legacy" for _, handle in started)
+                and any(handle.name == "legacy" for handle in started)
                 and _gateway_evidence_failed(exec_log)
             ):
                 failed["legacy"] = (
@@ -500,26 +457,25 @@ def _run_parity_supervised(
             elif matrix is not None and not cancelled:
                 assert run_dir is not None
                 notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
-                cells = matrix.cells
-                report = {"cells": cells, "errors": cell_errors, "host_notes": notes}
+                report = dict(cells=matrix.cells, errors=cell_errors, host_notes=notes)
                 report_json = json.dumps(report, indent=2)
                 if not cancelled:
                     report_path = run_dir / "parity-matrix.json"
                     report_path.write_text(report_json, encoding="utf-8")
-                    print(format_matrix(matrix), "", sep="\n")
-                    for name in host_names:
-                        if notes.get(name):
-                            print(f"{name}: {notes[name]}")
-                    if keep_temp:
-                        print(f"JSON report: {report_path}")
-                    else:
-                        print("--- parity matrix JSON ---\n" + report_json)
-                    sys.stdout.flush()
-                    code = matrix.exit_code(required_hosts)
         finally:
             if run_dir is not None and not keep_temp:
-                shutil.rmtree(run_dir, ignore_errors=True)
-    return cancelled or code
+                shutil.rmtree(run_dir)
+    if cancelled or report_json is None:
+        return cancelled or 1
+    print(format_matrix(matrix), "", sep="\n", file=output)
+    for name in host_names:
+        if notes.get(name):
+            print(f"{name}: {notes[name]}", file=output)
+    footer = f"JSON report: {report_path}"
+    if not keep_temp:
+        footer = "--- parity matrix JSON ---\n" + report_json
+    print(footer, file=output, flush=True)
+    return cancelled or matrix.exit_code(required_hosts)
 
 
 def run_parity(
@@ -528,63 +484,64 @@ def run_parity(
     required_hosts: list[str],
     keep_temp: bool = False,
 ) -> int:
-    if not hasattr(os, "fork"):
+    if not hasattr(os, "memfd_create"):
         raise RunRefused("the parity harness requires Linux process supervision")
-    blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    try:
-        pid = os.fork()
-    except OSError as exc:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        raise RunRefused(f"could not start isolated supervisor: {exc}") from exc
-    if pid == 0:
-        code = 1
+    fd = os.memfd_create("zf-parity-report")
+    with os.fdopen(fd, "w+", encoding="utf-8") as output:
+        blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+        sys.stdout.flush()
+        sys.stderr.flush()
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
         try:
-            code = _run_parity_supervised(
-                host_names, scenario_names, required_hosts, keep_temp, old_mask
-            )
-        except (GuardRefused, RunRefused) as exc:
-            print(f"Parity run refused: {exc}", file=sys.stderr)
-            code = RUN_REFUSAL_EXIT
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else 1
-        except BaseException:
-            traceback.print_exc()
-        finally:
+            pid = os.fork()
+        except OSError as exc:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+            raise RunRefused(f"could not start isolated supervisor: {exc}") from exc
+        if pid == 0:
+            code = 1
             try:
-                sys.stdout.flush()
-                sys.stderr.flush()
+                selection = host_names, scenario_names, required_hosts, keep_temp
+                code = _run_parity_supervised(*selection, old_mask, output)
+            except (GuardRefused, RunRefused) as exc:
+                print(f"Parity run refused: {exc}", file=sys.stderr)
+                code = RUN_REFUSAL_EXIT
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except BaseException:
+                traceback.print_exc()
             finally:
-                os._exit(code)
+                try:
+                    sys.stderr.flush()
+                finally:
+                    os._exit(code)
 
-    handlers = {signum: signal.getsignal(signum) for signum in blocked}
+        handlers = {signum: signal.getsignal(signum) for signum in blocked}
+        cancelled = 0
 
-    def forward(signum, _frame):
+        def forward(signum, _frame):
+            nonlocal cancelled
+            cancelled = cancelled or 128 + signum
+            if pid is not None:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signum)
+
         try:
-            os.kill(pid, signum)
-        except ProcessLookupError:
-            pass
-
-    try:
-        for signum in blocked:
-            signal.signal(signum, forward)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        while True:
-            try:
-                _, status = os.waitpid(pid, 0)
-                break
-            except InterruptedError:
-                continue
-    finally:
-        signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-    if os.WIFEXITED(status):
-        return os.WEXITSTATUS(status)
-    return 128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else 1
+            for signum in blocked:
+                signal.signal(signum, forward)
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            child, pid = pid, None  # stop forwarding before the pid can be reused
+            _, status = os.waitpid(child, 0)
+            output.seek(0)
+            text = output.read()
+            code = os.waitstatus_to_exitcode(status)
+            verdict = cancelled or (128 - code if code < 0 else code)  # commit cutoff
+            if verdict < 128:
+                print(text, end="", flush=True)
+            return verdict
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -597,11 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m tests.e2e.parity",
         description="Run the parity matrix: named board scenarios on each dashboard host.",
-        epilog=(
-            "Documented invocation (pins mirror the precommit test stack):\n"
-            "  uv run --no-project --with pytest==9.0.3 --with fastapi==0.133.1 --with httpx==0.28.1 --with pydantic==2.13.4 --with pyyaml==6.0.3 --with uvicorn==0.40.0 --with playwright \\\n"
-            "  python -B -m tests.e2e.parity --hosts legacy,standalone"
-        ),
+        epilog="Documented invocation (pins mirror the precommit test stack):\n  uv run --no-project --with pytest==9.0.3 --with fastapi==0.133.1 --with httpx==0.28.1 --with pydantic==2.13.4 --with pyyaml==6.0.3 --with uvicorn==0.40.0 --with playwright \\\n  python -B -m tests.e2e.parity --hosts legacy,standalone",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -618,17 +571,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep", action="store_true", help="keep throwaway state")
     args = parser.parse_args(argv)
 
-    host_names = [name.strip() for name in args.hosts.split(",") if name.strip()]
+    def split(values):
+        return list(filter(None, map(str.strip, values.split(","))))
+
+    host_names = split(args.hosts)
     if unknown := [name for name in host_names if name not in HOST_DRIVERS]:
         return refuse(f"Unknown host(s): {unknown}")
-    scenario_names = (
-        list(SCENARIOS)
-        if args.scenarios is None
-        else [name.strip() for name in args.scenarios.split(",") if name.strip()]
-    )
+    cases = args.scenarios
+    scenario_names = list(SCENARIOS) if cases is None else split(cases)
     if missing := [name for name in scenario_names if name not in SCENARIOS]:
         return refuse(f"Unknown scenario(s): {missing}")
-    required_hosts = [name.strip() for name in args.required.split(",") if name.strip()]
+    required_hosts = split(args.required)
     if not host_names or not scenario_names or not required_hosts:
         return refuse("empty host, scenario, or required selection is not allowed")
     if absent := [name for name in required_hosts if name not in host_names]:
@@ -638,9 +591,6 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        return run_parity(
-            host_names, scenario_names, required_hosts, keep_temp=args.keep
-        )
+        return run_parity(host_names, scenario_names, required_hosts, args.keep)
     except (GuardRefused, RunRefused) as exc:
-        print(f"Parity run refused: {exc}", file=sys.stderr)
-        return RUN_REFUSAL_EXIT
+        return refuse(f"Parity run refused: {exc}")

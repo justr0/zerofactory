@@ -10,12 +10,13 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from tests.e2e.parity import guards, runner
+from tests.e2e.parity import guards, hosts, runner
 from tests.e2e.parity.guards import (
     GuardRefused,
     RunRefused,
@@ -134,20 +135,49 @@ def test_runner_refusal_keeps_caller_child(monkeypatch, tmp_path, capfd, request
     assert sentinel.poll() is None
 
 
-def test_child_listens_on_survives_fd_churn(tmp_path: Path) -> None:
-    code = "import socket,threading,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); threading.Thread(target=lambda:[socket.socket().close() for _ in iter(int,1)],daemon=True).start(); time.sleep(15)"
-    process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
-    try:
-        port = int(process.stdout.readline())
-        assert _child_listens_on(port, process)
-    finally:
-        process.terminate()
-        process.wait(timeout=5)
-        process.stdout.close()
+@pytest.mark.parametrize("swap", [False, True])
+def test_child_listens_on_survives_fd_churn(tmp_path, monkeypatch, swap) -> None:
+    code = "import socket,sys,threading,time\ndef listen(port):\n s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',port)); s.listen(); return s\ns=listen(0); port=s.getsockname()[1]; print(port,flush=True); threading.Thread(target=lambda:[socket.socket().close() for _ in iter(int,1)],daemon=True).start(); sys.stdin.readline(); s.close(); print('closed',flush=True); sys.stdin.readline(); s=listen(port); print('restored',flush=True); time.sleep(15)"
+    with _spawn_probe(code, pipes=True) as process, ExitStack() as connections:
+        try:
+            port = int(process.stdout.readline())
+            assert _child_listens_on(port, process)
+            if not swap:
+                return
+            connect = hosts.HTTPConnection.connect
+
+            remote = None
+
+            def handshake(expected):
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+                assert select.select([process.stdout], [], [], 5)[0]
+                assert process.stdout.readline() == expected
+
+            def swap_at_connect(conn):
+                nonlocal remote
+                handshake(b"closed\n")
+                with socket.socket() as replacement:
+                    replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    replacement.bind(("127.0.0.1", port))
+                    replacement.listen()
+                    connect(conn)
+                    remote = connections.enter_context(replacement.accept()[0])
+                handshake(b"restored\n")
+                assert _child_listens_on(port, process)
+
+            monkeypatch.setattr(hosts.HTTPConnection, "connect", swap_at_connect)
+            url = f"http://127.0.0.1:{port}/probe"
+            with pytest.raises(RuntimeError, match="mismatch"):
+                wait_for_http(url, process, 3, tmp_path / "log", "standalone", port)
+            remote.settimeout(1)
+            assert remote.recv(4096) == b""
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
 
 
-def test_readiness_never_requests_unowned_listener(tmp_path, monkeypatch):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+def test_readiness_never_requests_unowned_listener(tmp_path):
     assert guard_port_free(port := allocate_free_port()) == port
     with socket.socket() as occupant:
         occupant.bind(("127.0.0.1", port))
@@ -174,6 +204,7 @@ def _spawn_probe(
     process_group: int | None = None,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    pipes: bool = False,
 ) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-c", body],
@@ -181,7 +212,8 @@ def _spawn_probe(
         cwd=cwd,
         start_new_session=process_group is None,
         process_group=process_group,
-        stdout=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if pipes else None,
+        stdout=subprocess.PIPE if pipes else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
 
@@ -214,11 +246,9 @@ def _pidfd_exited(pid: int, kill: bool = False) -> bool:
     except ProcessLookupError:
         return True
     try:
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
         if kill:
             signal.pidfd_send_signal(fd, signal.SIGKILL)
-        return bool(poller.poll(5000 if kill else 0))
+        return bool(select.select([fd], [], [], 5 if kill else 0)[0])
     finally:
         os.close(fd)
 
@@ -286,9 +316,8 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 f"import subprocess,sys; subprocess.Popen([{sys.executable!r},'-c',{TERM_IGNORING!r}])"
             )
             forker.wait(timeout=10)
-            assert (orphans := _wait_owned()) and all(
-                os.getpgid(pid) != pid for pid in orphans
-            )
+            pids = _wait_owned()
+            assert pids and all(os.getpgid(pid) != pid for pid in pids)
             assert runner._reap_owned_processes(deadline_s=1) == []
             spawner = _spawn_probe(
                 f"import os,subprocess,sys; os.chdir('/'); subprocess.Popen([{sys.executable!r},'-c',{TERM_IGNORING!r}], env=dict(PATH=os.environ.get('PATH','')), start_new_session=True)"
@@ -323,14 +352,15 @@ def _signal_probe(
 ) -> subprocess.Popen:
     script = tmp_path / "signal-probe.py"
     script.write_text(
-        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _:((base/'run').mkdir(),base/'run')[1]\nreap,dumps=runner._reap_owned_processes,runner.json.dumps\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime): p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pidfile.write_text(str(p.pid)); return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start); caller_pid=os.getpid(); result=0\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=caller_pid: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\nreap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode=='handoff': os._exit=lambda code:(hold() if os.getpid()!=outer else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime):\n p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
     args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
     return subprocess.Popen(
         [sys.executable, "-B", str(script), *args],
-        cwd=runner.REPO_ROOT,
+        start_new_session=True,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
 
 
@@ -342,7 +372,10 @@ def _wait_for_file(path: Path, process: subprocess.Popen | None = None) -> None:
     assert path.exists(), f"child did not create {path.name}"
 
 
-@pytest.mark.parametrize("mode", "running early transition reaping publishing".split())
+SIGNAL_MODES = "running early transition reaping publishing write remove handoff stdout scan-error remove-error"
+
+
+@pytest.mark.parametrize("mode", SIGNAL_MODES.split())
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_cli_signal_waits_for_supervisor_cleanup(
     tmp_path: Path, mode: str, signum: signal.Signals
@@ -350,29 +383,44 @@ def test_cli_signal_waits_for_supervisor_cleanup(
     process = _signal_probe(tmp_path, mode, signum)
     pidfd = None
     try:
-        ready = "started" if mode == "running" else "ready"
-        _wait_for_file(tmp_path / ready, process)
-        if mode in ("running", "transition", "reaping"):
-            pidfd = os.pidfd_open(int((tmp_path / "helper.pid").read_text()))
-        process.send_signal(signum)
-        stdout, _ = process.communicate(timeout=20)
-        assert process.returncode == 128 + signum
-        assert b"--- parity matrix JSON ---" not in stdout
-        if pidfd is not None:
-            assert select.select([pidfd], [], [], 0)[0]
-        run_dir = (
-            Path((tmp_path / "ready").read_text())
-            if mode == "early"
-            else tmp_path / "run"
-        )
-        assert not run_dir.exists()
+        if mode != "early":
+            helper = tmp_path / "helper.pid"
+            _wait_for_file(helper, process)
+            pidfd = os.pidfd_open(int(helper.read_text()))
+            (tmp_path / "release").touch()
+        ready = tmp_path / ("started" if mode == "running" else "ready")
+        if not mode.endswith("-error"):
+            _wait_for_file(ready, process)
+            process.send_signal(signum)
+        stdout, stderr = process.communicate(timeout=20)
+        passed = mode in ("scan-error", "stdout")
+        failure = 1 if mode == "remove-error" else 128 + signum
+        assert process.returncode == (0 if passed else failure)
+        assert (b"--- parity matrix JSON ---" in stdout) == passed
+        assert ([b"probe", b"pass"] in map(bytes.split, stdout.splitlines())) == passed
+        assert (tmp_path / "injected").exists() == (mode == "scan-error")
+        assert (b"synthetic removal error" in stderr) == (mode == "remove-error")
+        assert pidfd is None or select.select([pidfd], [], [], 0)[0]
+        run_dir = Path(ready.read_text()) if mode == "early" else tmp_path / "run"
+        assert run_dir.exists() == (mode == "remove-error")
         assert not (tmp_path / "child-continued").exists()
     finally:
         if pidfd is not None:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             os.close(pidfd)
         if process.poll() is None:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=5)
+
+
+def test_legacy_exit_event_esrch_preserves_exec_evidence(tmp_path):
+    injected, log = tmp_path / "injected", tmp_path / "execs.jsonl"
+    probe = _spawn_probe(
+        f"import errno,os,sys,time; from pathlib import Path; from tests.e2e.parity import runner\nwait,ptrace=os.waitpid,runner._ptrace\ndef capture(*args):\n global event\n pid,status=wait(*args); event=status>>16; return pid,status\ndef resume(request,pid,data=0):\n ptrace(request,pid,data)\n if request==7 and event==6:\n  status=Path(f'/proc/{{pid}}/status'); deadline=time.monotonic()+3\n  while time.monotonic()<deadline:\n   rows=status.read_text().splitlines()\n   if 'State:\\tZ (zombie)' in rows:\n    assert f'TracerPid:\\t{{os.getpid()}}' in rows\n    Path({str(injected)!r}).touch(); raise ProcessLookupError(errno.ESRCH,'tracee already exited')\n   time.sleep(.005)\n  raise AssertionError('tracee did not reach zombie state')\nos.waitpid,runner._ptrace=capture,resume\nsys.argv[1:]=[{str(log)!r},{str(tmp_path / 'trace.pid')!r},'/bin/true']; assert runner._trace_exec()==0"
+    )
+    assert probe.wait(timeout=5) == 0
+    assert injected.exists() and not runner._gateway_evidence_failed(log)
 
 
 def _run_gateway_probe(
@@ -385,20 +433,16 @@ def _run_gateway_probe(
     start_host=True,
     worker_factory=None,
 ):
-    from contextlib import nullcontext
-
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     mp.setattr(runner, "_make_run_dir", lambda _home: run_dir)
     mp.setattr(runner, "resolve_default_home", lambda: tmp_path / "real")
     mp.setattr(runner, "_live_factory_db", lambda: tmp_path / "live.db")
-    mp.setattr(runner.fixtures, "seed_database", lambda *_: None)
-    mp.setattr(
-        runner.fixtures,
-        "spawn_fake_worker",
-        worker_factory or (lambda *_a, **_k: object()),
-    )
-    mp.setattr(runner.fixtures, "track_running_task", lambda *_: None)
+    fx = runner.fixtures
+    mp.setattr(fx, "seed_database", lambda *_: None)
+    factory = worker_factory or (lambda *_a, **_k: object())
+    mp.setattr(fx, "spawn_fake_worker", factory)
+    mp.setattr(fx, "track_running_task", lambda *_: None)
     mp.setattr(runner, "SCENARIOS", {"probe": scenario})
     marker = run_dir / "gateway-finished"
     context = SimpleNamespace(process_pid=0, gateway_marker=marker)
@@ -412,22 +456,16 @@ def _run_gateway_probe(
             "import os,signal,sys,threading,time; m,t,r=sys.argv[1:]\ndef gateway(): p=os.fork(); threading.Thread(target=lambda:os.execv(sys.executable,[sys.executable,'-c','pass','gateway'])).start() if p==0 else os.waitpid(p,0); open(m,'w').write(str(p)) if p else None\nsignal.signal(signal.SIGUSR1,lambda *_:gateway()); signal.signal(signal.SIGTERM,lambda *_:(gateway() if t=='yes' else None,sys.exit(0)))\ntime.sleep(.4); open(r,'w').close(); time.sleep(300)\n",
             encoding="utf-8",
         )
+        ready = run_dir / "ready"
+        launch = "yes" if launch_during_teardown else "no"
         process = runtime.spawn(
-            [
-                sys.executable,
-                str(script),
-                str(marker),
-                "yes" if launch_during_teardown else "no",
-                str(run_dir / "ready"),
-            ],
+            [sys.executable, str(script), str(marker), launch, str(ready)],
             env=os.environ.copy(),
             cwd=str(run_dir),
             log_path=run_dir / "logs" / "legacy-double.log",
         )
-        _wait_for_file(run_dir / "ready", process)
-        context.process_pid = int(
-            getattr(process, "_parity_listener_pid_file").read_text()
-        )
+        _wait_for_file(ready, process)
+        context.process_pid = int(process._parity_listener_pid_file.read_text())
         return handle
 
     driver = SimpleNamespace(available=lambda: None, start=start)
@@ -436,11 +474,8 @@ def _run_gateway_probe(
     browser = SimpleNamespace(new_page=lambda: object(), close=lambda: None)
     pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: browser))
     expect = SimpleNamespace(set_options=lambda **_: None)
-    mp.setattr(
-        runner,
-        "_require_tooling",
-        lambda: (lambda: nullcontext(pw), expect, "/chromium"),
-    )
+    tooling = (lambda: nullcontext(pw), expect, "/chromium")
+    mp.setattr(runner, "_require_tooling", lambda: tooling)
     code = runner.run_parity([host], ["probe"], [host], keep_temp=True)
     captured = capfd.readouterr()
     return code, run_dir, captured.out + captured.err

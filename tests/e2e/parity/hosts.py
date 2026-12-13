@@ -3,13 +3,16 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
-import urllib.request
 from collections.abc import Callable
+from contextlib import closing, suppress
 from dataclasses import dataclass
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 class DriverUnavailable(RuntimeError):
@@ -55,46 +58,52 @@ def _apply_scrub(env: dict[str, str], run_dir: Path) -> None:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
-def _scrubbed_env(run_dir: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    _apply_scrub(env, run_dir)
-    return env
-
-
 def _host_env(runtime: HostRuntime) -> dict[str, str]:
-    env = _scrubbed_env(runtime.run_dir)
+    env = dict(os.environ)
+    _apply_scrub(env, runtime.run_dir)
     env["HERMES_HOME"] = str(runtime.hermes_home)
     env["ZEROFACTORY_DB"] = str(runtime.db_path)
     env["ZEROFACTORY_DISABLE_DISPATCHER"] = "1"
     return env
 
 
-def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
+def _owns_tcp(process: subprocess.Popen, matches: Callable) -> bool:
     pid_file = getattr(process, "_parity_listener_pid_file", None)
     try:
         pid = int(pid_file.read_text()) if pid_file is not None else process.pid
     except (OSError, ValueError):
         pid = process.pid
-    try:
-        fd_dir = Path(f"/proc/{pid}/fd")
-        links = []
-        for name in os.listdir(fd_dir):
-            try:
-                links.append(os.readlink(fd_dir / name))
-            except OSError:
-                continue
-        rows = Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]
-    except OSError:
-        return False
-    inodes: set[str] = set()
-    for row in rows:
-        fields = row.split()
-        try:
-            if int(fields[1].rsplit(":", 1)[1], 16) == port and fields[3] == "0A":
-                inodes.add(fields[9])
-        except (IndexError, ValueError):
-            continue
-    return any(link[8:-1] in inodes for link in links if link.startswith("socket:["))
+    with suppress(OSError):
+        inodes = set()
+        for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = row.split()
+            if len(fields) > 9 and matches(fields):
+                inodes.add(f"socket:[{fields[9]}]")
+        if inodes:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                with suppress(OSError):
+                    if os.readlink(fd) in inodes:
+                        return True
+    return False
+
+
+def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
+    suffix = f":{port:04X}"
+    return _owns_tcp(process, lambda r: r[3] == "0A" and r[1].endswith(suffix))
+
+
+def _tcp_endpoint(address: tuple[str, int]) -> str:
+    host, port = address
+    return f"{int.from_bytes(socket.inet_aton(host), sys.byteorder):08X}:{port:04X}"
+
+
+def _await_owned_peer(conn: HTTPConnection, process: subprocess.Popen, deadline: float):
+    peer, local = map(_tcp_endpoint, (conn.sock.getpeername(), conn.sock.getsockname()))
+    while time.monotonic() < deadline:
+        if _owns_tcp(process, lambda r: r[1:4] == [peer, local, "01"]):
+            return True
+        time.sleep(0.01)  # the accepted fd may appear after connect() returns
+    return False
 
 
 def wait_for_http(
@@ -106,6 +115,8 @@ def wait_for_http(
     port: int,
 ) -> None:
     deadline = time.monotonic() + deadline_s
+    request = urlsplit(url)
+    target = (request.path or "/") + (f"?{request.query}" if request.query else "")
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(
@@ -113,26 +124,30 @@ def wait_for_http(
             )
         if _child_listens_on(port, process):
             try:
-                with urllib.request.urlopen(url, timeout=2) as response:
-                    if response.status < 400:
-                        if any(_child_listens_on(port, process) for _ in range(2)):
-                            return
-                        raise RuntimeError(
-                            f"{host_name} port {port} mismatch; {_tail(log_path)}"
-                        )
+                with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+                    conn.connect()
+                    peer_deadline = min(deadline, time.monotonic() + 2)
+                    if not _await_owned_peer(conn, process, peer_deadline):
+                        break
+                    conn.request("GET", target)
+                    with conn.getresponse() as response:
+                        if response.status < 400:
+                            if any(_child_listens_on(port, process) for _ in range(2)):
+                                return
+                            break
             except OSError:
                 pass
         time.sleep(0.5)
-    raise RuntimeError(
-        f"host did not become ready within {deadline_s:.0f}s; log tail:\n{_tail(log_path)}"
-    )
+    else:
+        message = f"host did not become ready within {deadline_s:.0f}s; log tail:"
+        raise RuntimeError(f"{message}\n{_tail(log_path)}")
+    raise RuntimeError(f"{host_name} port {port} mismatch; {_tail(log_path)}")
 
 
 def _tail(log_path: Path, lines: int = 25) -> str:
     try:
-        return "\n".join(
-            log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
-        )
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        return "\n".join(text.splitlines()[-lines:])
     except OSError:
         return "(log unavailable)"
 
