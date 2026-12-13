@@ -919,6 +919,97 @@ class TestZeroFactoryCLIE2E(unittest.TestCase):
             self._run_cli(["block", "zf-task", "--actor", "zf-builder"])
         self.assertIsNone(move.call_args.args[1].worker_execution_id)
 
+    def test_cli_operator_execution_ids_reach_move_route_unchanged(self):
+        """Operator flags retain empty/padded values for the move route to reject."""
+        from fastapi import HTTPException
+
+        from dispatcher import process_manager
+        from dispatcher.worker_handoff import EXECUTION_ID_ENV
+        from tests.unit.dispatcher.test_reviewer_prompt import mock_worker_identity
+
+        token = "d" * 32
+        cases = (None, token, "", f" {token} ")
+        with patch.dict(os.environ, {EXECUTION_ID_ENV: "", "HERMES_SESSION_ID": ""}):
+            for command in ("move", "block"):
+                for index, supplied in enumerate(cases):
+                    task_id = f"cli-{command}-execution-{index}"
+                    pid = 4242
+                    metadata = {
+                        "worker_execution_id": token,
+                        "worker_pid": pid,
+                        "worker_process_identity": mock_worker_identity(
+                            pid, self.db_path, token
+                        ),
+                    }
+                    with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                        conn.execute(
+                            "INSERT INTO tasks (id, title, status, assignee, metadata, "
+                            "worker_pid, started_at, created_at, updated_at) "
+                            "VALUES (?, 'Operator execution test', 'running', 'zf-builder', ?, ?, ?, 1, 1)",
+                            (task_id, json.dumps(metadata), pid, 1_800_000_000),
+                        )
+                    args = (
+                        ["move", task_id, "blocked", "--actor", "user"]
+                        if command == "move"
+                        else ["block", task_id, "--actor", "user"]
+                    )
+                    if supplied is not None:
+                        args.extend(("--execution-id", supplied))
+                    with (
+                        patch.object(
+                            process_manager,
+                            "terminate_worker_process",
+                            return_value=True,
+                        ) as terminate,
+                        patch.object(process_manager, "cleanup_stopped_task_worker"),
+                    ):
+                        with closing(sqlite3.connect(self.db_path)) as conn:
+                            before = (
+                                conn.execute(
+                                    "SELECT status, assignee, worker_pid, started_at, metadata "
+                                    "FROM tasks WHERE id = ?",
+                                    (task_id,),
+                                ).fetchone(),
+                                conn.execute(
+                                    "SELECT action, actor, details FROM task_activity "
+                                    "WHERE task_id = ? ORDER BY id",
+                                    (task_id,),
+                                ).fetchall(),
+                            )
+                        if supplied in ("", f" {token} "):
+                            with self.assertRaises(HTTPException) as refusal:
+                                self._run_cli(args)
+                            self.assertEqual(refusal.exception.status_code, 409)
+                            self.assertIn("does not match", refusal.exception.detail)
+                            terminate.assert_not_called()
+                            with closing(sqlite3.connect(self.db_path)) as conn:
+                                after = (
+                                    conn.execute(
+                                        "SELECT status, assignee, worker_pid, started_at, metadata "
+                                        "FROM tasks WHERE id = ?",
+                                        (task_id,),
+                                    ).fetchone(),
+                                    conn.execute(
+                                        "SELECT action, actor, details FROM task_activity "
+                                        "WHERE task_id = ? ORDER BY id",
+                                        (task_id,),
+                                    ).fetchall(),
+                                )
+                            self.assertEqual(after, before)
+                        else:
+                            output = self._run_cli(args)
+                            self.assertIn(task_id, output)
+                            with closing(sqlite3.connect(self.db_path)) as conn:
+                                saved = conn.execute(
+                                    "SELECT status, metadata FROM tasks WHERE id = ?",
+                                    (task_id,),
+                                ).fetchone()
+                            self.assertEqual(saved[0], "blocked")
+                            self.assertNotIn(
+                                "worker_execution_id", json.loads(saved[1] or "{}")
+                            )
+                            terminate.assert_called_once()
+
     def test_cli_block_carries_the_dispatch_token(self):
         """The token on the command wins over another worker's token in the environment."""
         from dispatcher.worker_handoff import EXECUTION_ID_ENV

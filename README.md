@@ -307,7 +307,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required). A human may instead close without a PR using the explicit `--no-pr` decision; an agent's prose-only blocked message is not completion.
 
 `PATCH /tasks/{id}` rejects the `blocked_reason` and `blocked_reason_type` metadata fields (HTTP 400). To change the reason, use `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.
-Read previous reasons in the dashboard under **Activities → Timeline**.
+Read previous reasons in the dashboard under **Activities → Timeline**. A move of a `running` row that has no current worker execution (the packaging phase after its worker exited) answers 409 with a message that says so and changes nothing; **Recover** is the way to requeue it. For a task with a live worker, operator moves need no `worker_execution_id` (the row's current ID is used, and a supplied value must match it); agents keep sending theirs.
 
 ---
 

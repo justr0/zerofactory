@@ -1926,6 +1926,17 @@ def test_done_authorizes_the_pr_only_at_an_explicit_verified_move(
     )
     assert reads == ([] if no_renewal else [(pr_url, None)])
     assert "manual_close_renewal_pr" not in metadata
+    if case == "automated":
+        # The execution conflict is scoped to the row, not the actor: an
+        # automated Done move of a running row with no current worker
+        # execution is refused before any GitHub verification, and the row
+        # is unchanged. The dispatcher marks a merged task Done through its
+        # own persistence, not through this route.
+        assert response.status_code == 409, response.text
+        assert "no current worker execution" in response.json()["detail"]
+        assert status == "running" and saved_pr == pr_url
+        assert metadata == {}
+        return
     if case in ("unavailable", "relinked"):
         assert response.status_code == 409, response.text
         assert "move to Done again" in response.json()["detail"]
@@ -2432,10 +2443,17 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
         f"/api/plugins/zerofactory/tasks/{task_id}/{route}", json=payload
     )
     stop_worker.assert_not_called()
-    unconfirmed_move = route == "move" and evidence == "unconfirmed"
-    assert response.status_code == (409 if unconfirmed_move else 200), response.text
-    expected_status = starting_status if unconfirmed_move else "todo"
-    assert response.json()["status"] == expected_status
+    refused_move = route == "move" and starting_status == "running"
+    if refused_move:
+        # A running row without a current worker execution answers 409
+        # through the move route and stays unchanged; only Recover requeues.
+        assert response.status_code == 409, response.text
+        assert "no current worker execution" in response.json()["detail"]
+        expected_status = starting_status
+    else:
+        assert response.status_code == 200, response.text
+        expected_status = "todo"
+        assert response.json()["status"] == expected_status
 
     with get_db_conn() as conn:
         row = conn.execute(
@@ -2450,7 +2468,7 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
             None,
         )
         saved = json.loads(row["metadata"])
-        if unconfirmed_move:
+        if refused_move:
             assert saved == metadata
             return
         assert "awaiting_pr" not in saved
@@ -2502,6 +2520,7 @@ def test_requeue_clears_only_the_reaper_proven_legacy_handoff(
         ("move", False),
         ("stop-fails", True),
         ("missing-identity", True),
+        ("transition-refuses", True),
     ],
 )
 def test_human_hold_of_unconfirmed_accepted_pr_handoff(
@@ -2562,6 +2581,19 @@ def test_human_hold_of_unconfirmed_accepted_pr_handoff(
     }
     if next_step != "missing-identity":
         metadata["worker_process_identity"] = identity
+    if next_step == "transition-refuses":
+        # A pending outcome that no longer belongs to the current execution:
+        # the stop confirms, and the transition's pending-outcome guard
+        # refuses the hold instead.
+        metadata["pending_worker_transition"] = {
+            "status": "blocked",
+            "blocked_reason": None,
+            "target_assignee": "human",
+            "metadata_patch": {},
+            "actor": "zf-builder",
+            "comment": None,
+            "worker_execution_id": "execution-stale",
+        }
     with get_db_conn() as conn:
         conn.execute(
             "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
@@ -2649,10 +2681,33 @@ def test_human_hold_of_unconfirmed_accepted_pr_handoff(
     if next_step in {"stop-fails", "missing-identity"}:
         assert hold.status_code == 409, hold.text
         assert hold.json()["outcome"] == "unconfirmed"
+        if next_step == "stop-fails":
+            # The unconfirmed shape carries the typed refusal's own message
+            # instead of the generic replaced reason.
+            assert (
+                hold.json()["reason"]
+                == f"Could not confirm worker process-group teardown for task {task_id}"
+            )
+        else:
+            assert hold.json()["reason"] == (
+                "Worker stop remains unconfirmed; task state and occupancy "
+                "evidence were preserved."
+            )
         assert snapshot() == before
         cleanup.assert_not_called()
         assert ended_ids("zf-builder") == set()
         assert ended_ids("zf-reviewer") == set()
+        return
+
+    if next_step == "transition-refuses":
+        # The stop confirmed, but the transition's pending-outcome guard
+        # refused: the hold keeps the unconfirmed shape from the transition
+        # boundary too, with the typed refusal as its reason.
+        assert hold.status_code == 409, hold.text
+        assert hold.json()["outcome"] == "unconfirmed"
+        assert "requires confirmed teardown" in hold.json()["reason"]
+        assert snapshot() == before
+        cleanup.assert_not_called()
         return
 
     assert hold.status_code == 200, hold.text
