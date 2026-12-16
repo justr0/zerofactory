@@ -4694,6 +4694,7 @@ def test_run_dispatch_cycle_awaiting_pr_handles_conflicting_pr(tmp_path: Path):
         "human-hold-approved",
         "human-hold-conflict",
         "human-hold-recover",
+        "human-hold-cap",
         "saved-pr-fallback",
         "approved",
         "delayed-changes",
@@ -4826,6 +4827,7 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             "human-hold-approved",
             "human-hold-conflict",
             "human-hold-recover",
+            "human-hold-cap",
             "same-head-approval",
             "newer-approval",
             "in-flight-approval",
@@ -4865,11 +4867,18 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
                 f"CREATE TRIGGER reject_route BEFORE INSERT ON task_activity WHEN NEW.action = '{rejected}' "
                 "BEGIN SELECT RAISE(ABORT, 'route history rejected'); END"
             )
-    meta = {"sessions": [], **({"blocked_reason": reason} if reason else {})}
+    meta: dict[str, object] = {
+        "sessions": [],
+        **({"blocked_reason": reason} if reason else {}),
+    }
     if outcome == "same-head-approval":
         meta["blocked_reason_type"] = "changes-requested"
     elif human_hold:
         meta["blocked_reason_type"] = "changes-requested"
+        if outcome == "human-hold-cap":
+            # One review round is already consumed: the next verdict crosses
+            # the two-round cap while the operator hold is in force.
+            meta["review_round"] = meta["commit_review_count"] = 1
     _insert_task(
         db_path,
         id=task_id,
@@ -4906,6 +4915,12 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
         author="zf-builder",
         body="Resolution summary: already verified.",
     )
+    cap_comment = dict(
+        review,
+        comment_id="cmt_cap",
+        body="[AI:zf-reviewer] Still incomplete after the released round.",
+    )
+    cap_recheck = False
 
     def approval(timestamp, review_id="standing"):
         return dict(
@@ -5004,6 +5019,17 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
                     "SELECT * FROM tasks WHERE id = ?", (task_id,)
                 ).fetchone()
             )
+            if human_hold and cap_recheck:
+                # The released round crossed the cap: the parked cleanup runs
+                # against the operator's cap park, not a review handoff.
+                assert (snapshot["status"], snapshot["assignee"]) == (
+                    "blocked",
+                    "human",
+                )
+                observer.execute(
+                    "INSERT INTO settings (key) VALUES (?)", (f"{phase}-{attempt}",)
+                )
+                return snapshot
             assert (
                 snapshot["status"],
                 snapshot["assignee"],
@@ -5011,6 +5037,8 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             ) == (
                 ("blocked", "human", approval_reason)
                 if approved
+                else ("todo", "zf-builder", None)
+                if human_hold
                 else ("blocked" if reason else "todo", "zf-reviewer", reason)
             )
             assert snapshot["workspace_path"] == str(workspace)
@@ -5043,14 +5071,26 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
                     else [comment_id]
                 )
                 assert sorted(meta["processed_review_comment_ids"]) == expected_ids
-                assert not {"review_round", "commit_review_count"} & meta.keys()
+                if human_hold:
+                    # The deferred verdict is still pending: its publication
+                    # (and the round it carries) happens after this refresh.
+                    assert "pending_review_builder_route" in meta
+                    if outcome == "human-hold-cap":
+                        assert meta["review_round"] == 1
+                else:
+                    assert not {"review_round", "commit_review_count"} & meta.keys()
                 assert (
                     sum(action == "review_comment" for _, action, _, _ in history) == 1
                 )
-                assert (
-                    body
-                    in observer.execute("SELECT body FROM task_comments").fetchone()[0]
-                )
+                comments = [
+                    row[0] for row in observer.execute("SELECT body FROM task_comments")
+                ]
+                if human_hold:
+                    # The operator's own park comment sits next to the
+                    # mirrored review feedback.
+                    assert sum(body in comment for comment in comments) == 1
+                else:
+                    assert body in comments[0]
             if approved or (outcome == "superseded" and phase == "remove"):
                 with pytest.raises(
                     sqlite3.IntegrityError, match="task checkout refresh in progress"
@@ -5112,6 +5152,8 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             )  # After pr view, before SQLite acceptance.
         if outcome == "resolution-note" and attempt > 1:
             return [note]
+        if cap_recheck:
+            return [cap_comment]
         return (
             [review]
             if conflict
@@ -5266,26 +5308,44 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             assert released_meta["processed_review_comment_ids"] == [comment_id]
             if outcome == "human-hold-conflict":
                 poll.clear()
+            # No builder slot is available for the release poll: the deferred
+            # verdict must publish on its own, and a generic enqueue must not
+            # be able to mask a lost checkpoint.
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) "
+                    "VALUES ('max_active_tasks', '0')"
+                )
             assert run_dispatch_cycle(db_path)["ok"] is True
             routed = _read_task(db_path, task_id)
             assert (routed["status"], routed["assignee"]) == ("todo", "zf-builder")
+            assert routed["blocked_reason"] is None
             routed_meta = json.loads(routed["metadata"])
             assert routed_meta["processed_review_comment_ids"] == [comment_id]
+            assert not (
+                {"operator_pr_hold", "operator_pr_hold_feedback"} & routed_meta.keys()
+            )
+            expected_round = 2 if outcome == "human-hold-cap" else 1
+            assert (
+                routed_meta["review_round"]
+                == routed_meta["commit_review_count"]
+                == expected_round
+            )
+            assert routed_meta["last_reviewed_commit"] == head
             assert "pending_review_builder_route" not in routed_meta
             assert feedback_fetch.call_count == (
-                2 if outcome == "human-hold-conflict" else 1
+                3 if outcome == "human-hold-conflict" else 2
             )
-            remove.assert_not_called()
-            setup.assert_not_called()
-            spawn.assert_called_once()
-            assert json.loads(spawn.call_args.kwargs["metadata"])[
-                "processed_review_comment_ids"
-            ] == [comment_id]
+            remove.assert_called_once()
+            setup.assert_called_once()
+            spawn.assert_not_called()
             with closing(sqlite3.connect(db_path)) as conn:
                 history = _task_activity(conn, task_id)
-                assert not any(
-                    action == "changes_requested" for _, action, _, _ in history
-                )
+                assert [
+                    detail
+                    for _, action, detail, _ in history
+                    if action == "changes_requested"
+                ] == [pending["detail"]]
                 comments = [
                     comment
                     for (comment,) in conn.execute(
@@ -5293,6 +5353,47 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
                     )
                 ]
             assert sum(body in comment for comment in comments) == 1
+            # With a slot, the next cycle dispatches the builder with the
+            # routed review context.
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) "
+                    "VALUES ('max_active_tasks', '4')"
+                )
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            spawn.assert_called_once()
+            spawned_meta = json.loads(spawn.call_args.kwargs["metadata"])
+            assert spawned_meta["processed_review_comment_ids"] == [comment_id]
+            assert spawned_meta["review_round"] == expected_round
+            assert spawned_meta["last_reviewed_commit"] == head
+            if outcome == "human-hold-cap":
+                # The cap policy stayed in force across the hold: the next
+                # review round's fresh verdict crosses the cap and parks for a
+                # human instead of routing back again.
+                cap_recheck = True
+                with sqlite3.connect(db_path) as conn:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'blocked', assignee = 'zf-reviewer',"
+                        " blocked_reason = 'Original review wait' WHERE id = ?",
+                        (task_id,),
+                    )
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                parked = _read_task(db_path, task_id)
+                parked_meta = json.loads(parked["metadata"])
+                assert (parked["status"], parked["assignee"]) == ("blocked", "human")
+                assert parked_meta["blocked_reason"].startswith(
+                    "Review cap reached (2 rounds"
+                )
+                assert parked_meta["blocked_reason_type"] == "human-gate"
+                assert parked_meta["review_cap_reached"] is True
+                assert parked_meta["review_round"] == 3
+                assert "pending_review_builder_route" not in parked_meta
+                with closing(sqlite3.connect(db_path)) as conn:
+                    history = _task_activity(conn, task_id)
+                assert (
+                    sum(action == "changes_requested" for _, action, _, _ in history)
+                    == 1
+                )
             return
         if outcome == "saved-pr-fallback":
             assert [cmd[3] for cmd in pr_views[:2]] == [f"task/{task_id}", pr_url]

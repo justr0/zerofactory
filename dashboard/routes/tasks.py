@@ -273,6 +273,37 @@ def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None
         )
 
 
+def _rebind_deferred_review_route(
+    meta: dict[str, Any],
+    *,
+    cursor: sqlite3.Cursor,
+    task_id: str,
+    status: str,
+    assignee: str,
+    blocked_reason: str | None,
+) -> None:
+    """Rebind a deferred review verdict to its released row.
+
+    The pending route's source snapshot is bound to the blocked/Human row it
+    was checkpointed on. Releasing that hold (Move to Todo / Recover) changes
+    the row, so the snapshot must follow it or the next PR poll would retire
+    the saved verdict as stale and restore the hold.
+    """
+    route = meta.get("pending_review_builder_route")
+    if not isinstance(route, dict):
+        return
+    try:
+        from ...dispatcher.scheduler import _review_builder_route_source
+    except (ImportError, ValueError):
+        from dispatcher.scheduler import _review_builder_route_source
+    row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return
+    route["source"] = _review_builder_route_source(
+        dict(row, status=status, assignee=assignee, blocked_reason=blocked_reason)
+    )
+
+
 def _automation_actor(actor: str | None) -> bool:
     name = (actor or "").strip().lower()
     return name.startswith("zf-") or name in ("dispatcher", "system")
@@ -1639,6 +1670,23 @@ def stop_task_session(
             target_status,
             current_assignee=task.get("assignee"),
         )
+        if (
+            target_status == "todo"
+            and task["status"] == "blocked"
+            and task["assignee"] == "human"
+            and isinstance(meta.get("pending_review_builder_route"), dict)
+        ):
+            # The hold release above must not strand the deferred verdict on a
+            # stale row snapshot; the next PR poll would retire it and restore
+            # the hold instead of routing the saved changes-requested handoff.
+            _rebind_deferred_review_route(
+                meta,
+                cursor=cursor,
+                task_id=task_id,
+                status=target_status,
+                assignee=assignee,
+                blocked_reason=None,
+            )
         if transition_task:
             transition_task(
                 conn,
@@ -2986,6 +3034,26 @@ def move_task(
                 meta.pop("operator_pr_hold_feedback", None)
             else:
                 meta["operator_pr_hold_feedback"] = True
+            meta_updated = True
+        elif (
+            operator_move
+            and new_status == "todo"
+            and prev_status == "blocked"
+            and curr["assignee"] == "human"
+            and isinstance(meta.get("pending_review_builder_route"), dict)
+        ):
+            # Releasing a Human review hold (flagged or legacy) must not strand
+            # the deferred verdict on a stale row snapshot; the next PR poll
+            # would retire it and restore the hold instead of routing the
+            # saved changes-requested handoff.
+            _rebind_deferred_review_route(
+                meta,
+                cursor=cursor,
+                task_id=task_id,
+                status=new_status,
+                assignee=resolved_assignee,
+                blocked_reason=None,
+            )
             meta_updated = True
 
         if pending_spec:
@@ -4639,12 +4707,13 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         retire_review_park(cursor, task_id, meta, actor=actor, now=now)
         if task["status"] == "done":
             meta.pop("manual_close_renewal_pr", None)
+        keep_deferred_review_route = False
+        retire_terminal_checkout = False
         if "pending_review_builder_route" in meta:
-            pending_route = meta.pop("pending_review_builder_route")
-            verdict = (
-                pending_route.get("verdict")
-                if isinstance(pending_route, dict)
-                else None
+            route = meta["pending_review_builder_route"]
+            verdict = route.get("verdict") if isinstance(route, dict) else None
+            verdict_decision = (
+                verdict.get("decision") if isinstance(verdict, dict) else None
             )
             verdict_pr_url = (
                 verdict.get("pr_url") if isinstance(verdict, dict) else None
@@ -4669,15 +4738,28 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                     "pr_url": verdict_pr_url,
                     "block_id": block_floor,
                 }
-            meta["terminal_pr_cleanup"] = False
-            log_activity(
-                conn,
-                task_id,
-                actor,
-                "review_builder_route_retired",
-                "Task recovered; deferred review handoff retired",
-            )
-            retire_terminal_checkout = True
+            if (
+                task["status"] == "blocked"
+                and task["assignee"] == "human"
+                and not resume_reviewer_pr
+                and verdict_decision == "CHANGES_REQUESTED"
+            ):
+                # A released Human review hold (flagged or legacy) keeps its
+                # deferred changes-requested verdict: the rebind below
+                # republishes the saved handoff against the recovered row
+                # instead of retiring it. Other verdicts keep the retirement.
+                keep_deferred_review_route = True
+            else:
+                meta.pop("pending_review_builder_route")
+                meta["terminal_pr_cleanup"] = False
+                log_activity(
+                    conn,
+                    task_id,
+                    actor,
+                    "review_builder_route_retired",
+                    "Task recovered; deferred review handoff retired",
+                )
+                retire_terminal_checkout = True
         else:
             retire_terminal_checkout = task["status"] == "done"
         if had_checkout_journal:
@@ -4800,6 +4882,15 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         blocked_reason = resolve_block_reason(
             task["status"], task["blocked_reason"], target_status
         )
+        if keep_deferred_review_route:
+            _rebind_deferred_review_route(
+                meta,
+                cursor=cursor,
+                task_id=task_id,
+                status=target_status,
+                assignee=assignee,
+                blocked_reason=blocked_reason,
+            )
         cursor.execute(
             "UPDATE tasks SET status = ?, assignee = ?, blocked_reason = ?, "
             "metadata = ?, updated_at = ? WHERE id = ?",

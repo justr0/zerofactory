@@ -8341,10 +8341,17 @@ def _poll_pr_and_route_review_impl(
                 legacy_request=legacy_request,
             )
 
+        pending = _pending_review_builder_route(row, meta)
         if meta.get("permanently_blocked") or (
             row["status"] in ("running", "todo")
             and not meta.get("awaiting_pr")
             and not reviewer_orphan_recovered
+            and not (
+                row["status"] == "todo"
+                # A released operator hold defers to this poll: the rebound
+                # route must publish its saved verdict, not wait on dispatch.
+                and pending is not None
+            )
         ):
             _persist_poll_metadata()
             log_step_state(
@@ -8354,7 +8361,6 @@ def _poll_pr_and_route_review_impl(
                 f"worker in flight (status={row['status']}, awaiting_pr={bool(meta.get('awaiting_pr'))}, permanently_blocked={bool(meta.get('permanently_blocked'))})",
             )
             return True
-        pending = _pending_review_builder_route(row, meta)
         head = (pr_data.get("headRefOid") or "").strip()
         journal_retired_at = meta.get("review_checkout_journal_retired_at")
         if _legacy_review_checkout_retired(meta):
@@ -8682,6 +8688,7 @@ def _poll_pr_and_route_review_impl(
             and not _approval_answered
             and not (conflict_feedback and _pr_approval)
             and not operator_hold
+            and not human_feedback_hold
         ):
             return _route_conflict()
 
@@ -8757,7 +8764,9 @@ def _poll_pr_and_route_review_impl(
         ):
             return (
                 _route_conflict()
-                if mergeable == "CONFLICTING" and not operator_hold
+                if mergeable == "CONFLICTING"
+                and not operator_hold
+                and not human_feedback_hold
                 else True
             )
 
@@ -9045,7 +9054,14 @@ def _poll_pr_and_route_review_impl(
             max_review_rounds = int(
                 os.environ.get("ZEROFACTORY_MAX_REVIEW_ROUNDS", "2")
             )
-            if review_round >= max_review_rounds:
+            if (
+                review_round >= max_review_rounds
+                and not operator_hold
+                and not human_feedback_hold
+            ):
+                # A Human hold checkpoints feedback without the cap's side
+                # effects; the cap policy stays in force for verdicts ingested
+                # after the operator releases the hold.
                 task_meta.pop("pending_review_builder_route", None)
                 task_meta.pop("conflict_review_feedback", None)
                 task_meta.pop("reviewer_orphan_recovered", None)
