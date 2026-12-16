@@ -299,7 +299,9 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
    - **`changes-requested` verdict (`blocked_reason_type`), `reviewDecision == CHANGES_REQUESTED`, or actionable PR review comments (`is_actionable_review_comment`)** → record comments (memory
      auto-extraction runs here), increment cumulative `review_round` across PR rework commits,
      refresh the worktree when needed, clear `blocked_reason` / `blocked_reason_type`, route back to builder on Round 1: `todo` + `assignee=<PR author>` + review-comment
-     prompt block. Actionable review feedback from reviewers/humans overrides any prior `approved` status and unparks tasks back to `todo`. A standing
+     prompt block. Actionable review feedback from reviewers/humans overrides any prior `approved` status and unparks tasks back to `todo`. If an operator
+     moves an ordinary feedback route to Human (`blocked` + `assignee=human`), accepted comments and their processed IDs stay with a pending builder
+     route; Move to Todo or Recover releases it for a later poll, without re-ingesting those comments. A standing
      `reviewDecision == CHANGES_REQUESTED` is fresh feedback everywhere except on an approval park (`blocked_reason_type == approved`): there the
      reviewer has already answered the fix commit, and GitHub keeps reporting the decision until the account that requested changes dismisses or
      re-reviews, so the park holds until a new review or comment (an unprocessed comment id) arrives. The dispatcher's own arbitration requests and

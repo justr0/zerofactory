@@ -1493,6 +1493,7 @@ def test_replacing_review_park_voids_accepted_fix(
         "legacy_review_park_pr",
         "manual_close_renewal_pr",
         "operator_pr_hold",
+        "operator_pr_hold_feedback",
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",

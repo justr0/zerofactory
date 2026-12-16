@@ -4286,6 +4286,14 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
 
                         # Siblings cannot authorize routing or packaging for a missing primary.
                         operator_hold = meta.get("operator_pr_hold") is True
+                        # An explicit Human hold still ingests feedback without publishing
+                        # the pending builder route.
+                        human_operator_hold = (
+                            operator_hold
+                            and status == "blocked"
+                            and assignee == "human"
+                            and meta.get("operator_pr_hold_feedback") is True
+                        )
                         if (
                             siblings_remain
                             or operator_hold
@@ -4309,7 +4317,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     tenant,
                                     db_path,
                                     now,
-                                    terminal_only=True,
+                                    terminal_only=not human_operator_hold,
                                     siblings_remain=siblings_remain,
                                     display_queue_budget=display_queue_budget,
                                 )
@@ -6520,7 +6528,21 @@ def _poll_pr_and_route_review_impl(
         and row["status"] == "todo"
         and assignee == "zf-reviewer"
     )
+    # Older Move-to-Human paths can leave the review reason without writing
+    # operator_pr_hold; keep that feedback route parked without changing other parks.
+    human_row_hold = row["status"] == "blocked" and assignee == "human"
+    human_feedback_hold = (
+        human_row_hold and meta.get("blocked_reason_type") == "changes-requested"
+    )
     operator_hold = meta.get("operator_pr_hold") is True
+    human_operator_hold = (
+        operator_hold
+        and human_row_hold
+        and meta.get("operator_pr_hold_feedback") is True
+        and not _cap_arb.is_review_cap_park(
+            meta, status=row["status"], assignee=assignee
+        )
+    )
     pr_state = None
     owner_db = database_path_for_connection(conn)
 
@@ -8244,7 +8266,7 @@ def _poll_pr_and_route_review_impl(
         )
         if (
             terminal_only
-            or operator_hold
+            or (operator_hold and not human_operator_hold)
             or retired_legacy_park
             or _LEGACY_REVIEW_CAP_CHECKOUT in meta
         ):
@@ -8659,6 +8681,7 @@ def _poll_pr_and_route_review_impl(
             and row["status"] in ("blocked", "done")
             and not _approval_answered
             and not (conflict_feedback and _pr_approval)
+            and not operator_hold
         ):
             return _route_conflict()
 
@@ -8718,6 +8741,10 @@ def _poll_pr_and_route_review_impl(
             or (pending is None and blocked_type == "changes-requested")
             or bool(actionable_comments)
         )
+        # A Human hold may checkpoint actionable feedback, but other PR
+        # verdicts cannot change the task until the operator releases it.
+        if human_operator_hold and not has_actionable_feedback:
+            return True
         is_approved = (
             _pr_approval or (approval_parked and parked_approval_allowed)
         ) and not has_actionable_feedback
@@ -8728,7 +8755,11 @@ def _poll_pr_and_route_review_impl(
             and not checkout_ready
             and not has_actionable_feedback
         ):
-            return _route_conflict() if mergeable == "CONFLICTING" else True
+            return (
+                _route_conflict()
+                if mergeable == "CONFLICTING" and not operator_hold
+                else True
+            )
 
         def _record_comments(*, record_activity: bool = True) -> None:
             for c in new_pr_comments:
@@ -8886,6 +8917,8 @@ def _poll_pr_and_route_review_impl(
                 record_memory()
             return True
 
+        # Keep accepted feedback and its pending builder route while a human
+        # holds the task; publish the route only after that hold is released.
         if has_actionable_feedback and (
             row["status"] in ("blocked", "todo")
             or (
@@ -8972,9 +9005,13 @@ def _poll_pr_and_route_review_impl(
                     return True
                 if new_pr_comments and board_slug:
                     _record_poll_memory(_record_feedback_memory)
-                if checkout_ready:
+                if not operator_hold and not human_feedback_hold and checkout_ready:
                     _finish_builder_route(accepted, task_meta, pending)
-                elif conflict_repository is not None and _within_conflict_retry_limit():
+                elif (
+                    not operator_hold
+                    and conflict_repository is not None
+                    and _within_conflict_retry_limit()
+                ):
                     _dispatch_polled_conflict(accepted, conflict_repository)
                 return True
 
@@ -9153,8 +9190,11 @@ def _poll_pr_and_route_review_impl(
                         task_id,
                     )
 
-            if _legacy_review_checkout_retired(meta) and checkout_source.get(
-                "capture_lost"
+            if (
+                not operator_hold
+                and not human_feedback_hold
+                and _legacy_review_checkout_retired(meta)
+                and checkout_source.get("capture_lost")
             ):
                 from .worktree import _review_checkout_identity
 
@@ -9203,7 +9243,12 @@ def _poll_pr_and_route_review_impl(
                 return True
             if new_pr_comments and board_slug:
                 _record_poll_memory(_record_feedback_memory)
-            if checkout_ready and head_commit_sha:
+            if (
+                not operator_hold
+                and not human_feedback_hold
+                and checkout_ready
+                and head_commit_sha
+            ):
                 _finish_builder_route(accepted, task_meta, pending)
             return True
         elif not is_approved and (new_pr_comments or pending is not None):
@@ -9215,7 +9260,7 @@ def _poll_pr_and_route_review_impl(
                 accepted = _checkpoint_feedback()
                 if accepted is None:
                     return True
-            if pending is not None:
+            if pending is not None and not operator_hold and not human_feedback_hold:
                 _finish_builder_route(accepted, task_meta, pending)
                 return True
         elif is_approved and row["status"] in (

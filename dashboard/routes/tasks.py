@@ -210,6 +210,7 @@ _TASK_INTENT_METADATA = frozenset(
         "legacy_review_park_pr",
         "manual_close_renewal_pr",
         "operator_pr_hold",
+        "operator_pr_hold_feedback",
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
@@ -1627,9 +1628,11 @@ def stop_task_session(
 
         if target_status == "todo" and meta.get("operator_pr_hold") is True:
             meta.pop("operator_pr_hold")
+            meta.pop("operator_pr_hold_feedback", None)
             transition_metadata_patch = {
                 **transition_metadata_patch,
                 "operator_pr_hold": None,
+                "operator_pr_hold_feedback": None,
             }
 
         assignee = resolve_status_assignee(
@@ -2840,6 +2843,7 @@ def move_task(
             }
         if release_operator_pr_hold:
             meta.pop("operator_pr_hold")
+            meta.pop("operator_pr_hold_feedback", None)
             meta_updated = True
         # Test the original locked evidence, before requeue removes awaiting_pr
         # or changes session state.
@@ -2966,6 +2970,24 @@ def move_task(
             target_assignee=effective_assignee,
             metadata=meta,
         )
+        if (
+            operator_move
+            and new_status == "blocked"
+            and resolved_assignee == "human"
+            and curr["pr_url"]
+            and (
+                operator_human_move
+                or prev_status != "blocked"
+                or curr["assignee"] != "human"
+            )
+        ):
+            meta["operator_pr_hold"] = True
+            if stop_handoff_for_human:
+                meta.pop("operator_pr_hold_feedback", None)
+            else:
+                meta["operator_pr_hold_feedback"] = True
+            meta_updated = True
+
         if pending_spec:
             cancel_spec = new_status == "done" and not _automation_actor(
                 _spec_actor(req.actor)
@@ -3317,6 +3339,7 @@ def move_task(
                 transition_metadata_patch["operator_pr_hold"] = True
             if release_operator_pr_hold:
                 transition_metadata_patch["operator_pr_hold"] = None
+                transition_metadata_patch["operator_pr_hold_feedback"] = None
             if resolved_worker_quarantine:
                 meta.pop("superseded_worker_stop_pending", None)
                 transition_metadata_patch["superseded_worker_stop_pending"] = None
@@ -4693,6 +4716,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         ):
             meta.pop(key, None)
         meta.pop("operator_pr_hold", None)
+        meta.pop("operator_pr_hold_feedback", None)
         meta.pop("spawn_failure_origin", None)
         meta["last_recovered_at"] = now
         meta["recovered_by"] = actor

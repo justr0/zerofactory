@@ -4689,6 +4689,11 @@ def test_run_dispatch_cycle_awaiting_pr_handles_conflicting_pr(tmp_path: Path):
     "outcome",
     [
         "changes",
+        "human-hold",
+        "human-hold-row-only",
+        "human-hold-approved",
+        "human-hold-conflict",
+        "human-hold-recover",
         "saved-pr-fallback",
         "approved",
         "delayed-changes",
@@ -4747,6 +4752,7 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
     git(git_repo, "remote", "add", "origin", str(git_repo))
     git(git_repo, "worktree", "add", "-b", f"task/{task_id}", str(workspace))
     persistent_conflict = outcome == "persistent-conflict"
+    human_hold = outcome.startswith("human-hold")
     conflict = persistent_conflict or outcome == "standing-approval-conflict"
     stale_pending = outcome == "stale-approval-on-pending-head"
     replacement_pr = outcome == "replacement-pr"
@@ -4815,6 +4821,11 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             "checkout",
             "feedback",
             "audit",
+            "human-hold",
+            "human-hold-row-only",
+            "human-hold-approved",
+            "human-hold-conflict",
+            "human-hold-recover",
             "same-head-approval",
             "newer-approval",
             "in-flight-approval",
@@ -4857,11 +4868,13 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
     meta = {"sessions": [], **({"blocked_reason": reason} if reason else {})}
     if outcome == "same-head-approval":
         meta["blocked_reason_type"] = "changes-requested"
+    elif human_hold:
+        meta["blocked_reason_type"] = "changes-requested"
     _insert_task(
         db_path,
         id=task_id,
         title="Review feedback task",
-        assignee="zf-reviewer",
+        assignee="human" if outcome == "human-hold-row-only" else "zf-reviewer",
         priority="P1",
         status="blocked" if reason else "running",
         metadata=json.dumps(meta),
@@ -4871,7 +4884,10 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
         created_at=now,
         updated_at=now,
         tags='["automerge"]'
-        if stale_pending or automerge_on_fresh or (standing and not superseding)
+        if stale_pending
+        or automerge_on_fresh
+        or outcome == "human-hold-approved"
+        or (standing and not superseding)
         else "[]",
     )
     seeded = _read_task(db_path, task_id)
@@ -4930,6 +4946,8 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
     )
     if unknown_checkout:
         poll["mergeable"] = "UNKNOWN"
+    if outcome == "human-hold-conflict":
+        poll["mergeable"] = "CONFLICTING"
 
     def run_command(cmd, *args, **kwargs):
         if cmd[:3] == ["git", "worktree", "remove"]:
@@ -5113,6 +5131,8 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
         patch.dict(
             os.environ,
             {
+                "ZEROFACTORY_DB": str(db_path),
+                "ZEROFACTORY_SKIP_DISPATCHER": "1",
                 "ZEROFACTORY_WORKSPACES_DIR": str(workspace_root),
                 "ZEROFACTORY_SKIP_GIT": "",
                 "ZEROFACTORY_MAX_REVIEW_ROUNDS": "2",
@@ -5140,11 +5160,140 @@ def test_run_dispatch_cycle_routes_feedback_from_workerless_reviewer(
             ),
         ) as checkout_supported,
     ):
+        if human_hold:
+            from dashboard.models import TaskMove, TaskRecoverRequest
+            from dashboard.routes.tasks import move_task, recover_task
+        if outcome == "human-hold-row-only":
+            human_hold_row = _read_task(db_path, task_id)
+            human_hold_metadata = json.loads(human_hold_row["metadata"])
+            assert human_hold_row["assignee"] == "human"
+            assert not (
+                {"operator_pr_hold", "operator_pr_hold_feedback"}
+                & human_hold_metadata.keys()
+            )
+        elif outcome.startswith("human-hold"):
+            moved = move_task(
+                task_id,
+                TaskMove(status="human", reason="Operator review hold", actor="user"),
+            )
+            assert moved["status"] == "blocked"
+            human_hold_row = _read_task(db_path, task_id)
+            assert human_hold_row["assignee"] == "human"
+            human_hold_metadata = json.loads(human_hold_row["metadata"])
+            assert human_hold_metadata.get("operator_pr_hold") is True
+            assert human_hold_metadata.get("operator_pr_hold_feedback") is True
         if outcome == "interrupt":
             with pytest.raises(KeyboardInterrupt):
                 run_dispatch_cycle(db_path)
         else:
             assert run_dispatch_cycle(db_path)["ok"] is True
+        if human_hold:
+            held = _read_task(db_path, task_id)
+            assert (held["status"], held["assignee"], held["blocked_reason"]) == (
+                human_hold_row["status"],
+                human_hold_row["assignee"],
+                human_hold_row["blocked_reason"],
+            )
+            held_meta = json.loads(held["metadata"])
+            if outcome == "human-hold-row-only":
+                assert not (
+                    {"operator_pr_hold", "operator_pr_hold_feedback"} & held_meta.keys()
+                )
+            else:
+                assert held_meta.get("operator_pr_hold") is True
+                assert held_meta.get("operator_pr_hold_feedback") is True
+            if outcome == "human-hold-approved":
+                assert "pending_review_builder_route" not in held_meta
+                automerge.assert_not_called()
+                remove.assert_not_called()
+                setup.assert_not_called()
+                spawn.assert_not_called()
+                return
+            assert held_meta["processed_review_comment_ids"] == [comment_id]
+            pending = held_meta["pending_review_builder_route"]
+            assert pending["detail"].startswith("Review feedback received")
+            assert pending["builder"] == "zf-builder"
+            remove.assert_not_called()
+            setup.assert_not_called()
+            with sqlite3.connect(db_path) as conn:
+                history = _task_activity(conn, task_id)
+                assert not any(
+                    action == "changes_requested" for _, action, _, _ in history
+                )
+                comments = [
+                    comment
+                    for (comment,) in conn.execute(
+                        "SELECT body FROM task_comments WHERE task_id = ?", (task_id,)
+                    )
+                ]
+                assert len(comments) == (1 if outcome == "human-hold-row-only" else 2)
+                assert any(body in comment for comment in comments)
+            if outcome == "human-hold-conflict":
+                assert run_dispatch_cycle(db_path)["ok"] is True
+                held_again = _read_task(db_path, task_id)
+                assert (held_again["status"], held_again["assignee"]) == (
+                    "blocked",
+                    "human",
+                )
+                assert "pending_review_builder_route" in json.loads(
+                    held_again["metadata"]
+                )
+                with closing(sqlite3.connect(db_path)) as conn:
+                    history = _task_activity(conn, task_id)
+                assert not any(
+                    action == "changes_requested" for _, action, _, _ in history
+                )
+                remove.assert_not_called()
+                setup.assert_not_called()
+                spawn.assert_not_called()
+            if outcome == "human-hold-recover":
+                moved = recover_task(task_id, TaskRecoverRequest(actor="user"))
+                assert (moved["status"], moved["assignee"]) == (
+                    "todo",
+                    "zf-builder",
+                )
+            else:
+                moved = move_task(
+                    task_id,
+                    TaskMove(status="todo", assignee="zf-builder", actor="user"),
+                )
+                assert moved["status"] == "todo"
+            released = _read_task(db_path, task_id)
+            released_meta = json.loads(released["metadata"])
+            assert not (
+                {"operator_pr_hold", "operator_pr_hold_feedback"} & released_meta.keys()
+            )
+            assert released_meta["processed_review_comment_ids"] == [comment_id]
+            if outcome == "human-hold-conflict":
+                poll.clear()
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            routed = _read_task(db_path, task_id)
+            assert (routed["status"], routed["assignee"]) == ("todo", "zf-builder")
+            routed_meta = json.loads(routed["metadata"])
+            assert routed_meta["processed_review_comment_ids"] == [comment_id]
+            assert "pending_review_builder_route" not in routed_meta
+            assert feedback_fetch.call_count == (
+                2 if outcome == "human-hold-conflict" else 1
+            )
+            remove.assert_not_called()
+            setup.assert_not_called()
+            spawn.assert_called_once()
+            assert json.loads(spawn.call_args.kwargs["metadata"])[
+                "processed_review_comment_ids"
+            ] == [comment_id]
+            with closing(sqlite3.connect(db_path)) as conn:
+                history = _task_activity(conn, task_id)
+                assert not any(
+                    action == "changes_requested" for _, action, _, _ in history
+                )
+                comments = [
+                    comment
+                    for (comment,) in conn.execute(
+                        "SELECT body FROM task_comments WHERE task_id = ?", (task_id,)
+                    )
+                ]
+            assert sum(body in comment for comment in comments) == 1
+            return
         if outcome == "saved-pr-fallback":
             assert [cmd[3] for cmd in pr_views[:2]] == [f"task/{task_id}", pr_url]
         if outcome == "unsupported-checkout":
