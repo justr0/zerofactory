@@ -3031,14 +3031,15 @@ def move_task(
         should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
         if effective_status in ("todo", "running", "done") and not pending_spec:
-            if "last_worker_failure" in meta:
-                meta.pop("last_worker_failure", None)
-                meta_updated = True
+            # A packaging report is not a clean worker exit; the reaper still
+            # needs the retry budget if the reporting worker exits nonzero.
+            if not is_packaging_completion_report:
+                for key in ("last_worker_failure", "worker_failure_retries"):
+                    if key in meta:
+                        meta.pop(key)
+                        meta_updated = True
             if "permanently_blocked" in meta:
                 meta.pop("permanently_blocked", None)
-                meta_updated = True
-            if "worker_failure_retries" in meta:
-                meta.pop("worker_failure_retries", None)
                 meta_updated = True
             if "blocked_reason" in meta or "blocked_reason_type" in meta:
                 meta.pop("blocked_reason", None)
