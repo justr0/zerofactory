@@ -348,14 +348,16 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _signal_probe(
-    tmp_path: Path, mode: str, signum: signal.Signals
+    tmp_path: Path, mode: str, signum: signal.Signals, keep: bool
 ) -> subprocess.Popen:
     script = tmp_path / "signal-probe.py"
     script.write_text(
-        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\nreap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode=='handoff': os._exit=lambda code:(hold() if os.getpid()!=outer else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime):\n p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.run_parity(['standalone'],['probe'],['standalone'])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\nreap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if os.getpid()==outer and p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode in ('handoff','handoff-keep'): os._exit=lambda code:(hold() if os.getpid()!=outer and code==0 else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime):\n p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
     args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
+    if keep:
+        args.append("--keep")
     return subprocess.Popen(
         [sys.executable, "-B", str(script), *args],
         start_new_session=True,
@@ -372,7 +374,7 @@ def _wait_for_file(path: Path, process: subprocess.Popen | None = None) -> None:
     assert path.exists(), f"child did not create {path.name}"
 
 
-SIGNAL_MODES = "running early transition reaping publishing write remove handoff stdout scan-error remove-error"
+SIGNAL_MODES = "running early transition reaping publishing write remove handoff handoff-keep stdout scan-error remove-error"
 
 
 @pytest.mark.parametrize("mode", SIGNAL_MODES.split())
@@ -380,7 +382,8 @@ SIGNAL_MODES = "running early transition reaping publishing write remove handoff
 def test_cli_signal_waits_for_supervisor_cleanup(
     tmp_path: Path, mode: str, signum: signal.Signals
 ) -> None:
-    process = _signal_probe(tmp_path, mode, signum)
+    keep = mode in ("handoff-keep", "write")
+    process = _signal_probe(tmp_path, mode, signum, keep)
     pidfd = None
     try:
         if mode != "early":
@@ -393,16 +396,29 @@ def test_cli_signal_waits_for_supervisor_cleanup(
             _wait_for_file(ready, process)
             process.send_signal(signum)
         stdout, stderr = process.communicate(timeout=20)
-        passed = mode in ("scan-error", "stdout")
+        passed = mode in ("scan-error", "stdout", "write")
         failure = 1 if mode == "remove-error" else 128 + signum
         assert process.returncode == (0 if passed else failure)
-        assert (b"--- parity matrix JSON ---" in stdout) == passed
+        assert (b"--- parity matrix JSON ---" in stdout) == (passed and not keep)
         assert ([b"probe", b"pass"] in map(bytes.split, stdout.splitlines())) == passed
         assert (tmp_path / "injected").exists() == (mode == "scan-error")
         assert (b"synthetic removal error" in stderr) == (mode == "remove-error")
         assert pidfd is None or select.select([pidfd], [], [], 0)[0]
         run_dir = Path(ready.read_text()) if mode == "early" else tmp_path / "run"
-        assert run_dir.exists() == (mode == "remove-error")
+        assert run_dir.exists() == (keep or mode == "remove-error")
+        if keep:
+            with pytest.raises(ProcessLookupError):
+                signal.pidfd_send_signal(pidfd, 0)
+            report = run_dir / "parity-matrix.json"
+            if passed:
+                assert f"JSON report: {report}\n".encode() in stdout
+                assert json.loads(report.read_text()) == {
+                    "cells": {"standalone": {"probe": "pass"}},
+                    "errors": {},
+                    "host_notes": {},
+                }
+            else:
+                assert not stdout and not report.exists()
         assert not (tmp_path / "child-continued").exists()
     finally:
         if pidfd is not None:

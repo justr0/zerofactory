@@ -357,7 +357,6 @@ def _run_parity_supervised(
     started: list[HostHandle] = []
     unavailable, failed, cell_errors, contexts = {}, {}, {}, {}
     matrix: MatrixResult | None = None
-    report_json = None
     try:
         run_dir = _make_run_dir(real_home)
         signal.pthread_sigmask(signal.SIG_SETMASK, startup_mask)
@@ -454,26 +453,24 @@ def _run_parity_supervised(
             if survivors:
                 message = f"cleanup failed: {len(survivors)} survivor(s): {survivors}"
                 print(message, file=sys.stderr)
-            elif matrix is not None and not cancelled:
-                assert run_dir is not None
-                notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
-                report = dict(cells=matrix.cells, errors=cell_errors, host_notes=notes)
-                report_json = json.dumps(report, indent=2)
-                if not cancelled:
-                    report_path = run_dir / "parity-matrix.json"
-                    report_path.write_text(report_json, encoding="utf-8")
         finally:
             if run_dir is not None and not keep_temp:
                 shutil.rmtree(run_dir)
-    if cancelled or report_json is None:
+    if cancelled or survivors:
         return cancelled or 1
+    notes = {**unavailable, **{n: f"FAILED — {failed[n]}" for n in failed}}
+    report = dict(cells=matrix.cells, errors=cell_errors, host_notes=notes)
+    report_json = json.dumps(report, indent=2)
+    if keep_temp:
+        report_path = run_dir / "parity-matrix.json"
+        print(json.dumps((str(report_path), report_json)), file=output)
+        footer = f"JSON report: {report_path}"
+    else:
+        footer = "--- parity matrix JSON ---\n" + report_json
     print(format_matrix(matrix), "", sep="\n", file=output)
     for name in host_names:
         if notes.get(name):
             print(f"{name}: {notes[name]}", file=output)
-    footer = f"JSON report: {report_path}"
-    if not keep_temp:
-        footer = "--- parity matrix JSON ---\n" + report_json
     print(footer, file=output, flush=True)
     return cancelled or matrix.exit_code(required_hosts)
 
@@ -533,10 +530,18 @@ def run_parity(
             child, pid = pid, None  # stop forwarding before the pid can be reused
             _, status = os.waitpid(child, 0)
             output.seek(0)
+            retained = output.readline() if keep_temp else ""
             text = output.read()
             code = os.waitstatus_to_exitcode(status)
             verdict = cancelled or (128 - code if code < 0 else code)  # commit cutoff
             if verdict < 128:
+                if retained:
+                    path, report_json = json.loads(retained)
+                    try:
+                        Path(path).write_text(report_json, encoding="utf-8")
+                    except OSError as exc:
+                        print(f"Writing JSON report {path}: {exc}", file=sys.stderr)
+                        return 1
                 print(text, end="", flush=True)
             return verdict
         finally:
