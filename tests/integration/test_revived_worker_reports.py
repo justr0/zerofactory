@@ -298,3 +298,102 @@ def test_accepted_probe_does_not_reset_the_cap_exit_budget(
     assert "worker_failed_permanently" in [
         a["action"] for a in _persisted_activity(task_id)
     ]
+
+
+@pytest.mark.parametrize(
+    "exit_codes", [(1, 0), (1, 2, 3)], ids=["clean-reap", "exhausted-retries"]
+)
+def test_builder_completion_report_preserves_retry_budget_until_reap(
+    api_client,
+    create_task,
+    initialized_db,
+    monkeypatch,
+    _synthetic_pid_namespace,
+    _clean_worker_registry,
+    exit_codes,
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    monkeypatch.setenv("ZEROFACTORY_MAX_WORKER_RETRIES", "3")
+    task_id, url = create_task("Builder retries after reporting Done", status="todo")
+    execution_ids = set()
+
+    def spawn(task_id, *_args, metadata, db_path, **_kwargs):
+        proc = MagicMock()
+        proc.pid = 700_000 + len(execution_ids)
+        proc.poll.return_value = None
+        proc._zerofactory_worker_execution_id = json.loads(metadata)[
+            "worker_execution_id"
+        ]
+        assert process_manager._register_active_worker(
+            task_id, proc, db_path, identity=_worker_identity(proc.pid)
+        )
+        return proc.pid, None
+
+    monkeypatch.setattr(dispatcher, "spawn_agent_worker", spawn)
+    previous_failure = None
+    for attempt, retcode in enumerate(exit_codes, 1):
+        cycle = dispatcher.run_dispatch_cycle(db_path=initialized_db)
+        assert cycle["ok"] and cycle["dispatched"] == 1, cycle
+        row = _persisted_task(task_id)
+        assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+        proc = _active_workers[task_id]
+        assert row["worker_pid"] == proc.pid
+        metadata = json.loads(row["metadata"])
+        execution_id = metadata["worker_execution_id"]
+        assert execution_id and execution_id not in execution_ids
+        execution_ids.add(execution_id)
+
+        if previous_failure is not None:
+            report = _post(
+                api_client,
+                f"{url}/move",
+                status="done",
+                actor="zf-builder",
+                worker_execution_id=execution_id,
+            )
+            assert report["outcome"] == "moved" and report.get("ignored") is not True
+            row = _persisted_task(task_id)
+            assert row["status"] == "running"
+            metadata = json.loads(row["metadata"])
+            assert metadata["awaiting_pr"] is True
+            assert metadata["builder_completion_reported"] == execution_id
+            assert metadata["worker_failure_retries"] == attempt - 1
+            assert metadata["last_worker_failure"] == previous_failure
+
+        proc.poll.return_value = retcode
+        now = row["started_at"] + 1
+        callbacks = []
+        with get_db_conn() as conn:
+            reaped = reap_active_workers(
+                conn.cursor(), now, post_commit_callbacks=callbacks
+            )
+            assert reaped == 1
+            conn.commit()
+            for callback in callbacks:
+                callback()
+
+        row = _persisted_task(task_id)
+        metadata = json.loads(row["metadata"])
+        activity = _persisted_activity(task_id)[-1]
+        assert row["worker_pid"] is None
+        if retcode == 0:
+            assert (row["status"], row["assignee"]) == ("running", "zf-builder")
+            assert metadata["awaiting_pr"] is True
+            assert "worker_failure_retries" not in metadata
+            assert "last_worker_failure" not in metadata
+            assert activity["action"] == "worker_done"
+        else:
+            assert metadata["worker_failure_retries"] == attempt
+            previous_failure = {"retcode": retcode, "failed_at": now}
+            assert metadata["last_worker_failure"] == previous_failure
+            assert not metadata.get("awaiting_pr")
+            if attempt < 3:
+                assert (row["status"], row["assignee"]) == ("todo", "zf-builder")
+                assert activity["action"] == "worker_failed"
+                assert f"attempt {attempt}/3" in activity["details"]
+            else:
+                assert (row["status"], row["assignee"]) == ("todo", "zf-orchestrator")
+                assert metadata["triage_phase"] == "recovery"
+                assert activity["action"] == "worker_failed_permanently"
+                assert "3/3 retries exceeded" in activity["details"]
