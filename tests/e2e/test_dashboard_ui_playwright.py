@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import json
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.testclient import TestClient
+
+from tests.unit.dispatcher.test_native_lane import native_reservations
+from tests.unit.test_native_worker import disposable_cgroup as _native_dashboard_cgroup
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
+
+native_dashboard_cgroup = _native_dashboard_cgroup
+native_dashboard_reservations = native_reservations
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = REPO_ROOT / "dashboard" / "dist"
@@ -800,6 +808,127 @@ def test_open_task_polls_linked_blockers_playwright(
     expect(status).to_contain_text(queued_label)
     expect(oldest_comment).to_be_visible()
     expect(draft).to_have_value(draft_text)
+
+
+def test_enrolled_native_task_in_webapp(
+    make_dashboard_task,
+    initialized_db,
+    playwright_dashboard,
+    native_dashboard_reservations,
+    native_dashboard_cgroup,
+    native_broker_pins,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import native_pipeline
+    from dispatcher import native_lane
+    from dispatcher.scheduler import run_dispatch_cycle
+
+    task_id = make_dashboard_task(
+        "Native dashboard task",
+        status="blocked",
+        assignee="human",
+        metadata={"blocked_reason_type": "human-gate"},
+    )
+    state = tmp_path / "native-state"
+    workspace = tmp_path / "native-checkout"
+    state.mkdir(mode=0o700)
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(workspace),
+            "-c",
+            "user.name=Native Test",
+            "-c",
+            "user.email=native@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Baseline",
+        ],
+        check=True,
+    )
+    binding = [
+        "--state",
+        str(state),
+        "--workspace",
+        str(workspace),
+        "--cgroup",
+        str(native_dashboard_cgroup),
+    ]
+    native_broker_pins(workspace, state, native_dashboard_cgroup, mode="pipeline")
+    assert native_pipeline.main([*binding, "init"]) == 0
+    db = initialized_db.resolve()
+    db_identity = db.stat()
+    checkout_identity = workspace.stat()
+    incarnation = json.loads(capsys.readouterr().out)["incarnation"]
+    native_dashboard_reservations[
+        f"workspace-{checkout_identity.st_dev}-{checkout_identity.st_ino}.json"
+    ] = [
+        {
+            "db": str(db),
+            "device": db_identity.st_dev,
+            "inode": db_identity.st_ino,
+            "task": task_id,
+            "incarnation": incarnation,
+            "locations": [
+                str(workspace.resolve()),
+                str(state.resolve()),
+                str(native_dashboard_cgroup.resolve()),
+            ],
+        }
+    ]
+    assert (
+        native_lane.main(
+            [
+                "enroll",
+                "--db",
+                str(initialized_db),
+                "--task",
+                task_id,
+                *binding,
+                "--builder-argv",
+                json.dumps(["/usr/bin/sh", "-ec", "printf ready > result.txt"]),
+                "--check-argv",
+                json.dumps(["/usr/bin/sh", "-ec", 'test "$(cat result.txt)" = ready']),
+            ]
+        )
+        == 0
+    )
+
+    page, expect, url = playwright_dashboard
+    page.goto(url)
+    card = page.get_by_role("button", name=f"Open task {task_id}:")
+    expect(card.locator("[data-pipeline-status]")).to_contain_text(
+        "Native build queued"
+    )
+    card.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Native build queued"
+    )
+    expect(dialog.get_by_role("button", name="Stop current task worker")).to_have_count(
+        0
+    )
+
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_DISPATCH", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
+    assert run_dispatch_cycle(initialized_db)["native_claimed"] == 1
+    expect(dialog.locator("[data-pipeline-status]")).to_contain_text(
+        "Native package ready for review", timeout=15_000
+    )
+    expect(
+        dialog.get_by_text("Local package only; no PR was published.")
+    ).to_be_visible()
 
 
 def test_pipeline_status_on_cards_and_details(

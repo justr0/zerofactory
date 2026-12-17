@@ -1,0 +1,583 @@
+"""Exercise native board ownership through the scheduler, broker and mounted API."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dispatcher import fcntl
+from dispatcher.native_lane import native_phases
+from dispatcher.scheduler import run_dispatch_cycle
+from native_broker_registry import _read_owner, _registry, _workspace_key
+from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
+from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+_TIMEOUT = 8
+_TASKS = "/api/plugins/zerofactory/tasks"
+_PAYLOAD = "native $value; not shell syntax"
+_BUILDER = (
+    "/usr/bin/sh",
+    "-ec",
+    "until test -f .git/release-builder; do /usr/bin/sleep 0.02; done; "
+    'printf "%s\n" "$1" >> result',
+    "native-builder",
+    _PAYLOAD,
+)
+_CHECK = (
+    "/usr/bin/sh",
+    "-ec",
+    'test "$(cat result)" = "$(printf \'baseline\n%s\' "$1")"',
+    "native-check",
+    _PAYLOAD,
+)
+
+
+def _run(*args, env=None):
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT,
+    )
+
+
+def _json(result):
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+@pytest.fixture
+def native_reservations():
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("native dispatch requires an unprivileged Linux user")
+
+    # This fixture tears down after disposable_cgroup. Never remove a
+    # production pin or release a test pin while its sandbox may still run.
+    expected = {}
+    yield expected
+    if not expected:
+        return
+    with suppress(FileNotFoundError), _registry(create=False) as registry:
+        for name, records in expected.items():
+            try:
+                actual = _read_owner(registry, name)
+            except FileNotFoundError:
+                continue
+            assert actual in records
+            assert not Path(actual["locations"][2]).exists()
+            os.unlink(name, dir_fd=registry)
+
+
+@pytest.fixture
+def provisioned(
+    tmp_path, initialized_db, native_reservations, disposable_cgroup, native_broker_pins
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    _git(source, "init", "-q", "--template=")
+    (source / "result").write_text("baseline\n")
+    _git(source, "add", "result")
+    _git(
+        source,
+        "-c",
+        "user.name=Native scheduler test",
+        "-c",
+        "user.email=native-test@example.invalid",
+        "commit",
+        "-qm",
+        "Baseline",
+    )
+    workspace = tmp_path / "native-checkout"
+    _git(tmp_path, "clone", "-q", "--no-local", str(source), str(workspace))
+    state = tmp_path / "native-state"
+    state.mkdir(mode=0o700)
+    options = (
+        "--workspace",
+        str(workspace.resolve()),
+        "--state",
+        str(state.resolve()),
+        "--cgroup",
+        str(disposable_cgroup.resolve()),
+    )
+    pipeline = [sys.executable, str(_ROOT / "native_pipeline.py"), *options]
+    native_broker_pins(workspace, state, disposable_cgroup, mode="pipeline")
+    initial = _state(pipeline, "init")
+    assert initial["phase"] == "ready"
+    db = initialized_db.resolve()
+    db_identity = db.stat()
+    name = _workspace_key(workspace.resolve())
+
+    def enroll(task_id):
+        native_reservations.setdefault(name, []).append(
+            {
+                "db": str(db),
+                "device": db_identity.st_dev,
+                "inode": db_identity.st_ino,
+                "task": task_id,
+                "incarnation": initial["incarnation"],
+                "locations": list(options[1::2]),
+            }
+        )
+        return _enroll(db, task_id, options)
+
+    return source, workspace, options, pipeline, enroll
+
+
+def _insert_holds(conn, *task_ids):
+    conn.execute(
+        "INSERT INTO boards (slug, created_at, updated_at) VALUES ('test', 1, 1)"
+    )
+    conn.executemany(
+        "INSERT INTO tasks (id, title, board_slug, status, assignee, created_at, updated_at) "
+        "VALUES (?, ?, 'test', 'blocked', 'human', 1, 1)",
+        ((task_id, task_id) for task_id in task_ids),
+    )
+
+
+def _enroll(db, task_id, options):
+    return _run(
+        "-m",
+        "dispatcher.native_lane",
+        "enroll",
+        "--db",
+        str(db),
+        "--task",
+        task_id,
+        *options,
+        "--builder-argv",
+        json.dumps(_BUILDER),
+        "--check-argv",
+        json.dumps(_CHECK),
+    )
+
+
+def _native_admin(db, task_id, action):
+    return _run(
+        "-m", "dispatcher.native_lane", action, "--db", str(db), "--task", task_id
+    )
+
+
+def _phases(db, *task_ids):
+    with closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        return native_phases(conn.cursor(), task_ids)
+
+
+def _cycle(db):
+    result = run_dispatch_cycle(db)
+    assert result["ok"] and not result.get("skipped"), result
+    return result
+
+
+def _cycle_process(db, lock):
+    return _json(
+        _run(
+            "-c",
+            "import json, sys; from pathlib import Path; "
+            "from dispatcher.scheduler import run_dispatch_cycle; "
+            "print(json.dumps(run_dispatch_cycle(Path(sys.argv[1]))))",
+            str(db),
+            env=dict(os.environ, ZEROFACTORY_LOCK_PATH=str(lock)),
+        )
+    )
+
+
+def _read_json(response):
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_native_scheduler_packages_locally_once_and_projects_board_ownership(
+    initialized_db, provisioned, tmp_path, monkeypatch
+):
+    from dashboard.standalone import app
+
+    db = initialized_db
+    source, workspace, options, pipeline, enroll = provisioned
+    baseline = _git(source, "rev-parse", "HEAD")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, "native", "ordinary")
+    enrolled = enroll("native")
+    assert enrolled.returncode == 0, (enrolled.stdout, enrolled.stderr)
+
+    monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.delenv("ZEROFACTORY_NATIVE_DISPATCH", raising=False)
+    assert _cycle(db).get("native_claimed", 0) == 0
+    assert _phases(db, "native", "ordinary") == {"native": "queued"}
+    assert _state(pipeline)["phase"] == "ready"
+
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_DISPATCH", "1")
+    with Path(os.environ["ZEROFACTORY_LOCK_PATH"]).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        skipped = run_dispatch_cycle(db)
+    assert skipped == {"ok": True, "skipped": True, "reason": "concurrent_cycle_active"}
+    assert _phases(db, "native") == {"native": "queued"}
+
+    # Independent launcher processes deliberately do not share the scheduler's
+    # flock file. Only the SQLite claim can reserve the same queued task once.
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        futures = [
+            callers.submit(_cycle_process, db, tmp_path / f"cycle-{index}.lock")
+            for index in range(2)
+        ]
+        results = [future.result() for future in futures]
+    assert all(r["ok"] and not r.get("skipped") for r in results), results
+    assert sorted(r.get("native_claimed", 0) for r in results) == [0, 1], results
+
+    (workspace / ".git/release-builder").touch()
+    deadline = time.monotonic() + _TIMEOUT
+    while (phases := _phases(db, "native", "ordinary")).get("native") in (
+        "starting",
+        "running",
+    ):
+        assert time.monotonic() < deadline, phases
+        assert _cycle(db).get("native_claimed", 0) == 0
+        time.sleep(0.02)
+    assert phases == {"native": "packaged"}
+    assert _state(pipeline)["phase"] == "packaged"
+    assert _cycle(db).get("native_claimed", 0) == 0
+    assert _git(workspace, "rev-parse", "HEAD^") == baseline
+    assert _git(workspace, "show", "HEAD:result") == f"baseline\n{_PAYLOAD}"
+    assert _git(source, "rev-parse", "HEAD") == baseline
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT id, status, assignee, workspace_path, branch_name, pr_url, worker_pid, "
+            "started_at FROM tasks WHERE id IN ('native', 'ordinary') ORDER BY id"
+        ).fetchall() == [
+            ("native", "blocked", "human", None, None, None, None, None),
+            ("ordinary", "blocked", "human", None, None, None, None, None),
+        ]
+
+    client = TestClient(app)
+    detail = _read_json(client.get(f"{_TASKS}/native"))["task"]
+    listing = {task["id"]: task for task in _read_json(client.get(_TASKS))["tasks"]}
+    assert not listing["ordinary"]["pipeline_status"]["key"].startswith("native_")
+    for task in (detail, listing["native"]):
+        status = task["pipeline_status"]
+        assert status["key"] == "native_packaged"
+        assert "local" in status["reason"].lower()
+        assert status["active_session_id"] is None
+        assert status["activity"] is None
+        assert status["valid_until"] is None
+        assert task["workspace_path"] is None
+        assert task["branch_name"] is None
+        assert task["pr_url"] is None
+        assert all(path not in json.dumps(task) for path in options[1::2])
+
+    for action, payload in (
+        ("move", {"status": "todo", "assignee": "zf-builder", "actor": "user"}),
+        ("recover", {"guidance": "Retry using the legacy builder"}),
+        ("dependencies", {"parent_id": "ordinary", "link_type": "blocks"}),
+    ):
+        response = client.post(f"{_TASKS}/native/{action}", json=payload)
+        assert response.status_code == 409, response.text
+
+    run = subprocess.run
+
+    def no_github(command, *args, **kwargs):
+        if command[0] == "gh":
+            pytest.fail("native task defect report reached GitHub")
+        return run(command, *args, **kwargs)
+
+    with monkeypatch.context() as protected:
+        protected.setattr(subprocess, "run", no_github)
+        response = client.post(
+            f"{_TASKS}/native/report-bug",
+            json={"title": "Native test issue", "create_issue": True},
+        )
+    assert response.status_code == 409, response.text
+    assert _read_json(client.get(f"{_TASKS}/native"))["task"]["status"] == "blocked"
+    assert _phases(db, "native") == {"native": "packaged"}
+
+
+def test_cancel_drains_a_scheduler_owned_builder(
+    initialized_db, provisioned, disposable_cgroup, monkeypatch
+):
+    from tests.unit.test_native_worker import _populated
+
+    _, workspace, _, pipeline, enroll = provisioned
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        _insert_holds(conn, "native")
+    _json(enroll("native"))
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_DISPATCH", "1")
+    monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    assert _cycle(initialized_db)["native_claimed"] == 1
+    deadline = time.monotonic() + _TIMEOUT
+    while not _populated(disposable_cgroup):
+        assert time.monotonic() < deadline, _phases(initialized_db, "native")
+        time.sleep(0.02)
+    cancelled = _json(
+        _run(
+            "-m",
+            "dispatcher.native_lane",
+            "cancel",
+            "--db",
+            str(initialized_db),
+            "--task=native",
+        )
+    )
+    assert cancelled["phase"] == "cancelled"
+    assert not _populated(disposable_cgroup)
+    assert _state(pipeline)["phase"] == "cancelled"
+    assert _phases(initialized_db, "native") == {"native": "cancelled"}
+    (workspace / ".git/release-builder").touch()
+    assert _cycle(initialized_db).get("native_claimed", 0) == 0
+    assert (workspace / "result").read_text() == "baseline\n"
+
+
+def test_cancel_loses_to_an_exact_durable_package(initialized_db, provisioned):
+    db = initialized_db
+    _, workspace, _, pipeline, enroll = provisioned
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, "native")
+    _json(enroll("native"))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        # Model a runner that has claimed the board job but not recorded its
+        # terminal result. Let the real broker build and package the checkout.
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'running' WHERE task_id = 'native'"
+        )
+    (workspace / ".git/release-builder").touch()
+    ticket = _ticket(_state(pipeline))
+    _json(_call(pipeline, "dispatch", *ticket, "--", *_BUILDER))
+    receipt = _json(_call(pipeline, "package", *ticket, "--", *_CHECK))
+    assert receipt == {"incarnation": ticket[0], "number": 3, "phase": "packaged"}
+    assert _phases(db, "native") == {"native": "running"}
+
+    refused = _native_admin(db, "native", "cancel")
+    assert refused.returncode != 0, refused.stdout
+    assert "already has a durable local package" in refused.stderr
+    assert _state(pipeline) == receipt
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT phase, cancel_requested, drained, reason FROM native_jobs "
+            "WHERE task_id = 'native'"
+        ).fetchone() == ("packaged", 0, 1, None)
+
+
+def test_retire_drained_native_job_releases_only_board_ownership(
+    initialized_db, provisioned, disposable_cgroup, monkeypatch
+):
+    from dashboard.standalone import app
+    from dispatcher.native_lane import _runner_lock, _state_dir
+    from paths import resolve_local_git_checkout
+    from tests.unit.test_native_worker import _populated
+
+    db = initialized_db
+    _, workspace, options, pipeline, enroll = provisioned
+    _, state_path, _ = options[1::2]
+
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, "native")
+    _json(enroll("native"))
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_DISPATCH", "1")
+    monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    assert _cycle(db)["native_claimed"] == 1
+    deadline = time.monotonic() + _TIMEOUT
+    while not _populated(disposable_cgroup):
+        assert time.monotonic() < deadline, _phases(db, "native")
+        time.sleep(0.02)
+
+    refused = _native_admin(db, "native", "retire")
+    assert refused.returncode != 0, refused.stdout
+    assert _populated(disposable_cgroup)
+    assert _phases(db, "native") == {"native": "running"}
+
+    assert _json(_native_admin(db, "native", "cancel"))["phase"] == "cancelled"
+    assert not _populated(disposable_cgroup)
+    receipt = _state(pipeline)
+    assert (receipt["number"], receipt["phase"]) == (2, "cancelled")
+    # Cancellation can prove cgroup drainage before the detached runner
+    # closes its inherited lock. Wait for that independent fence as well.
+    deadline = time.monotonic() + _TIMEOUT
+    with _state_dir(state_path) as state:
+        while True:
+            with _runner_lock(state) as lock:
+                if lock is not None:
+                    break
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    with closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        job = conn.execute(
+            "SELECT * FROM native_jobs WHERE task_id = 'native'"
+        ).fetchone()
+        assert (job["phase"], job["drained"]) == ("cancelled", 1)
+
+    retired = {"task_id": "native", "phase": "retired"}
+    assert _json(_native_admin(db, "native", "retire")) == retired
+    assert _json(_native_admin(db, "native", "status")) == retired
+    assert _json(_native_admin(db, "native", "retire")) == retired
+    assert _phases(db, "native") == {}
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        (archived,) = conn.execute("SELECT * FROM native_retired_jobs").fetchall()
+        assert {key: archived[key] for key in job.keys()} == dict(job)
+        assert (archived["broker_number"], archived["broker_phase"]) == (
+            receipt["number"],
+            receipt["phase"],
+        )
+        for mutation in (
+            "UPDATE native_retired_jobs SET reason = 'rewritten'",
+            "DELETE FROM native_retired_jobs",
+            "INSERT OR REPLACE INTO native_retired_jobs SELECT * FROM native_retired_jobs",
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(mutation)
+
+    reenroll = _enroll(db, "native", options)
+    assert reenroll.returncode != 0, reenroll.stdout
+    assert "retired" in reenroll.stderr, reenroll.stderr
+    assert _state(pipeline) == receipt
+    with pytest.raises(ValueError, match="reserved native checkout"):
+        resolve_local_git_checkout(workspace)
+
+    client = TestClient(app)
+    detail = _read_json(client.get(f"{_TASKS}/native"))["task"]
+    assert (detail["status"], detail["assignee"]) == ("blocked", "human")
+    assert not detail["pipeline_status"]["key"].startswith("native_")
+    for field in (
+        "workspace_path",
+        "branch_name",
+        "pr_url",
+        "worker_pid",
+        "started_at",
+    ):
+        assert detail[field] is None
+    assert all(path not in json.dumps(detail) for path in options[1::2])
+
+    # Triage keeps the task human-owned and cannot trigger builder dispatch.
+    moved = _read_json(
+        client.post(
+            f"{_TASKS}/native/move",
+            json={"status": "triage", "assignee": "human", "actor": "user"},
+        )
+    )
+    assert moved["status"] == "triage"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT status, assignee, workspace_path, pr_url, worker_pid "
+            "FROM tasks WHERE id = 'native'"
+        ).fetchone() == ("triage", "human", None, None, None)
+
+
+def test_retire_refuses_database_terminal_claim_without_broker_evidence(
+    initialized_db, provisioned
+):
+    db = initialized_db
+    _, _, _, pipeline, enroll = provisioned
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, "native")
+    _json(enroll("native"))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'cancelled', cancel_requested = 1, drained = 1 "
+            "WHERE task_id = 'native'"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM native_jobs WHERE task_id = 'native'")
+
+    refused = _native_admin(db, "native", "retire")
+    assert refused.returncode != 0, refused.stdout
+    assert _state(pipeline)["phase"] == "ready"
+    assert _phases(db, "native") == {"native": "cancelled"}
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT task_id FROM native_retired_jobs").fetchall() == []
+
+
+def test_second_database_cannot_enroll_or_use_reserved_native_checkout(
+    initialized_db, provisioned, tmp_path
+):
+    from paths import resolve_local_git_checkout
+
+    _, workspace, options, pipeline, enroll = provisioned
+    other_db = tmp_path / "other.db"
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        _insert_holds(conn, "pristine")
+    with (
+        closing(sqlite3.connect(initialized_db)) as conn,
+        closing(sqlite3.connect(other_db)) as other,
+    ):
+        conn.backup(other)
+
+    _json(enroll("pristine"))
+    with pytest.raises(ValueError, match="reserved native checkout"):
+        resolve_local_git_checkout(workspace)
+
+    # An exact broker pin permits the original enrollment but cannot
+    # be reused by a different database, even for the same task id.
+    refused = _enroll(other_db, "pristine", options)
+    assert refused.returncode != 0, refused.stdout
+    assert "reserved by another database" in refused.stderr
+    assert _phases(other_db, "pristine") == {}
+    assert _phases(initialized_db, "pristine") == {"pristine": "queued"}
+    assert _state(pipeline)["phase"] == "ready"
+
+
+def test_native_enrollment_refuses_holds_with_legacy_evidence(
+    initialized_db, provisioned
+):
+    db = initialized_db
+    _, workspace, _, pipeline, enroll = provisioned
+    refused = ("with-pr", "with-worker", "with-journal", "with-link")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, *refused, "prerequisite", "pristine")
+        conn.execute(
+            "UPDATE tasks SET pr_url = ? WHERE id = 'with-pr'",
+            ("https://example.invalid/owner/repo/pull/200",),
+        )
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = 'with-worker'",
+            (json.dumps({"worker_execution_id": "legacy-attempt"}),),
+        )
+        conn.execute(
+            "UPDATE tasks SET metadata = ? WHERE id = 'with-journal'",
+            (json.dumps({"pending_checkout_add": {"state": "creating"}}),),
+        )
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, created_at) "
+            "VALUES ('prerequisite', 'with-link', 1)"
+        )
+    for task_id in refused:
+        result = enroll(task_id)
+        assert result.returncode != 0, (task_id, result.stdout, result.stderr)
+    assert _phases(db, *refused) == {}
+    assert _state(pipeline)["phase"] == "ready"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES ('other', 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO board_repositories "
+            "(board_slug, repo_alias, git_url, created_at, updated_at) "
+            "VALUES ('other', 'local', ?, 1, 1)",
+            (str(workspace),),
+        )
+    assert enroll("pristine").returncode != 0
+    assert _state(pipeline)["phase"] == "ready"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM board_repositories WHERE board_slug = 'other'")
+    accepted = enroll("pristine")
+    assert accepted.returncode == 0, (accepted.stdout, accepted.stderr)
+    assert _phases(db, "pristine") == {"pristine": "queued"}

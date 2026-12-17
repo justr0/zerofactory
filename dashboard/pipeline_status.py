@@ -10,6 +10,7 @@ from time import time
 # Use the embedded plugin's dispatcher and registry when loaded as a package.
 if "." in __package__:
     from ..dispatcher import process_manager as pm
+    from ..dispatcher.native_lane import native_phases
     from ..dispatcher.pipeline_observation import (
         _attempt_dir,
         _private_dir,
@@ -22,6 +23,7 @@ if "." in __package__:
     from ..dispatcher.reaper import _valid_worker_identity
 else:
     from dispatcher import process_manager as pm
+    from dispatcher.native_lane import native_phases
     from dispatcher.pipeline_observation import (
         _attempt_dir,
         _private_dir,
@@ -41,6 +43,15 @@ AGENT_STAGES = {
     "spec_audit": ("Spec audit queued", "Auditing specification"),
     "recovery": ("Recovery queued", "Diagnosing failure"),
 }
+_NATIVE_LABELS = {
+    "queued": "Native build queued",
+    "starting": "Native execution reserved",
+    "running": "Native execution reserved",
+    "packaged": "Native package ready for review",
+    "held": "Native execution held",
+    "cancelled": "Native execution cancelled",
+}
+_NATIVE_PHASE = "_native_phase"
 RUNTIME_TTL = 15
 PR_OBSERVATION_TTL = 90
 STOP_FLAGS = (
@@ -81,14 +92,9 @@ def project(
     packaging=False,
     packaging_retry=False,
     pr_details: str | None = None,
+    native_phase: str | None = None,
 ) -> dict:
     """Classify current facts, never an assignee, session heuristic or PR link alone."""
-    stage, status = task.get("stage"), task.get("status")
-    stage = stage if isinstance(stage, str) else ""
-    meta = task.get("metadata")
-    meta = meta if isinstance(meta, dict) else {}
-    parents = task.get("blocking_parent_count", 0)
-    held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
 
     def result(
         key, label, reason=None, next_action=None, activity=None, sid=None, expires=None
@@ -102,6 +108,21 @@ def project(
             active_session_id=sid,
             valid_until=expires,
         )
+
+    if native_phase is not None:
+        reason = (
+            "Local package only; no PR was published."
+            if native_phase == "packaged"
+            else None
+        )
+        return result(f"native_{native_phase}", _NATIVE_LABELS[native_phase], reason)
+
+    stage, status = task.get("stage"), task.get("status")
+    stage = stage if isinstance(stage, str) else ""
+    meta = task.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    parents = task.get("blocking_parent_count", 0)
+    held = any(meta.get(flag) is not None for flag in STOP_FLAGS)
 
     if stage == "done":
         # Retention can erase a later lifecycle without erasing an older
@@ -442,12 +463,17 @@ def _matches_windows_quarantine(
 def read_facts(
     cursor: sqlite3.Cursor, tasks: list[dict], db_path: Path
 ) -> tuple[set[str], set[str], set[tuple[str, str | None]], dict[str, str]]:
-    """Read batched dependency, packaging, quarantine, and PR facts."""
+    """Read batched native, dependency, packaging, quarantine, and PR facts."""
     if not tasks:
         return set(), set(), set(), {}
     ids = {task["id"]: task for task in tasks}
-    placeholders = ",".join("?" for _ in ids)
+    task_ids = tuple(ids)
+    phases = native_phases(cursor, task_ids)
+    placeholders = ",".join("?" for _ in task_ids)
     for task in tasks:
+        task.pop(_NATIVE_PHASE, None)
+        if (phase := phases.get(task["id"])) is not None:
+            task[_NATIVE_PHASE] = phase
         task["blocking_parent_count"] = 0
     for row in cursor.execute(
         f"""
@@ -455,13 +481,15 @@ def read_facts(
         WHERE l.child_id IN ({placeholders}) AND p.status != 'done'
         AND (l.link_type = 'blocks' OR l.link_type IS NULL) GROUP BY l.child_id
     """,
-        tuple(ids),
+        task_ids,
     ):
         ids[row[0]]["blocking_parent_count"] = row[1]
     packaging_ids = [
         task_id
         for task_id, task in ids.items()
-        if task["stage"] == "packaging" and task["status"] == "running"
+        if task_id not in phases
+        and task["stage"] == "packaging"
+        and task["status"] == "running"
     ]
     attempts = {
         task_id: attempt
@@ -493,9 +521,11 @@ def read_facts(
         # batch to the selected tasks, including any superseded executions.
         for row in cursor.execute(
             f"SELECT {columns} FROM superseded_worker_stops WHERE task_id IN ({placeholders})",
-            tuple(ids),
+            task_ids,
         ):
             task_id, stopped_execution = row[0], row[1]
+            if task_id in phases:
+                continue
             stopped.add((task_id, stopped_execution))
             if pm.IS_WINDOWS:
                 task = ids[task_id]
@@ -514,7 +544,9 @@ def read_facts(
     parked_ids = tuple(
         task_id
         for task_id, task in ids.items()
-        if task["stage"] in ("blocked", "awaiting_merge") and approved_park(task)
+        if task_id not in phases
+        and task["stage"] in ("blocked", "awaiting_merge")
+        and approved_park(task)
     )
     if parked_ids:
         parked_placeholders = ",".join("?" for _ in parked_ids)
@@ -578,6 +610,9 @@ def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
     active_packaging, queued_retries, stopped, pr_details = facts
     now = time()
     for task in tasks:
+        if (native_phase := task.pop(_NATIVE_PHASE, None)) is not None:
+            task["pipeline_status"] = project(task, now, native_phase=native_phase)
+            continue
         task_id = task["id"]
         execution = execution_id(task)
         status = project(

@@ -27,12 +27,18 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BeforeValidator
 
 try:
+    from ...dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
+    from ...dispatcher.native_lane import native_owned
+    from ...dispatcher.worktree import _native_review_publication
     from ...dispatcher.process_manager import (
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
     )
     from ..pipeline_status import apply_status, read_facts, worker_active
 except ImportError:
+    from dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
+    from dispatcher.native_lane import native_owned
+    from dispatcher.worktree import _native_review_publication
     from dispatcher.process_manager import (  # type: ignore
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
@@ -202,6 +208,22 @@ _log = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_NATIVE_PATCH_FIELDS = (
+    "assignee",
+    "board_slug",
+    "branch_name",
+    "metadata",
+    "pr_url",
+    "repo_alias",
+    "specification",
+    "status",
+    "tags",
+    "target_repos",
+    "tenant",
+    "workspace_kind",
+    "workspace_path",
+)
+
 _TASK_INTENT_METADATA = frozenset(
     {
         "builder_completion_reported",
@@ -264,6 +286,13 @@ def _validate_task_intent_metadata(metadata: dict[str, Any] | None) -> None:
         )
 
 
+def _require_legacy_task(cursor: sqlite3.Cursor, task_id: str) -> None:
+    if native_owned(cursor, task_id):
+        raise HTTPException(
+            status_code=409, detail="This task is managed by the native pipeline."
+        )
+
+
 def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None:
     if "pending_checkout_add" in metadata:
         raise HTTPException(
@@ -306,6 +335,15 @@ def _matches_current_worker(
         and row["status"] == "running"
         and row["assignee"] == actor
     )
+
+
+def _review_publication(cursor, task):
+    try:
+        return _native_review_publication(cursor, task)
+    except (sqlite3.Error, ValueError) as exc:
+        raise HTTPException(
+            409, "The task no longer matches its native review publication."
+        ) from exc
 
 
 def _require_spec_gate(
@@ -704,6 +742,8 @@ def list_tasks(
                 t["blocking_parent_count"] = blocking_counts.get(t_id, 0)
                 t["child_count"] = child_counts.get(t_id, 0)
                 t["comment_count"] = comment_counts.get(t_id, 0)
+                if _is_native_projection(t):
+                    continue
                 meta_obj = t.get("metadata")
                 if not isinstance(meta_obj, dict):
                     meta_obj = {}
@@ -1091,6 +1131,16 @@ def _editable_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def _is_native_projection(task: dict[str, Any]) -> bool:
+    return task["pipeline_status"]["key"].startswith("native_")
+
+
+def _projected_session_progress(task: dict[str, Any]) -> dict[str, Any]:
+    if _is_native_projection(task):
+        return {"has_session": False, "is_alive": False, "sessions": []}
+    return resolve_task_session_progress(task, backfill=False)
+
+
 @router.get("/tasks/{task_id}")
 def get_task(
     task_id: str, limit: Annotated[_QueryInteger, Query(ge=1)] = _MAX_COMMENT_PAGE
@@ -1116,7 +1166,7 @@ def get_task(
         db_path = database_path_for_connection(conn)
         facts = read_facts(cursor, [task], db_path)
     apply_status([task], facts, db_path)
-    task["session_progress"] = resolve_task_session_progress(task, backfill=False)
+    task["session_progress"] = _projected_session_progress(task)
 
     return {"ok": True, "task": task}
 
@@ -1144,7 +1194,7 @@ def _get_task_sessions(task_id: str):
         db_path = database_path_for_connection(conn)
         facts = read_facts(cursor, [task], db_path)
     apply_status([task], facts, db_path)
-    prog = resolve_task_session_progress(task, backfill=False)
+    prog = _projected_session_progress(task)
     return {
         "ok": True,
         **{
@@ -1310,6 +1360,7 @@ def stop_task_session(
         # Keep task state and any durable worker-stop ledger update in one
         # caller-owned transaction.
         conn.execute("BEGIN IMMEDIATE")
+        _require_legacy_task(cursor, task_id)
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
@@ -1806,18 +1857,6 @@ def update_task(task_id: str, req: TaskUpdate):
         updates.append("board_slug = ?")
         params.append(req.board_slug)
         changes.append(f"moved to board {req.board_slug}")
-    if req.status is not None:
-        # Status is a lifecycle TRANSITION with side effects (worker stop, flags,
-        # marker cleanup, dispatch trigger) — always applied by /move so exactly
-        # one code path owns status changes.
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Status cannot be changed via PATCH; use "
-                f"POST /tasks/{task_id}/move (or `hermes zerofactory move`) "
-                "so lifecycle side effects are applied"
-            ),
-        )
     if req.priority is not None:
         if req.priority not in VALID_PRIORITIES:
             raise HTTPException(
@@ -1848,6 +1887,18 @@ def update_task(task_id: str, req: TaskUpdate):
     with get_db_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
+        if any(getattr(req, field) is not None for field in _NATIVE_PATCH_FIELDS):
+            _require_legacy_task(cursor, task_id)
+        if req.status is not None:
+            # Only /move applies the side effects of a status transition.
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Status cannot be changed via PATCH; use "
+                    f"POST /tasks/{task_id}/move (or `hermes zerofactory move`) "
+                    "so lifecycle side effects are applied"
+                ),
+            )
         cursor.execute(
             "SELECT status, assignee, metadata, board_slug, repo_alias, tenant, pr_url, "
             "workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?",
@@ -2273,6 +2324,15 @@ def move_task(
     if req.status not in VALID_STATUSES and req.status != "human":
         raise HTTPException(status_code=400, detail=f"Invalid status: {req.status}")
 
+    reviewer_report = req.actor == "zf-reviewer" and req.status in (
+        "blocked",
+        "human",
+        "done",
+    )
+    reviewer_verdict = reviewer_report and req.status == "blocked"
+    if req.review_id is not None and not reviewer_verdict:
+        raise HTTPException(400, "A review ID is only valid for a reviewer verdict.")
+
     operator_move = not (req.actor or "").startswith("zf-") and req.actor not in (
         "system",
         "dispatcher",
@@ -2315,6 +2375,35 @@ def move_task(
             "SELECT status, assignee, metadata, board_slug, title, pr_url, "
             "worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?"
         )
+        verified_publication = None
+        if reviewer_report:
+            move_query = "SELECT * FROM tasks WHERE id = ?"
+        if req.review_id is not None:
+            snapshot = cursor.execute(move_query, (task_id,)).fetchone()
+            if snapshot is None:
+                raise HTTPException(404, f"Task '{task_id}' not found")
+            publication = _review_publication(cursor, snapshot)
+            try:
+                evidence = json.loads(snapshot["metadata"] or "{}")
+            except (TypeError, ValueError):
+                evidence = None
+            if (
+                publication is None
+                or req.reason not in NATIVE_REVIEW_VERDICTS
+                or not isinstance(evidence, dict)
+                or not _matches_current_worker(
+                    snapshot, evidence, req.actor, req.worker_execution_id
+                )
+                or evidence.get("operator_pr_hold") is True
+                or not verify_native_review(
+                    publication, req.review_id, req.worker_execution_id, req.reason
+                )
+            ):
+                raise HTTPException(
+                    409, "The native review verdict has no matching GitHub review."
+                )
+            verified_publication = publication
+
         if operator_move and req.status == "done":
             # Treat the read and the locked move as one optimistic operation.
             # A task relinked during the GitHub lookup needs a new Done action.
@@ -2423,6 +2512,7 @@ def move_task(
                                 )
         # Serialize the ownership check with checkout provisioning and the move.
         conn.execute("BEGIN IMMEDIATE")
+        _require_legacy_task(cursor, task_id)
         cursor.execute(move_query, (task_id,))
         curr = cursor.fetchone()
         locked_meta = {}
@@ -2727,6 +2817,22 @@ def move_task(
         worker_report_rejected = (
             is_agent_running_report or is_packaging_completion_report
         ) and not current_worker_report
+        if reviewer_report:
+            publication = _review_publication(cursor, curr)
+            if publication is not None or verified_publication is not None:
+                if (
+                    publication is None
+                    or publication != verified_publication
+                    or not reviewer_verdict
+                    or not current_worker_report
+                    or resolved_worker_execution_id != req.worker_execution_id
+                    or effective_assignee not in (None, "human")
+                    or meta.get("operator_pr_hold") is True
+                ):
+                    raise HTTPException(
+                        409,
+                        "Report a native verdict with the verified review ID for this dispatch.",
+                    )
 
         # A completion report from a stale/zombie worker must never clobber a
         # parked state: 'done' is strictly terminal and 'blocked' is a
@@ -3523,6 +3629,8 @@ def move_task(
                         else f"Moved from {prev_status} to {effective_status}"
                     )
                 )
+                if verified_publication is not None:
+                    move_detail += f"; verified GitHub review {req.review_id} at {verified_publication.head}"
                 log_activity(
                     conn,
                     task_id,
@@ -3668,6 +3776,7 @@ def delete_task(task_id: str):
     with get_db_conn() as conn:
         cursor = conn.cursor()
         conn.execute("BEGIN IMMEDIATE")
+        _require_legacy_task(cursor, task_id)
         if cursor.execute(
             "SELECT 1 FROM tasks WHERE id = ? AND CASE WHEN json_valid(metadata) "
             "THEN json_type(metadata, '$.pending_checkout_add') IS NOT NULL END",
@@ -3984,6 +4093,7 @@ def add_dependency(task_id: str, link: DependencyLink):
 
     now = int(time.time())
     with get_db_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute("SELECT id FROM tasks WHERE id = ?", (parent_id,))
         if not cursor.fetchone():
@@ -3995,6 +4105,7 @@ def add_dependency(task_id: str, link: DependencyLink):
             raise HTTPException(
                 status_code=404, detail=f"Child task '{child_id}' not found"
             )
+        _require_legacy_task(cursor, child_id)
 
         if parent_id == child_id:
             raise HTTPException(status_code=400, detail="Task cannot depend on itself")
@@ -4502,6 +4613,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         # Serialize the ownership check with dispatch reservation, worker
         # verdict recording, and the recovery update below.
         conn.execute("BEGIN IMMEDIATE")
+        _require_legacy_task(cursor, task_id)
         task = _read_task(cursor, task_id)
         meta = _editable_task_metadata(task)
 
@@ -4832,15 +4944,34 @@ def _bug_report_recovery_count(metadata: dict[str, Any], *, outcome: str = "") -
 @router.put("/tasks/{task_id}/report-bug")
 def report_task_bug(task_id: str, req: TaskReportBugRequest):
     """File a bug report on hotcode-dev/zerofactory/issues for an internal Zero Factory defect."""
-    import subprocess
+    try:
+        from ...dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
+    except (ImportError, ValueError):
+        from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
 
     init_db()
+    with get_db_conn() as conn:
+        fence = _task_checkout_lock_path(
+            conn, database_path_for_connection(conn), task_id
+        )
+        # Enrollment takes the same fence before it starts its write transaction.
+        with _checkout_file_lock(fence) as fd:
+            if fd is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Task checkout ownership is busy. Retry the defect report.",
+                )
+            return _report_task_bug(conn, task_id, req)
+
+
+def _report_task_bug(conn: sqlite3.Connection, task_id: str, req: TaskReportBugRequest):
+    import subprocess
+
     actor = req.actor or get_active_profile() or "user"
     raw_title = req.title.strip()
 
-    with get_db_conn() as conn:
-        cursor = conn.cursor()
-
+    with closing(conn.cursor()) as cursor:
+        _require_legacy_task(cursor, task_id)
         cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
         task_row = cursor.fetchone()
         if not task_row:
@@ -5053,7 +5184,7 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
 
     # Recheck the task context and lifecycle intent under the writer lock,
     # while preserving unrelated metadata edits made during the GitHub calls.
-    with get_db_conn() as conn:
+    with conn:
         conn.execute("BEGIN IMMEDIATE")
         current_row = conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -5153,7 +5284,6 @@ def report_task_bug(task_id: str, req: TaskReportBugRequest):
         )
         if activity:
             log_activity(conn, task_id, actor, *activity)
-        conn.commit()
 
     result = {
         "ok": True,
