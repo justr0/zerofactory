@@ -851,24 +851,26 @@ def test_blocked_review_move_then_relink_projects_no_verdict(
             "active_session_id": None,
             "valid_until": None,
         }
-        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+        # An operator park on a task with a PR records a Human hold, so the
+        # approved park projects as human attention instead of Check PR.
+        expected = neutral
         if reason == "approved":
-            with monkeypatch.context() as poll_clock:
-                poll_clock.setattr(observation.time, "time", lambda: parked_at)
-                fact = observation.pr_observation(
-                    parked,
-                    metadata,
-                    _open_pr(original_pr),
-                    head_approved=True,
-                    probe_queue=lambda: False,
-                )
-            fence = observation.begin_pr_observation(parked, initialized_db)
-            assert fence is not None
-            observation.publish_pr_observation("task", initialized_db, fence, fact)
-            assert (
-                _read_task_pipeline_status(conn, initialized_db)["key"]
-                == "waiting_for_merge"
-            )
+            assert metadata["operator_pr_hold"] is True
+            assert metadata["operator_pr_hold_feedback"] is True
+            expected = {
+                "key": "human_gate",
+                "label": "Human action required",
+                "reason": "This task is parked for human attention.",
+                "next_action": "Inspect the task activity.",
+                "activity": None,
+                "active_session_id": None,
+                "valid_until": None,
+            }
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
+        if reason == "approved":
+            # A held park is not an approval observation park: no fence is
+            # opened and no merge queue observation is published for it.
+            assert observation.begin_pr_observation(parked, initialized_db) is None
 
         audit_sql = (
             "SELECT action, details, created_at FROM task_activity "
@@ -897,7 +899,7 @@ def test_blocked_review_move_then_relink_projects_no_verdict(
         assert action == "update"
         assert "checkout ownership changed" in details
         assert at == rolled_back_at
-        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
 
         with monkeypatch.context() as rollback:
             rollback.setattr(
@@ -910,9 +912,9 @@ def test_blocked_review_move_then_relink_projects_no_verdict(
         assert restored.status_code == 200, restored.text
         restored_row = conn.execute(task_sql).fetchone()
         assert observation.digest(restored_row) == observation.digest(parked)
-        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+        assert _read_task_pipeline_status(conn, initialized_db) == expected
         with conn, monkeypatch.context() as retention:
             retention.setattr("dashboard.db.time.time", lambda: parked_at + 1)
             assert prune_old_activity(conn, retention_days=1, vacuum=False) == 2
         assert [tuple(row) for row in conn.execute(audit_sql)] == park_audits
-        assert _read_task_pipeline_status(conn, initialized_db) == neutral
+        assert _read_task_pipeline_status(conn, initialized_db) == expected

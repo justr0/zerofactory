@@ -3125,6 +3125,26 @@ class TestArbitrationCycle:
         result.package.assert_called_once()
         result.post.assert_not_called()
 
+    def test_operator_feedback_hold_keeps_review_cap_parked(self, db_path):
+        task_id = "t-arb-human-operator-hold"
+        self._seed_parked_with_request(db_path, task_id)
+        meta = _meta(db_path, task_id)
+        meta["operator_pr_hold"] = True
+        meta["operator_pr_hold_feedback"] = True
+        _update_task(db_path, task_id, status="blocked", assignee="human", meta=meta)
+        verdict = _std(
+            525,
+            _verdict_body("MERGE", task_id),
+            author=ARBITER,
+        )
+
+        result = self._run(db_path, [verdict])
+
+        parked = self._assert_still_parked(db_path, task_id, arb.STATUS_REQUESTED)
+        assert "decision" not in parked[arb.STATE_KEY]
+        result.setup.assert_not_called()
+        result.spawn.assert_not_called()
+
     # -- consumption-time guards (finding 5) ------------------------------------------
 
     def test_disabling_arbitration_while_pending_voids_the_request(self, db_path):
