@@ -187,17 +187,14 @@ def sessions_view(ctx: ScenarioContext) -> None:
         sessions_tab.click()
     payload = _view_payload(loaded.value)
     sessions = payload.get("sessions")
-    assert isinstance(sessions, list) and all(
-        isinstance(item, dict) for item in sessions
-    ), f"Expected a list of session objects, got {payload!r}"
-    session = next(
-        (item for item in sessions if item.get("session_id") == fixtures.SESSION_ID),
-        None,
-    )
-    assert session is not None, (
-        f"Expected {fixtures.SESSION_ID!r} in the sessions response, got {sessions!r}"
-    )
+    assert (
+        isinstance(sessions, list)
+        and len(sessions) == 1
+        and isinstance(sessions[0], dict)
+    ), f"Expected only the seeded session, got {payload!r}"
+    (session,) = sessions
     expected = {
+        "session_id": fixtures.SESSION_ID,
         "title": fixtures.SESSION_TITLE,
         "agent": fixtures.SESSION_PROFILE,
         "status": "finished",
@@ -212,9 +209,7 @@ def sessions_view(ctx: ScenarioContext) -> None:
     ctx.expect(ctx.page.get_by_text(fixtures.SESSION_ID, exact=True)).to_be_visible()
     total = ctx.page.get_by_text("Total AI Sessions", exact=True)
     ctx.expect(total).to_be_visible()
-    ctx.expect(total.locator("xpath=preceding-sibling::span[1]")).to_have_text(
-        str(len(sessions))
-    )
+    ctx.expect(total.locator("xpath=preceding-sibling::span[1]")).to_have_text("1")
 
 
 def instructions_view(ctx: ScenarioContext) -> None:
