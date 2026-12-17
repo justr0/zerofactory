@@ -11,15 +11,18 @@ UNSUPPORTED = "unsupported"
 class MatrixResult:
     hosts: list[str]
     scenarios: list[str]
+    host_scenarios: dict[str, list[str]] = field(default_factory=dict)
     cells: dict[str, dict[str, str]] = field(default_factory=dict)
-    errors: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def rows_for(self, host: str) -> list[str]:
+        """The rows applicable to a selected host."""
+        return self.host_scenarios[host]
 
     def exit_code(self, required_hosts: list[str]) -> int:
-        if required_hosts and (not self.cells or not self.scenarios):
-            return 1
         for host in required_hosts:
+            rows = self.host_scenarios.get(host)
             cells = self.cells.get(host, {})
-            if any(cells.get(scenario) != PASS for scenario in self.scenarios):
+            if not rows or any(cells.get(scenario) != PASS for scenario in rows):
                 return 1
         return 0
 
@@ -28,27 +31,34 @@ def build_matrix(
     hosts: list[str],
     scenarios: list[str],
     run_cell,
+    *,
+    scenario_hosts: dict[str, set[str]] | None = None,
 ) -> MatrixResult:
+    """Inapplicable cells are omitted; applicable unsupported cells fail required hosts."""
+    restrictions = scenario_hosts or {}
     matrix = MatrixResult(hosts=list(hosts), scenarios=list(scenarios))
     for host in hosts:
-        matrix.cells[host] = {}
-        matrix.errors[host] = {}
-        for scenario in scenarios:
-            matrix.cells[host][scenario] = run_cell(host, scenario)
+        rows = matrix.host_scenarios[host] = [
+            scenario
+            for scenario in scenarios
+            if scenario not in restrictions or host in restrictions[scenario]
+        ]
+        matrix.cells[host] = {scenario: run_cell(host, scenario) for scenario in rows}
     return matrix
 
 
 def format_matrix(matrix: MatrixResult) -> str:
     headers = ["scenario", *matrix.hosts]
     rows = [
-        [scenario, *(matrix.cells[host][scenario] for host in matrix.hosts)]
+        [
+            scenario,
+            *(matrix.cells[host].get(scenario, UNSUPPORTED) for host in matrix.hosts),
+        ]
         for scenario in matrix.scenarios
     ]
-    widths = [max(len(headers[0]), *(len(row[0]) for row in rows))]
-    widths.extend(
-        max(len(host), len(UNSUPPORTED), *(len(row[i + 1]) for row in rows))
-        for i, host in enumerate(matrix.hosts)
-    )
+    widths = [max(map(len, values)) for values in zip(headers, *rows)]
+    for index in range(1, len(widths)):
+        widths[index] = max(widths[index], len(UNSUPPORTED))
     rows = [headers, ["-" * width for width in widths], *rows]
     return "\n".join(
         "  ".join(value.ljust(width) for value, width in zip(row, widths))

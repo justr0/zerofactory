@@ -76,6 +76,10 @@ HERMES_DASHBOARD_FLAGS: dict[str, int] = {
 }
 
 
+#: ``hermes gateway run`` spawns the scratch gateway in the foreground; no flags are needed.
+HERMES_GATEWAY_RUN_ARGV = ("gateway", "run")
+
+
 def assert_permitted_command(argv: list[str]) -> list[str]:
     program = Path(str(argv[0]) if argv else "").name
     if program == "systemctl":
@@ -84,6 +88,8 @@ def assert_permitted_command(argv: list[str]) -> list[str]:
         if str(token) != "hermes" and Path(str(token)).name != "hermes":
             continue
         rest = [str(item) for item in argv[index + 1 :]]
+        if index == 0 and tuple(rest) == HERMES_GATEWAY_RUN_ARGV:
+            return argv
         if not rest or rest[0] != "dashboard":
             subcommand = rest[0] if rest else "(no subcommand)"
             raise GuardRefused(f"hermes {subcommand} is not permitted")

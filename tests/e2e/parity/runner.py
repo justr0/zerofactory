@@ -45,7 +45,12 @@ from tests.e2e.parity.matrix import (
     build_matrix,
     format_matrix,
 )
-from tests.e2e.parity.scenarios import SCENARIOS, ScenarioContext, ScenarioUnsupported
+from tests.e2e.parity.scenarios import (
+    PROFILE_SCOPE,
+    SCENARIOS,
+    ScenarioContext,
+    ScenarioUnsupported,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -403,7 +408,8 @@ def _run_parity_supervised(
             try:
                 SCENARIOS[scenario](contexts[host])
                 return PASS
-            except ScenarioUnsupported:
+            except ScenarioUnsupported as exc:
+                cell_errors.setdefault(host, {})[scenario] = str(exc)
                 return UNSUPPORTED
             except Exception as exc:  # noqa: BLE001 - the cell records it
                 message = f"{type(exc).__name__}: {exc}"
@@ -442,8 +448,20 @@ def _run_parity_supervised(
                         db_path,
                         worker_state,
                         refresh_worker,
+                        profile=handle.profile,
                     )
-            result = build_matrix(host_names, scenario_names, run_cell)
+            result = build_matrix(
+                host_names,
+                scenario_names,
+                run_cell,
+                scenario_hosts={PROFILE_SCOPE: {"webapp"}},
+            )
+            if PROFILE_SCOPE in scenario_names:
+                for host in host_names:
+                    if PROFILE_SCOPE not in result.rows_for(host):
+                        cell_errors.setdefault(host, {})[PROFILE_SCOPE] = (
+                            "profile-scope runs on the webapp host only"
+                        )
             # Playwright shutdown RPCs are unbounded; the reaper owns the processes.
         matrix = result
     finally:
@@ -467,7 +485,7 @@ def _run_parity_supervised(
             for host, message in safety_failures.items():
                 failed[host] = message
                 if matrix is not None:
-                    for scenario in scenario_names:
+                    for scenario in matrix.rows_for(host):
                         matrix.cells[host][scenario] = FAIL
                         cell_errors.setdefault(host, {})[scenario] = message
             if survivors:
@@ -591,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--required",
         default="legacy,standalone",
-        help="hosts that must pass every cell (any non-pass or missing cell exits non-zero)",
+        help="hosts that must pass every applicable cell and run at least one",
     )
     parser.add_argument("--keep", action="store_true", help="keep throwaway state")
     args = parser.parse_args(argv)
@@ -602,8 +620,14 @@ def main(argv: list[str] | None = None) -> int:
     host_names = split(args.hosts)
     if unknown := [name for name in host_names if name not in HOST_DRIVERS]:
         return refuse(f"Unknown host(s): {unknown}")
-    cases = args.scenarios
-    scenario_names = list(SCENARIOS) if cases is None else split(cases)
+    if args.scenarios is None:
+        scenario_names = [
+            name
+            for name in SCENARIOS
+            if name != PROFILE_SCOPE or "webapp" in host_names
+        ]
+    else:
+        scenario_names = split(args.scenarios)
     if missing := [name for name in scenario_names if name not in SCENARIOS]:
         return refuse(f"Unknown scenario(s): {missing}")
     required_hosts = split(args.required)

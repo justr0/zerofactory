@@ -5,9 +5,10 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from tests.e2e.parity import fixtures
+from tests.e2e.parity.hosts import open_webapp_board
 
 
 class ScenarioUnsupported(RuntimeError):
@@ -38,20 +39,30 @@ class ScenarioContext:
     db_path: Path
     worker_state: dict  # {"worker": FakeWorker | None}
     refresh_worker: object  # re-seeds a live fake worker for stop_task
+    profile: str | None = None  # second scratch-home profile the host serves, if any
 
-    def open(self) -> None:
-        self.page.goto(self.base_url)
+    def open(self, query: str = "") -> None:
+        url = f"{self.base_url}{query}"
+        if self.host == "webapp":
+            open_webapp_board(self.page, url)
+        else:
+            self.page.goto(url)
 
-    def expect_view_response(self, path_suffix: str):
-        # Register before opening the board: it can preload the view's data.
-        return self.page.expect_response(
-            lambda response: (
-                response.request.method == "GET"
-                and urlparse(response.url).path.endswith(
-                    f"/api/plugins/zerofactory{path_suffix}"
-                )
+    def expect_view_response(
+        self, path_suffix: str, *, profile: str | None = None, search: str | None = None
+    ):
+        def matches(response) -> bool:
+            if response.request.method != "GET":
+                return False
+            url = urlparse(response.url)
+            if not url.path.endswith(f"/api/plugins/zerofactory{path_suffix}"):
+                return False
+            query = parse_qs(url.query) if profile is not None or search is not None else {}
+            return (profile is None or query.get("profile") == [profile]) and (
+                search is None or query.get("search") == [search]
             )
-        )
+
+        return self.page.expect_response(matches)
 
     def reset_queued_task(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
@@ -79,10 +90,10 @@ class ScenarioContext:
         raise AssertionError("the fake worker process survived the stop request")
 
 
-def board_renders_status_badges(ctx: ScenarioContext) -> None:
+def board_renders_status_badges(ctx: ScenarioContext, query: str = "") -> None:
     ctx.refresh_worker()  # re-seed: an earlier host's stop_task parked it
     ctx.reset_queued_task()
-    ctx.open()
+    ctx.open(query)
     for lane in ("human", "todo", "running", "done"):
         ctx.expect(ctx.page.get_by_role("heading", name=lane)).to_be_visible()
     queued = ctx.card(fixtures.TODO_ID, fixtures.QUEUED_TITLE)
@@ -205,7 +216,7 @@ def sessions_view(ctx: ScenarioContext) -> None:
     assert observed == expected, (
         f"Session {fixtures.SESSION_ID!r}: expected {expected!r}, got {observed!r}"
     )
-    ctx.expect(ctx.page.get_by_text(fixtures.SESSION_TITLE, exact=True)).to_be_visible()
+    ctx.expect(ctx.page.get_by_title(fixtures.SESSION_TITLE, exact=True)).to_be_visible()
     ctx.expect(ctx.page.get_by_text(fixtures.SESSION_ID, exact=True)).to_be_visible()
     total = ctx.page.get_by_text("Total AI Sessions", exact=True)
     ctx.expect(total).to_be_visible()
@@ -221,21 +232,41 @@ def instructions_view(ctx: ScenarioContext) -> None:
 
 
 def activities_view(ctx: ScenarioContext) -> None:
-    with ctx.expect_view_response("/activities") as loaded:
-        ctx.open()
-        ctx.page.get_by_role("button", name="⚡ Activities").click()
+    ctx.open()
+    ctx.page.get_by_role("button", name="⚡ Activities").click()
+    ctx.expect(ctx.page.get_by_role("button", name="📋 Timeline")).to_be_visible()
+    ctx.expect(ctx.page.get_by_text("🤖 By Agent")).to_be_visible()
     details = "Parity fixture activity"
+    search = ctx.page.get_by_placeholder("Search details, task ID, title...")
+    with ctx.expect_view_response("/activities", search=details) as loaded:
+        search.fill(details)
     activities = _view_payload(loaded.value)["activities"]
     assert any(item["details"] == details for item in activities), (
-        f"Expected {details!r} in the activities response"
+        f"Expected {details!r} in the filtered activities response"
     )
-    timeline = ctx.page.get_by_role("button", name="📋 Timeline")
-    ctx.expect(timeline).to_be_visible()
-    ctx.expect(ctx.page.get_by_text("🤖 By Agent")).to_be_visible()
-    ctx.expect(
-        ctx.page.get_by_placeholder("Search details, task ID, title...")
-    ).to_be_visible()
     ctx.expect(ctx.page.get_by_text(details, exact=True)).to_be_visible()
+
+
+#: Matrix row that runs the board scenario under a second scratch-home profile.
+PROFILE_SCOPE = "profile-scope"
+
+
+def profile_scope(ctx: ScenarioContext) -> None:
+    """Run the board scenario with a second scratch-home profile active.
+
+    The Webapp scopes a page to a profile with a ``?profile=`` parameter (the
+    launch link does the same), which scopes the plugin's REST calls to that
+    profile's own plugin host. Hosts without a second profile in their scratch
+    home report the row unsupported with the reason.
+    """
+    if not ctx.profile:
+        raise ScenarioUnsupported("the webapp scratch home has no second profile")
+    with ctx.expect_view_response("/tasks", profile=ctx.profile) as tasks:
+        board_renders_status_badges(ctx, f"?{urlencode({'profile': ctx.profile})}")
+    payload = _view_payload(tasks.value)
+    assert any(task["id"] == fixtures.TODO_ID for task in payload["tasks"]), (
+        f"the scoped board response did not include seeded task {fixtures.TODO_ID}"
+    )
 
 
 SCENARIOS: dict[str, object] = {
@@ -248,4 +279,5 @@ SCENARIOS: dict[str, object] = {
     "sessions_view": sessions_view,
     "instructions_view": instructions_view,
     "activities_view": activities_view,
+    PROFILE_SCOPE: profile_scope,
 }

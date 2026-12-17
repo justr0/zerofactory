@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -14,9 +16,12 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+
+from tests.e2e.parity.fixtures import SESSION_PROFILE, seed_webapp_session
+from tests.e2e.parity.guards import native_hermes_root
 
 
 class DriverUnavailable(RuntimeError):
@@ -43,6 +48,7 @@ class HostHandle:
     base_url: str
     process: subprocess.Popen
     _session_token: str | None = field(default=None, repr=False)
+    profile: str | None = None  # second scratch-home profile the host serves, if any
     traffic_failed: bool = field(default=False, init=False)
 
     def open_page(self, browser, stack: ExitStack):
@@ -51,19 +57,45 @@ class HostHandle:
         proxy = stack.enter_context(_OwnedProxy(self, target.port))
         stack.callback(proxy.stop)
         proxy.start()
+        origin = f"{target.scheme}://{target.netloc}"
+        options = {}
+        if self.name == "webapp":
+            # Unified desktop halves need explicit opt-in. This is the only
+            # preference seeded, in a fresh context for the scratch origin.
+            options["storage_state"] = {
+                "cookies": [],
+                "origins": [{
+                    "origin": origin,
+                    "localStorage": [{
+                        "name": "hermes.desktop.pluginDecisions.v2",
+                        "value": json.dumps({"zerofactory": True}),
+                    }],
+                }],
+            }
+            options["locale"] = "en-US"
         page = browser.new_context(
             proxy={
                 "server": f"socks5://127.0.0.1:{proxy.server_address[1]}",
                 "bypass": "<-loopback>",
             },
             service_workers="block",
+            **options,
         ).new_page()
-        if self._session_token is not None:
-            origin = json.dumps(f"{target.scheme}://{target.netloc}")
+        if self.name == "webapp":
+            assert self._session_token is not None
+            ticket = _webapp_window_ticket(target.port, self.process, self._session_token)
+            try:
+                page.goto(f"{origin}/webapp/launch#{urlencode({'ticket': ticket})}")
+                page.wait_for_url(f"{origin}/", timeout=10_000)
+            except Exception:
+                # Playwright includes navigation URLs in its error; never report the ticket.
+                raise RuntimeError("the scratch Webapp browser handoff did not complete") from None
+        elif self._session_token is not None:
+            encoded_origin = json.dumps(origin)
             token = json.dumps(self._session_token)
             page.add_init_script(
                 f"""(() => {{
-                    if (location.origin === {origin}) {{
+                    if (location.origin === {encoded_origin}) {{
                         sessionStorage.setItem(
                             `hermes.webapp.session.v1:${{JSON.stringify([location.origin,''])}}`,
                             {token}
@@ -72,6 +104,25 @@ class HostHandle:
                 }})();"""
             )
         return page
+
+
+def open_webapp_board(page, url: str) -> None:
+    # A cold load at /zerofactory can be redirected before the plugin has
+    # registered its route. Boot at the root with the scenario's profile query,
+    # then drive Hermes's own navigation once the contribution is available.
+    page.goto(urlsplit(url)._replace(path="/").geturl())
+    board = page.get_by_role("button", name="Zero Factory", exact=True)
+    nav = page.get_by_role("navigation", name="Hermes", exact=True).get_by_role(
+        "button", name="Zero Factory", exact=True
+    ).or_(board.and_(page.locator('[data-sidebar="menu-button"]'))).filter(visible=True)
+    later = page.get_by_role(
+        "button", name="I'll choose a provider later", exact=True
+    ).filter(visible=True)
+    later.or_(nav).first.wait_for(timeout=15_000)
+    if later.is_visible():
+        later.click(timeout=5_000)
+        later.wait_for(state="hidden", timeout=5_000)
+    nav.click(timeout=15_000)
 
 
 _INHERITED_KEYS = ("PATH", "LANG", "LC_ALL")
@@ -344,6 +395,9 @@ def wait_for_http(
 ) -> None:
     deadline = time.monotonic() + deadline_s
     legacy = host_name == "legacy"
+    # Hermes reserves the Webapp port before loading the ASGI mount and
+    # registering accept. Until the accepted descriptor is proven, send nothing.
+    accept_timeout = _WEBAPP_ACCEPT_TIMEOUT_S if host_name == "webapp" else 2
     request = urlsplit(url)
     target = (request.path or "/") + (f"?{request.query}" if request.query else "")
     while time.monotonic() < deadline:
@@ -355,7 +409,7 @@ def wait_for_http(
             try:
                 with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
                     conn.connect()
-                    peer_deadline = min(deadline, time.monotonic() + 2)
+                    peer_deadline = min(deadline, time.monotonic() + accept_timeout)
                     assert conn.sock is not None
                     if not _await_owned_peer(
                         conn.sock, process, peer_deadline, legacy=legacy
@@ -481,16 +535,243 @@ class StandaloneDriver:
         return HostHandle(self.name, f"{base}/", process)
 
 
+#: The Webapp bundle path inside a Hermes install, and the stale mark
+#: ``hermes_cli.webapp`` writes when ``hermes update`` could not rebuild it.
+_WEBAPP_DIST_PARTS = ("apps", "desktop", "dist-webapp")
+_WEBAPP_STALE_MARKER = ".hermes-stale"
+# gateway.webapp_listener keeps the browser credential in the serving home.
+_WEBAPP_TOKEN_PARTS = ("webapp", "session-token")
+_WEBAPP_CREDENTIAL = re.compile(r"[A-Za-z0-9_-]{43}")
+_WEBAPP_READY_TIMEOUT_S = 150
+_WEBAPP_ACCEPT_TIMEOUT_S = 15
+_WEBAPP_TOKEN_TIMEOUT_S = 20.0
+#: A second scratch-home profile for the ``profile-scope`` matrix row. The name
+#: matches Hermes' ``PROFILE_ID_RE`` so the Webapp serves the profile's scope.
+SECOND_PROFILE = "parity-second"
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _webapp_launch() -> tuple[Path, Path]:
+    """Select a trusted scratch-install launcher and the exact bundle it will serve."""
+    executable = shutil.which("hermes")
+    if executable is None:
+        raise DriverUnavailable("the scratch `hermes` executable is not on PATH")
+    launcher = Path(executable).absolute()
+    resolved = launcher.resolve()
+    native = native_hermes_root()
+    if launcher.is_relative_to(native) or resolved.is_relative_to(native):
+        raise DriverUnavailable("the Webapp launcher must be outside the native Hermes root")
+    install = next(
+        (folder for folder in resolved.parents if (folder / "hermes_bootstrap.py").is_file()),
+        None,
+    )
+    if install is None:
+        raise DriverUnavailable(
+            "put a dependency-complete `hermes` launcher inside a private Hermes checkout "
+            "on PATH; a global Hermes shim is not a scratch launcher"
+        )
+    # An installed launcher can replay an interrupted checkout update before processing argv.
+    if (install / ".git").exists() or (install / ".git").is_symlink():
+        raise DriverUnavailable("the scratch Hermes checkout must not include .git state")
+    override = os.environ.get("HERMES_WEBAPP_DIST")
+    dist = Path(override).expanduser() if override else install.joinpath(*_WEBAPP_DIST_PARTS)
+    if not dist.is_absolute():
+        raise DriverUnavailable("HERMES_WEBAPP_DIST must be an absolute path")
+    dist = dist.resolve()
+    index = dist / "index.html"
+    if dist.is_relative_to(native) or index.resolve().is_relative_to(native):
+        raise DriverUnavailable("the Webapp bundle must be outside the native Hermes root")
+    if not index.is_file():
+        raise DriverUnavailable(f"the Webapp bundle is not built ({index} is missing)")
+    if (dist / _WEBAPP_STALE_MARKER).is_file():
+        raise DriverUnavailable(f"the Webapp bundle at {dist} is marked stale; rebuild it")
+    return launcher, dist
+
+
+def webapp_scratch_home(runtime: HostRuntime) -> Path:
+    """The Webapp host's own scratch home, under the run directory.
+
+    Refuses a home whose resolved path lies inside the native Hermes root:
+    ``hermes_constants._hermes_root_of`` maps any ``HERMES_HOME`` under it back
+    onto the real root, so a nested scratch home would silently serve the live
+    home and its live gateway.
+    """
+    run_dir = runtime.run_dir.resolve()
+    home = run_dir / "webapp-home"
+    native = native_hermes_root()
+    if run_dir.is_relative_to(native) or home.resolve().is_relative_to(native):
+        raise RuntimeError(
+            "the webapp scratch home must live outside the native Hermes root, "
+            f"not {home}"
+        )
+    if home.is_symlink():
+        raise RuntimeError("the webapp scratch home must not be a symlink")
+    return home
+
+
+def _provision_webapp_home(home: Path, mirror: Path, port: int) -> str:
+    """Write a fresh scratch home; never reuse a previous gateway's credential."""
+    home.mkdir(mode=0o700)
+    (home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - zerofactory\n"
+        "gateway:\n"
+        "  multiplex_profiles: true\n"
+        "webapp:\n"
+        "  enabled: true\n"
+        "  host: 127.0.0.1\n"
+        f"  port: {port}\n",
+        encoding="utf-8",
+    )
+    (home / "plugins").mkdir(parents=True, exist_ok=True)
+    (home / "plugins" / "zerofactory").symlink_to(mirror)
+    # The Webapp's desktop-plugin loader reads the entry over HTTP, and the read
+    # route refuses a linked entry file: the folder gets a real copy.
+    entry = home / "desktop-plugins" / "zerofactory" / "plugin.js"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(mirror / "desktop" / "plugin.js", entry)
+    # A config file is needed for Hermes to recognize and initialize this
+    # profile. Let the real gateway create its state.db before adding rows.
+    reviewer = home / "profiles" / SESSION_PROFILE
+    reviewer.mkdir(parents=True)
+    (reviewer / "config.yaml").write_text("{}\n", encoding="utf-8")
+    # A second profile for the profile-scope row: its own config gate and its
+    # own plugin tree, so the Webapp serves the board from the profile's scope.
+    profile_home = home / "profiles" / SECOND_PROFILE
+    profile_home.mkdir(parents=True, exist_ok=True)
+    (profile_home / "config.yaml").write_text(
+        "plugins:\n  enabled:\n    - zerofactory\n", encoding="utf-8"
+    )
+    (profile_home / "plugins").mkdir(parents=True, exist_ok=True)
+    (profile_home / "plugins" / "zerofactory").symlink_to(mirror)
+    return SECOND_PROFILE
+
+
+def _gateway_env(runtime: HostRuntime, home: Path, dist: Path) -> dict[str, str]:
+    env = _host_env(runtime)
+    env["HERMES_HOME"] = str(home)  # the scratch home, not the harness home
+    env["HERMES_WEBAPP_DIST"] = str(dist)
+    env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+    # The host lock, record and reap ladder stay inside the run directory, away
+    # from the live dashboard and gateway (gateway/status.py lock-dir override).
+    env["HERMES_GATEWAY_LOCK_DIR"] = str(runtime.run_dir / "webapp-locks")
+    env["HERMES_INSTALL_STATE_DIR"] = str(runtime.run_dir / "install-state")
+    env["ZEROFACTORY_SKIP_DISPATCHER"] = "1"
+    return env
+
+
+def _terminate_process(process: subprocess.Popen, timeout_s: float = 10.0) -> None:
+    """SIGTERM the spawn's process group, then SIGKILL a group that ignores it."""
+    if process.poll() is not None:
+        return
+    with suppress(OSError, ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)  # spawn uses start_new_session
+    try:
+        process.wait(timeout_s)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError, ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout_s)
+
+
+def _await_browser_token(
+    home: Path, process: subprocess.Popen, log_path: Path
+) -> str:
+    """Wait for the credential generated by the mounted scratch Webapp."""
+    token_path = home.joinpath(*_WEBAPP_TOKEN_PARTS)
+    deadline = time.monotonic() + _WEBAPP_TOKEN_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"webapp gateway exited early ({process.returncode}); "
+                f"log tail:\n{_tail(log_path)}"
+            )
+        try:
+            token = token_path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            token = ""
+        if _WEBAPP_CREDENTIAL.fullmatch(token):
+            return token
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"the gateway wrote no Webapp browser credential to {token_path}; "
+        f"log tail:\n{_tail(log_path)}"
+    )
+
+
+def _webapp_window_ticket(port: int, process: subprocess.Popen, token: str) -> str:
+    """Use the loopback Webapp's real handoff without giving Playwright the bearer token."""
+    deadline = time.monotonic() + _PROXY_TIMEOUT
+    status = None
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=_PROXY_TIMEOUT)) as conn:
+            conn.connect()
+            assert conn.sock is not None
+            if not _await_owned_peer(conn.sock, process, deadline, legacy=False):
+                raise OwnershipLost(f"webapp port {port} mismatch before browser handoff")
+            conn.request(
+                "POST",
+                "/api/webapp/window-ticket",
+                headers={"X-Hermes-Session-Token": token},
+            )
+            with conn.getresponse() as response:
+                status = response.status
+                ticket = json.loads(response.read(512))["ticket"] if status == 200 else None
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        ticket = None
+    if not isinstance(ticket, str) or not _WEBAPP_CREDENTIAL.fullmatch(ticket):
+        raise RuntimeError(f"the scratch Webapp did not issue a browser window ticket (HTTP {status})")
+    return ticket
+
+
 class WebappDriver:
     name = "webapp"
 
     def available(self) -> str | None:
-        return (
-            "not available: the Webapp host driver task (zf-jz-0d980a57) has not landed"
-        )
+        try:
+            _webapp_launch()
+        except DriverUnavailable as exc:
+            return str(exc)
+        if not (_REPO_ROOT / "desktop" / "plugin.js").is_file():
+            return (
+                "the desktop plugin entry is missing from the checkout; "
+                "build it with `npm run build:desktop`"
+            )
+        return None
 
     def start(self, runtime: HostRuntime) -> HostHandle:
-        raise DriverUnavailable(self.available() or "not available")
+        hermes, dist = _webapp_launch()
+        home = webapp_scratch_home(runtime)
+        mirror = _plugin_mirror(runtime)
+        profile = _provision_webapp_home(home, mirror, runtime.port)
+        env = _gateway_env(runtime, home, dist)
+        log_path = runtime.run_dir / "logs" / "webapp.log"
+        process = runtime.spawn(
+            [str(hermes), "gateway", "run"],
+            env=env,
+            cwd=str(mirror),
+            log_path=log_path,
+        )
+        try:
+            base = f"http://127.0.0.1:{runtime.port}"
+            wait_for_http(
+                f"{base}/", process, _WEBAPP_READY_TIMEOUT_S, log_path, self.name,
+                runtime.port,
+            )
+            token = _await_browser_token(home, process, log_path)
+            seed_webapp_session(home, runtime.run_dir)
+        except BaseException:  # error, cancel or SIGINT: the driver owns its gateway
+            _terminate_process(process)
+            raise
+        return HostHandle(
+            self.name, f"{base}/zerofactory", process, token, profile
+        )
+
+    def stop(self, handle: HostHandle) -> None:
+        _terminate_process(handle.process)
 
 
 HOST_DRIVERS: dict[str, type] = {
