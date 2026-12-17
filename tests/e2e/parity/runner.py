@@ -45,7 +45,12 @@ from tests.e2e.parity.matrix import (
     build_matrix,
     format_matrix,
 )
-from tests.e2e.parity.scenarios import SCENARIOS, ScenarioContext, ScenarioUnsupported
+from tests.e2e.parity.scenarios import (
+    PROFILE_SCOPE,
+    SCENARIOS,
+    ScenarioContext,
+    ScenarioUnsupported,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -381,6 +386,9 @@ def _run_parity_supervised(
                 strict=True,
             )
         )
+        # Construction only validates launch inputs in the caller environment.
+        # Workers and hosts must not start until after scrub and supervision.
+        drivers = [(name, driver_for(name)) for name in host_names]
         _apply_scrub(os.environ, run_dir)
         _set_child_subreaper(True)
         supervising = True
@@ -403,15 +411,15 @@ def _run_parity_supervised(
             try:
                 SCENARIOS[scenario](contexts[host])
                 return PASS
-            except ScenarioUnsupported:
+            except ScenarioUnsupported as exc:
+                cell_errors.setdefault(host, {})[scenario] = str(exc)
                 return UNSUPPORTED
             except Exception as exc:  # noqa: BLE001 - the cell records it
                 message = f"{type(exc).__name__}: {exc}"
                 cell_errors.setdefault(host, {})[scenario] = message[:500]
                 return FAIL
 
-        for name in host_names:
-            driver = driver_for(name)
+        for name, driver in drivers:
             reason = driver.available()
             if reason:
                 unavailable[name] = reason
@@ -434,16 +442,40 @@ def _run_parity_supervised(
                 browser = pw.chromium.launch(executable_path=chromium, headless=True)
                 expect.set_options(timeout=15_000)
                 for handle in started:
+                    with ExitStack() as host_traffic:
+                        try:
+                            page = handle.open_page(browser, host_traffic)
+                        except OwnershipLost as exc:
+                            safety_failures[handle.name] = failed[handle.name] = str(
+                                exc
+                            )
+                            continue
+                        except Exception as exc:  # noqa: BLE001 - host setup boundary
+                            failed[handle.name] = f"browser setup failed: {exc}"
+                            continue
+                        traffic.enter_context(host_traffic.pop_all())
                     contexts[handle.name] = ScenarioContext(
                         handle.name,
                         handle.base_url,
-                        handle.open_page(browser, traffic),
+                        page,
                         expect,
                         db_path,
                         worker_state,
                         refresh_worker,
+                        profile=handle.profile,
                     )
-            result = build_matrix(host_names, scenario_names, run_cell)
+            result = build_matrix(
+                host_names,
+                scenario_names,
+                run_cell,
+                scenario_hosts={PROFILE_SCOPE: {"webapp"}},
+            )
+            if PROFILE_SCOPE in scenario_names:
+                for host in host_names:
+                    if PROFILE_SCOPE not in result.rows_for(host):
+                        cell_errors.setdefault(host, {})[PROFILE_SCOPE] = (
+                            "profile-scope runs on the webapp host only"
+                        )
             # Playwright shutdown RPCs are unbounded; the reaper owns the processes.
         matrix = result
     finally:
@@ -455,7 +487,9 @@ def _run_parity_supervised(
                     survivors = _reap_owned_processes()
             for handle in started:
                 if handle.traffic_failed:
-                    safety_failures[handle.name] = "browser connection ownership lost"
+                    safety_failures.setdefault(
+                        handle.name, "browser connection ownership lost"
+                    )
             if (
                 exec_log is not None
                 and exec_log.exists()
@@ -467,7 +501,7 @@ def _run_parity_supervised(
             for host, message in safety_failures.items():
                 failed[host] = message
                 if matrix is not None:
-                    for scenario in scenario_names:
+                    for scenario in matrix.rows_for(host):
                         matrix.cells[host][scenario] = FAIL
                         cell_errors.setdefault(host, {})[scenario] = message
             if survivors:
@@ -591,7 +625,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--required",
         default="legacy,standalone",
-        help="hosts that must pass every cell (any non-pass or missing cell exits non-zero)",
+        help="hosts that must pass every applicable cell and run at least one",
     )
     parser.add_argument("--keep", action="store_true", help="keep throwaway state")
     args = parser.parse_args(argv)
@@ -602,8 +636,14 @@ def main(argv: list[str] | None = None) -> int:
     host_names = split(args.hosts)
     if unknown := [name for name in host_names if name not in HOST_DRIVERS]:
         return refuse(f"Unknown host(s): {unknown}")
-    cases = args.scenarios
-    scenario_names = list(SCENARIOS) if cases is None else split(cases)
+    if args.scenarios is None:
+        scenario_names = [
+            name
+            for name in SCENARIOS
+            if name != PROFILE_SCOPE or "webapp" in host_names
+        ]
+    else:
+        scenario_names = split(args.scenarios)
     if missing := [name for name in scenario_names if name not in SCENARIOS]:
         return refuse(f"Unknown scenario(s): {missing}")
     required_hosts = split(args.required)

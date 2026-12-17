@@ -5,9 +5,10 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from tests.e2e.parity import fixtures
+from tests.e2e.parity.hosts import open_webapp_board
 
 
 class ScenarioUnsupported(RuntimeError):
@@ -38,20 +39,32 @@ class ScenarioContext:
     db_path: Path
     worker_state: dict  # {"worker": FakeWorker | None}
     refresh_worker: object  # re-seeds a live fake worker for stop_task
+    profile: str | None = None  # second scratch-home profile the host serves, if any
 
-    def open(self) -> None:
-        self.page.goto(self.base_url)
+    def open(self, query: str = "") -> None:
+        url = f"{self.base_url}{query}"
+        if self.host == "webapp":
+            open_webapp_board(self.page, url)
+        else:
+            self.page.goto(url)
 
-    def expect_view_response(self, path_suffix: str):
-        # Register before opening the board: it can preload the view's data.
-        return self.page.expect_response(
-            lambda response: (
-                response.request.method == "GET"
-                and urlparse(response.url).path.endswith(
-                    f"/api/plugins/zerofactory{path_suffix}"
-                )
+    def expect_view_response(
+        self, path_suffix: str, *, profile: str | None = None, search: str | None = None
+    ):
+        def matches(response) -> bool:
+            if response.request.method != "GET":
+                return False
+            url = urlparse(response.url)
+            if not url.path.endswith(f"/api/plugins/zerofactory{path_suffix}"):
+                return False
+            query = (
+                parse_qs(url.query) if profile is not None or search is not None else {}
             )
-        )
+            return (profile is None or query.get("profile") == [profile]) and (
+                search is None or query.get("search") == [search]
+            )
+
+        return self.page.expect_response(matches)
 
     def reset_queued_task(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
@@ -179,11 +192,11 @@ def settings_view(ctx: ScenarioContext) -> None:
 
 
 def sessions_view(ctx: ScenarioContext) -> None:
+    ctx.open()
+    ctx.page.get_by_role("button", name="🤖 Agents").click()
+    sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
+    ctx.expect(sessions_tab).to_be_visible()
     with ctx.expect_view_response("/sessions") as loaded:
-        ctx.open()
-        ctx.page.get_by_role("button", name="🤖 Agents").click()
-        sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
-        ctx.expect(sessions_tab).to_be_visible()
         sessions_tab.click()
     payload = _view_payload(loaded.value)
     sessions = payload.get("sessions")
@@ -205,7 +218,9 @@ def sessions_view(ctx: ScenarioContext) -> None:
     assert observed == expected, (
         f"Session {fixtures.SESSION_ID!r}: expected {expected!r}, got {observed!r}"
     )
-    ctx.expect(ctx.page.get_by_text(fixtures.SESSION_TITLE, exact=True)).to_be_visible()
+    title = ctx.page.get_by_title(fixtures.SESSION_TITLE, exact=True)
+    ctx.expect(title).to_be_visible()
+    ctx.expect(title).to_have_text(fixtures.SESSION_TITLE, use_inner_text=True)
     ctx.expect(ctx.page.get_by_text(fixtures.SESSION_ID, exact=True)).to_be_visible()
     total = ctx.page.get_by_text("Total AI Sessions", exact=True)
     ctx.expect(total).to_be_visible()
@@ -221,21 +236,46 @@ def instructions_view(ctx: ScenarioContext) -> None:
 
 
 def activities_view(ctx: ScenarioContext) -> None:
-    with ctx.expect_view_response("/activities") as loaded:
-        ctx.open()
-        ctx.page.get_by_role("button", name="⚡ Activities").click()
+    ctx.open()
+    ctx.page.get_by_role("button", name="⚡ Activities").click()
+    ctx.expect(ctx.page.get_by_role("button", name="📋 Timeline")).to_be_visible()
+    ctx.expect(ctx.page.get_by_text("🤖 By Agent")).to_be_visible()
     details = "Parity fixture activity"
+    search = ctx.page.get_by_placeholder("Search details, task ID, title...")
+    with ctx.expect_view_response("/activities", search=details) as loaded:
+        search.fill(details)
     activities = _view_payload(loaded.value)["activities"]
     assert any(item["details"] == details for item in activities), (
-        f"Expected {details!r} in the activities response"
+        f"Expected {details!r} in the filtered activities response"
     )
-    timeline = ctx.page.get_by_role("button", name="📋 Timeline")
-    ctx.expect(timeline).to_be_visible()
-    ctx.expect(ctx.page.get_by_text("🤖 By Agent")).to_be_visible()
-    ctx.expect(
-        ctx.page.get_by_placeholder("Search details, task ID, title...")
-    ).to_be_visible()
     ctx.expect(ctx.page.get_by_text(details, exact=True)).to_be_visible()
+
+
+#: Matrix row that verifies the Webapp routes the board to the selected profile.
+PROFILE_SCOPE = "profile-scope"
+
+
+def profile_scope(ctx: ScenarioContext) -> None:
+    if not ctx.profile:
+        raise ScenarioUnsupported("the webapp scratch home has no second profile")
+    marker = fixtures.PROFILE_MARKER_ID
+    with ctx.expect_view_response("/tasks") as default:
+        ctx.open()
+    default_ids = {task["id"] for task in _view_payload(default.value)["tasks"]}
+    assert fixtures.TODO_ID in default_ids, (
+        "the default board omitted the shared fixture"
+    )
+    assert marker not in default_ids, (
+        f"the default board exposed profile-only task {marker}"
+    )
+
+    with ctx.expect_view_response("/tasks", profile=ctx.profile) as scoped:
+        ctx.open(f"?{urlencode({'profile': ctx.profile})}")
+    scoped_ids = {task["id"] for task in _view_payload(scoped.value)["tasks"]}
+    assert marker in scoped_ids, (
+        f"the scoped board response omitted profile-only task {marker}"
+    )
+    ctx.expect(ctx.card(marker, fixtures.PROFILE_MARKER_TITLE)).to_be_visible()
 
 
 SCENARIOS: dict[str, object] = {
@@ -248,4 +288,5 @@ SCENARIOS: dict[str, object] = {
     "sessions_view": sessions_view,
     "instructions_view": instructions_view,
     "activities_view": activities_view,
+    PROFILE_SCOPE: profile_scope,
 }

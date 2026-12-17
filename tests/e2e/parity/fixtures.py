@@ -20,35 +20,49 @@ BLOCKED_ID = "zf-parity-blocked"
 SESSION_ID = "zf-parity-review-session"
 SESSION_TITLE = "Parity fixture review session"
 SESSION_PROFILE = "zf-reviewer"
+PROFILE_MARKER_ID = "zf-parity-second-only"
+PROFILE_MARKER_TITLE = "Parity second-profile task"
+
+
+def _insert_profile_session(conn: sqlite3.Connection, run_dir: Path, now: int) -> None:
+    cwd = run_dir / "state" / "workspaces" / BOARD / BLOCKED_ID
+    conn.execute(
+        """INSERT INTO sessions (
+            id, source, model, started_at, ended_at, last_activity_at,
+            last_activity_description, message_count, tool_call_count,
+            cwd, title, profile_name
+        ) VALUES (?, 'cli', 'parity-review-model', ?, ?, ?, 'Reviewed sample changes',
+                  2, 0, ?, ?, ?)""",
+        (
+            SESSION_ID,
+            now - 90,
+            now - 30,
+            now - 30,
+            str(cwd),
+            SESSION_TITLE,
+            SESSION_PROFILE,
+        ),
+    )
+    conn.executemany(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+        (
+            (SESSION_ID, "user", "Review the sample changes.", now - 90),
+            (SESSION_ID, "assistant", "Reviewed the sample changes.", now - 30),
+        ),
+    )
 
 
 def _seed_profile_session(run_dir: Path, now: int) -> None:
     state_db = run_dir / "home" / "profiles" / SESSION_PROFILE / "state.db"
     state_db.parent.mkdir(parents=True)
-    cwd = run_dir / "state" / "workspaces" / BOARD / BLOCKED_ID
     with closing(sqlite3.connect(state_db)) as conn, conn:
         conn.execute(
             """CREATE TABLE sessions (
-                id TEXT PRIMARY KEY, model TEXT, started_at REAL, ended_at REAL,
-                last_activity_at REAL, last_activity_description TEXT,
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, started_at REAL,
+                ended_at REAL, last_activity_at REAL, last_activity_description TEXT,
                 message_count INTEGER, tool_call_count INTEGER, cwd TEXT, title TEXT,
                 profile_name TEXT
             )"""
-        )
-        conn.execute(
-            """INSERT INTO sessions VALUES (
-                ?, 'parity-review-model', ?, ?, ?, 'Reviewed sample changes',
-                2, 0, ?, ?, ?
-            )""",
-            (
-                SESSION_ID,
-                now - 90,
-                now - 30,
-                now - 30,
-                str(cwd),
-                SESSION_TITLE,
-                SESSION_PROFILE,
-            ),
         )
         conn.execute(
             """CREATE TABLE messages (
@@ -56,13 +70,25 @@ def _seed_profile_session(run_dir: Path, now: int) -> None:
                 tool_calls TEXT, content TEXT, reasoning_content TEXT, timestamp REAL
             )"""
         )
-        conn.executemany(
-            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
-            (
-                (SESSION_ID, "user", "Review the sample changes.", now - 90),
-                (SESSION_ID, "assistant", "Reviewed the sample changes.", now - 30),
-            ),
-        )
+        _insert_profile_session(conn, run_dir, now)
+
+
+def seed_webapp_session(home: Path, run_dir: Path) -> None:
+    # Hermes has already opened the served profile store. Never let SQLite
+    # create a file or let harness DDL substitute for the gateway's schema.
+    state_db = home / "profiles" / SESSION_PROFILE / "state.db"
+    try:
+        with (
+            closing(
+                sqlite3.connect(f"{state_db.as_uri()}?mode=rw", uri=True, timeout=2)
+            ) as conn,
+            conn,
+        ):
+            _insert_profile_session(conn, run_dir, int(time.time()))
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"could not seed the scratch Webapp session store {state_db}: {exc}"
+        ) from exc
 
 
 def seed_database(db_path: Path) -> None:
@@ -112,6 +138,36 @@ def seed_database(db_path: Path) -> None:
             (TODO_ID, now),
         )
     _seed_profile_session(db_path.parent, now)
+
+
+def seed_webapp_profile_board(db_path: Path, profile_db: Path) -> None:
+    try:
+        with (
+            closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as source,
+            closing(sqlite3.connect(profile_db)) as profile,
+        ):
+            source.backup(profile)
+            now = int(time.time())
+            with profile:
+                profile.execute(
+                    "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, "
+                    "priority, tags, metadata, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'todo', 'zf-builder', 'P2', '[]', '{}', ?, ?)",
+                    (
+                        PROFILE_MARKER_ID,
+                        BOARD,
+                        REPO_ALIAS,
+                        PROFILE_MARKER_TITLE,
+                        now,
+                        now,
+                    ),
+                )
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"could not seed the scratch Webapp profile board {profile_db}: {exc}"
+        ) from exc
 
 
 @dataclass

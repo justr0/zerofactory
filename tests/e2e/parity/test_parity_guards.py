@@ -6,11 +6,12 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, suppress
 from http.client import HTTPResponse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -96,11 +97,28 @@ def test_make_run_dir_skips_unsafe_bases_or_refuses_without_touching_them(
 
 
 def test_command_and_cli_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
-    for command in "systemctl stop hermes-dashboard.service\nhermes webapp\nhermes gateway install\nhermes dashboard register\nhermes dashboard password\nhermes -p zf-orchestrator webapp\nhermes --profile x dashboard register\nhermes dashboard --port 1 register".splitlines():
+    for command in (
+        "systemctl stop hermes-dashboard.service",
+        "hermes webapp",
+        "hermes gateway install",
+        "hermes gateway migrate --backends --apply",
+        "hermes gateway run --replace",
+        "hermes -p zf-orchestrator gateway run",
+        "env HERMES_HOME=/unapproved /usr/bin/hermes gateway run",
+        "hermes dashboard register",
+        "hermes dashboard password",
+        "hermes -p zf-orchestrator webapp",
+        "hermes --profile x dashboard register",
+        "hermes dashboard --port 1 register",
+    ):
         with pytest.raises(GuardRefused):
             assert_permitted_command(command.split())
-    allowed = "hermes dashboard --host 127.0.0.1 --port 9119 --skip-build --no-open --isolated".split()
-    assert assert_permitted_command(allowed) == allowed
+    for allowed in (
+        ["hermes", "gateway", "run"],
+        ["/usr/bin/hermes", "gateway", "run"],
+        "hermes dashboard --host 127.0.0.1 --port 9119 --skip-build --no-open --isolated".split(),
+    ):
+        assert assert_permitted_command(allowed) == allowed
     monkeypatch.setattr(
         runner, "run_parity", lambda *_a, **_kw: pytest.fail("runner called")
     )
@@ -469,6 +487,8 @@ def _signal_probe(
     script.write_text(
         "import inspect,os,signal,sys,time; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nif mode=='early': runner.tempfile.mkdtemp=paused\nelse: runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\n"
         "reap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if os.getpid()==outer and p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode in ('handoff','handoff-keep'): os._exit=lambda code:(hold() if os.getpid()!=outer and code==0 else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\n"
+        "if mode=='preflight':\n"
+        " runner.fixtures.spawn_fake_worker=lambda *_a,**_k:(base/'worker-started').touch()\n"
         "if mode=='playwright':\n"
         " url=f'http://127.0.0.1:{sys.argv.pop(5)}/'\n"
         " runner.SCENARIOS={'probe':lambda ctx:ctx.page.goto(ctx.base_url,timeout=0)}\n"
@@ -479,10 +499,17 @@ def _signal_probe(
         " runner.ScenarioContext=lambda *_a,**_k:object()\n"
         " runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\n"
         "def fake_host(base_url):\n"
-        " return SimpleNamespace(name='standalone',base_url=base_url,open_page=lambda browser,stack:browser.new_page(),traffic_failed=False)\n"
+        " def open_page(browser,stack):\n"
+        "  if mode=='opening': hold()\n"
+        "  return browser.new_page()\n"
+        " return SimpleNamespace(name='standalone',base_url=base_url,open_page=open_page,traffic_failed=False,profile=None)\n"
         "def start(runtime):\n"
         " if mode=='playwright': return fake_host(url)\n"
-        " p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return fake_host('http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        " p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return fake_host('http://127.0.0.1')\n"
+        "def driver_for(_):\n"
+        " if mode=='preflight': hold()\n"
+        " return SimpleNamespace(available=lambda:None,start=start)\n"
+        "runner.driver_for=driver_for\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
     args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
@@ -501,12 +528,16 @@ def _signal_probe(
 def _wait_for_file(path: Path, process: subprocess.Popen | None = None) -> None:
     deadline = time.monotonic() + 10
     while not path.exists() and time.monotonic() < deadline:
-        assert process is None or process.poll() is None, f"{path.name}: child exited"
+        if process is not None and process.poll() is not None:
+            pytest.fail(f"{path.name}: child exited {process.returncode}")
         time.sleep(0.01)
     assert path.exists(), f"child did not create {path.name}"
 
 
-SIGNAL_MODES = "running early transition reaping publishing write remove handoff handoff-keep stdout scan-error remove-error"
+SIGNAL_MODES = (
+    "running early preflight opening transition reaping publishing write remove "
+    "handoff handoff-keep stdout scan-error remove-error"
+)
 
 
 @pytest.mark.parametrize("mode", SIGNAL_MODES.split())
@@ -518,7 +549,7 @@ def test_cli_signal_waits_for_supervisor_cleanup(
     process = _signal_probe(tmp_path, mode, signum, keep)
     pidfd = None
     try:
-        if mode != "early":
+        if mode not in ("early", "preflight"):
             helper = tmp_path / "helper.pid"
             _wait_for_file(helper, process)
             pidfd = os.pidfd_open(int(helper.read_text()))
@@ -530,12 +561,15 @@ def test_cli_signal_waits_for_supervisor_cleanup(
         stdout, stderr = process.communicate(timeout=20)
         passed = mode in ("scan-error", "stdout", "write")
         failure = 1 if mode == "remove-error" else 128 + signum
-        assert process.returncode == (0 if passed else failure)
+        assert process.returncode == (0 if passed else failure), stderr.decode()
         assert (b"--- parity matrix JSON ---" in stdout) == (passed and not keep)
         assert ([b"probe", b"pass"] in map(bytes.split, stdout.splitlines())) == passed
         assert (tmp_path / "injected").exists() == (mode == "scan-error")
         assert (b"synthetic removal error" in stderr) == (mode == "remove-error")
         assert pidfd is None or select.select([pidfd], [], [], 0)[0]
+        if mode == "preflight":
+            assert not (tmp_path / "worker-started").exists()
+            assert not (tmp_path / "helper.pid").exists()
         run_dir = Path(ready.read_text()) if mode == "early" else tmp_path / "run"
         assert run_dir.exists() == (keep or mode == "remove-error")
         if keep:
@@ -572,7 +606,7 @@ def test_cli_signal_interrupts_real_playwright_navigation(signum: signal.Signals
 
     # Keep Chromium's Unix socket path short, independently of pytest's base.
     with (
-        TemporaryDirectory(prefix="zfp-", dir="/var/tmp") as temp,
+        TemporaryDirectory(prefix="zfp-", dir="/tmp") as temp,
         socket.socket() as listener,
     ):
         base = Path(temp)
@@ -658,6 +692,7 @@ def _run_gateway_probe(
             base_url="http://127.0.0.1/",
             open_page=lambda browser, stack: browser.new_page(),
             traffic_failed=False,
+            profile=None,
         )
         if not start_host or name == "standalone":
             return handle
@@ -798,6 +833,163 @@ def test_unready_optional_legacy_safety_failure_fails_run(
     assert code == 1 and note in report["host_notes"]["legacy"], output
 
 
+def _arrange_webapp_profile_db_collision(monkeypatch, tmp_path, native_root):
+    mirror = tmp_path / "mirror"
+    (mirror / "desktop").mkdir(parents=True)
+    (mirror / "desktop" / "plugin.js").touch()
+    monkeypatch.setattr(hosts, "native_hermes_root", lambda: native_root)
+    monkeypatch.setattr(hosts, "_HERMES_SYSTEM_SCOPE", tmp_path / "etc" / "hermes")
+    monkeypatch.setattr(
+        hosts, "_webapp_launch", lambda _: (tmp_path / "hermes", tmp_path / "dist")
+    )
+    monkeypatch.setattr(hosts, "_plugin_mirror", lambda _: mirror)
+
+    def seed_source(db_path):
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA user_version = 1")
+
+    seed_profile = hosts.seed_webapp_profile_board
+
+    def seed_with_collision(db_path, profile_db):
+        profile_db.mkdir()
+        seed_profile(db_path, profile_db)
+
+    def refuse_spawn(*_args, **_kwargs):
+        pytest.fail("the gateway must not spawn when the profile DB cannot be opened")
+
+    monkeypatch.setattr(runner.fixtures, "seed_database", seed_source)
+    monkeypatch.setattr(hosts, "seed_webapp_profile_board", seed_with_collision)
+    monkeypatch.setattr(runner._ProcessTracker, "spawn", refuse_spawn)
+
+
+@pytest.mark.parametrize(
+    ("failure", "webapp_required", "expected_code", "diagnostic"),
+    [
+        ("ticket", False, 0, "window ticket refused"),
+        ("ticket", True, 1, "window ticket refused"),
+        ("playwright", False, 0, "browser context creation failed"),
+        ("ownership", False, 1, "window ticket peer ownership lost"),
+        ("traffic", False, 1, "browser connection ownership lost"),
+        ("profile-db", False, 0, "could not seed the scratch Webapp profile board"),
+        ("profile-db", True, 1, "could not seed the scratch Webapp profile board"),
+    ],
+)
+def test_webapp_setup_failure_preserves_other_hosts(
+    monkeypatch, tmp_path, capfd, failure, webapp_required, expected_code, diagnostic
+):
+    if failure == "playwright":
+        sync_api = pytest.importorskip("playwright.sync_api")
+        handoff_error = sync_api.Error(diagnostic)
+    elif failure == "ownership":
+        handoff_error = hosts.OwnershipLost(diagnostic)
+    else:
+        handoff_error = RuntimeError("window ticket refused")
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    caller_home = tmp_path / "caller-home"
+    caller_dist = caller_home / "dist"
+    monkeypatch.setenv("HOME", str(caller_home))
+    monkeypatch.setenv("HERMES_WEBAPP_DIST", str(caller_dist))
+    monkeypatch.setattr(runner, "_make_run_dir", lambda _: run_dir)
+    monkeypatch.setattr(runner, "resolve_default_home", lambda: caller_home / ".hermes")
+    monkeypatch.setattr(runner, "_live_factory_db", lambda: caller_home / "live.db")
+    monkeypatch.setattr(runner.fixtures, "seed_database", lambda *_: None)
+    monkeypatch.setattr(runner.fixtures, "spawn_fake_worker", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner.fixtures, "track_running_task", lambda *_: None)
+
+    profile_failure = failure == "profile-db"
+    if profile_failure:
+        _arrange_webapp_profile_db_collision(
+            monkeypatch, tmp_path, caller_home / ".hermes"
+        )
+
+    page = object()
+    ran = tmp_path / "scenario-hosts"
+    ran.mkdir()
+    stopped = tmp_path / "traffic-stopped"
+    pidfile = tmp_path / "webapp.pid"
+
+    def scenario(ctx):
+        assert ctx.page is page
+        (ran / ctx.host).touch()
+
+    def driver_for(name):
+        if name == "webapp":
+            assert Path.home() == caller_home
+            assert os.environ["HERMES_WEBAPP_DIST"] == str(caller_dist)
+            if profile_failure:
+                return hosts.WebappDriver()
+
+        def start(runtime):
+            assert Path.home() == runtime.hermes_home == run_dir / "home"
+            assert "HERMES_WEBAPP_DIST" not in os.environ
+            handle = SimpleNamespace(
+                name=name,
+                base_url="http://127.0.0.1/",
+                profile=None,
+                traffic_failed=False,
+            )
+
+            if name == "webapp":
+                process = runtime.spawn(
+                    ["/bin/sleep", "300"],
+                    env=os.environ.copy(),
+                    cwd=str(run_dir),
+                    log_path=run_dir / "logs" / "webapp-double.log",
+                )
+                pidfile.write_text(str(process.pid))
+
+            def open_page(_browser, stack):
+                if name == "webapp":
+                    stack.callback(stopped.touch)
+                    handle.traffic_failed = failure == "traffic"
+                    raise handoff_error
+                return page
+
+            handle.open_page = open_page
+            return handle
+
+        return SimpleNamespace(available=lambda: None, start=start)
+
+    browser = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: object()))
+    expect = SimpleNamespace(set_options=lambda **_: None)
+    tooling = (lambda: SimpleNamespace(start=lambda: browser), expect, "/chromium")
+    monkeypatch.setattr(runner, "_require_tooling", lambda: tooling)
+    monkeypatch.setattr(runner, "driver_for", driver_for)
+    monkeypatch.setattr(runner, "SCENARIOS", {"probe": scenario})
+
+    names = ["webapp", "legacy", "standalone"]
+    required = names if webapp_required else names[1:]
+    code = runner.run_parity(names, ["probe"], required)
+    captured = capfd.readouterr()
+    pid = int(pidfile.read_text()) if pidfile.exists() else None
+    try:
+        assert code == expected_code, captured
+        report = json.loads(captured.out.split("--- parity matrix JSON ---\n", 1)[1])
+        assert report["cells"] == {
+            "webapp": {"probe": runner.FAIL},
+            "legacy": {"probe": runner.PASS},
+            "standalone": {"probe": runner.PASS},
+        }
+        note = report["host_notes"]["webapp"]
+        assert diagnostic in note
+        assert {host.name for host in ran.iterdir()} == {"legacy", "standalone"}
+        assert not run_dir.exists()
+        if profile_failure:
+            profile_db = run_dir / "webapp-home" / "profiles" / hosts.SECOND_PROFILE
+            assert "host failed to start:" in note
+            assert (
+                f"{profile_db / 'zerofactory.db'}: unable to open database file" in note
+            )
+        else:
+            assert stopped.exists()
+            assert pid is not None and _pidfd_exited(pid)
+    finally:
+        if pid is not None and not _pidfd_exited(pid):
+            _pidfd_exited(pid, kill=True)
+
+
 def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):
     run_dir = tmp_path / "run"
     child_path, ready = run_dir / "late-child.pid", run_dir / "worker-ready"
@@ -915,41 +1107,45 @@ def test_runner_chromium_isolation(monkeypatch, tmp_path):
     chromium = shutil.which("chromium") or shutil.which("chromium-browser")
     if chromium is None:
         pytest.skip("no chromium executable")
-    # Chromium's Unix socket path must stay below sun_path's length limit.
-    run_dir = tmp_path.parents[2] / f"run-{os.getpid()}"
-    run_dir.mkdir()
-    monkeypatch.setattr(runner, "_make_run_dir", lambda _home: run_dir)
-    monkeypatch.setattr(
-        runner, "_require_tooling", lambda: (sync_playwright, expect, chromium)
-    )
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    for key in "HOME CHROME_CONFIG_HOME PLAYWRIGHT_BROWSERS_PATH NODE_V8_COVERAGE XDG_RUNTIME_DIR TMPDIR TEMP TMP XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME".split():
-        path = outer / key.lower()
-        path.mkdir()
-        monkeypatch.setenv(key, str(path))
-    for key in "ZEROFACTORY_SCANNER_STATE ZEROFACTORY_LOCK_PATH ZEROFACTORY_WORKSPACES_DIR ZEROFACTORY_DB".split():
-        monkeypatch.setenv(key, str(outer / key.lower()))
-    monkeypatch.setenv("HERMES_PROFILE", "zf-builder")
-    monkeypatch.setenv("PARITY_CALLER_ONLY", "secret")
-    env = _host_env(
-        SimpleNamespace(
-            run_dir=run_dir,
-            db_path=run_dir / "board.db",
-            hermes_home=run_dir / "hermes",
+    # Chromium's Unix socket path must stay below sun_path's length limit: keep
+    # the run dir short independently of pytest's basetemp, whose path under a
+    # profile scratch can push the SingletonSocket past it.
+    with TemporaryDirectory(prefix="zfp-iso-", dir="/tmp") as temp:
+        run_dir = Path(temp) / "run"
+        run_dir.mkdir()
+        monkeypatch.setattr(runner, "_make_run_dir", lambda _home: run_dir)
+        monkeypatch.setattr(
+            runner, "_require_tooling", lambda: (sync_playwright, expect, chromium)
         )
-    )  # type: ignore[arg-type]
-    assert env["PATH"] == os.environ["PATH"]
-    absent = "HERMES_PROFILE PARITY_CALLER_ONLY NODE_V8_COVERAGE"
-    assert all(key not in env for key in absent.split())
-    assert {"CHROME_CONFIG_HOME", "PLAYWRIGHT_BROWSERS_PATH"}.isdisjoint(env)
-    for key, relative in zip(
-        "HOME HERMES_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME ZEROFACTORY_DB ZEROFACTORY_LOCK_PATH ZEROFACTORY_SCANNER_STATE ZEROFACTORY_WORKSPACES_DIR".split(),
-        "home hermes xdg/runtime xdg/config xdg/data xdg/cache xdg/state board.db state/lock state/scanner-state.json state/workspaces".split(),
-    ):
-        assert Path(env[key]) == run_dir / relative
-    assert {env[key] for key in ("TMPDIR", "TEMP", "TMP")} == {str(run_dir / "tmp")}
-    before = set(outer.rglob("*"))
-    assert runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
-    assert not run_dir.exists()
-    assert set(outer.rglob("*")) == before
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        for key in "HOME CHROME_CONFIG_HOME PLAYWRIGHT_BROWSERS_PATH NODE_V8_COVERAGE XDG_RUNTIME_DIR TMPDIR TEMP TMP XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME".split():
+            base = outer / ("long-" * 24) if key in ("TMPDIR", "TEMP", "TMP") else outer
+            path = base / key.lower()
+            path.mkdir(parents=True)
+            monkeypatch.setenv(key, str(path))
+        for key in "ZEROFACTORY_SCANNER_STATE ZEROFACTORY_LOCK_PATH ZEROFACTORY_WORKSPACES_DIR ZEROFACTORY_DB".split():
+            monkeypatch.setenv(key, str(outer / key.lower()))
+        monkeypatch.setenv("HERMES_PROFILE", "zf-builder")
+        monkeypatch.setenv("PARITY_CALLER_ONLY", "secret")
+        env = _host_env(
+            SimpleNamespace(
+                run_dir=run_dir,
+                db_path=run_dir / "board.db",
+                hermes_home=run_dir / "hermes",
+            )
+        )  # type: ignore[arg-type]
+        assert env["PATH"] == os.environ["PATH"]
+        absent = "HERMES_PROFILE PARITY_CALLER_ONLY NODE_V8_COVERAGE"
+        assert all(key not in env for key in absent.split())
+        assert {"CHROME_CONFIG_HOME", "PLAYWRIGHT_BROWSERS_PATH"}.isdisjoint(env)
+        for key, relative in zip(
+            "HOME HERMES_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME ZEROFACTORY_DB ZEROFACTORY_LOCK_PATH ZEROFACTORY_SCANNER_STATE ZEROFACTORY_WORKSPACES_DIR".split(),
+            "home hermes xdg/runtime xdg/config xdg/data xdg/cache xdg/state board.db state/lock state/scanner-state.json state/workspaces".split(),
+        ):
+            assert Path(env[key]) == run_dir / relative
+        assert {env[key] for key in ("TMPDIR", "TEMP", "TMP")} == {str(run_dir / "tmp")}
+        before = set(outer.rglob("*"))
+        assert runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
+        assert not run_dir.exists()
+        assert set(outer.rglob("*")) == before
