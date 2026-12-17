@@ -27,14 +27,18 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BeforeValidator
 
 try:
+    from ...dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from ...dispatcher.native_lane import native_owned
+    from ...dispatcher.worktree import _native_review_publication
     from ...dispatcher.process_manager import (
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
     )
     from ..pipeline_status import apply_status, read_facts, worker_active
 except ImportError:
+    from dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from dispatcher.native_lane import native_owned
+    from dispatcher.worktree import _native_review_publication
     from dispatcher.process_manager import (  # type: ignore
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
@@ -331,6 +335,15 @@ def _matches_current_worker(
         and row["status"] == "running"
         and row["assignee"] == actor
     )
+
+
+def _review_publication(cursor, task):
+    try:
+        return _native_review_publication(cursor, task)
+    except (sqlite3.Error, ValueError) as exc:
+        raise HTTPException(
+            409, "The task no longer matches its native review publication."
+        ) from exc
 
 
 def _require_spec_gate(
@@ -2311,6 +2324,15 @@ def move_task(
     if req.status not in VALID_STATUSES and req.status != "human":
         raise HTTPException(status_code=400, detail=f"Invalid status: {req.status}")
 
+    reviewer_report = req.actor == "zf-reviewer" and req.status in (
+        "blocked",
+        "human",
+        "done",
+    )
+    reviewer_verdict = reviewer_report and req.status == "blocked"
+    if req.review_id is not None and not reviewer_verdict:
+        raise HTTPException(400, "A review ID is only valid for a reviewer verdict.")
+
     operator_move = not (req.actor or "").startswith("zf-") and req.actor not in (
         "system",
         "dispatcher",
@@ -2353,6 +2375,35 @@ def move_task(
             "SELECT status, assignee, metadata, board_slug, title, pr_url, "
             "worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?"
         )
+        verified_publication = None
+        if reviewer_report:
+            move_query = "SELECT * FROM tasks WHERE id = ?"
+        if req.review_id is not None:
+            snapshot = cursor.execute(move_query, (task_id,)).fetchone()
+            if snapshot is None:
+                raise HTTPException(404, f"Task '{task_id}' not found")
+            publication = _review_publication(cursor, snapshot)
+            try:
+                evidence = json.loads(snapshot["metadata"] or "{}")
+            except (TypeError, ValueError):
+                evidence = None
+            if (
+                publication is None
+                or req.reason not in NATIVE_REVIEW_VERDICTS
+                or not isinstance(evidence, dict)
+                or not _matches_current_worker(
+                    snapshot, evidence, req.actor, req.worker_execution_id
+                )
+                or evidence.get("operator_pr_hold") is True
+                or not verify_native_review(
+                    publication, req.review_id, req.worker_execution_id, req.reason
+                )
+            ):
+                raise HTTPException(
+                    409, "The native review verdict has no matching GitHub review."
+                )
+            verified_publication = publication
+
         if operator_move and req.status == "done":
             # Treat the read and the locked move as one optimistic operation.
             # A task relinked during the GitHub lookup needs a new Done action.
@@ -2766,6 +2817,22 @@ def move_task(
         worker_report_rejected = (
             is_agent_running_report or is_packaging_completion_report
         ) and not current_worker_report
+        if reviewer_report:
+            publication = _review_publication(cursor, curr)
+            if publication is not None or verified_publication is not None:
+                if (
+                    publication is None
+                    or publication != verified_publication
+                    or not reviewer_verdict
+                    or not current_worker_report
+                    or resolved_worker_execution_id != req.worker_execution_id
+                    or effective_assignee not in (None, "human")
+                    or meta.get("operator_pr_hold") is True
+                ):
+                    raise HTTPException(
+                        409,
+                        "Report a native verdict with the verified review ID for this dispatch.",
+                    )
 
         # A completion report from a stale/zombie worker must never clobber a
         # parked state: 'done' is strictly terminal and 'blocked' is a
@@ -3562,6 +3629,8 @@ def move_task(
                         else f"Moved from {prev_status} to {effective_status}"
                     )
                 )
+                if verified_publication is not None:
+                    move_detail += f"; verified GitHub review {req.review_id} at {verified_publication.head}"
                 log_activity(
                     conn,
                     task_id,

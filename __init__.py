@@ -599,6 +599,11 @@ def register(ctx: Any):
             help="Actor executing block (defaults to HERMES_PROFILE or 'user')",
         )
         p_block.add_argument("--execution-id", default=None, help=handoff_token_help)
+        p_block.add_argument(
+            "--review-id",
+            type=int,
+            help="GitHub review ID for a native publication verdict",
+        )
 
         # comment
         p_comment = subparsers.add_parser("comment", help="Add a comment to a task")
@@ -1524,6 +1529,7 @@ def register(ctx: Any):
                 status="blocked",
                 actor=actor,
                 reason=reason,
+                review_id=getattr(args, "review_id", None),
                 **execution_id_kwargs,
             )
             res = _move_task(args.task_id, req)

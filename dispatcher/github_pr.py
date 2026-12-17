@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -10,6 +11,44 @@ from pathlib import Path
 from typing import Any
 
 from .config import _d, _log
+
+
+NATIVE_REVIEW_VERDICTS = ("changes-requested", "human-gate")
+
+
+def native_review_marker(execution_id: str, head: str, verdict: str) -> str:
+    # Never put the actual board handoff token in a public review.
+    digest = hmac.digest(execution_id.encode(), f"{head}:{verdict}".encode(), "sha256")
+    return f"<!-- zerofactory-review: {digest.hex()} -->"
+
+
+def verify_native_review(
+    publication, review_id: int, execution_id: str, verdict: str
+) -> bool:
+    host, owner, repo = publication.repository
+    pull = f"repos/{owner}/{repo}/pulls/{publication.pull_number}"
+    try:
+        result = subprocess.run(
+            ["gh", "api", "--hostname", host, f"{pull}/reviews/{review_id}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode:
+            return False
+        review = json.loads(result.stdout)
+        marker = native_review_marker(execution_id, publication.head, verdict)
+        body = review["body"]
+        return (
+            review["id"] == review_id
+            and review["state"] == "COMMENTED"
+            and review["commit_id"] == publication.head
+            and review["pull_request_url"].lower() == f"https://api.github.com/{pull}"
+            and body.startswith("[AI:zf-reviewer]")
+            and body.rstrip().endswith(f"\n{marker}")
+        )
+    except (
+        OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, AttributeError
+    ):
+        return False
 
 
 def extract_gh_repo_info(pr_url: str) -> tuple[str, str, int] | None:

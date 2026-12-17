@@ -162,13 +162,45 @@ def test_setup_never_substitutes_a_changed_publication_ref(publication, change):
         )
 
 
-def _dispatch(publication, monkeypatch):
+def _pr_view(publication, **pr_fields):
+    return {
+        "id": "PR_native_publication",
+        "url": _PR,
+        "headRefOid": publication.head,
+        "headRefName": _BRANCH,
+        "baseRefName": "main",
+        "isCrossRepository": False,
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "CHANGES_REQUESTED",
+        **pr_fields,
+    }
+
+
+def _stub_exact_pr_view(monkeypatch, view):
+    run = subprocess.run
+
+    def run_with_pr_response(command, **options):
+        if Path(command[0]).name == "gh":
+            assert command[:5] == ["gh", "pr", "view", _PR, "--json"]
+            assert len(command) == 6
+            fields = command[5].split(",")
+            response = {field: view[field] for field in fields if field in view}
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+        return run(command, **options)
+
+    monkeypatch.setattr(subprocess, "run", run_with_pr_response)
+
+
+def _dispatch(publication, monkeypatch, *, view=None):
     spawn = Mock(return_value=(None, None))
-    monkeypatch.setattr(dispatcher, "spawn_agent_worker", spawn)
-    monkeypatch.setattr(
-        scheduler, "_poll_pr_and_route_review", lambda *args, **kwargs: False
-    )
-    result = dispatcher.run_dispatch_cycle(publication.db)
+    with monkeypatch.context() as scoped:
+        _stub_exact_pr_view(scoped, view if view is not None else _pr_view(publication))
+        scoped.setattr(dispatcher, "spawn_agent_worker", spawn)
+        scoped.setattr(
+            scheduler, "_poll_pr_and_route_review", lambda *args, **kwargs: False
+        )
+        result = dispatcher.run_dispatch_cycle(publication.db)
     assert result["ok"] and not result.get("skipped"), result
     return spawn
 
@@ -208,12 +240,15 @@ def test_dispatch_refuses_to_adopt_an_existing_unapproved_checkout(
         )
 
 
-@pytest.mark.parametrize("change", ["moved", "deleted", "detached"])
+@pytest.mark.parametrize(
+    "change", ["moved", "deleted", "detached", "remote-head", "remote-base"]
+)
 def test_dispatch_rechecks_the_publication_after_claiming_reviewer(
     publication, monkeypatch, change
 ):
     assert publication.setup() == str(publication.workspace)
     reserve = scheduler._reserve_superseded_worker_stop_ledger
+    view = _pr_view(publication)
     changed = False
 
     def change_after_claim(cursor, *args, **kwargs):
@@ -223,16 +258,24 @@ def test_dispatch_rechecks_the_publication_after_claiming_reviewer(
             "SELECT status, metadata FROM tasks WHERE id = ?", (_TASK,)
         ).fetchone()
         assert status == "running" and json.loads(metadata)["worker_execution_id"]
-        _change_ref(publication, change)
+        if change == "remote-head":
+            view["headRefOid"] = publication.base
+        elif change == "remote-base":
+            view["baseRefName"] = "release"
+        else:
+            _change_ref(publication, change)
         changed = True
 
     monkeypatch.setattr(
         scheduler, "_reserve_superseded_worker_stop_ledger", change_after_claim
     )
 
-    _dispatch(publication, monkeypatch).assert_not_called()
+    _dispatch(publication, monkeypatch, view=view).assert_not_called()
 
     assert changed
+    if change in ("remote-head", "remote-base"):
+        assert _git(publication.workspace, "symbolic-ref", "HEAD") == _REF
+        assert _git(publication.workspace, "rev-parse", "HEAD") == publication.head
     task = publication.task()
     assert (task["status"], task["assignee"], task["worker_pid"]) == (
         "todo",
@@ -259,18 +302,10 @@ def _record_reviewer_verdict(publication, reason_type, reason):
         )
 
 
-def _poll_publication(publication, monkeypatch, **pr_fields):
-    view = {
-        "id": "PR_native_publication",
-        "url": _PR,
-        "headRefOid": publication.head,
-        "headRefName": _BRANCH,
-        "isCrossRepository": False,
-        "state": "OPEN",
-        "mergeable": "MERGEABLE",
-        "reviewDecision": "CHANGES_REQUESTED",
-        **pr_fields,
-    }
+def _poll_publication(
+    publication, monkeypatch, *, now=3, terminal_only=False, **pr_fields
+):
+    view = _pr_view(publication, **pr_fields)
     view["reviews"] = (
         [
             {
@@ -283,16 +318,8 @@ def _poll_publication(publication, monkeypatch, **pr_fields):
         if view["reviewDecision"]
         else []
     )
-    run = subprocess.run
-
-    def run_with_pr_response(command, **options):
-        if command[0] == "gh":
-            assert command[:4] == ["gh", "pr", "view", _PR]
-            return subprocess.CompletedProcess(command, 0, json.dumps(view), "")
-        return run(command, **options)
-
     with monkeypatch.context() as scoped:
-        scoped.setattr(subprocess, "run", run_with_pr_response)
+        _stub_exact_pr_view(scoped, view)
         scoped.setattr(dispatcher, "fetch_pr_review_comments", lambda **kwargs: [])
         with closing(sqlite3.connect(publication.db)) as conn, conn:
             conn.row_factory = sqlite3.Row
@@ -310,11 +337,12 @@ def _poll_publication(publication, monkeypatch, **pr_fields):
                 _BOARD,
                 None,
                 publication.db,
-                3,
+                now,
+                terminal_only=terminal_only,
             )
 
 
-@pytest.mark.parametrize("mismatch", ["head", "url"])
+@pytest.mark.parametrize("mismatch", ["head", "base", "url"])
 def test_poll_refuses_feedback_for_other_native_publication_revision(
     publication,
     monkeypatch,
@@ -323,13 +351,13 @@ def test_poll_refuses_feedback_for_other_native_publication_revision(
     assert publication.setup() == str(publication.workspace)
     _record_reviewer_verdict(publication, "changes-requested", "Changes requested")
     before = publication.task()
-    fields = (
-        {"headRefOid": publication.base}
-        if mismatch == "head"
-        else {"url": _PR.rsplit("/", 1)[0] + "/43"}
-    )
+    fields = {
+        "head": {"headRefOid": publication.base},
+        "base": {"baseRefName": "release"},
+        "url": {"url": _PR.rsplit("/", 1)[0] + "/43"},
+    }
 
-    _poll_publication(publication, monkeypatch, **fields)
+    _poll_publication(publication, monkeypatch, **fields[mismatch])
 
     assert publication.task() == before
     assert _git(publication.workspace, "rev-parse", "HEAD") == publication.head
@@ -367,6 +395,89 @@ def test_poll_parks_native_feedback_for_operator_without_rewriting_checkout(
     _poll_publication(publication, monkeypatch, **pr_fields)
 
     assert publication.task() == task
+
+
+def test_running_native_conflict_detaches_worker_after_stop_and_converges(
+    publication, monkeypatch
+):
+    assert publication.setup() == str(publication.workspace)
+    pid = 43210
+    session = {
+        "session_id": "review-session",
+        "agent": "zf-reviewer",
+        "status": "ongoing",
+        "started_at": 2,
+        "ended_at": None,
+        "pid": pid,
+    }
+    instance = {
+        "worker_pid": pid,
+        "worker_execution_id": "review-execution",
+        "worker_process_identity": {
+            "version": 2,
+            "db_path": str(publication.db.resolve()),
+            "pid": pid,
+            "pgid": pid,
+            "start_time": 123,
+            "boot_id": "test-boot",
+            "token": "0123456789abcdef0123456789abcdef",
+            "pid_namespace": [1, 2],
+        },
+        "session_id": session["session_id"],
+        "started_at": 2,
+    }
+    with closing(sqlite3.connect(publication.db)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'running', started_at = 2, worker_pid = ?, "
+            "metadata = ? WHERE id = ?",
+            (pid, json.dumps({**instance, "sessions": [session]}), _TASK),
+        )
+    running = publication.task()
+    conflict = {"mergeable": "CONFLICTING", "reviewDecision": None}
+
+    with monkeypatch.context() as scoped:
+        stop = Mock(side_effect=[False, True])
+        scoped.setattr(dispatcher, "stop_task_worker", stop)
+
+        _poll_publication(publication, monkeypatch, **conflict)
+        assert publication.task() == running
+
+        _poll_publication(publication, monkeypatch, now=4, **conflict)
+        assert stop.call_args.kwargs["require_target"] is True
+        assert stop.call_args.kwargs["worker_teardown_snapshot"] == {
+            key: running[key]
+            for key in ("status", "assignee", "metadata", "worker_pid", "started_at")
+        }
+
+    held = publication.task()
+    assert (held["status"], held["assignee"]) == ("blocked", "human")
+    assert "PR has merge conflicts" in held["blocked_reason"]
+    assert held["worker_pid"] is held["started_at"] is None
+    held_meta = json.loads(held["metadata"])
+    assert held_meta["operator_pr_hold"] is True
+    assert set(instance).isdisjoint(held_meta)
+    assert held_meta["sessions"] == [dict(session, status="finished", ended_at=4)]
+
+    _poll_publication(
+        publication,
+        monkeypatch,
+        now=5,
+        terminal_only=True,
+        state="CLOSED",
+        reviewDecision=None,
+    )
+
+    done = publication.task()
+    assert done["status"] == "done"
+    assert done["worker_pid"] is done["started_at"] is None
+    done_meta = json.loads(done["metadata"])
+    assert "operator_pr_hold" not in done_meta
+    assert done_meta["terminal_pr_cleanup"] is False
+    assert set(instance).isdisjoint(done_meta)
+    assert done_meta["sessions"] == held_meta["sessions"]
+    assert done["workspace_path"] == str(publication.workspace)
+    assert _git(publication.workspace, "symbolic-ref", "HEAD") == _REF
+    assert _git(publication.workspace, "rev-parse", "HEAD") == publication.head
 
 
 def test_poll_keeps_exact_native_approval_at_human_merge_gate(publication, monkeypatch):

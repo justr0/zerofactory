@@ -388,8 +388,9 @@ def _registry_path() -> Path:
 
 
 @contextmanager
-def _registry(*, create: bool):
-    path = _registry_path()
+def _registry(*, create: bool, path: Path | None = None):
+    if path is None:
+        path = _registry_path()
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
     uid = os.geteuid()
     with ExitStack() as stack:
@@ -462,17 +463,17 @@ def reserved_native_workspace(path: Path) -> bool:
     if sys.platform != "linux" or os.geteuid() == 0:
         return False
     try:
-        with _registry(create=False) as registry:
+        registry_path = _registry_path()
+        # Probe for absence before enforcing the native layout. An ordinary
+        # account home need not be suitable for storing native reservations.
+        # lstat follows ancestors for this probe only, not the registry entry.
+        if not _exists(registry_path):
+            return False
+        with _registry(create=False, path=registry_path) as registry:
             path = path.resolve()
-            try:
-                return any(_overlap(path, bound) for bound in _registry_paths(registry))
-            except FileNotFoundError:
-                # The registry itself exists but a discovered reservation vanished.
-                return True
-    except FileNotFoundError:
-        return False
+            return any(_overlap(path, bound) for bound in _registry_paths(registry))
     except (OSError, ValueError):
-        # A corrupt or inaccessible existing registry cannot authorize use.
+        # Even disappearance after the presence probe cannot authorize use.
         return True
 
 

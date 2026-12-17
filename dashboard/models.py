@@ -322,6 +322,7 @@ class TaskMove(BaseModel):
     assignee: str | None = None
     worker_execution_id: str | None = None
     no_pr: bool = False
+    review_id: int | None = Field(default=None, gt=0)
 
 
 class TaskTriageRequest(BaseModel):

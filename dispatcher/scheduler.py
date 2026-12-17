@@ -977,6 +977,9 @@ def _native_review_launch(
             lock = _task_checkout_lock_path(cursor.connection, db_path, task_id)
             if fences.enter_context(_checkout_file_lock(lock)) is None:
                 raise ValueError("native review checkout is busy")
+            pr_data = _read_pr_response(_view_pr(publication.pr_url, repo))
+            if not _matches_native_pr(pr_data, publication, require_open=True):
+                raise ValueError("PR is not open at the approved native publication")
             _require_native_review_checkout(repo, Path(workspace), publication)
             row = cursor.execute(
                 "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -3549,6 +3552,11 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     metadata=json.dumps(meta),
                                     repo_alias=repo_alias,
                                     db_path=db_path,
+                                    **(
+                                        {"native_review": native_review}
+                                        if native_review is not None
+                                        else {}
+                                    ),
                                 )
                             recovered_identity_for_spawn = None
                             if type(pid) is not int or pid <= 1:
@@ -5448,6 +5456,48 @@ def _terminal_branch_lease(
     }
 
 
+def _view_pr(ref: str, repo_path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "gh",
+            "pr",
+            "view",
+            ref,
+            "--json",
+            "id,reviewDecision,state,url,mergeable,headRefOid,headRefName,baseRefName,"
+            "isCrossRepository,headRepository,reviews,updatedAt,mergeStateStatus,isDraft",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(repo_path),
+        timeout=10,
+    )
+
+
+def _read_pr_response(result: subprocess.CompletedProcess[str]) -> dict | None:
+    if result.returncode == 0:
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _matches_native_pr(pr_data, publication, *, require_open: bool = False) -> bool:
+    return (
+        pr_data is not None
+        and pr_data.get("state")
+        in (("OPEN",) if require_open else ("OPEN", "MERGED", "CLOSED"))
+        and pr_data.get("url") == publication.pr_url
+        and pr_data.get("headRefOid") == publication.head
+        and pr_data.get("headRefName") == publication.branch
+        and pr_data.get("baseRefName") == publication.target
+        and pr_data.get("isCrossRepository") is False
+    )
+
+
 def _read_pr_for_branch_cleanup(pr_url: str, repo_path: Path | None) -> dict[str, Any]:
     try:
         result = subprocess.run(
@@ -7084,12 +7134,17 @@ def _poll_pr_and_route_review_impl(
         return _owns_committed_snapshot(conn, *_review_poll_snapshot(committed))
 
     def _stop_owned_review_worker(
-        owned_row: sqlite3.Row | dict[str, Any], phase: str = "pr_poll"
+        owned_row: sqlite3.Row | dict[str, Any],
+        phase: str = "pr_poll",
+        *,
+        require_target: bool = False,
     ) -> bool:
         with _package_checkout_fence(cursor, owned_row, db_path):
             return (
                 not conn.in_transaction
-                and _stop_polled_review_worker(cursor, owned_row, phase)
+                and _stop_polled_review_worker(
+                    cursor, owned_row, phase, require_target=require_target
+                )
                 and _owns_committed_snapshot(conn, *_review_poll_snapshot(owned_row))
                 and not _has_registered_worker_for_db(task_id, owner_db)
             )
@@ -7100,7 +7155,19 @@ def _poll_pr_and_route_review_impl(
         *,
         record_followup=None,
     ) -> bool:
-        if row["status"] == "done" or not _stop_owned_review_worker(row):
+        if (
+            row["status"] == "done"
+            or _has_pending_worker_outcome(review_meta)
+            or review_meta.get("superseded_worker_stop_pending")
+            or not _stop_owned_review_worker(
+                row,
+                require_target=(
+                    row["started_at"] is not None
+                    or not _has_detached_worker_fields(row, review_meta)
+                    or _has_unresolved_worker_evidence(row, review_meta, owner_db)
+                ),
+            )
+        ):
             return True
         held = dict(
             review_meta,
@@ -7110,14 +7177,51 @@ def _poll_pr_and_route_review_impl(
             blocked_reason_type="human-gate",
         )
         with _package_checkout_fence(cursor, row, db_path), conn:
-            _persist_review_park(
+            if _lock_packaging_snapshot(cursor, row) is None:
+                return True
+            detached = _clear_confirmed_worker_evidence(
                 cursor,
-                row,
-                held,
-                now,
-                record_followup=record_followup,
-                validate=lambda: not _has_registered_worker_for_db(task_id, owner_db),
+                task_id,
+                expected_status=row["status"],
+                expected_assignee=row["assignee"],
+                expected_metadata=row["metadata"],
+                expected_worker_pid=row["worker_pid"],
+                now=now,
             )
+            if detached is None:
+                conn.rollback()
+                return True
+            if "sessions" in detached:
+                held["sessions"] = detached["sessions"]
+            for key in (
+                "worker_pid",
+                "worker_process_identity",
+                "worker_teardown_unconfirmed",
+                "reviewer_handoff_worker_stop_unconfirmed",
+                "worker_execution_id",
+                "session_id",
+                "started_at",
+                "spawning_at",
+            ):
+                held.pop(key, None)
+            detached_row = dict(
+                row, metadata=json.dumps(detached), worker_pid=None, started_at=None
+            )
+            if (
+                _persist_review_park(
+                    cursor,
+                    detached_row,
+                    held,
+                    now,
+                    record_followup=record_followup,
+                    validate=lambda: (
+                        not _has_registered_worker_for_db(task_id, owner_db)
+                    ),
+                )
+                is None
+            ):
+                # Failed park CAS must not publish the preceding detachment.
+                conn.rollback()
         return True
 
     def _refresh_builder_worktree(
@@ -7360,7 +7464,7 @@ def _poll_pr_and_route_review_impl(
 
         def _verify_head() -> bool:
             try:
-                result = _view_pr(decision_url)
+                result = _view_pr(decision_url, repo_path)
                 return result.returncode == 0 and _matches_decision(
                     json.loads(result.stdout)
                 )
@@ -7445,7 +7549,7 @@ def _poll_pr_and_route_review_impl(
             if identity is None or not reviewed_head:
                 return False
             try:
-                result = _view_pr(pr_url)
+                result = _view_pr(pr_url, repo_path)
                 observed = json.loads(result.stdout) if result.returncode == 0 else None
             except (OSError, subprocess.SubprocessError, ValueError):
                 return False
@@ -7526,23 +7630,6 @@ def _poll_pr_and_route_review_impl(
                 is not None
             )
 
-    def _view_pr(ref: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                "gh",
-                "pr",
-                "view",
-                ref,
-                "--json",
-                "id,reviewDecision,state,url,mergeable,headRefOid,headRefName,isCrossRepository,"
-                "headRepository,reviews,updatedAt,mergeStateStatus,isDraft",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=str(repo_path),
-            timeout=10,
-        )
-
     def _github_merge_pending(pr_data: dict) -> bool | None:
         # gh pr view does not expose mergeQueueEntry. Read both routes on the
         # exact node; an incomplete or superseded read cannot prove cancellation.
@@ -7597,16 +7684,6 @@ def _poll_pr_and_route_review_impl(
                 return True
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             pass
-        return None
-
-    def _read_pr_response(result: subprocess.CompletedProcess[str]) -> dict | None:
-        if result.returncode == 0:
-            try:
-                data = json.loads(result.stdout)
-            except ValueError:
-                return None
-            if isinstance(data, dict):
-                return data
         return None
 
     if conn.in_transaction:
@@ -7801,7 +7878,7 @@ def _poll_pr_and_route_review_impl(
         # A pending FIX owns its accepted PR, not the task's saved URL or
         # the task branch. An unowned park intent cannot override either pin.
         if native_review is not None:
-            requested_pr_url = row["pr_url"]
+            requested_pr_url = native_review.pr_url
         elif pending_fix is not None:
             requested_pr_url = pending_fix.get("decision_pr_url")
             if _github_pr_identity(requested_pr_url) is None:
@@ -7837,7 +7914,7 @@ def _poll_pr_and_route_review_impl(
         saved_pr_identity = _github_pr_identity(row["pr_url"])
         saved_pr_fallback = False
         legacy_request = None
-        res = _view_pr(requested_pr_url or f"task/{task_id}")
+        res = _view_pr(requested_pr_url or f"task/{task_id}", repo_path)
         pr_data = _read_pr_response(res)
         if requested_pr_url is None and row["pr_url"]:
             if saved_pr_identity is None:
@@ -7871,7 +7948,7 @@ def _poll_pr_and_route_review_impl(
                 saved_pr_fallback = True
                 owner, repo, number = saved_pr_identity
                 requested_pr_url = f"https://github.com/{owner}/{repo}/pull/{number}"
-                res = _view_pr(requested_pr_url)
+                res = _view_pr(requested_pr_url, repo_path)
                 pr_data = _read_pr_response(res)
         if res.returncode != 0:
             if pinned_poll or branch_pr_conflicts:
@@ -7887,13 +7964,7 @@ def _poll_pr_and_route_review_impl(
         if pr_data is None:
             log_step_state("pr_poll", task_id, "skip", "Invalid PR response")
             return requested_pr_url is not None or pinned_poll
-        if native_review is not None and (
-            pr_data.get("state") not in ("OPEN", "MERGED", "CLOSED")
-            or pr_data.get("url") != row["pr_url"]
-            or pr_data.get("headRefOid") != native_review.head
-            or pr_data.get("headRefName") != native_review.branch
-            or pr_data.get("isCrossRepository") is not False
-        ):
+        if native_review is not None and not _matches_native_pr(pr_data, native_review):
             log_step_state(
                 "pr_poll",
                 task_id,
@@ -7946,7 +8017,7 @@ def _poll_pr_and_route_review_impl(
                 # A replacement may finish the task, but the mismatched
                 # pinned response cannot prove it is today's task-branch PR.
                 task_branch = f"task/{task_id}"
-                replacement = _view_pr(task_branch)
+                replacement = _view_pr(task_branch, repo_path)
                 if replacement.returncode != 0:
                     return True
                 pr_data = json.loads(replacement.stdout)

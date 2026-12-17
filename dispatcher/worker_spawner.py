@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import ExitStack, closing, suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .config import (
     _active_workers as _active_workers,
@@ -45,7 +46,11 @@ if __package__ == "dispatcher":
 else:
     from ..zf_wincompat import detached_popen_kwargs, resolve_hermes_bin  # type: ignore
 from .approval_notices import approval_binding_path, approval_binding_payload
+from .github_pr import NATIVE_REVIEW_VERDICTS, native_review_marker
 from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR, with_execution_token
+
+if TYPE_CHECKING:
+    from .worktree import _NativeReviewPublication
 
 
 class WorkerSpawnRejected(RuntimeError):
@@ -432,6 +437,8 @@ def spawn_agent_worker(
     metadata: str | None = None,
     repo_alias: str | None = None,
     db_path: str | Path | None = None,
+    *,
+    native_review: _NativeReviewPublication | None = None,
 ) -> tuple[int | None, str | None]:
     """Spawn an isolated hermes worker subprocess for the assigned specialist agent."""
     steps = StepTracker(task_id)
@@ -578,8 +585,8 @@ def spawn_agent_worker(
     )
 
     if assignee == "zf-reviewer":
-        target_branch = ""
-        if board_slug:
+        target_branch = native_review.target if native_review is not None else ""
+        if native_review is None and board_slug:
             uri = f"{effective_db_path.as_uri()}?mode=ro"
             try:
                 with closing(sqlite3.connect(uri, timeout=2, uri=True)) as conn:
@@ -615,6 +622,50 @@ def spawn_agent_worker(
             db_path=str(effective_db_path),
         )
         pre_digested_block = f"\n{pre_digested_git}\n\n" if pre_digested_git else "\n"
+        native_binding = ""
+        submit_review = 'Submit your review feedback on GitHub as a comment (`gh pr review --comment -b "[AI:zf-reviewer] [Reviewer Feedback] ..."` or inline via `gh api`). Do not use `--approve` or `--request-changes` as GitHub prevents authors/tokens from approving their own PRs.'
+        review_subject = f"Pull Request branch changes ({branch_name or 'main'})"
+        tracked_probe = f"Before `gh pr review`, `gh pr comment`, or any `gh api` write, run `hermes zerofactory move {task_id} running`."
+        if native_review is not None:
+            if not execution_flag:
+                raise WorkerSpawnRejected(
+                    "native review requires a tracked dispatch token"
+                )
+            automerge_enabled = False
+            host, owner, repo = native_review.repository
+            pull = f"repos/{owner}/{repo}/pulls/{native_review.pull_number}"
+            markers = "\n".join(
+                f"- `{verdict}`: `{native_review_marker(task_meta['worker_execution_id'], native_review.head, verdict)}`"
+                for verdict in NATIVE_REVIEW_VERDICTS
+            )
+            native_binding = (
+                "NATIVE REVIEW BINDING — this protocol replaces the legacy GitHub submission and verdict instructions.\n"
+                f"Review only {native_review.pr_url}, target {native_review.target}, commit {native_review.head}.\n"
+                f"Read PR state, head and base with `gh api --hostname {host} {pull}`. It must be open, "
+                f"with head `{native_review.head}` on `{native_review.branch}` and base `{native_review.target}`. "
+                f"Both head and base repositories must be `{owner}/{repo}` (case-insensitive). "
+                "Check this immediately before submitting; if it does not match, stop without writing or reporting a verdict.\n"
+                "Do not discover a PR by branch or make any other GitHub writes. Use only the fixed REST review command below.\n"
+                "End the review file with the exact marker for your one verdict, on its own line:\n"
+                f"{markers}\n\n"
+            )
+            review_subject = f"changes at the pinned commit {native_review.head}"
+            tracked_probe = f"Before submitting the native REST review, run `hermes zerofactory move {task_id} running --actor zf-reviewer{execution_flag}`."
+            submit_review = (
+                "Write the attributed feedback and verdict marker to a temporary file outside the checkout. "
+                "Set `REVIEW_BODY` to that file's path in the shell that submits it. "
+                f"Submit it with `gh api --hostname {host} --method POST {pull}/reviews "
+                f'-f event=COMMENT -f commit_id={native_review.head} -F "body=@$REVIEW_BODY"`. '
+                f"Use the returned numeric `id` as `REVIEW_ID`, only if `state` is `COMMENTED` and `commit_id` is `{native_review.head}`. "
+                f"If the response was unclear, read `gh api --hostname {host} {pull}/reviews --paginate` to find the submitted review with your exact marker before retrying. "
+                "Do not report a verdict without that matching review."
+            )
+        review_proof_flag = (
+            " --review-id REVIEW_ID --actor zf-reviewer"
+            if native_review is not None
+            else ""
+        )
+        human_gate_action = f"Post your comment with the sentence `No code changes requested.` and run `hermes zerofactory block {task_id} --reason 'human-gate'{execution_flag}{review_proof_flag}`. The task then waits for the human merge decision instead of going back to the builder."
         automerge_reviewer_block = (
             (
                 "🚨 CRITICAL: AUTO-MERGE ACTIVE\n"
@@ -631,12 +682,28 @@ def spawn_agent_worker(
             if automerge_enabled
             else f"run `hermes zerofactory block {task_id} --reason 'approved'{execution_flag}` (the task will be assigned to human for review/merge, and the dispatcher will automatically move the task to 'done' once merged on GitHub; DO NOT mark done yourself)."
         )
+        if native_review is not None:
+            reviewer_approved_action = (
+                "Include `No code changes requested.` in the single review above. "
+                f"Then run `hermes zerofactory block {task_id} --reason 'human-gate'"
+                f"{execution_flag}{review_proof_flag}` to wait for the human merge decision."
+            )
         reviewer_tracked_dispatch_block = (
             "🚨 CRITICAL: CONFIRM YOUR DISPATCH IS STILL TRACKED BEFORE ANY GITHUB WRITE\n"
             "A late background-process notification can revive this session with a fresh turn budget after the dispatcher already retired your dispatch (the turn-cap exit was counted as `worker_failed`, or a newer dispatch owns the task). The board would refuse the revived session's verdict, but a direct `gh` write would still land and create a duplicate or contradictory review.\n"
-            f"- Before `gh pr review`, `gh pr comment`, or any `gh api` write, run `hermes zerofactory move {task_id} running`. The CLI resolves your dispatch token from this session's dispatch header, and the board accepts the report only from the dispatcher-tracked execution.\n"
+            f"- {tracked_probe} The board accepts the report only from the dispatcher-tracked execution.\n"
             "- `Moved task ... to running` (exit 0) means you are still tracked; continue the review.\n"
             "- Any refusal (non-zero exit, `Move ... was ignored`, `no matching dispatcher-tracked worker execution`, or an HTTP 409) means you are not the tracked dispatch (a 409 can also mean an operator PR hold or an EGM gate): do not write to GitHub, do not write to the board, and end the turn immediately.\n\n"
+        )
+        reviewer_fix_routing = (
+            ". A native revision requires operator intervention; do not edit or route to a builder yourself."
+            if native_review is not None
+            else f" (never use `--reason 'approved'` while defects remain). The dispatcher owns the round budget: it routes Round 1 back to the builder and, at Round {max_review_rounds}, hands the merge decision to the review-cap arbiter, or parks the task Human blocked when arbitration is off. Never hand a defect to a human yourself."
+        )
+        legacy_human_gate = (
+            f"   - Code passes, but the repository requires a human's explicit merge authorization (check its AGENTS.md): do not record 'approved'. {human_gate_action}\n"
+            if native_review is None
+            else ""
         )
         rule_file = (
             _paths.get_hermes_profiles_root()
@@ -654,6 +721,7 @@ def spawn_agent_worker(
             f"Review Round: Round {current_review_round} of {max_review_rounds}\n"
             f"{repo_header}"
             f"\n"
+            f"{native_binding}"
             f"Description:\n{description or 'No description provided.'}\n\n"
             f"Workspace: {workdir}\n"
             f"Git Branch: {branch_name or 'main'}\n\n"
@@ -664,22 +732,22 @@ def spawn_agent_worker(
             f"{automerge_reviewer_block}"
             f"{reviewer_tracked_dispatch_block}"
             f"Your goal as Reviewer:\n"
-            f"1. Examine the Pull Request branch changes ({branch_name or 'main'}) for correctness, edge cases, test coverage, and security (review the pre-digested diff above).\n"
+            f"1. Examine the {review_subject} for correctness, edge cases, test coverage, and security (review the pre-digested diff above).\n"
             f"2. Apply Ponytail Anti-Overengineering Review (7-Rung Ladder of Laziness) & Diff Hygiene Scorecard:\n"
             f"   - Diff Scope & Hygiene (Rung 7): Check the Diff Hygiene Scorecard above; if the diff preview was truncated, inspect remaining files via `git diff` before approving. Reject drive-by reformatting, unrelated changes, or leftover debug code.\n"
             f"   - Dependency Veto (Rungs 3 & 5): Reject newly added packages if standard library or existing packages suffice.\n"
             f"   - Simplicity & YAGNI (Rungs 1 & 6): Reject premature abstractions, unnecessary wrappers, single-caller factories, tautological mock-only tests, and deep nesting.\n"
             f"3. Run automated test suites and linters in your workspace ({workdir}).\n"
-            f'4. Submit your review feedback on GitHub as a comment (`gh pr review --comment -b "[AI:zf-reviewer] [Reviewer Feedback] ..."` or inline via `gh api`). Do not use `--approve` or `--request-changes` as GitHub prevents authors/tokens from approving their own PRs.\n'
-            f'   - AI ATTRIBUTION: Every GitHub comment or review you post (review bodies, `gh pr comment`, inline `gh api` comments) MUST begin with `[AI:zf-reviewer]` (e.g. `"[AI:zf-reviewer] [Reviewer Feedback] Round {current_review_round}: ..."`) so humans can distinguish agent output. Do not strip the `[AI:zf-builder]` prefix from the auto-opened PR title or body.\n'
+            f"4. {submit_review}\n"
+            f'   - AI ATTRIBUTION: Every GitHub comment or review you post MUST begin with `[AI:zf-reviewer]` (e.g. `"[AI:zf-reviewer] [Reviewer Feedback] Round {current_review_round}: ..."`) so humans can distinguish agent output. Do not strip the `[AI:zf-builder]` prefix from the auto-opened PR title or body.\n'
             f"5. Continuous Learning & Repository Knowledge:\n"
             f"   - If you catch a recurring mistake, testing gotcha, or project convention that future tasks should follow, record it!\n"
             f"   - In your review comment or summary, include a line: `GOTCHA: <rule>` or `CONVENTION: <rule>` (the system will auto-record it).\n"
             f"   - Or write the rule to {rule_file} and run: `hermes zerofactory memory add --board {board_slug or 'default'} --content-file {rule_file} --category <gotcha|convention>`.\n"
             f"6. When finished, record ONE verdict with `hermes zerofactory block {task_id} --reason ...`:\n"
-            f"   - Defects remain (in ANY round, including Round {max_review_rounds}): run `hermes zerofactory block {task_id} --reason 'changes-requested'{execution_flag}` (never use `--reason 'approved'` while defects remain). The dispatcher owns the round budget: it routes Round 1 back to the builder and, at Round {max_review_rounds}, hands the merge decision to the review-cap arbiter, or parks the task Human blocked when arbitration is off. Never hand a defect to a human yourself.\n"
+            f"   - Defects remain (in ANY round, including Round {max_review_rounds}): run `hermes zerofactory block {task_id} --reason 'changes-requested'{execution_flag}{review_proof_flag}`{reviewer_fix_routing}\n"
             f"   - Code passes: {reviewer_approved_action}\n"
-            f"   - Code passes, but the repository requires a human's explicit merge authorization (check its AGENTS.md): do not record 'approved'. Post your comment with the sentence `No code changes requested.` and run `hermes zerofactory block {task_id} --reason 'human-gate'{execution_flag}`. The task then waits for the human merge decision instead of going back to the builder.\n"
+            f"{legacy_human_gate}"
             f"   - The `Review Round` header above is the only round count that applies. Earlier comments on this PR may say 'Round 2 of 2' or 'cap reached'; they were written under an older budget and are superseded.\n"
             f"7. Provide a clear review summary.\n"
         )

@@ -542,6 +542,9 @@ class _NativeReviewPublication:
     repository: tuple[str, str, str]
     branch: str
     head: str
+    pr_url: str
+    pull_number: int
+    target: str
 
 
 def _native_review_publication(cursor, row) -> _NativeReviewPublication | None:
@@ -576,7 +579,7 @@ def _native_review_publication(cursor, row) -> _NativeReviewPublication | None:
     remote = ("github.com", *identity[:2])
     if link is None or link[3] != target or _remote_repository_identity(link[2]) != remote:
         raise ValueError("board repository no longer matches the approved native publication")
-    return _NativeReviewPublication(remote, branch, head)
+    return _NativeReviewPublication(remote, branch, head, pr_url, identity[2], target)
 
 
 def _require_native_review_ref(
