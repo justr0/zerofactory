@@ -838,6 +838,7 @@ def _arrange_webapp_profile_db_collision(monkeypatch, tmp_path, native_root):
     (mirror / "desktop").mkdir(parents=True)
     (mirror / "desktop" / "plugin.js").touch()
     monkeypatch.setattr(hosts, "native_hermes_root", lambda: native_root)
+    monkeypatch.setattr(hosts, "_HERMES_SYSTEM_SCOPE", tmp_path / "etc" / "hermes")
     monkeypatch.setattr(
         hosts, "_webapp_launch", lambda _: (tmp_path / "hermes", tmp_path / "dist")
     )

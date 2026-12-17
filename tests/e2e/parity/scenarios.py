@@ -192,11 +192,11 @@ def settings_view(ctx: ScenarioContext) -> None:
 
 
 def sessions_view(ctx: ScenarioContext) -> None:
+    ctx.open()
+    ctx.page.get_by_role("button", name="🤖 Agents").click()
+    sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
+    ctx.expect(sessions_tab).to_be_visible()
     with ctx.expect_view_response("/sessions") as loaded:
-        ctx.open()
-        ctx.page.get_by_role("button", name="🤖 Agents").click()
-        sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
-        ctx.expect(sessions_tab).to_be_visible()
         sessions_tab.click()
     payload = _view_payload(loaded.value)
     sessions = payload.get("sessions")
@@ -218,9 +218,9 @@ def sessions_view(ctx: ScenarioContext) -> None:
     assert observed == expected, (
         f"Session {fixtures.SESSION_ID!r}: expected {expected!r}, got {observed!r}"
     )
-    ctx.expect(
-        ctx.page.get_by_title(fixtures.SESSION_TITLE, exact=True)
-    ).to_be_visible()
+    title = ctx.page.get_by_title(fixtures.SESSION_TITLE, exact=True)
+    ctx.expect(title).to_be_visible()
+    ctx.expect(title).to_have_text(fixtures.SESSION_TITLE, use_inner_text=True)
     ctx.expect(ctx.page.get_by_text(fixtures.SESSION_ID, exact=True)).to_be_visible()
     total = ctx.page.get_by_text("Total AI Sessions", exact=True)
     ctx.expect(total).to_be_visible()
