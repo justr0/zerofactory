@@ -180,6 +180,185 @@ blocked marker parks the task for human review. Zero Factory retains worktree,
 SQLite, timeout, reaping and recovery ownership; the adapter contract does not
 assume worker-specific session APIs.
 
+### Standalone Linux checkout worker (offline only)
+
+`native_worker.py` is a local CLI for running a command against a disposable
+checkout and handing that checkout to a successor. It does not integrate with
+the live dispatcher, board, dashboard, or Hermes Gateway. It is not a
+replacement for Hermes or a production worker backend. The sandbox has no host
+network, no host home, and no host cgroup access. Commands needing credentials,
+remote model calls, or network installs will not work.
+
+Run it only from an authenticated, trusted local administrator session. The
+CLI adds no login or authorization layer; the administrator controls the
+filesystem paths, delegated cgroup subtree, and which commands get a turn.
+Provide three pre-existing, separate directories: an empty private state
+directory (mode `0700`), an empty dedicated delegated cgroup-v2 child directory
+(not the mount root or a shared service cgroup), and an independent disposable
+checkout on a local POSIX filesystem. Do not use a checkout with bind mounts,
+submounts, externally shared hard links, special files, or host service
+sockets. Keep state, the delegated cgroup, and any input/output files outside
+the checkout. All processes that can write the checkout must coordinate through
+this broker; it cannot fence an editor, Gateway, or other host writer that
+bypasses it. A usable Linux cgroup-v2 delegation and trusted `/usr/bin/bwrap`
+with the required namespace support are mandatory; there is no unsandboxed
+fallback.
+
+From the project root, use the same paths for every call:
+
+```bash
+native=(python3 native_worker.py --state "$state" --cgroup "$cgroup" --workspace "$checkout")
+"${native[@]}" init
+"${native[@]}" status
+# Set incarnation and number from the JSON returned by init or status.
+"${native[@]}" --input "$prompt_file" --output "$log_file" run "$incarnation" "$number" -- \
+  /usr/bin/sh -c 'cat > /workspace/result'
+"${native[@]}" advance "$incarnation" "$number"
+```
+
+`run` admits one command per generation, in `/workspace`, and returns its exit
+status. `--input` supplies stdin and `--output` captures stdout and stderr;
+omitting either sends the corresponding streams to `/dev/null`. Use regular
+files without hard-link aliases outside the state, cgroup, and checkout
+directories. The output path must be new for each run; a failed launch can
+leave an empty output file. `advance` can run from a separate terminal while
+a worker is live. It seals the specified generation, kills and drains its
+cgroup (including detached children), then prints the next generation as
+JSON. A stale generation cannot run or advance again. If the old cgroup cannot
+be drained, no successor is issued. Leave the `native-worker` reservation
+directory in place. Remove it
+only when permanently retiring the broker, after all generation cgroups have
+been drained and removed.
+
+The real Linux acceptance test is opt-in. Point `ZF_NATIVE_TEST_CGROUP` at an
+empty disposable delegated subtree (never your session cgroup) and run
+`python3 -m pytest tests/unit/test_native_worker.py`. It creates and cleans up
+its own child cgroup and uses a temporary checkout.
+
+### Standalone Linux dispatch and packaging (offline only)
+
+`native_pipeline.py` is an opt-in, local dispatch-to-commit workflow. It
+does not use Hermes, providers, the existing dispatcher, or a task board.
+It never pushes, creates a pull request, or merges. Use the Linux sandbox
+prerequisites and the trusted local operator model from the checkout worker
+above, but reserve a **fresh** private state directory and dedicated delegated
+cgroup for this pipeline; do not reuse a `native_worker.py` binding.
+
+Prepare a disposable ordinary Git repository with its own `.git` directory
+and an existing baseline commit. Do not use a linked worktree or a checkout
+that shares Git metadata or objects with another repo. Start with a clean
+checkout: a successful package stages its contents, including any pre-existing
+changes. Do not let editors, Hermes, or other host processes write to the
+checkout while the pipeline owns it.
+
+```bash
+pipeline=(python3 native_pipeline.py --state "$state" --cgroup "$cgroup" --workspace "$checkout")
+"${pipeline[@]}" init
+# Set incarnation and builder_number from init's JSON; builder_number is 1.
+"${pipeline[@]}" --output "$dispatch_log" dispatch "$incarnation" "$builder_number" -- \
+  /usr/bin/sh -ec 'printf "%s\n" ready > result.txt'
+"${pipeline[@]}" --output "$package_log" package "$incarnation" "$builder_number" -- \
+  /usr/bin/sh -ec 'test "$(cat result.txt)" = ready'
+"${pipeline[@]}" status
+```
+
+`init` and `status` report `incarnation`, `number`, and `phase`. `dispatch`
+runs the supplied local command in `/workspace`. `package` takes the original
+builder ticket and requires a recorded successful dispatch. It seals and
+drains the builder's cgroup, including any detached processes, before admitting
+the packager in a separate cgroup. The required local check runs before staging
+or committing; choose a check that verifies the intended changes. On success,
+Git creates a local commit inside the sandbox with hooks disabled, and `status`
+reports `packaged`. A failed or unconfirmed check or commit does not establish
+packaging success; do not assume leftover files or even a local commit are a
+success receipt. Once a packaging command has been admitted, it cannot be
+retried on that ticket.
+
+For `dispatch` and `package`, `--input FILE` supplies stdin and
+`--output NEW_FILE` captures stdout and stderr. Omitted streams go to `/dev/null`. Use
+regular files outside the state directory, cgroup, and checkout, and a fresh
+output path for every invocation. To stop a run, use `cancel INCARNATION NUMBER`
+with the **current** ticket from `status`, not necessarily the original builder
+ticket. Cancel prevents further packaging immediately. `cancelling` means the
+drain was interrupted: retry `cancel` with the same ticket until it reports
+`cancelled`. A failed builder is drained without granting packaging; if the
+phase is `drain_required`, use `cancel` with the current ticket to finish cleanup.
+Inspect or discard an unsuccessful checkout separately; the pipeline is not
+a rollback mechanism. As with the checkout worker, leave the cgroup reservation
+in place until permanently retiring the binding.
+
+To run the real offline acceptance tests, point `ZF_NATIVE_TEST_CGROUP` at an
+empty disposable delegated subtree and run
+`python3 -m pytest tests/unit/test_native_pipeline.py`.
+
+### Native tasks on the Zero Factory board
+
+The scheduler's native lane is off by default. It runs the same offline
+dispatch-to-commit pipeline; the Hermes dashboard can display its progress,
+but Hermes is not required to execute it. The standalone dashboard displays
+the same status.
+
+1. Prepare a separate ordinary Git checkout, private state directory, and
+   delegated cgroup as described above. Keep the checkout outside the
+   factory's managed worktrees. Initialize the pipeline, but do not dispatch
+   from its standalone CLI.
+2. Create a new, human-held board task with no dependencies, previous worker,
+   checkout, or PR. Enroll it from the trusted scheduler host:
+
+   ```bash
+   python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
+     --workspace "$checkout" --state "$state" --cgroup "$cgroup" \
+     --builder-argv '["/usr/bin/sh","-ec","printf ready > result.txt"]' \
+     --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
+   ```
+
+3. Run the dispatcher with `ZEROFACTORY_NATIVE_DISPATCH=1` as the unprivileged
+   user that owns the binding and has access to its cgroup delegation.
+   Without this opt-in, native tasks stay parked rather than falling back
+   to a legacy worker.
+
+Inspect or stop a task using `python3 -m dispatcher.native_lane status` or
+`cancel` with `--db "$db" --task "$task_id"`. Cancellation is complete only
+after the broker drains the current generation. Do not move or recover a
+native task as a legacy task. A native package is a **local commit awaiting
+review**, not a pushed branch, PR, or completed merge. The dispatcher does not
+automatically publish packages or migrate existing tasks. Turning off native
+dispatch stops new claims; it does not cancel a run already claimed. Use
+`cancel` to drain a run.
+
+Use `python3 -m dispatcher.native_lane retire --db "$db" --task "$task_id"` to
+release a task you will not publish through the native lane. Retirement
+requires an exact, drained terminal result from the sandbox broker. It retains
+an audit record and leaves the board task on human hold. It does not release
+the native checkout for use as a legacy worktree. The account's native
+checkout reservations persist after reboot; a reservation does not make
+an old broker binding valid on the new boot.
+
+To send a package for human-gated review, first fetch the target branch in
+the board's trusted repository and run:
+
+```bash
+python3 -m dispatcher.native_publication prepare \
+  --db "$db" --task "$task_id" --repo-alias "$repo_alias"
+```
+
+Preparation reports the repository, target branch, base and head commits,
+and bundle SHA-256 without contacting GitHub. After approving those exact
+values, run `publish` with the same task and alias:
+
+```bash
+python3 -m dispatcher.native_publication publish \
+  --db "$db" --task "$task_id" --repo-alias "$repo_alias" \
+  --destination "$owner_repo" --base-branch "$target_branch" \
+  --base "$base_sha" --head "$head_sha" --artifact-sha256 "$bundle_sha256"
+```
+
+Publication requires Git and GitHub credentials in the trusted process,
+a matching target head on GitHub, and board auto-merge off. It never
+overwrites a different task branch. It queues the task for review only
+after verifying the open PR at the approved head. Publication does not
+authorize a merge.
+
 ---
 
 ## CLI Management

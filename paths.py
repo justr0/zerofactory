@@ -80,14 +80,27 @@ def repository_name_from_git_url(git_url: str) -> str:
 
 
 def resolve_local_git_checkout(path: str | Path) -> Path | None:
-    """Return the resolved path when ``path`` is a local Git checkout."""
+    """Return a local Git checkout only if it is available to legacy callers."""
     try:
         candidate = Path(path)
-        if candidate.is_dir() and (candidate / ".git").exists():
-            return candidate.resolve()
-    except Exception:
-        pass
-    return None
+        if not (candidate.is_dir() and (candidate / ".git").exists()):
+            return None
+        resolved = candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+    if __package__:
+        from .dispatcher.native_lane import reserved_native_workspace
+    else:
+        from dispatcher.native_lane import reserved_native_workspace
+
+    try:
+        reserved = reserved_native_workspace(resolved)
+    except OSError as error:
+        raise ValueError("Cannot verify native checkout ownership") from error
+    if reserved:
+        raise ValueError("Repository overlaps a reserved native checkout")
+    return resolved
 
 
 def normalize_assignee(assignee: str | None) -> str:

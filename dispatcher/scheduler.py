@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import copy_context
 from importlib import import_module
 
@@ -75,6 +75,7 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
+from .native_lane import native_owned, tick_native_lane
 from . import pipeline_observation as _pipeline
 from .process_manager import (
     _active_worker_db_identity,
@@ -104,6 +105,9 @@ from .worktree import (
     _checkout_owner_snapshot,
     _checkout_repository_link,
     _checkout_setup_assignee,
+    _matches_validated_checkout,
+    _native_review_publication,
+    _require_native_review_checkout,
     _task_checkout_lock_path,
 )
 from .worktree_provision import supports_durable_checkout_add
@@ -416,7 +420,25 @@ def _count_running_agent_tasks(
         _occupies_llm_worker_slot(row, db_path, previous_worker_pending)
         for row in rows
         if str(row["id"]) not in excluded_task_ids
+        and not native_owned(cursor, str(row["id"]))
     )
+
+
+def _legacy_running_counts(cursor: sqlite3.Cursor) -> tuple[dict[str, int], int]:
+    """Return per-board running counts and the count of running triage workers."""
+    running_per_board: dict[str, int] = {}
+    running_triage_workers = 0
+    rows = cursor.execute(
+        "SELECT id, board_slug, assignee FROM tasks WHERE status = 'running'"
+    ).fetchall()
+    for row in rows:
+        if native_owned(cursor, str(row["id"])):
+            continue
+        board = str(row["board_slug"] or "")
+        running_per_board[board] = running_per_board.get(board, 0) + 1
+        if row["assignee"] in ("zf-orchestrator", "zf-goldfish"):
+            running_triage_workers += 1
+    return running_per_board, running_triage_workers
 
 
 def _review_comment_identity_ids(comment: dict[str, Any]) -> set[str]:
@@ -936,6 +958,47 @@ def _spawn_claim_matches(row, assignee, execution_id):
     return isinstance(meta, dict) and meta.get("worker_execution_id") == execution_id
 
 
+@contextmanager
+def _native_review_launch(
+    cursor,
+    db_path,
+    task_id,
+    execution_id,
+    workspace,
+    repo,
+    publication,
+):
+    """Keep the checkout fence across the final proof and call to the worker launcher."""
+    if publication is None:
+        yield
+        return
+    with ExitStack() as fences:
+        try:
+            lock = _task_checkout_lock_path(cursor.connection, db_path, task_id)
+            if fences.enter_context(_checkout_file_lock(lock)) is None:
+                raise ValueError("native review checkout is busy")
+            _require_native_review_checkout(repo, Path(workspace), publication)
+            row = cursor.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if (
+                not _spawn_claim_matches(row, "zf-reviewer", execution_id)
+                or native_owned(cursor, task_id)
+                or _native_review_publication(cursor, row) != publication
+                or not _matches_validated_checkout(row["workspace_path"], workspace)
+            ):
+                raise ValueError("native review checkout claim changed before launch")
+        except (
+            OSError,
+            RuntimeError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+            ValueError,
+        ) as exc:
+            raise WorkerSpawnRejected(str(exc)) from exc
+        yield
+
+
 def _spawn_claim_retry_status(assignee: str, meta: dict[str, Any]) -> str:
     # Only autonomous recovery dispatches an orchestrator from todo. Ordinary
     # orchestrator claims come from triage, including elephant drafting.
@@ -1125,7 +1188,7 @@ def _quarantined_worker_rows(cursor, db_path):
         quarantined_assignee,
         _original_board,
     ) in tuple(_superseded_worker_quarantine.items()):
-        if identity != db_identity:
+        if identity != db_identity or native_owned(cursor, task_id):
             continue
         key = (
             (task_id, execution_id)
@@ -1254,6 +1317,8 @@ def _workerless_pending_handoff_tasks(
     """Return pending running handoffs with no persisted worker evidence."""
     workerless: dict[str, tuple[str, str]] = {}
     for task_id in pending_handoff_ids:
+        if native_owned(cursor, task_id):
+            continue
         cursor.execute(
             "SELECT status, assignee, board_slug, worker_pid, metadata "
             "FROM tasks WHERE id = ?",
@@ -1289,11 +1354,13 @@ def _pending_handoff_workers_outside_running(
     ).fetchall()
     workers: dict[str, tuple[str, str]] = {}
     for row in rows:
+        task_id = str(row["id"])
+        if native_owned(cursor, task_id):
+            continue
         try:
             meta = json.loads(row["metadata"] or "{}")
         except (TypeError, ValueError):
             meta = {}
-        task_id = str(row["id"])
         if (
             isinstance(meta, dict)
             and meta.get("reviewer_handoff_pending")
@@ -1724,6 +1791,8 @@ def _load_superseded_worker_stops(cursor: sqlite3.Cursor, db_path: Path) -> None
     uncertain_task_ids: set[str] = set()
     for row in cursor.fetchall():
         task_id = str(row["id"])
+        if native_owned(cursor, task_id):
+            continue
         try:
             meta = json.loads(row["metadata"] or "{}")
         except (TypeError, ValueError):
@@ -1774,11 +1843,14 @@ def _load_superseded_worker_stops(cursor: sqlite3.Cursor, db_path: Path) -> None
         "ORDER BY created_at DESC, rowid DESC"
     )
     for row in cursor.fetchall():
+        task_id = str(row["task_id"])
+        if native_owned(cursor, task_id):
+            continue
         execution_id = row["worker_execution_id"]
         if not isinstance(execution_id, str) or not execution_id:
-            uncertain_task_ids.add(str(row["task_id"]))
+            uncertain_task_ids.add(task_id)
             continue
-        key = (db_identity, str(row["task_id"]), execution_id)
+        key = (db_identity, task_id, execution_id)
         if row["state"] == "reserved" and _reclaim_prior_boot_reservation(
             cursor, row, current_boot_id, int(time.time()), db_path
         ):
@@ -2042,7 +2114,7 @@ def _retry_superseded_worker_stops(
         original_board,
     ) in tuple(_superseded_worker_quarantine.items()):
         db_scope, task_id, _execution_key = key
-        if db_scope != db_identity:
+        if db_scope != db_identity or native_owned(cursor, task_id):
             continue
         row = cursor.execute(
             "SELECT status, metadata FROM tasks WHERE id = ?", (task_id,)
@@ -2168,11 +2240,20 @@ def _reap_active_workers_excluding(
             ):
                 reaper_handoff_exclusions.discard(task_id)
 
+    reaper_exclusions = reaper_handoff_exclusions | quarantined_task_ids
+    rows = cursor.execute(
+        "SELECT id FROM tasks WHERE status IN ('running', 'triage')"
+    ).fetchall()
+    for (row_id,) in rows:
+        task_id = str(row_id)
+        if native_owned(cursor, task_id):
+            reaper_exclusions.add(task_id)
+
     return _disp.reap_active_workers(
         cursor,
         now,
         db_path=db_path,
-        excluded_task_ids=reaper_handoff_exclusions | quarantined_task_ids,
+        excluded_task_ids=reaper_exclusions,
         post_commit_callbacks=post_commit_callbacks,
     )
 
@@ -2350,6 +2431,8 @@ def _recover_pending_reviewer_handoffs(
     recovered = 0
     for row in cursor.fetchall():
         task_id = str(row["id"])
+        if native_owned(cursor, task_id):
+            continue
         try:
             meta = json.loads(row["metadata"] or "{}")
         except (TypeError, ValueError):
@@ -2612,6 +2695,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
     unblocked = 0
     promoted = 0
     dispatched = 0
+    native_claimed = 0
     prs_opened = 0
     reaped = 0
     scans_triggered = 0
@@ -2649,6 +2733,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
             with sqlite3.connect(str(db_path), timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout=15000;")
                 conn.row_factory = sqlite3.Row
+                if lock_fd is not None and not conn.in_transaction:
+                    native_claimed = tick_native_lane(conn, db_path)
                 cursor = conn.cursor()
                 _load_superseded_worker_stops(cursor, db_path)
                 quarantined_verdicts_ready = _retry_superseded_worker_stops(
@@ -2697,6 +2783,9 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                     )
                 """)
                 for row in cursor.fetchall():
+                    task_id = str(row["id"])
+                    if native_owned(cursor, task_id):
+                        continue
                     try:
                         row_meta = json.loads(row["metadata"] or "{}")
                     except (TypeError, ValueError):
@@ -2727,13 +2816,16 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         )
                     ):
                         continue
-                    if not _recover_review_checkout_fence(
-                        conn, str(row["id"]), db_path
-                    ):
+                    if not _recover_review_checkout_fence(conn, task_id, db_path):
                         continue
                     owns_unblock_transaction = not conn.in_transaction
                     if owns_unblock_transaction:
                         conn.execute("BEGIN IMMEDIATE")
+                    # Enrollment takes the same writer lock but not the scheduler flock.
+                    if native_owned(cursor, task_id):
+                        if owns_unblock_transaction:
+                            conn.rollback()
+                        continue
                     try:
                         transition_task(
                             conn,
@@ -2796,10 +2888,12 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 pending_handoff_workers = _pending_handoff_workers_outside_running(
                     cursor, db_path
                 )
-                cursor.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'")
+                running_per_board, running_triage_workers = _legacy_running_counts(
+                    cursor
+                )
                 active_count = max(
                     0,
-                    cursor.fetchone()[0]
+                    sum(running_per_board.values())
                     - len(workerless_handoffs)
                     + len(pending_handoff_workers),
                 )
@@ -2852,11 +2946,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 except Exception:
                     board_max_running = {}
 
-                running_per_board: dict[str, int] = {}
-                for rc_row in cursor.execute(
-                    "SELECT board_slug, COUNT(*) AS cnt FROM tasks WHERE status = 'running' GROUP BY board_slug"
-                ).fetchall():
-                    running_per_board[str(rc_row["board_slug"] or "")] = rc_row["cnt"]
                 for board_slug, _assignee in workerless_handoffs.values():
                     running_per_board[board_slug] = max(
                         0, running_per_board.get(board_slug, 0) - 1
@@ -2899,11 +2988,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         )
 
                 if active_count < max_active_tasks and llm_workers < max_llm_workers:
-                    cursor.execute(
-                        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND assignee IN ('zf-orchestrator', 'zf-goldfish')"
-                    )
                     running_triage_workers = (
-                        cursor.fetchone()[0]
+                        running_triage_workers
                         - sum(
                             assignee in ("zf-orchestrator", "zf-goldfish")
                             for _board_slug, assignee in workerless_handoffs.values()
@@ -3005,6 +3091,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         ):
                             break
                         task_id = str(row["id"])
+                        if native_owned(cursor, task_id):
+                            continue
                         if task_id in quarantined_task_ids:
                             log_step_state(
                                 "dispatch",
@@ -3157,6 +3245,15 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             )
                             continue
 
+                        native_review = None
+                        if assignee == "zf-reviewer":
+                            try:
+                                native_review = _native_review_publication(cursor, row)
+                            except (sqlite3.Error, ValueError) as exc:
+                                log_step_state(
+                                    "dispatch", task_id, "deferred", str(exc)
+                                )
+                                continue
                         needs_fresh_checkout = _LEGACY_REVIEW_CAP_CHECKOUT in cand_meta
                         if "pending_checkout_add" in cand_meta:
                             conn.commit()
@@ -3200,17 +3297,21 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                     continue
                                 row, cand_meta = refreshed
                                 branch_name = row["branch_name"]
-                            elif needs_fresh_checkout:
-                                continue  # A retained checkout is never dispatchable.
+                            elif needs_fresh_checkout or native_review is not None:
+                                continue  # A failed guarded setup never authorizes dispatch.
                             else:
                                 # A failed add can still create the old path. Only
                                 # a successful setup can make that path usable.
                                 workspace_path = None
 
+                        repo_for_task = None
                         if (
                             workspace_path
                             and Path(workspace_path).exists()
-                            and not os.environ.get("ZEROFACTORY_SKIP_GIT")
+                            and (
+                                native_review is not None
+                                or not os.environ.get("ZEROFACTORY_SKIP_GIT")
+                            )
                         ):
                             repo_for_task, failed = _resolve_task_repo(
                                 _disp, cursor, row, repo_alias, "dispatch"
@@ -3225,6 +3326,25 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 "dispatch",
                             )
                             if not workspace_path:
+                                continue
+                        if native_review is not None:
+                            try:
+                                if repo_for_task is None or not workspace_path:
+                                    raise ValueError(
+                                        "native publication has no reviewer checkout"
+                                    )
+                                _require_native_review_checkout(
+                                    repo_for_task, Path(workspace_path), native_review
+                                )
+                            except (
+                                OSError,
+                                RuntimeError,
+                                subprocess.SubprocessError,
+                                ValueError,
+                            ) as exc:
+                                log_step_state(
+                                    "dispatch", task_id, "deferred", str(exc)
+                                )
                                 continue
 
                         if (
@@ -3408,19 +3528,28 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         conn.commit()
 
                         try:
-                            pid, session_id = _disp.spawn_agent_worker(
+                            with _native_review_launch(
+                                cursor,
+                                db_path,
                                 task_id,
-                                title,
-                                description,
-                                priority,
-                                assignee,
+                                execution_id,
                                 workspace_path,
-                                branch_name,
-                                board_slug=row["board_slug"],
-                                metadata=json.dumps(meta),
-                                repo_alias=repo_alias,
-                                db_path=db_path,
-                            )
+                                repo_for_task,
+                                native_review,
+                            ):
+                                pid, session_id = _disp.spawn_agent_worker(
+                                    task_id,
+                                    title,
+                                    description,
+                                    priority,
+                                    assignee,
+                                    workspace_path,
+                                    branch_name,
+                                    board_slug=row["board_slug"],
+                                    metadata=json.dumps(meta),
+                                    repo_alias=repo_alias,
+                                    db_path=db_path,
+                                )
                             recovered_identity_for_spawn = None
                             if type(pid) is not int or pid <= 1:
                                 proc = _active_workers.get(task_id)
@@ -3928,6 +4057,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         if conn.in_transaction:
                             conn.commit()
                         task_id = str(row["id"])
+                        if native_owned(cursor, task_id):
+                            continue
                         if task_id in pending_handoff_attempted:
                             continue
                         if (
@@ -4506,14 +4637,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                     ):
                         llm_workers += 1
 
-                cursor.execute(
-                    "SELECT board_slug, COUNT(*) AS cnt FROM tasks "
-                    "WHERE status = 'running' GROUP BY board_slug"
-                )
-                running_per_board = {
-                    str(row["board_slug"] or ""): row["cnt"]
-                    for row in cursor.fetchall()
-                }
+                running_per_board, _ = _legacy_running_counts(cursor)
                 cursor.execute(
                     "SELECT id FROM tasks WHERE status = 'running' "
                     "AND metadata LIKE '%reviewer_handoff_pending%'"
@@ -4702,7 +4826,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
             # once per interval; any change logs immediately.
             log_step_state("dispatch_cycle", None, "done", cycle_summary)
 
-            return {
+            result = {
                 "ok": True,
                 "unblocked": unblocked,
                 "promoted": promoted,
@@ -4712,6 +4836,9 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                 "scans_triggered": scans_triggered,
                 "message": f"Dispatch cycle complete: {cycle_summary}.",
             }
+            if native_claimed:
+                result["native_claimed"] = native_claimed
+            return result
         except Exception as e:
             _log.error("Error during dispatch cycle: %s", e)
             return {"ok": False, "error": str(e)}
@@ -6504,7 +6631,6 @@ def _poll_pr_and_route_review_impl(
     verdict routing (blocked_reason_type code or GitHub reviewDecision).
     """
     _disp = _d()
-    from .worktree import _matches_validated_checkout
 
     if "pending_checkout_add" in meta:
         return True  # Only the owning provisioning lane may consume this row.
@@ -6512,6 +6638,11 @@ def _poll_pr_and_route_review_impl(
     task_id = str(row["id"])
     if not _recover_review_checkout_fence(conn, task_id, db_path):
         log_step_state("pr_poll", task_id, "deferred", "checkout refresh in progress")
+        return True
+    try:
+        native_review = _native_review_publication(cursor, row)
+    except (sqlite3.Error, ValueError) as exc:
+        log_step_state("pr_poll", task_id, "deferred", str(exc))
         return True
     title = row["title"]
     assignee = row["assignee"]
@@ -6765,7 +6896,8 @@ def _poll_pr_and_route_review_impl(
         else None
     )
     pinned_poll = (
-        operator_hold
+        native_review is not None
+        or operator_hold
         or pending_fix is not None
         or pending_refresh is not None
         or isinstance(pending_park, dict)
@@ -6961,6 +7093,32 @@ def _poll_pr_and_route_review_impl(
                 and _owns_committed_snapshot(conn, *_review_poll_snapshot(owned_row))
                 and not _has_registered_worker_for_db(task_id, owner_db)
             )
+
+    def _hold_native_review(
+        review_meta: dict[str, Any],
+        reason: str,
+        *,
+        record_followup=None,
+    ) -> bool:
+        if row["status"] == "done" or not _stop_owned_review_worker(row):
+            return True
+        held = dict(
+            review_meta,
+            operator_pr_hold=True,
+            terminal_pr_cleanup=False,
+            blocked_reason=f"Native publication: {reason}; operator review required",
+            blocked_reason_type="human-gate",
+        )
+        with _package_checkout_fence(cursor, row, db_path), conn:
+            _persist_review_park(
+                cursor,
+                row,
+                held,
+                now,
+                record_followup=record_followup,
+                validate=lambda: not _has_registered_worker_for_db(task_id, owner_db),
+            )
+        return True
 
     def _refresh_builder_worktree(
         owned_row: sqlite3.Row | dict[str, Any],
@@ -7642,7 +7800,9 @@ def _poll_pr_and_route_review_impl(
         legacy_park_pr = meta.get("legacy_review_park_pr")
         # A pending FIX owns its accepted PR, not the task's saved URL or
         # the task branch. An unowned park intent cannot override either pin.
-        if pending_fix is not None:
+        if native_review is not None:
+            requested_pr_url = row["pr_url"]
+        elif pending_fix is not None:
             requested_pr_url = pending_fix.get("decision_pr_url")
             if _github_pr_identity(requested_pr_url) is None:
                 return True
@@ -7727,6 +7887,20 @@ def _poll_pr_and_route_review_impl(
         if pr_data is None:
             log_step_state("pr_poll", task_id, "skip", "Invalid PR response")
             return requested_pr_url is not None or pinned_poll
+        if native_review is not None and (
+            pr_data.get("state") not in ("OPEN", "MERGED", "CLOSED")
+            or pr_data.get("url") != row["pr_url"]
+            or pr_data.get("headRefOid") != native_review.head
+            or pr_data.get("headRefName") != native_review.branch
+            or pr_data.get("isCrossRepository") is not False
+        ):
+            log_step_state(
+                "pr_poll",
+                task_id,
+                "deferred",
+                "PR no longer matches the approved native publication",
+            )
+            return True
         renamed_from = None
         if requested_pr_url is not None:
             requested_identity = _github_pr_identity(requested_pr_url)
@@ -7880,6 +8054,24 @@ def _poll_pr_and_route_review_impl(
             )
             return True
         _check_poll_owner()
+
+        if (
+            native_review is not None
+            and pr_state == "OPEN"
+            and not (terminal_only or operator_hold)
+        ):
+            if mergeable == "CONFLICTING":
+                return _hold_native_review(meta, "PR has merge conflicts")
+            if (
+                pending_fix is not None
+                or pending_refresh is not None
+                or "pr_conflict_checkout_journal" in meta
+                or "review_fix_checkout_journal" in meta
+                or _cap_arb.is_arbitration_park(
+                    meta, status=row["status"], assignee=assignee
+                )
+            ):
+                return _hold_native_review(meta, "automatic revision is not authorized")
 
         stale_fix_checkout = False
         if pending_fix is not None:
@@ -8673,7 +8865,7 @@ def _poll_pr_and_route_review_impl(
                 "skip",
                 f"assignee={assignee} owns task (status={row['status']}, awaiting_pr={bool(meta.get('awaiting_pr'))}); verdict routing deferred",
             )
-            return False
+            return native_review is not None
 
         _check_package_snapshot(cursor, row)
         new_pr_comments = _unprocessed_feedback()
@@ -8894,6 +9086,12 @@ def _poll_pr_and_route_review_impl(
                 and reviewer_orphan_recovered
             )
         ):
+            if native_review is not None:
+                return _hold_native_review(
+                    task_meta,
+                    "review changes requested",
+                    record_followup=lambda _changed: _record_comments(),
+                )
 
             def _record_feedback_memory() -> None:
                 for c in new_pr_comments:
@@ -9295,7 +9493,10 @@ def _poll_pr_and_route_review_impl(
                 tags_val = []
 
             task_dict = {"tags": tags_val, "metadata": task_meta}
-            automerge_active = _disp.is_task_automerge_enabled(task_dict, board_dict)
+            automerge_active = (
+                native_review is None
+                and _disp.is_task_automerge_enabled(task_dict, board_dict)
+            )
 
             # GitHub's merge rules are never bypassed: while a review still
             # requests changes, an approval park does not auto-merge, and a
@@ -9515,7 +9716,7 @@ def _poll_pr_and_route_review_impl(
             "no_verdict",
             f"state={pr_state} decision={decision or '-'} blocked_type={blocked_type} new_comments={len(new_pr_comments)}; no routing action",
         )
-        return False
+        return native_review is not None
     except _PackageCheckoutChanged as exc:
         conn.rollback()
         log_step_state("pr_poll", task_id, "skip", str(exc))

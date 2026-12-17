@@ -163,8 +163,8 @@ def resolve_board_repo_path(board: dict[str, Any]) -> Path | None:
             candidates.append(board_repos_dir / cname)
 
     for cand in candidates:
-        if cand.is_dir() and (cand / ".git").exists():
-            return cand.resolve()
+        if checkout := resolve_local_git_checkout(cand):
+            return checkout
 
     return None
 
@@ -232,8 +232,8 @@ def resolve_task_repo_path(
                         return local_checkout
                 if repo_alias:
                     alias_checkout = _get_board_repos_dir(board_slug) / repo_alias
-                    if alias_checkout.is_dir() and (alias_checkout / ".git").exists():
-                        return alias_checkout.resolve()
+                    if checkout := resolve_local_git_checkout(alias_checkout):
+                        return checkout
                     raise ValueError(
                         f"repository alias '{repo_alias}' is linked to board "
                         f"'{board_slug}' but has no usable checkout"
@@ -250,8 +250,8 @@ def resolve_task_repo_path(
 
                 if board_slug and alias:
                     w_repo = _get_board_repos_dir(board_slug) / alias
-                    if w_repo.exists() and (w_repo / ".git").exists():
-                        return w_repo
+                    if checkout := resolve_local_git_checkout(w_repo):
+                        return checkout
         except ValueError:
             raise
         except Exception:
@@ -260,20 +260,20 @@ def resolve_task_repo_path(
     # 2. If tenant path is provided
     if tenant:
         t_path = Path(os.path.expanduser(tenant))
-        if t_path.is_absolute() and t_path.exists() and (t_path / ".git").exists():
-            return t_path
+        if t_path.is_absolute() and (checkout := resolve_local_git_checkout(t_path)):
+            return checkout
 
     # 3. Check ~/.zerofactory/workspaces/<board_slug>/repos if board_slug provided
     if board_slug:
         b_repos = _get_board_repos_dir(board_slug)
         if repo_alias:
             w_repo = b_repos / repo_alias
-            if w_repo.is_dir() and (w_repo / ".git").exists():
-                return w_repo
+            if checkout := resolve_local_git_checkout(w_repo):
+                return checkout
         if b_repos.is_dir():
             for sub in b_repos.iterdir():
-                if sub.is_dir() and (sub / ".git").exists():
-                    return sub
+                if checkout := resolve_local_git_checkout(sub):
+                    return checkout
 
 
 _PENDING_CHECKOUT_ADD = "pending_checkout_add"
@@ -537,6 +537,95 @@ def _checkout_target_branch(cursor, board_slug, repo_alias):
     return None
 
 
+@dataclass(frozen=True)
+class _NativeReviewPublication:
+    repository: tuple[str, str, str]
+    branch: str
+    head: str
+
+
+def _native_review_publication(cursor, row) -> _NativeReviewPublication | None:
+    """Load the immutable publication, refusing to adopt a different PR or repository."""
+    from .scheduler import _github_pr_identity, _remote_repository_identity
+
+    try:
+        receipt = cursor.execute(
+            "SELECT board_slug, repo_alias, repository, target_branch, task_branch, "
+            "head_sha, pr_url FROM native_publications WHERE task_id = ?",
+            (row["id"],),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: native_publications":
+            return None
+        raise
+    if receipt is None:
+        return None
+
+    board, alias, repository, target, branch, head, pr_url = receipt
+    identity = _github_pr_identity(pr_url)
+    if (
+        (board, alias, branch, pr_url)
+        != (row["board_slug"], row["repo_alias"], row["branch_name"], row["pr_url"])
+        or branch != f"task/{row['id']}"
+        or re.fullmatch(r"[0-9a-f]{40}", head) is None
+        or identity is None
+        or "/".join(identity[:2]) != repository.lower()
+    ):
+        raise ValueError("task no longer matches the approved native publication")
+    link = _checkout_repository_link(cursor, board, alias)
+    remote = ("github.com", *identity[:2])
+    if link is None or link[3] != target or _remote_repository_identity(link[2]) != remote:
+        raise ValueError("board repository no longer matches the approved native publication")
+    return _NativeReviewPublication(remote, branch, head)
+
+
+def _require_native_review_ref(
+    repo: Path, publication: _NativeReviewPublication, run_git=subprocess.run,
+) -> None:
+    from .scheduler import _remote_repository_identity
+
+    ref = f"refs/heads/{publication.branch}"
+    options = {
+        "cwd": repo, "capture_output": True, "text": True, "timeout": 5,
+        "env": {**git_subprocess_env(), "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"},
+    }
+    origin = run_git(["git", "remote", "get-url", "--all", "origin"], **options)
+    urls = origin.stdout.splitlines()
+    if (
+        origin.returncode or len(urls) != 1
+        or _remote_repository_identity(urls[0]) != publication.repository
+    ):
+        raise ValueError("local repository does not match the approved native publication")
+    symbolic = run_git(["git", "symbolic-ref", "--quiet", "--no-recurse", ref], **options)
+    current = run_git(["git", "show-ref", "--verify", "--hash", ref], **options)
+    if symbolic.returncode != 1 or current.returncode or current.stdout.strip() != publication.head:
+        raise ValueError("local task branch is missing or moved from the approved native head")
+    kind = run_git(["git", "cat-file", "-t", publication.head], **options)
+    if kind.returncode or kind.stdout.strip() != "commit":
+        raise ValueError("approved native head is not a local commit")
+
+
+def _require_native_review_checkout(
+    repo: Path, checkout: Path, publication: _NativeReviewPublication, run_git=subprocess.run,
+) -> None:
+    _require_native_review_ref(repo, publication, run_git)
+    if not _reusable_primary_checkout(repo, checkout, publication.branch, head=publication.head):
+        raise ValueError("review checkout HEAD does not match the approved native publication")
+
+
+def _run_native_review_add(repo, publication, run_git, command, **options):
+    adding = command[:3] == ["git", "worktree", "add"]
+    if adding or command[:2] == ["git", "read-tree"]:
+        _require_native_review_ref(repo, publication, run_git)
+        options["env"] = {
+            **options["env"], "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+        }
+    if adding:
+        # Git must never create a branch by guessing a remote-tracking ref.
+        command = [*command[:3], "--no-guess-remote", *command[3:]]
+    return run_git(command, **options)
+
+
 def _checkout_base_commit(repo, default_branch, run_git):
     for ref in (
         f"refs/remotes/origin/{default_branch}",
@@ -586,7 +675,8 @@ def _provision_primary_checkout(
     run_git,
     *,
     purpose=None,
-):
+    native_review=None,
+ ):
     if cursor.connection.in_transaction:
         raise ValueError("new primary checkout deferred until caller commits")
     ref = f"refs/heads/{branch}"
@@ -630,11 +720,12 @@ def _provision_primary_checkout(
             raise ValueError("claimed checkout repository was replaced")
         _require_checkout_attempt(cursor, task_id, owner, pending)
         require_repository()
-        default_branch = _d().sync_repo_main(repo, default_branch=target_branch)
-        if not _same_repository(plan, run_git):
-            raise ValueError("claimed checkout repository changed during synchronization")
-        ref_args = _checkout_add_ref_args(repo, branch, default_branch, run_git)
-        plan = replace(plan, start_oid=ref_args[2] if len(ref_args) == 3 else None)
+        if native_review is None:
+            default_branch = _d().sync_repo_main(repo, default_branch=target_branch)
+            if not _same_repository(plan, run_git):
+                raise ValueError("claimed checkout repository changed during synchronization")
+            ref_args = _checkout_add_ref_args(repo, branch, default_branch, run_git)
+            plan = replace(plan, start_oid=ref_args[2] if len(ref_args) == 3 else None)
         raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
         pending = {key: value for key, value in pending.items() if key != "destination"}
         pending.update(plan=asdict(plan), phase="preparing")
@@ -660,6 +751,8 @@ def _provision_primary_checkout(
     intent = CheckoutAddIntent(**pending["intent"])
     if (intent.repo, intent.checkout, intent.branch_ref) != (str(repo), str(checkout), ref) or intent.detached_oid:
         raise ValueError("pending checkout no longer matches the primary destination")
+    if native_review is not None and intent.start_oid is not None:
+        raise ValueError("native reviewer cannot create the task branch")
     if phase == "adding":
         _require_checkout_attempt(cursor, task_id, owner, pending)
         require_repository()
@@ -667,6 +760,10 @@ def _provision_primary_checkout(
         proof = add_locked_checkout(intent, ref_args, run_git=run_git)
         if not proof.locked:
             raise ValueError("unpublished checkout add has already lost its lock")
+        if native_review is not None and (
+            _review_git_output(checkout, "rev-parse", "--verify", "HEAD") != native_review.head
+        ):
+            raise ValueError("new review checkout HEAD does not match the approved native publication")
         raw, meta = _require_checkout_attempt(cursor, task_id, owner, pending)
         published_owner = [*owner[:-3], "dir", str(checkout), branch]
         pending = {
@@ -713,13 +810,16 @@ def _normalize_checkout_assignee(cursor, task_id, owner, raw, assignee, *, fallb
             raise ValueError("checkout owner changed before assignee normalization")
 
 
-def _reusable_primary_checkout(repo: Path, checkout: Path, branch: str) -> bool:
+def _reusable_primary_checkout(
+    repo: Path, checkout: Path, branch: str, *, head: str | None = None,
+) -> bool:
     if (checkout / ".git").is_symlink() or not (checkout / ".git").is_file():
         return False
     result = subprocess.run(
         [
             "git", "rev-parse", "--path-format=absolute", "--show-toplevel",
-            "--absolute-git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD",
+            "--absolute-git-dir", "--git-common-dir", *(["HEAD"] if head is not None else []),
+            "--symbolic-full-name", "HEAD",
         ],
         cwd=checkout,
         env=git_subprocess_env(),
@@ -727,9 +827,12 @@ def _reusable_primary_checkout(repo: Path, checkout: Path, branch: str) -> bool:
         text=True,
         timeout=5,
     )
-    if result.returncode != 0 or len(result.stdout.splitlines()) != 4:
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or len(lines) != (4 if head is None else 5):
         return False
-    top, git_dir, common, head = result.stdout.splitlines()
+    top, git_dir, common, *actual_head, actual_branch = lines
+    if head is not None and actual_head != [head]:
+        return False
     shared = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
         cwd=repo,
@@ -743,7 +846,7 @@ def _reusable_primary_checkout(repo: Path, checkout: Path, branch: str) -> bool:
         and Path(top) == checkout
         and Path(common) == Path(shared.stdout.strip())
         and Path(git_dir).parent == Path(common) / "worktrees"
-        and head == f"refs/heads/{branch}"
+        and actual_branch == f"refs/heads/{branch}"
         and not os.path.lexists(Path(git_dir) / "locked")
         and (Path(git_dir) / (Path(git_dir) / "gitdir").read_text().rstrip("\r\n")).resolve()
         == checkout / ".git"
@@ -771,6 +874,7 @@ def setup_worktree(
     _before_finish: Callable[[Path, dict[str, str]], Callable[[str], None]] | None = None,
 ) -> str | None:
     """Provision an ordinary checkout or refresh under the caller's review fence."""
+    from .native_lane import native_owned
 
     if (review_refresh_owner is None) != (review_refresh_journal is None) or (
         review_refresh_owner is not None and (checkout_fence_fd is None or persist)
@@ -804,6 +908,14 @@ def setup_worktree(
             eligible = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if eligible is None or eligible["id"] != task_id:
             raise ValueError("checkout eligibility snapshot belongs to a different task")
+        native_review = (
+            _native_review_publication(cursor, eligible)
+            if eligible["assignee"] == "zf-reviewer" or assignee == "zf-reviewer" else None
+        )
+        if native_review is not None and (
+            not persist or assignee != "zf-reviewer" or eligible["assignee"] != "zf-reviewer"
+        ):
+            raise ValueError("native publication requires an ordinary reviewer checkout")
         expected_metadata = eligible["metadata"]
         eligible_meta = json.loads(expected_metadata or "{}")
         if not isinstance(eligible_meta, dict):
@@ -835,6 +947,8 @@ def setup_worktree(
     if os.environ.get("ZEROFACTORY_SKIP_GIT"):
         if persist and not has_pending and not guarded and _before_finish is None:
             try:
+                if native_owned(cursor, task_id):
+                    return None
                 _normalize_checkout_assignee(
                     cursor, task_id, expected_owner, expected_metadata, assignee,
                     fallback=fallback_assignee,
@@ -885,17 +999,21 @@ def setup_worktree(
     fences = ExitStack()
     try:
         repo_path = repo_path.resolve(strict=True)
-        if checkout_fence_fd is None:
+        acquire_checkout_fence = checkout_fence_fd is None
+        if acquire_checkout_fence:
             fence = _task_checkout_lock_path(cursor.connection, db_path, task_id)
             checkout_fence_fd = fences.enter_context(_checkout_file_lock(fence))
             if checkout_fence_fd is None:
                 raise ValueError("task checkout is already being provisioned")
-            if cursor.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'zf_checkout_fences'"
-            ).fetchone() and cursor.execute(
-                "SELECT 1 FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
-            ).fetchone():
-                return None
+        # Enrollment shares this fence without changing the legacy task snapshot.
+        if native_owned(cursor, task_id):
+            return None
+        if acquire_checkout_fence and cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'zf_checkout_fences'"
+        ).fetchone() and cursor.execute(
+            "SELECT 1 FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
+        ).fetchone():
+            return None
         owner, raw, meta = _checkout_owner(cursor, task_id, guarded=strict_owner)
         if owner != expected_owner or raw != expected_metadata:
             raise ValueError("task eligibility changed before checkout setup")
@@ -906,6 +1024,10 @@ def setup_worktree(
         if _checkout_repository_link(cursor, board_slug, repo_alias) != repository_link:
             raise ValueError("linked repository changed before checkout setup")
         run_checkout_git = partial(_run_fenced_checkout_git, checkout_fence_fd)
+        run_primary_git = run_checkout_git
+        if native_review is not None:
+            _require_native_review_ref(repo_path, native_review, run_checkout_git)
+            run_primary_git = partial(_run_native_review_add, repo_path, native_review, run_checkout_git)
         if (
             (has_pending or strict_owner or review_refresh_journal is not None)
             and not supports_durable_checkout_add(repo_path)
@@ -1000,8 +1122,9 @@ def setup_worktree(
             durable = has_pending or (
                 new_checkout and (guarded or supports_durable_checkout_add(repo_path))
             )
+            expected_head = native_review.head if native_review is not None else None
             if not has_pending and not new_checkout and not _reusable_primary_checkout(
-                repo_path, worktree_dir, branch_name,
+                repo_path, worktree_dir, branch_name, head=expected_head,
             ):
                 raise ValueError("existing primary destination is not a live task checkout")
             if durable:
@@ -1012,7 +1135,7 @@ def setup_worktree(
                 owner, journal, default_branch, intent, proof = _provision_primary_checkout(
                     cursor, task_id, owner, raw, meta, repo_path, worktree_dir,
                     branch_name, target_branch, (board_slug, repo_alias, repository_link),
-                    run_checkout_git, purpose=purpose,
+                    run_primary_git, purpose=purpose, native_review=native_review,
                 )
                 primary_identity = None
                 if provision_inventory or _before_finish is not None:
@@ -1028,21 +1151,28 @@ def setup_worktree(
                 if not finish_checkout_add(intent, proof, run_git=run_checkout_git):
                     raise ValueError("cannot confirm unlock of the exact published checkout")
                 _remember_provision(worktree_dir, primary_identity)
-            if default_branch is None and (assignee == "zf-builder" or not durable):
+            if native_review is None and default_branch is None and (
+                assignee == "zf-builder" or not durable
+            ):
                 default_branch = _d().sync_repo_main(repo_path, default_branch=target_branch)
             if new_checkout and not durable:
                 # The platform cannot release a locked add by proven identity.
                 worktree_dir.parent.mkdir(parents=True, exist_ok=True)
-                *options, ref = _checkout_add_ref_args(
-                    repo_path, branch_name, default_branch, run_checkout_git,
-                )
+                if native_review is None:
+                    *options, ref = _checkout_add_ref_args(
+                        repo_path, branch_name, default_branch, run_checkout_git,
+                    )
+                else:
+                    options, ref = [], branch_name
                 if os.path.lexists(worktree_dir):
                     raise ValueError("primary destination appeared during setup")
-                run_checkout_git(
+                run_primary_git(
                     ["git", "worktree", "add", *options, "--", str(worktree_dir), ref],
                     check=True, cwd=repo_path, env=git_subprocess_env(), timeout=_WORKTREE_ADD_TIMEOUT,
                 )
-                if not _reusable_primary_checkout(repo_path, worktree_dir, branch_name):
+                if not _reusable_primary_checkout(
+                    repo_path, worktree_dir, branch_name, head=expected_head,
+                ):
                     raise ValueError("Git did not create a live primary task checkout")
                 _remember_provision(worktree_dir)
             if expected_repository is not None and (
@@ -1231,6 +1361,8 @@ def setup_worktree(
         worktree_dir = _validate_worktree_destination(
             worktree_dir, task_root, worktree_base
         )
+        if native_review is not None:
+            _require_native_review_checkout(repo_path, worktree_dir, native_review, run_checkout_git)
         if persist:
             normalization = (assignee, fallback_assignee) if (
                 followup is None and (fallback_assignee or owner[1] != assignee)
@@ -2935,15 +3067,18 @@ def _refresh_review_checkout(
     retain_review_artifacts: bool = False,
     verify_before_retirement: Callable[[], bool] | None = None,
 ) -> str | None:
+    from .native_lane import native_owned
     from .scheduler import _safe_task_workspace_path
 
     if cursor.connection.in_transaction:
         raise RuntimeError("review checkout refresh requires a committed connection")
+    task_id = row["id"]
+    if native_owned(cursor, task_id):
+        return None
     if (row["tenant"] or "", row["board_slug"] or "") != (tenant or "", board_slug or ""):
         return None
     if not supports_durable_checkout_add(repo_path):
         return None
-    task_id = row["id"]
     branch = f"task/{task_id}"
     owner = _review_refresh_owner(row, db_path, board_slug, tenant, author, intent)
     if not _checkout_repository_matches(cursor, expected_repository):
@@ -3225,6 +3360,7 @@ def _handle_pr_conflict_from_github(
     pr_id: str | None = None,
 ) -> None:
     """Route an observed conflict using pre-poll source proof or its accepted journal."""
+    from .native_lane import native_owned
     from .scheduler import (
         _checkout_revision,
         _git_common_dir,
@@ -3240,6 +3376,8 @@ def _handle_pr_conflict_from_github(
         _stop_worker_for_cleanup,
     )
 
+    if native_owned(cursor, task_id):
+        return
     conn = cursor.connection
     owner_db = database_path_for_connection(conn, db_path)
     if not _recover_review_checkout_fence(conn, task_id, db_path):
@@ -3381,7 +3519,7 @@ def _handle_pr_conflict_from_github(
     if plain:
         fence = _task_checkout_lock_path(conn, db_path, task_id)
         with _checkout_file_lock(fence) as fd:
-            if fd is None:
+            if fd is None or native_owned(cursor, task_id):
                 return
             # A retarget or execution reservation must not slip between the
             # final check and the parent's synchronous, exact local removal.
@@ -3428,7 +3566,7 @@ def _handle_pr_conflict_from_github(
     else:
         provisioned: dict[str, dict[str, str]] = {}
         with _review_checkout_fence(conn, task_id, db_path, (where, expected)) as fd:
-            if fd is None or not owns_repository() or worker_present():
+            if fd is None or native_owned(cursor, task_id) or not owns_repository() or worker_present():
                 return
             # The accepted source, not an unfenced Git probe, proves that the
             # primary belongs to this repository. Retries use that same journal.
@@ -3481,7 +3619,7 @@ def _handle_pr_conflict_from_github(
         )
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            if worker_present() or not owns_repository() or cursor.execute(
+            if native_owned(cursor, task_id) or worker_present() or not owns_repository() or cursor.execute(
                 f"SELECT 1 FROM tasks WHERE {where}", expected,
             ).fetchone() is None:
                 return
@@ -3501,7 +3639,7 @@ def _handle_pr_conflict_from_github(
     # original snapshot so an operator edit after fence release wins.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        if worker_present() or not owns_repository():
+        if native_owned(cursor, task_id) or worker_present() or not owns_repository():
             return
         cursor.execute(
             f"UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, branch_name = ? WHERE {where}",
