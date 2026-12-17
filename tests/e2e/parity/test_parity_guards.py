@@ -10,9 +10,12 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, suppress
+from http.client import HTTPResponse
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -20,7 +23,7 @@ from tests.e2e.parity import guards, hosts, runner
 from tests.e2e.parity.guards import (
     GuardRefused,
     RunRefused,
-    allocate_free_port,
+    allocate_free_ports,
     assert_permitted_command,
     guard_database_path,
     guard_hermes_home,
@@ -72,17 +75,24 @@ def test_make_run_dir_skips_unsafe_bases_or_refuses_without_touching_them(
     assert run_dir.is_relative_to(safe.resolve())
     configured = tmp_path / "configured-home"
     configured.mkdir()
-    unsafe_bases = [configured, configured / "sub", scratch]
+    checkout = tmp_path / "checkout"
+    repo_tmp = checkout / "tmp"
+    repo_tmp.mkdir(parents=True)
+    monkeypatch.setattr(runner, "REPO_ROOT", checkout)
+    unsafe_bases = [configured, configured / "sub", scratch, repo_tmp]
     with pytest.raises(RunRefused):
         runner._make_run_dir(configured, bases=unsafe_bases)
-    assert list(configured.iterdir()) == []
-    monkeypatch.setenv("TMPDIR", str(configured))
     monkeypatch.delenv("TEMP", raising=False)
     monkeypatch.delenv("TMP", raising=False)
-    run_dir = runner._make_run_dir(configured)
-    assert run_dir.is_relative_to(Path("/tmp"))
-    assert list(configured.iterdir()) == []
-    shutil.rmtree(run_dir, ignore_errors=True)
+    for unsafe in (configured, repo_tmp):
+        monkeypatch.setenv("TMPDIR", str(unsafe))
+        run_dir = runner._make_run_dir(configured)
+        try:
+            assert run_dir.is_relative_to(Path("/tmp"))
+            assert not run_dir.is_relative_to(unsafe)
+            assert list(unsafe.iterdir()) == []
+        finally:
+            shutil.rmtree(run_dir)
 
 
 def test_command_and_cli_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,11 +132,13 @@ def test_runner_refusal_keeps_caller_child(monkeypatch, tmp_path, capfd, request
         assert sentinel.poll() is None and not run_dir.exists()
 
     refuse(tmp_path / "fake-real", tmp_path / "run" / "board.db", ["legacy"])
-    port = runner.allocate_free_port()
-    with socket.socket() as occupant:
+    (port,) = allocate_free_ports(1)
+    with socket.socket() as occupant, monkeypatch.context() as occupied_port:
         occupant.bind(("127.0.0.1", port))
         occupant.listen(1)
-        monkeypatch.setattr(runner, "allocate_free_port", lambda: port)
+        occupied_port.setattr(
+            runner, "allocate_free_ports", lambda count: [port] * count
+        )
         refuse(tmp_path / "fake-home", tmp_path / "fake-live.db", ["standalone"])
     refuse(tmp_path / "run", tmp_path / "fake-live.db", ["standalone"])
     monkeypatch.setattr(runner._ProcessTracker, "spawn", real_spawn)
@@ -178,9 +190,11 @@ def test_child_listens_on_survives_fd_churn(tmp_path, monkeypatch, swap) -> None
 
 
 def test_readiness_never_requests_unowned_listener(tmp_path):
-    assert guard_port_free(port := allocate_free_port()) == port
-    with socket.socket() as occupant:
+    port, other_port = allocate_free_ports(2)
+    assert guard_port_free(port) == port
+    with socket.socket() as occupant, socket.socket() as other:
         occupant.bind(("127.0.0.1", port))
+        other.bind(("127.0.0.1", other_port))
         with pytest.raises(GuardRefused, match="already taken"):
             guard_port_free(port)
         occupant.listen()
@@ -193,6 +207,81 @@ def test_readiness_never_requests_unowned_listener(tmp_path):
         finally:
             child.kill()
             child.wait(timeout=5)
+
+
+def test_owned_browser_traffic_refuses_replacement_after_readiness(tmp_path):
+    (tmp_path / "probe").write_bytes(b"owned response")
+    code = (
+        "import http.server, sys, threading\n"
+        "with http.server.ThreadingHTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler) as server:\n"
+        " threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()\n"
+        " print(server.server_port, flush=True)\n"
+        " sys.stdin.readline()\n"
+        " server.shutdown()\n"
+        "print('closed', flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    with _spawn_probe(code, cwd=tmp_path, pipes=True) as process:
+        try:
+            assert select.select([process.stdout], [], [], 5)[0]
+            port = int(process.stdout.readline())
+            url = f"http://127.0.0.1:{port}/probe"
+            wait_for_http(url, process, 3, tmp_path / "host.log", "standalone", port)
+            handle = hosts.HostHandle("standalone", url, process)
+            endpoint = None
+
+            def new_context(*, proxy, **_):
+                nonlocal endpoint
+                endpoint = urlsplit(proxy["server"])
+                return SimpleNamespace(new_page=object, close=lambda: None)
+
+            target = b"\x05\x01\x00\x01\x7f\x00\x00\x01" + port.to_bytes(2, "big")
+            request = b"GET /probe HTTP/1.0\r\n\r\n"
+
+            with ExitStack() as stack:
+                handle.open_page(SimpleNamespace(new_context=new_context), stack)
+                assert endpoint is not None and endpoint.scheme == "socks5"
+                assert endpoint.hostname == "127.0.0.1" and endpoint.port is not None
+                proxy = (endpoint.hostname, endpoint.port)
+
+                def negotiate(client, stream):
+                    client.sendall(b"\x05\x01\x00")
+                    assert stream.read(2) == b"\x05\x00"
+
+                with socket.create_connection(proxy, timeout=5) as client:
+                    with client.makefile("rb") as stream:
+                        negotiate(client, stream)
+                        client.sendall(target)
+                        assert stream.read(10)[:4] == b"\x05\x00\x00\x01"
+                    client.sendall(request)
+                    with HTTPResponse(client) as response:
+                        response.begin()
+                        assert response.status == 200
+                        assert response.read() == b"owned response"
+                assert not handle.traffic_failed
+
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+                assert select.select([process.stdout], [], [], 5)[0]
+                assert process.stdout.readline() == b"closed\n"
+                with socket.socket() as replacement:
+                    replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    replacement.bind(("127.0.0.1", port))
+                    replacement.listen()
+                    with socket.create_connection(proxy, timeout=5) as client:
+                        with client.makefile("rb") as stream:
+                            negotiate(client, stream)
+                            client.sendall(target + request)
+                            with suppress(ConnectionResetError):
+                                assert stream.read(2) != b"\x05\x00"
+                    if select.select([replacement], [], [], 0)[0]:
+                        with replacement.accept()[0] as remote:
+                            remote.settimeout(5)
+                            assert remote.recv(4096) == b""
+            assert handle.traffic_failed
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 TERM_IGNORING = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(300)\n"
@@ -348,14 +437,36 @@ def test_reaper_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _signal_probe(
-    tmp_path: Path, mode: str, signum: signal.Signals, keep: bool
+    tmp_path: Path,
+    mode: str,
+    signum: signal.Signals,
+    keep: bool,
+    *,
+    port: int | None = None,
 ) -> subprocess.Popen:
     script = tmp_path / "signal-probe.py"
     script.write_text(
-        "import inspect,os,signal,sys,time; from contextlib import nullcontext; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nrunner.tempfile.mkdtemp=paused\nif mode!='early': runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\nreap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if os.getpid()==outer and p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode in ('handoff','handoff-keep'): os._exit=lambda code:(hold() if os.getpid()!=outer and code==0 else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\nbrowser=SimpleNamespace(new_page=lambda:object(),close=lambda:None); pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser)); runner._require_tooling=lambda:(lambda:nullcontext(pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true'); runner.ScenarioContext=lambda *_a,**_k:object(); runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\ndef start(runtime):\n p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return SimpleNamespace(name='standalone',base_url='http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        "import inspect,os,signal,sys,time; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nif mode=='early': runner.tempfile.mkdtemp=paused\nelse: runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\n"
+        "reap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if os.getpid()==outer and p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode in ('handoff','handoff-keep'): os._exit=lambda code:(hold() if os.getpid()!=outer and code==0 else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\n"
+        "if mode=='playwright':\n"
+        " url=f'http://127.0.0.1:{sys.argv.pop(5)}/'\n"
+        " runner.SCENARIOS={'probe':lambda ctx:ctx.page.goto(ctx.base_url,timeout=0)}\n"
+        "else:\n"
+        " browser=SimpleNamespace(new_page=lambda:object(),close=lambda:None)\n"
+        " pw=SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_:browser),stop=lambda:None)\n"
+        " runner._require_tooling=lambda:(lambda:SimpleNamespace(start=lambda:pw),SimpleNamespace(set_options=lambda **_:None),'/bin/true')\n"
+        " runner.ScenarioContext=lambda *_a,**_k:object()\n"
+        " runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\n"
+        "def fake_host(base_url):\n"
+        " return SimpleNamespace(name='standalone',base_url=base_url,open_page=lambda browser,stack:browser.new_page(),traffic_failed=False)\n"
+        "def start(runtime):\n"
+        " if mode=='playwright': return fake_host(url)\n"
+        " p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return fake_host('http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
     args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
+    if port is not None:
+        args.append(str(port))
     if keep:
         args.append("--keep")
     return subprocess.Popen(
@@ -430,6 +541,55 @@ def test_cli_signal_waits_for_supervisor_cleanup(
             process.wait(timeout=5)
 
 
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_cli_signal_interrupts_real_playwright_navigation(signum: signal.Signals):
+    pytest.importorskip("playwright.sync_api")
+    if not any(
+        shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome")
+    ):
+        pytest.skip("no Chromium executable")
+
+    # Keep Chromium's Unix socket path short, independently of pytest's base.
+    with (
+        TemporaryDirectory(prefix="zfp-", dir="/var/tmp") as temp,
+        socket.socket() as listener,
+    ):
+        base = Path(temp)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(10)
+        process = _signal_probe(
+            base, "playwright", signum, keep=False, port=listener.getsockname()[1]
+        )
+        try:
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                assert connection.recv(1) == b"G"
+                # Chromium sent the request; withhold the response so goto
+                # stays in the real sync dispatcher until the CLI cancels it.
+                with runner._owned_handles(process.pid) as owned:
+                    try:
+                        assert len(owned) >= 3  # supervisor, driver, browser
+                        process.send_signal(signum)
+                        stdout, stderr = process.communicate(timeout=20)
+                        assert process.returncode == 128 + signum, stderr.decode()
+                        assert not stdout
+                        assert not (base / "run").exists()
+                        for fd in owned.values():
+                            with pytest.raises(ProcessLookupError):
+                                signal.pidfd_send_signal(fd, 0)
+                    finally:
+                        for fd in owned.values():
+                            with suppress(ProcessLookupError):
+                                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            if process.poll() is None:
+                runner._signal_owned(process.pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+
+
 def test_legacy_exit_event_esrch_preserves_exec_evidence(tmp_path):
     injected, log = tmp_path / "injected", tmp_path / "execs.jsonl"
     probe = _spawn_probe(
@@ -437,6 +597,12 @@ def test_legacy_exit_event_esrch_preserves_exec_evidence(tmp_path):
     )
     assert probe.wait(timeout=5) == 0
     assert injected.exists() and not runner._gateway_evidence_failed(log)
+
+
+def _trigger_gateway(context):
+    os.kill(context.process_pid, signal.SIGUSR1)
+    _wait_for_file(context.gateway_marker)
+    assert not Path(f"/proc/{context.gateway_marker.read_text()}").exists()
 
 
 def _run_gateway_probe(
@@ -448,6 +614,8 @@ def _run_gateway_probe(
     host="legacy",
     start_host=True,
     worker_factory=None,
+    *,
+    optional_legacy_not_ready=False,
 ):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -462,14 +630,31 @@ def _run_gateway_probe(
     mp.setattr(runner, "SCENARIOS", {"probe": scenario})
     marker = run_dir / "gateway-finished"
     context = SimpleNamespace(process_pid=0, gateway_marker=marker)
-    handle = SimpleNamespace(name=host, base_url="http://127.0.0.1/")
 
-    def start(runtime):
-        if not start_host:
+    def start(name, runtime):
+        handle = SimpleNamespace(
+            name=name,
+            base_url="http://127.0.0.1/",
+            open_page=lambda browser, stack: browser.new_page(),
+            traffic_failed=False,
+        )
+        if not start_host or name == "standalone":
             return handle
         script = run_dir / "legacy-double.py"
         script.write_text(
-            "import os,signal,sys,threading,time; m,t,r=sys.argv[1:]\ndef gateway(): p=os.fork(); threading.Thread(target=lambda:os.execv(sys.executable,[sys.executable,'-c','pass','gateway'])).start() if p==0 else os.waitpid(p,0); open(m,'w').write(str(p)) if p else None\nsignal.signal(signal.SIGUSR1,lambda *_:gateway()); signal.signal(signal.SIGTERM,lambda *_:(gateway() if t=='yes' else None,sys.exit(0)))\ntime.sleep(.4); open(r,'w').close(); time.sleep(300)\n",
+            "import os,signal,sys,threading,time\n"
+            "from pathlib import Path\n"
+            "m,t,r=sys.argv[1:]\n"
+            "def gateway():\n"
+            " p=os.fork()\n"
+            " if p==0:\n"
+            "  threading.Thread(target=lambda:os.execv(sys.executable,[sys.executable,'-c','pass','gateway'])).start()\n"
+            " else:\n"
+            "  os.waitpid(p,0)\n"
+            "  written=Path(m+'.tmp'); written.write_text(str(p)); written.replace(m)\n"
+            "signal.signal(signal.SIGUSR1,lambda *_:gateway())\n"
+            "signal.signal(signal.SIGTERM,lambda *_:(gateway() if t=='yes' else None,sys.exit(0)))\n"
+            "time.sleep(.4); open(r,'w').close(); time.sleep(300)\n",
             encoding="utf-8",
         )
         ready = run_dir / "ready"
@@ -482,17 +667,26 @@ def _run_gateway_probe(
         )
         _wait_for_file(ready, process)
         context.process_pid = int(process._parity_listener_pid_file.read_text())
+        if optional_legacy_not_ready:
+            _trigger_gateway(context)
+            raise RuntimeError("legacy double did not become ready")
         return handle
 
-    driver = SimpleNamespace(available=lambda: None, start=start)
-    mp.setattr(runner, "driver_for", lambda _: driver)
+    def driver_for(name):
+        return SimpleNamespace(available=lambda: None, start=lambda rt: start(name, rt))
+
+    mp.setattr(runner, "driver_for", driver_for)
     mp.setattr(runner, "ScenarioContext", lambda *_a, **_k: context)
     browser = SimpleNamespace(new_page=lambda: object(), close=lambda: None)
-    pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: browser))
+    pw = SimpleNamespace(
+        chromium=SimpleNamespace(launch=lambda **_: browser), stop=lambda: None
+    )
     expect = SimpleNamespace(set_options=lambda **_: None)
-    tooling = (lambda: nullcontext(pw), expect, "/chromium")
+    tooling = (lambda: SimpleNamespace(start=lambda: pw), expect, "/chromium")
     mp.setattr(runner, "_require_tooling", lambda: tooling)
-    code = runner.run_parity([host], ["probe"], [host], keep_temp=True)
+    host_names = ["legacy", "standalone"] if optional_legacy_not_ready else [host]
+    required = ["standalone"] if optional_legacy_not_ready else [host]
+    code = runner.run_parity(host_names, ["probe"], required, keep_temp=True)
     captured = capfd.readouterr()
     return code, run_dir, captured.out + captured.err
 
@@ -527,9 +721,7 @@ def test_gateway_exec_and_cleanup_fail_closed(
         ledger.write_text(
             '[{"pid":999999,"purpose":"gateway","create_time":1,"registered_at":1}]'
         )
-        os.kill(ctx.process_pid, signal.SIGUSR1)
-        _wait_for_file(ctx.gateway_marker)
-        assert not Path(f"/proc/{ctx.gateway_marker.read_text()}").exists()
+        _trigger_gateway(ctx)
         ledger.write_text('[{"pid":999999,"purpose":"worker"}]')
 
     if cleanup_survivor:
@@ -552,6 +744,19 @@ def test_gateway_exec_and_cleanup_fail_closed(
         and any(line.split() == ["probe", "fail"] for line in output.splitlines())
         and report["cells"]["legacy"]["probe"] == runner.FAIL
     )
+
+
+def test_gateway_from_unready_optional_legacy_fails_run(monkeypatch, tmp_path, capfd):
+    code, run_dir, output = _run_gateway_probe(
+        monkeypatch, tmp_path, capfd, lambda _: None, optional_legacy_not_ready=True
+    )
+    report = json.loads((run_dir / "parity-matrix.json").read_text())
+    assert report["cells"] == {
+        "legacy": {"probe": runner.FAIL},
+        "standalone": {"probe": runner.PASS},
+    }
+    _assert_exec_record(run_dir, int((run_dir / "gateway-finished").read_text()))
+    assert code == 1 and "gateway started" in report["host_notes"]["legacy"], output
 
 
 def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):
@@ -623,6 +828,45 @@ def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):
             assert _pidfd_exited(child, kill=True), (
                 "test cleanup could not kill late child"
             )
+
+
+@pytest.mark.parametrize("host", ["legacy", "standalone"])
+def test_host_profile_fallback_stays_in_run_dir(monkeypatch, tmp_path, host):
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    shutil.copy2(runner.REPO_ROOT / "paths.py", repo / "paths.py")
+    run_dir = tmp_path / "run"
+    home = run_dir / "home"
+    state_db = run_dir / "zf-builder" / "state.db"
+    state_db.parent.mkdir(parents=True)
+    state_db.touch()
+
+    def probe_profile_fallback(_argv, *, env, cwd, log_path):
+        import_root = home / "plugins" / "zerofactory" if host == "legacy" else cwd
+        resolved = subprocess.check_output(
+            [
+                sys.executable,
+                "-S",
+                "-P",
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from paths import resolve_profile_state_db; "
+                "print(resolve_profile_state_db('zf-builder'))",
+                str(import_root),
+            ],
+            env=env,
+            cwd=cwd,
+            text=True,
+            timeout=5,
+        )
+        assert resolved.strip() == str(state_db)
+
+    monkeypatch.setattr(hosts.shutil, "which", lambda _: "/unused/hermes")
+    monkeypatch.setattr(hosts, "wait_for_http", lambda *args: None)
+    runtime = hosts.HostRuntime(
+        9119, run_dir / "board.db", home, repo, probe_profile_fallback, run_dir
+    )
+    hosts.driver_for(host).start(runtime)
 
 
 def test_runner_chromium_isolation(monkeypatch, tmp_path):

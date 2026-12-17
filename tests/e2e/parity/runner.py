@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import traceback
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from tests.e2e.parity import fixtures
 from tests.e2e.parity.guards import (
     GuardRefused,
     RunRefused,
-    allocate_free_port,
+    allocate_free_ports,
     assert_permitted_command,
     guard_database_path,
     guard_hermes_home,
@@ -63,13 +63,17 @@ def _make_run_dir(real_home: Path, bases: list[Path] | None = None) -> Path:
         bases = [Path(raw).expanduser().resolve() for raw in (*tmps, "/tmp") if raw]
     for base in bases:
         resolved = Path(base).expanduser().resolve()
-        if resolved.is_relative_to(native) or resolved.is_relative_to(real_home):
+        if any(
+            resolved.is_relative_to(path) for path in (native, real_home, REPO_ROOT)
+        ):
             continue
         try:
             return Path(tempfile.mkdtemp(prefix="zf-parity-", dir=str(resolved)))
         except OSError:
             continue  # missing or unwritable base: the next candidate decides
-    raise RunRefused(f"no safe temp dir outside {native} and {real_home}; set TMPDIR")
+    raise RunRefused(
+        "no safe temp dir outside Hermes homes and the checkout; set TMPDIR"
+    )
 
 
 def _require_tooling():
@@ -352,6 +356,8 @@ def _run_parity_supervised(
     sync_playwright, expect, chromium = _require_tooling()
     real_home = resolve_default_home()
     run_dir: Path | None = None
+    exec_log: Path | None = None
+    safety_failures: dict[str, str] = {}
     survivors: list[int] = []
     supervising = False
     started: list[HostHandle] = []
@@ -365,7 +371,13 @@ def _run_parity_supervised(
         home = guard_hermes_home(run_dir / "home", real_home)
         db_path = guard_database_path(run_dir / "board.db", _live_factory_db())
         exec_log = run_dir / "legacy-execs.jsonl"
-        ports = {name: guard_port_free(allocate_free_port()) for name in host_names}
+        ports = dict(
+            zip(
+                host_names,
+                map(guard_port_free, allocate_free_ports(len(host_names))),
+                strict=True,
+            )
+        )
         _apply_scrub(os.environ, run_dir)
         _set_child_subreaper(True)
         supervising = True
@@ -411,26 +423,27 @@ def _run_parity_supervised(
             except (RuntimeError, OSError) as exc:
                 failed[name] = f"host failed to start: {exc}"
 
-        if started:
-            with sync_playwright() as pw:
+        with ExitStack() as traffic:
+            if started:
+                pw = sync_playwright().start()
                 browser = pw.chromium.launch(executable_path=chromium, headless=True)
-                try:
-                    expect.set_options(timeout=15_000)
-                    for handle in started:
-                        contexts[handle.name] = ScenarioContext(
-                            handle.name,
-                            handle.base_url,
-                            browser.new_page(),
-                            expect,
-                            db_path,
-                            worker_state,
-                            refresh_worker,
-                        )
-                    result = build_matrix(host_names, scenario_names, run_cell)
-                finally:
-                    browser.close()
-        else:
+                expect.set_options(timeout=15_000)
+                for handle in started:
+                    contexts[handle.name] = ScenarioContext(
+                        handle.name,
+                        handle.base_url,
+                        handle.open_page(browser, traffic),
+                        expect,
+                        db_path,
+                        worker_state,
+                        refresh_worker,
+                    )
             result = build_matrix(host_names, scenario_names, run_cell)
+            if started:
+                # Cancellation can kill the sync dispatcher greenlet. Do not call
+                # Playwright again on the exceptional path; the reaper owns cleanup.
+                browser.close()
+                pw.stop()
         matrix = result
     finally:
         try:
@@ -439,17 +452,23 @@ def _run_parity_supervised(
             finally:
                 if supervising:
                     survivors = _reap_owned_processes()
+            for handle in started:
+                if handle.traffic_failed:
+                    safety_failures[handle.name] = "browser connection ownership lost"
             if (
-                matrix is not None
-                and any(handle.name == "legacy" for handle in started)
+                exec_log is not None
+                and exec_log.exists()
                 and _gateway_evidence_failed(exec_log)
             ):
-                failed["legacy"] = (
+                safety_failures["legacy"] = (
                     "gateway started or legacy exec evidence was unavailable"
                 )
-                for scenario in scenario_names:
-                    matrix.cells["legacy"][scenario] = FAIL
-                    cell_errors.setdefault("legacy", {})[scenario] = failed["legacy"]
+            for host, message in safety_failures.items():
+                failed[host] = message
+                if matrix is not None:
+                    for scenario in scenario_names:
+                        matrix.cells[host][scenario] = FAIL
+                        cell_errors.setdefault(host, {})[scenario] = message
             if survivors:
                 message = f"cleanup failed: {len(survivors)} survivor(s): {survivors}"
                 print(message, file=sys.stderr)
@@ -472,7 +491,7 @@ def _run_parity_supervised(
         if notes.get(name):
             print(f"{name}: {notes[name]}", file=output)
     print(footer, file=output, flush=True)
-    return cancelled or matrix.exit_code(required_hosts)
+    return cancelled or int(bool(safety_failures)) or matrix.exit_code(required_hosts)
 
 
 def run_parity(

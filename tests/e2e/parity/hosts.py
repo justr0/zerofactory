@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 import os
 import secrets
+import select
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
-from contextlib import closing, suppress
-from dataclasses import dataclass
+from contextlib import ExitStack, closing, suppress
+from dataclasses import dataclass, field
 from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -33,6 +37,37 @@ class HostRuntime:
 class HostHandle:
     name: str
     base_url: str
+    process: subprocess.Popen
+    _session_token: str | None = field(default=None, repr=False)
+    traffic_failed: bool = field(default=False, init=False)
+
+    def open_page(self, browser, stack: ExitStack):
+        target = urlsplit(self.base_url)
+        assert target.port is not None
+        proxy = stack.enter_context(_OwnedProxy(self, target.port))
+        stack.callback(proxy.stop)
+        proxy.start()
+        page = browser.new_context(
+            proxy={
+                "server": f"socks5://127.0.0.1:{proxy.server_address[1]}",
+                "bypass": "<-loopback>",
+            },
+            service_workers="block",
+        ).new_page()
+        if self._session_token is not None:
+            origin = json.dumps(f"{target.scheme}://{target.netloc}")
+            token = json.dumps(self._session_token)
+            page.add_init_script(
+                f"""(() => {{
+                    if (location.origin === {origin}) {{
+                        sessionStorage.setItem(
+                            `hermes.webapp.session.v1:${{JSON.stringify([location.origin,''])}}`,
+                            {token}
+                        );
+                    }}
+                }})();"""
+            )
+        return page
 
 
 _INHERITED_KEYS = ("PATH", "LANG", "LC_ALL")
@@ -72,7 +107,7 @@ def _owns_tcp(process: subprocess.Popen, matches: Callable) -> bool:
     try:
         pid = int(pid_file.read_text()) if pid_file is not None else process.pid
     except (OSError, ValueError):
-        pid = process.pid
+        return False
     with suppress(OSError):
         inodes = set()
         for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
@@ -97,13 +132,166 @@ def _tcp_endpoint(address: tuple[str, int]) -> str:
     return f"{int.from_bytes(socket.inet_aton(host), sys.byteorder):08X}:{port:04X}"
 
 
-def _await_owned_peer(conn: HTTPConnection, process: subprocess.Popen, deadline: float):
-    peer, local = map(_tcp_endpoint, (conn.sock.getpeername(), conn.sock.getsockname()))
-    while time.monotonic() < deadline:
+def _await_owned_peer(
+    conn: socket.socket, process: subprocess.Popen, deadline: float
+) -> bool:
+    peer, local = map(_tcp_endpoint, (conn.getpeername(), conn.getsockname()))
+    while time.monotonic() < deadline and process.poll() is None:
         if _owns_tcp(process, lambda r: r[1:4] == [peer, local, "01"]):
             return True
         time.sleep(0.01)  # the accepted fd may appear after connect() returns
     return False
+
+
+_PROXY_TIMEOUT = 2
+_PROXY_POLL = 0.05
+
+
+def _read_exact(conn: socket.socket, size: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        conn.settimeout(remaining)
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            raise EOFError
+        data.extend(chunk)
+    return bytes(data)
+
+
+class _SocksConnection(socketserver.BaseRequestHandler):
+    def _reply(self, status: int) -> None:
+        self.request.sendall(bytes((5, status)) + b"\0\x01" + b"\0" * 6)
+
+    def handle(self) -> None:
+        client = self.request
+        proxy = self.server
+        deadline = time.monotonic() + _PROXY_TIMEOUT
+
+        def read(size: int) -> bytes:
+            return _read_exact(client, size, deadline)
+
+        with suppress(OSError, EOFError):
+            version, count = read(2)
+            if version != 5:
+                return
+            if 0 not in read(count):
+                client.sendall(b"\x05\xff")
+                return
+            client.sendall(b"\x05\x00")
+            version, command, reserved, address_type = read(4)
+            if version != 5 or reserved:
+                return
+            if command != 1:  # CONNECT only; never listen or associate UDP.
+                self._reply(7)
+                return
+            if address_type == 1:
+                loopback = read(4) == b"\x7f\0\0\x01"
+            elif address_type == 3:
+                loopback = read(read(1)[0]) == b"127.0.0.1"
+            else:
+                self._reply(8)
+                return
+            port = int.from_bytes(read(2), "big")
+            if not loopback or port != proxy.port:
+                self._reply(2)
+                return
+            upstream = proxy.connect_owned()
+            if upstream is None:
+                self._reply(5)
+                return
+            with upstream:
+                if proxy.stopped.is_set():
+                    return
+                client.settimeout(_PROXY_TIMEOUT)
+                self._reply(0)
+                peers = {client: upstream, upstream: client}
+                while peers and not proxy.stopped.is_set():
+                    readable, _, _ = select.select(peers, [], [], _PROXY_POLL)
+                    for source in readable:
+                        dest = peers[source]
+                        chunk = source.recv(65536)
+                        if chunk:
+                            dest.sendall(chunk)
+                        else:
+                            dest.shutdown(socket.SHUT_WR)
+                            del peers[source]
+
+
+class _OwnedProxy(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    timeout = _PROXY_POLL
+
+    def __init__(self, host: HostHandle, port: int):
+        self.host = host
+        self.port = port
+        self.stopped = threading.Event()
+        self._handling = threading.Condition()
+        self._clients: set[socket.socket] = set()
+        self._connecting = 0
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        super().__init__(("127.0.0.1", 0), _SocksConnection)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self.stopped.is_set():
+            self.handle_request()
+
+    def process_request_thread(self, request, client_address):
+        with self._handling:
+            if self.stopped.is_set():
+                self.shutdown_request(request)
+                return
+            self._clients.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._handling:
+                self._clients.remove(request)
+
+    def connect_owned(self) -> socket.socket | None:
+        with self._handling:
+            if self.stopped.is_set():
+                return None
+            self._connecting += 1
+        upstream = None
+        owned = False
+        try:
+            upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            upstream.settimeout(_PROXY_TIMEOUT)
+            deadline = time.monotonic() + _PROXY_TIMEOUT
+            upstream.connect(("127.0.0.1", self.port))
+            owned = _await_owned_peer(upstream, self.host.process, deadline)
+            return upstream if owned else None
+        except OSError:
+            return None
+        finally:
+            with self._handling:
+                if not owned:
+                    self.host.traffic_failed = True
+                self._connecting -= 1
+                self._handling.notify_all()
+            if upstream is not None and not owned:
+                upstream.close()
+
+    def stop(self) -> None:
+        with self._handling:
+            self.stopped.set()
+            for client in self._clients:
+                with suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
+        if self._thread.ident is not None:
+            self._thread.join(_PROXY_TIMEOUT)
+        with self._handling:
+            # Only unresolved ownership checks can affect the report.
+            if not self._handling.wait_for(
+                lambda: self._connecting == 0, _PROXY_TIMEOUT
+            ):
+                self.host.traffic_failed = True
 
 
 def wait_for_http(
@@ -127,7 +315,8 @@ def wait_for_http(
                 with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
                     conn.connect()
                     peer_deadline = min(deadline, time.monotonic() + 2)
-                    if not _await_owned_peer(conn, process, peer_deadline):
+                    assert conn.sock is not None
+                    if not _await_owned_peer(conn.sock, process, peer_deadline):
                         break
                     conn.request("GET", target)
                     with conn.getresponse() as response:
@@ -152,6 +341,24 @@ def _tail(log_path: Path, lines: int = 25) -> str:
         return "(log unavailable)"
 
 
+def _plugin_mirror(runtime: HostRuntime) -> Path:
+    run_dir = runtime.run_dir.resolve()
+    repo_root = runtime.repo_root.resolve()
+    if run_dir.is_relative_to(repo_root):
+        raise RuntimeError("parity run directory must be outside the source repository")
+
+    # Match the installed layout so paths.py's resolved parents[4] is run_dir.
+    mirror = run_dir / "plugin-mirror" / "src" / "plugins" / "zerofactory"
+    if not mirror.is_dir():
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        staging = mirror.with_name(".zerofactory-copy")
+        ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
+        # Publish only a completed copy. The run directory cleanup owns any failed staging tree.
+        shutil.copytree(repo_root, staging, ignore=ignore, symlinks=True)
+        staging.rename(mirror)
+    return mirror
+
+
 class LegacyDriver:
     name = "legacy"
 
@@ -164,9 +371,7 @@ class LegacyDriver:
         hermes = shutil.which("hermes")
         assert hermes is not None  # available() checked
         home = runtime.hermes_home
-        mirror = home.parent / "plugin-mirror"
-        ignore = shutil.ignore_patterns(".git", "node_modules", "__pycache__", "*.pyc")
-        shutil.copytree(runtime.repo_root, mirror, ignore=ignore, symlinks=True)
+        mirror = _plugin_mirror(runtime)
         (home / "plugins").mkdir(parents=True, exist_ok=True)
         (home / "plugins" / "zerofactory").symlink_to(mirror)
         (home / "config.yaml").write_text(
@@ -199,7 +404,7 @@ class LegacyDriver:
         base = f"http://127.0.0.1:{runtime.port}"
         url = f"{base}/dashboard-plugins/zerofactory/dist/index.js"
         wait_for_http(url, process, 150, log_path, self.name, runtime.port)
-        return HostHandle(name=self.name, base_url=f"{base}/zerofactory")
+        return HostHandle(self.name, f"{base}/zerofactory", process, token)
 
 
 class StandaloneDriver:
@@ -222,12 +427,12 @@ class StandaloneDriver:
                 str(runtime.port),
             ],
             env=env,
-            cwd=str(runtime.repo_root),
+            cwd=str(_plugin_mirror(runtime)),
             log_path=log_path,
         )
         base = f"http://127.0.0.1:{runtime.port}"
         wait_for_http(base, process, 60, log_path, self.name, runtime.port)
-        return HostHandle(name=self.name, base_url=f"{base}/")
+        return HostHandle(self.name, f"{base}/", process)
 
 
 class WebappDriver:

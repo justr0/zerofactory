@@ -28,6 +28,11 @@ def seed_database(db_path: Path) -> None:
     with sqlite3.connect(str(db_path)) as conn:
         _ensure_superseded_worker_stop_table(conn.cursor())
         conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) "
+            "VALUES ('max_active_tasks', '17', ?)",
+            (now,),
+        )
+        conn.execute(
             "INSERT INTO boards (slug, created_at, updated_at) VALUES (?, ?, ?)",
             (BOARD, now, now),
         )
@@ -44,6 +49,11 @@ def seed_database(db_path: Path) -> None:
             "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, priority, "
             "tags, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '{}', ?, ?)",
             [(*task[:1], BOARD, REPO_ALIAS, *task[1:], now, now) for task in tasks],
+        )
+        conn.execute(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'user', 'comment', 'Parity fixture activity', ?)",
+            (TODO_ID, now),
         )
 
 

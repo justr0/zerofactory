@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import socket
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -54,10 +55,16 @@ def guard_port_free(port: int, host: str = "127.0.0.1") -> int:
     return port
 
 
-def allocate_free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
+def allocate_free_ports(count: int, host: str = "127.0.0.1") -> list[int]:
+    ports: list[int] = []
+    with ExitStack() as stack:
+        for _ in range(count):
+            sock = stack.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            )
+            sock.bind((host, 0))
+            ports.append(int(sock.getsockname()[1]))
+    return ports
 
 
 HERMES_DASHBOARD_FLAGS: dict[str, int] = {
