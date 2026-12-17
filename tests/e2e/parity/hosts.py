@@ -565,6 +565,7 @@ _WEBAPP_TOKEN_TIMEOUT_S = 20.0
 SECOND_PROFILE = "parity-second"
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_HERMES_SYSTEM_SCOPE = Path("/etc/hermes")
 
 
 def _webapp_launch(native: Path) -> tuple[Path, Path]:
@@ -637,6 +638,18 @@ def _webapp_launch(native: Path) -> tuple[Path, Path]:
             "build it with `npm run build:desktop`"
         )
     return launcher, dist
+
+
+def _webapp_managed_scope_refusal() -> str | None:
+    # A scrubbed Hermes child can discover managed config and .env despite its
+    # scratch home. Check only the entry, without following aliases.
+    try:
+        _HERMES_SYSTEM_SCOPE.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "could not verify that the managed Hermes scope /etc/hermes is absent"
+    return "the Webapp cannot run with a managed Hermes scope entry at /etc/hermes"
 
 
 def webapp_scratch_home(runtime: HostRuntime, native: Path) -> Path:
@@ -800,11 +813,15 @@ class WebappDriver:
             self._launch = "could not resolve the native Hermes root, scratch launcher or Webapp bundle"
 
     def available(self) -> str | None:
-        return self._launch if isinstance(self._launch, str) else None
+        if isinstance(self._launch, str):
+            return self._launch
+        return _webapp_managed_scope_refusal()
 
     def start(self, runtime: HostRuntime) -> HostHandle:
         if isinstance(self._launch, str):
             raise DriverUnavailable(self._launch)
+        if reason := _webapp_managed_scope_refusal():
+            raise DriverUnavailable(reason)
         hermes, dist = self._launch
         home = webapp_scratch_home(runtime, self._native_root)
         mirror = _plugin_mirror(runtime)

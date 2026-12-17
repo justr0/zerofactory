@@ -103,6 +103,7 @@ def fake_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     native = tmp_path / "fake-native-hermes"
     native.mkdir()
     monkeypatch.setattr(hosts, "native_hermes_root", lambda: native)
+    monkeypatch.setattr(hosts, "_HERMES_SYSTEM_SCOPE", tmp_path / "etc" / "hermes")
     install = tmp_path / "install"
     hermes = install / "bin" / "hermes"
     hermes.parent.mkdir(parents=True)
@@ -413,6 +414,54 @@ def test_webapp_refuses_project_dotenv_in_resolved_hermes_checkout(
             hosts.DriverUnavailable, match=r"must not include a project \.env$"
         ):
             driver.start(runtime)
+
+
+@pytest.mark.parametrize(
+    "scope_kind", ["directory", "alias", "dangling-alias", "denied"]
+)
+def test_webapp_refuses_managed_scope_before_spawn_after_scrub(
+    fake_install: Path, monkeypatch: pytest.MonkeyPatch, scope_kind: str
+) -> None:
+    build_fake_dist(fake_install / "apps" / "desktop" / "dist-webapp")
+    tmp_path = fake_install.parent
+    system_scope = tmp_path / "etc" / "hermes"
+    system_scope.parent.mkdir()
+
+    def refuse_spawn(*_args, **_kwargs):
+        pytest.fail("spawned Hermes without proving the managed scope was absent")
+
+    runtime = make_runtime(tmp_path, 9120, spawn=refuse_spawn)
+    driver = WebappDriver()
+    with patch.dict(os.environ):
+        hosts._apply_scrub(os.environ, runtime.run_dir)
+        assert "PYTEST_CURRENT_TEST" not in os.environ
+        assert driver.available() is None
+
+        if scope_kind == "denied":
+            original_lstat = Path.lstat
+
+            def lstat(path, *args, **kwargs):
+                if path == system_scope:
+                    raise PermissionError("simulated metadata denial")
+                return original_lstat(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "lstat", lstat)
+            expected_reason = "could not verify"
+        else:
+            if scope_kind == "directory":
+                system_scope.mkdir()
+            else:
+                target = tmp_path / "managed-hermes"
+                if scope_kind == "alias":
+                    target.mkdir()
+                system_scope.symlink_to(target, target_is_directory=True)
+            expected_reason = "cannot run with a managed Hermes scope entry"
+
+        reason = driver.available()
+        assert reason and expected_reason in reason and "/etc/hermes" in reason
+        with pytest.raises(hosts.DriverUnavailable) as exc:
+            driver.start(runtime)
+        assert str(exc.value) == reason
 
 
 def test_webapp_driver_available_reports_each_gap(

@@ -36,6 +36,11 @@ Prerequisites:
   dangling symlink is refused). Hermes can load the source tree's `.env` at
   startup despite a scratch `HOME`. The normal installed launcher is not a
   scratch launcher.
+- No managed Hermes scope at `/etc/hermes`. Hermes can discover that scope
+  despite the scratch home; its `.env` can replace the bundle selection and
+  its config can change the listener. The driver refuses to start if any
+  entry exists there (including a symlink) or it cannot establish that the
+  entry is absent. It does not read the scope's contents.
 - A built Webapp bundle at `apps/desktop/dist-webapp` in that tree, or an
   absolute path to another built bundle supplied in `HERMES_WEBAPP_DIST`.
   The driver validates the override before scrubbing the environment; the

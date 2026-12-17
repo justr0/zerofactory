@@ -141,21 +141,33 @@ def seed_database(db_path: Path) -> None:
 
 
 def seed_webapp_profile_board(db_path: Path, profile_db: Path) -> None:
-    with (
-        closing(
-            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        ) as source,
-        closing(sqlite3.connect(profile_db)) as profile,
-    ):
-        source.backup(profile)
-        now = int(time.time())
-        with profile:
-            profile.execute(
-                "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, "
-                "priority, tags, metadata, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'todo', 'zf-builder', 'P2', '[]', '{}', ?, ?)",
-                (PROFILE_MARKER_ID, BOARD, REPO_ALIAS, PROFILE_MARKER_TITLE, now, now),
-            )
+    try:
+        with (
+            closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as source,
+            closing(sqlite3.connect(profile_db)) as profile,
+        ):
+            source.backup(profile)
+            now = int(time.time())
+            with profile:
+                profile.execute(
+                    "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, "
+                    "priority, tags, metadata, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'todo', 'zf-builder', 'P2', '[]', '{}', ?, ?)",
+                    (
+                        PROFILE_MARKER_ID,
+                        BOARD,
+                        REPO_ALIAS,
+                        PROFILE_MARKER_TITLE,
+                        now,
+                        now,
+                    ),
+                )
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"could not seed the scratch Webapp profile board {profile_db}: {exc}"
+        ) from exc
 
 
 @dataclass

@@ -6,11 +6,12 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, suppress
 from http.client import HTTPResponse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -832,6 +833,34 @@ def test_unready_optional_legacy_safety_failure_fails_run(
     assert code == 1 and note in report["host_notes"]["legacy"], output
 
 
+def _arrange_webapp_profile_db_collision(monkeypatch, tmp_path, native_root):
+    mirror = tmp_path / "mirror"
+    (mirror / "desktop").mkdir(parents=True)
+    (mirror / "desktop" / "plugin.js").touch()
+    monkeypatch.setattr(hosts, "native_hermes_root", lambda: native_root)
+    monkeypatch.setattr(
+        hosts, "_webapp_launch", lambda _: (tmp_path / "hermes", tmp_path / "dist")
+    )
+    monkeypatch.setattr(hosts, "_plugin_mirror", lambda _: mirror)
+
+    def seed_source(db_path):
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA user_version = 1")
+
+    seed_profile = hosts.seed_webapp_profile_board
+
+    def seed_with_collision(db_path, profile_db):
+        profile_db.mkdir()
+        seed_profile(db_path, profile_db)
+
+    def refuse_spawn(*_args, **_kwargs):
+        pytest.fail("the gateway must not spawn when the profile DB cannot be opened")
+
+    monkeypatch.setattr(runner.fixtures, "seed_database", seed_source)
+    monkeypatch.setattr(hosts, "seed_webapp_profile_board", seed_with_collision)
+    monkeypatch.setattr(runner._ProcessTracker, "spawn", refuse_spawn)
+
+
 @pytest.mark.parametrize(
     ("failure", "webapp_required", "expected_code", "diagnostic"),
     [
@@ -840,9 +869,11 @@ def test_unready_optional_legacy_safety_failure_fails_run(
         ("playwright", False, 0, "browser context creation failed"),
         ("ownership", False, 1, "window ticket peer ownership lost"),
         ("traffic", False, 1, "browser connection ownership lost"),
+        ("profile-db", False, 0, "could not seed the scratch Webapp profile board"),
+        ("profile-db", True, 1, "could not seed the scratch Webapp profile board"),
     ],
 )
-def test_browser_handoff_failure_preserves_other_hosts(
+def test_webapp_setup_failure_preserves_other_hosts(
     monkeypatch, tmp_path, capfd, failure, webapp_required, expected_code, diagnostic
 ):
     if failure == "playwright":
@@ -866,19 +897,28 @@ def test_browser_handoff_failure_preserves_other_hosts(
     monkeypatch.setattr(runner.fixtures, "spawn_fake_worker", lambda *_a, **_k: None)
     monkeypatch.setattr(runner.fixtures, "track_running_task", lambda *_: None)
 
+    profile_failure = failure == "profile-db"
+    if profile_failure:
+        _arrange_webapp_profile_db_collision(
+            monkeypatch, tmp_path, caller_home / ".hermes"
+        )
+
     page = object()
-    ran = tmp_path / "scenario-host"
+    ran = tmp_path / "scenario-hosts"
+    ran.mkdir()
     stopped = tmp_path / "traffic-stopped"
     pidfile = tmp_path / "webapp.pid"
 
     def scenario(ctx):
         assert ctx.page is page
-        ran.write_text(ctx.host)
+        (ran / ctx.host).touch()
 
     def driver_for(name):
         if name == "webapp":
             assert Path.home() == caller_home
             assert os.environ["HERMES_WEBAPP_DIST"] == str(caller_dist)
+            if profile_failure:
+                return hosts.WebappDriver()
 
         def start(runtime):
             assert Path.home() == runtime.hermes_home == run_dir / "home"
@@ -918,8 +958,8 @@ def test_browser_handoff_failure_preserves_other_hosts(
     monkeypatch.setattr(runner, "driver_for", driver_for)
     monkeypatch.setattr(runner, "SCENARIOS", {"probe": scenario})
 
-    names = ["webapp", "standalone"]
-    required = names if webapp_required else ["standalone"]
+    names = ["webapp", "legacy", "standalone"]
+    required = names if webapp_required else names[1:]
     code = runner.run_parity(names, ["probe"], required)
     captured = capfd.readouterr()
     pid = int(pidfile.read_text()) if pidfile.exists() else None
@@ -928,12 +968,22 @@ def test_browser_handoff_failure_preserves_other_hosts(
         report = json.loads(captured.out.split("--- parity matrix JSON ---\n", 1)[1])
         assert report["cells"] == {
             "webapp": {"probe": runner.FAIL},
+            "legacy": {"probe": runner.PASS},
             "standalone": {"probe": runner.PASS},
         }
-        assert diagnostic in report["host_notes"]["webapp"]
-        assert ran.read_text() == "standalone"
-        assert stopped.exists() and not run_dir.exists()
-        assert pid is not None and _pidfd_exited(pid)
+        note = report["host_notes"]["webapp"]
+        assert diagnostic in note
+        assert {host.name for host in ran.iterdir()} == {"legacy", "standalone"}
+        assert not run_dir.exists()
+        if profile_failure:
+            profile_db = run_dir / "webapp-home" / "profiles" / hosts.SECOND_PROFILE
+            assert "host failed to start:" in note
+            assert (
+                f"{profile_db / 'zerofactory.db'}: unable to open database file" in note
+            )
+        else:
+            assert stopped.exists()
+            assert pid is not None and _pidfd_exited(pid)
     finally:
         if pid is not None and not _pidfd_exited(pid):
             _pidfd_exited(pid, kill=True)
