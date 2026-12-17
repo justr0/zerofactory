@@ -1089,6 +1089,26 @@ def _apply_pending_worker_transition(
             last_reviewer_handoff_error=None,
             reviewer_handoff_worker_stop_unconfirmed=None,
         )
+        # A pending verdict bypasses the ordinary clean-exit reset. Clear
+        # stale failures in the same transition when a completed builder can
+        # still hand off to packaging.
+        if (
+            retcode == 0
+            and actor == "zf-builder"
+            and current_meta.get("builder_completion_reported") == execution_id
+            and current_meta.get("awaiting_pr") is True
+            and current_meta.get("operator_pr_hold") is not True
+            and not current_meta.get("permanently_blocked")
+            and verdict_patch.get("blocked_reason_type") == "changes-requested"
+            and _paths.resolve_status_assignee(
+                status,
+                current_assignee=actor,
+                target_assignee=pending.get("target_assignee"),
+                blocked_reason_type=verdict_patch["blocked_reason_type"],
+            )
+            not in {"human", "zf-orchestrator", "zf-reviewer"}
+        ):
+            verdict_patch.update(worker_failure_retries=None, last_worker_failure=None)
     elif _paths.is_egm_spec(current_meta) and not current_meta.get("approved_at"):
         question_id = _saved_interview_question_id(
             conn, task_id, current_meta, execution_id

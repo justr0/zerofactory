@@ -10,6 +10,7 @@ record a second verdict or handoff (zf-jz-4e962cf8, PR #156 incident).
 
 import json
 import os
+import subprocess
 import uuid
 from unittest.mock import MagicMock, patch
 
@@ -80,8 +81,10 @@ def _worker_identity(pid: int) -> dict:
     }
 
 
-def _attach_review_worker(task_id, execution_id, pid=7171, extra_metadata=None):
-    """Persist a running review task owned by ``execution_id`` with a worker."""
+def _attach_worker(
+    task_id, execution_id, pid=7171, extra_metadata=None, *, assignee="zf-reviewer"
+):
+    """Persist a running task owned by ``execution_id`` with a worker."""
     identity = _worker_identity(pid)
     metadata = {
         "worker_execution_id": execution_id,
@@ -91,9 +94,9 @@ def _attach_review_worker(task_id, execution_id, pid=7171, extra_metadata=None):
     }
     with get_db_conn() as conn, conn:
         conn.execute(
-            "UPDATE tasks SET status = 'running', assignee = 'zf-reviewer', "
+            "UPDATE tasks SET status = 'running', assignee = ?, "
             "worker_pid = ?, started_at = ?, metadata = ? WHERE id = ?",
-            (pid, 1_800_000_000, json.dumps(metadata), task_id),
+            (assignee, pid, 1_800_000_000, json.dumps(metadata), task_id),
         )
     return identity
 
@@ -135,7 +138,7 @@ def test_revived_reviewer_after_worker_failed_cannot_report(
     that stops it before any GitHub or board write; this test characterizes the
     board refusal that instruction relies on."""
     task_id, url = create_task("Review reaped at the turn cap")
-    identity = _attach_review_worker(task_id, "exec-cap-1")
+    identity = _attach_worker(task_id, "exec-cap-1")
 
     assert _reap_cap_exit(task_id, identity) == 1
     row = _persisted_task(task_id)
@@ -171,7 +174,7 @@ def test_revived_reviewer_cannot_report_while_newer_dispatch_runs(
     """With a newer dispatch tracked on the running task, the revived session's
     probe and verdict are refused and the board records no second handoff."""
     task_id, url = create_task("Review superseded by attempt 3")
-    _attach_review_worker(task_id, "exec-attempt-3")
+    _attach_worker(task_id, "exec-attempt-3")
 
     probe = _post(
         api_client,
@@ -222,7 +225,7 @@ def test_tracked_reviewer_probe_preserves_task_metadata(api_client, create_task)
     pure ownership acknowledgement: it must not rewrite the row, so the live
     reviewer's failure budget and packaging state survive the probe."""
     task_id, url = create_task("Probe is a pure ownership acknowledgement")
-    _attach_review_worker(
+    _attach_worker(
         task_id,
         "exec-attempt-3",
         extra_metadata={
@@ -267,7 +270,7 @@ def test_accepted_probe_does_not_reset_the_cap_exit_budget(
     """After an accepted probe, a third consecutive cap exit must still book
     3/3 and route the task to recovery, not restart the reviewer's budget."""
     task_id, url = create_task("Probe keeps the 3-strike budget intact")
-    identity = _attach_review_worker(
+    identity = _attach_worker(
         task_id,
         "exec-attempt-3",
         extra_metadata={
@@ -397,3 +400,104 @@ def test_builder_completion_report_preserves_retry_budget_until_reap(
                 assert metadata["triage_phase"] == "recovery"
                 assert activity["action"] == "worker_failed_permanently"
                 assert "3/3 retries exceeded" in activity["details"]
+
+
+@pytest.mark.parametrize("retcode", [0, 1], ids=["clean-exit", "nonzero-exit"])
+def test_pending_builder_verdict_packages_only_after_clean_exit(
+    api_client,
+    initialized_db,
+    git_repo,
+    tmp_path,
+    monkeypatch,
+    _synthetic_pid_namespace,
+    _clean_worker_registry,
+    retcode,
+):
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_DISPATCHER", "1")
+    workspace_root = tmp_path / "workspaces"
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(workspace_root))
+    board_slug = _post(
+        api_client,
+        "/api/plugins/zerofactory/boards",
+        slug="local-test",
+        git_url=str(git_repo),
+    )["slug"]
+    task_id = _post(
+        api_client, TASKS_URL, title="Builder pending verdict", board_slug=board_slug
+    )["id"]
+    workspace = workspace_root / board_slug / "worktrees" / task_id / git_repo.name
+    workspace.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(workspace)],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET workspace_path = ? WHERE id = ?",
+            (str(workspace), task_id),
+        )
+
+    execution_id = "builder-retry"
+    old_failure = {"retcode": 17, "failed_at": 1_799_999_900}
+    identity = _attach_worker(
+        task_id,
+        execution_id,
+        assignee="zf-builder",
+        extra_metadata={
+            "worker_failure_retries": 2,
+            "last_worker_failure": old_failure,
+        },
+    )
+    proc = MagicMock(pid=identity["pid"])
+    proc.poll.return_value = None
+    proc._zerofactory_worker_execution_id = execution_id
+    assert process_manager._register_active_worker(
+        task_id, proc, initialized_db, identity=identity
+    )
+
+    move_url = f"{TASKS_URL}/{task_id}/move"
+    report = {"actor": "zf-builder", "worker_execution_id": execution_id}
+    assert _post(api_client, move_url, status="done", **report)["outcome"] == "moved"
+    verdict = _post(
+        api_client, move_url, status="blocked", reason="changes-requested", **report
+    )
+    assert (verdict["status"], verdict["outcome"]) == ("running", "pending")
+    pending_meta = json.loads(_persisted_task(task_id)["metadata"])
+    assert pending_meta["builder_completion_reported"] == execution_id
+    assert pending_meta["awaiting_pr"] is True
+    assert pending_meta["worker_failure_retries"] == 2
+    assert pending_meta["last_worker_failure"] == old_failure
+
+    proc.poll.return_value = retcode
+    cycle = dispatcher.run_dispatch_cycle(db_path=initialized_db)
+    assert cycle["ok"] and cycle["reaped"] == 1, cycle
+    row = _persisted_task(task_id)
+    assert (row["status"], row["assignee"], row["blocked_reason"]) == (
+        "blocked",
+        "zf-builder",
+        "changes-requested",
+    )
+    assert row["worker_pid"] is None and not row["pr_url"]
+    meta = json.loads(row["metadata"])
+    assert "pending_worker_transition" not in meta
+    assert meta["blocked_reason_type"] == "changes-requested"
+    if retcode == 0:
+        assert "worker_failure_retries" not in meta
+        assert "last_worker_failure" not in meta
+    else:
+        assert meta["worker_failure_retries"] == 2
+        assert meta["last_worker_failure"] == old_failure
+
+    # Run real packaging up to the local precommit subprocess, then stop before push.
+    precommit = MagicMock(return_value=(False, "test stops before push", 1))
+    monkeypatch.setattr(dispatcher, "run_deterministic_precommit", precommit)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_GIT")
+    cycle = dispatcher.run_dispatch_cycle(db_path=initialized_db)
+    assert cycle["ok"] and not cycle.get("skipped"), cycle
+    if retcode == 0:
+        precommit.assert_called_once_with(workspace.resolve(), target_branch="main")
+    else:
+        precommit.assert_not_called()
