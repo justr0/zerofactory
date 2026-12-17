@@ -75,8 +75,17 @@ class _Directory:
         path = path.resolve(strict=True)
         return cls(path, stack.enter_context(_open_fd(path, flags)))
 
-    def identity(self) -> list[str | int]:
-        return [str(self.path), *_identity(os.fstat(self.fd))]
+    def identity(self, *, account_owned: bool = False) -> list[str | int]:
+        info = os.fstat(self.fd)
+        if account_owned and info.st_uid != os.geteuid():
+            raise HandoffRefused("the checkout must be owned by the invoking user")
+        identity = _identity(info)
+        if (
+            self.path.resolve(strict=True) != self.path
+            or _identity(self.path.lstat()) != identity
+        ):
+            raise HandoffRefused("a broker directory changed while opening it")
+        return [str(self.path), *identity]
 
 
 def _identity(info: os.stat_result) -> list[int]:
@@ -368,10 +377,19 @@ class _Broker:
             )
         self.ledger_path = Path(_directory_path(self.state.fd)) / _LEDGER
         self.drained: Seal | None = None
+        self.identity = {
+            "version": 1,
+            "mode": self.mode,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "workspace": self.workspace.identity(account_owned=True),
+            "state": self.state.identity(),
+            "cgroup": self.parent.identity(),
+        }
         if args.operation == "init":
             self.generation = self._init()
         else:
             self._check_binding()
+            self._check_reservation()
             self.ledger = self._open_ledger()
             self.generation = self.ledger.current(str(self.workspace.path))
             if self.generation.backend != _BACKEND:
@@ -395,6 +413,50 @@ class _Broker:
             self.ledger_path, {_BACKEND: lambda seal: seal == self.drained}
         )
 
+    def _check_reservation(self, *, reserve=False) -> None:
+        from native_broker_registry import (
+            _check_owner,
+            _check_registry_overlaps,
+            _check_registry_separation,
+            _clean_registry_temps,
+            _registry,
+            _runner_lock,
+            _workspace_key,
+        )
+
+        directories = (self.workspace, self.state, self.parent)
+        locations = [str(d.path) for d in directories]
+        _check_registry_separation(locations)
+        board_key = _workspace_key(self.workspace.path, fd=self.workspace.fd)
+        key = f"broker-{board_key}"
+        record = {**self.identity, "locations": locations}
+        with _registry(create=reserve) as registry:
+            if not reserve:
+                _check_owner(registry, record, name=key)
+                return
+            with _runner_lock(registry) as lock:
+                if lock is None:
+                    raise HandoffRefused("another native reservation is in progress")
+                _clean_registry_temps(registry)
+                try:
+                    os.stat(board_key, dir_fd=registry, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise HandoffRefused(
+                        "native checkout is already reserved by a board"
+                    )
+                _check_registry_overlaps(
+                    registry,
+                    locations,
+                    except_keys=(key,),
+                    directory_fds={
+                        directory.path: directory.fd for directory in directories
+                    },
+                )
+                # Never resume a partial init, even with the same directories.
+                _check_owner(registry, record, reserve=True, fresh=True, name=key)
+
     def _binding(self) -> dict[str, object]:
         with _open_fd(_ANCHOR, _DIR_FLAGS, at=self.parent.fd) as anchor:
             if not _unpopulated(anchor) or _children(anchor):
@@ -405,19 +467,7 @@ class _Broker:
         ledger_id = _private_file(
             os.stat(_LEDGER, dir_fd=self.state.fd, follow_symlinks=False), _LEDGER
         )
-        binding: dict[str, object] = {
-            "version": 1,
-            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "state": self.state.identity(),
-            "workspace": self.workspace.identity(),
-            "cgroup": self.parent.identity(),
-            "anchor": anchor_id,
-            "ledger": ledger_id,
-        }
-        # Standalone bindings predate mode pinning.
-        if self.mode != "standalone":
-            binding["mode"] = self.mode
-        return binding
+        return {**self.identity, "anchor": anchor_id, "ledger": ledger_id}
 
     def _check_binding(self) -> None:
         with open(
@@ -442,6 +492,9 @@ class _Broker:
             raise HandoffRefused(
                 f"init requires a dedicated empty cgroup; found {sorted(children)!r}"
             )
+        if not os.access(self.parent.path, os.W_OK | os.X_OK):
+            raise HandoffRefused("init requires a writable delegated cgroup")
+        self._check_reservation(reserve=True)
         os.mkdir(_ANCHOR, dir_fd=self.parent.fd)
         with _open_fd(_ANCHOR, _DIR_FLAGS, at=self.parent.fd) as anchor:
             # Check delegation and cgroup.kill support before provisioning.

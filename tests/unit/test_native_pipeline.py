@@ -9,13 +9,14 @@ from pathlib import Path
 import pytest
 
 import native_pipeline
-from tests.unit.test_native_worker import _populated
-from tests.unit.test_native_worker import disposable_cgroup as _disposable_cgroup
+from tests.unit.test_native_worker import _assert_unprovisioned, _populated
+from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
+from tests.unit.test_native_worker import other_cgroup as other_cgroup
 
 
 _ROOT = Path(__file__).resolve().parents[2]
 _TIMEOUT = 8
-disposable_cgroup = _disposable_cgroup
 _PROBE = ("--", "/usr/bin/sh", "-ec", ": > .git/unexpected-check")
 _DETACHED_BUILDER = """
 /usr/bin/setsid /usr/bin/sh -ec '
@@ -86,21 +87,28 @@ def checkout(tmp_path, disposable_cgroup):
     hook = hooks / "pre-commit"
     hook.write_text("#!/usr/bin/sh\n: > .git/commit-hook-ran\n")
     hook.chmod(0o700)
-    options = [
+    return workspace, state, disposable_cgroup
+
+
+def _cli(workspace, state, cgroup, *, mode):
+    runner = "native_pipeline.py" if mode == "pipeline" else "native_worker.py"
+    return [
+        sys.executable,
+        str(_ROOT / runner),
         "--state",
         str(state),
         "--cgroup",
-        str(disposable_cgroup),
+        str(cgroup),
         "--workspace",
         str(workspace),
     ]
-    return workspace, options
 
 
 @pytest.fixture
-def pipeline(checkout):
-    workspace, options = checkout
-    cli = [sys.executable, str(_ROOT / "native_pipeline.py"), *options]
+def pipeline(checkout, native_broker_pins):
+    workspace, state, cgroup = checkout
+    native_broker_pins(workspace, state, cgroup, mode="pipeline")
+    cli = _cli(workspace, state, cgroup, mode="pipeline")
     initial = _state(cli, "init")
     assert initial["incarnation"]
     assert initial["number"] == 1
@@ -212,13 +220,29 @@ def test_dispatch_then_package_commits_only_after_the_predecessor_is_fenced(
     assert _git(workspace, "rev-parse", "HEAD^") == baseline
 
 
-def test_pipeline_refuses_a_raw_worker_binding(checkout):
-    _, options = checkout
-    raw = [sys.executable, str(_ROOT / "native_worker.py"), *options]
-    raw_ticket = _ticket(_state(raw, "init"))
-    cli = [sys.executable, str(_ROOT / "native_pipeline.py"), *options]
-    assert _call(cli, "status").returncode != 0
-    assert _call(cli, "dispatch", *raw_ticket, *_PROBE).returncode != 0
+@pytest.mark.parametrize("owner_mode", ["standalone", "pipeline"])
+def test_standalone_and_pipeline_cannot_share_a_checkout(
+    checkout, other_cgroup, native_broker_pins, tmp_path, owner_mode
+):
+    workspace, state, cgroup = checkout
+    other_state = tmp_path / "other-state"
+    other_state.mkdir(mode=0o700)
+    other_mode = "pipeline" if owner_mode == "standalone" else "standalone"
+    owner = _cli(workspace, state, cgroup, mode=owner_mode)
+    other = _cli(workspace, state, cgroup, mode=other_mode)
+    native_broker_pins(workspace, state, cgroup, mode=owner_mode)
+    native_broker_pins(workspace, other_state, other_cgroup, mode=other_mode)
+    initial = _state(owner, "init")
+
+    _assert_refused(_call(other, "status"))
+    action = "run" if other_mode == "standalone" else "dispatch"
+    _assert_refused(_call(other, action, *_ticket(initial), *_PROBE))
+    competing = _cli(workspace, other_state, other_cgroup, mode=other_mode)
+    _assert_refused(_call(competing, "init"))
+
+    _assert_unprovisioned(other_state, other_cgroup)
+    assert not (workspace / ".git/unexpected-check").exists()
+    assert _state(owner) == initial
 
 
 def test_failed_packaging_check_does_not_stage_or_commit(pipeline):

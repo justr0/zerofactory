@@ -14,10 +14,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dispatcher import fcntl
-from dispatcher.native_lane import _read_owner, _registry, native_phases
+from dispatcher.native_lane import native_phases
 from dispatcher.scheduler import run_dispatch_cycle
-from tests.unit.test_native_pipeline import _git, _state
+from native_broker_registry import _read_owner, _registry, _workspace_key
+from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
 
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -80,7 +82,9 @@ def native_reservations():
 
 
 @pytest.fixture
-def provisioned(tmp_path, initialized_db, native_reservations, disposable_cgroup):
+def provisioned(
+    tmp_path, initialized_db, native_reservations, disposable_cgroup, native_broker_pins
+):
     source = tmp_path / "source"
     source.mkdir()
     _git(source, "init", "-q", "--template=")
@@ -109,12 +113,12 @@ def provisioned(tmp_path, initialized_db, native_reservations, disposable_cgroup
         str(disposable_cgroup.resolve()),
     )
     pipeline = [sys.executable, str(_ROOT / "native_pipeline.py"), *options]
+    native_broker_pins(workspace, state, disposable_cgroup, mode="pipeline")
     initial = _state(pipeline, "init")
     assert initial["phase"] == "ready"
     db = initialized_db.resolve()
     db_identity = db.stat()
-    workspace_identity = workspace.stat()
-    name = f"workspace-{workspace_identity.st_dev}-{workspace_identity.st_ino}.json"
+    name = _workspace_key(workspace.resolve())
 
     def enroll(task_id):
         native_reservations.setdefault(name, []).append(
@@ -339,6 +343,36 @@ def test_cancel_drains_a_scheduler_owned_builder(
     assert (workspace / "result").read_text() == "baseline\n"
 
 
+def test_cancel_loses_to_an_exact_durable_package(initialized_db, provisioned):
+    db = initialized_db
+    _, workspace, _, pipeline, enroll = provisioned
+    with closing(sqlite3.connect(db)) as conn, conn:
+        _insert_holds(conn, "native")
+    _json(enroll("native"))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        # Model a runner that has claimed the board job but not recorded its
+        # terminal result. Let the real broker build and package the checkout.
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'running' WHERE task_id = 'native'"
+        )
+    (workspace / ".git/release-builder").touch()
+    ticket = _ticket(_state(pipeline))
+    _json(_call(pipeline, "dispatch", *ticket, "--", *_BUILDER))
+    receipt = _json(_call(pipeline, "package", *ticket, "--", *_CHECK))
+    assert receipt == {"incarnation": ticket[0], "number": 3, "phase": "packaged"}
+    assert _phases(db, "native") == {"native": "running"}
+
+    refused = _native_admin(db, "native", "cancel")
+    assert refused.returncode != 0, refused.stdout
+    assert "already has a durable local package" in refused.stderr
+    assert _state(pipeline) == receipt
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT phase, cancel_requested, drained, reason FROM native_jobs "
+            "WHERE task_id = 'native'"
+        ).fetchone() == ("packaged", 0, 1, None)
+
+
 def test_retire_drained_native_job_releases_only_board_ownership(
     initialized_db, provisioned, disposable_cgroup, monkeypatch
 ):
@@ -473,11 +507,11 @@ def test_retire_refuses_database_terminal_claim_without_broker_evidence(
 
 
 def test_second_database_cannot_enroll_or_use_reserved_native_checkout(
-    initialized_db, provisioned, disposable_cgroup, tmp_path
+    initialized_db, provisioned, tmp_path
 ):
     from paths import resolve_local_git_checkout
 
-    _, workspace, _, _, enroll = provisioned
+    _, workspace, options, pipeline, enroll = provisioned
     other_db = tmp_path / "other.db"
     with closing(sqlite3.connect(initialized_db)) as conn, conn:
         _insert_holds(conn, "pristine")
@@ -491,30 +525,14 @@ def test_second_database_cannot_enroll_or_use_reserved_native_checkout(
     with pytest.raises(ValueError, match="reserved native checkout"):
         resolve_local_git_checkout(workspace)
 
-    second_state = tmp_path / "second-state"
-    second_state.mkdir(mode=0o700)
-    second_group = disposable_cgroup.parent / f"{disposable_cgroup.name}-second"
-    second_group.mkdir()
-    second = (
-        "--workspace",
-        str(workspace),
-        "--state",
-        str(second_state),
-        "--cgroup",
-        str(second_group),
-    )
-    pipeline = [sys.executable, str(_ROOT / "native_pipeline.py"), *second]
-    try:
-        assert _state(pipeline, "init")["phase"] == "ready"
-        refused = _enroll(other_db, "pristine", second)
-        assert refused.returncode != 0, refused.stdout
-        assert _phases(other_db, "pristine") == {}
-        assert _state(pipeline)["phase"] == "ready"
-    finally:
-        reservation = second_group / "native-worker"
-        if reservation.is_dir():
-            reservation.rmdir()
-        second_group.rmdir()
+    # An exact broker pin permits the original enrollment but cannot
+    # be reused by a different database, even for the same task id.
+    refused = _enroll(other_db, "pristine", options)
+    assert refused.returncode != 0, refused.stdout
+    assert "reserved by another database" in refused.stderr
+    assert _phases(other_db, "pristine") == {}
+    assert _phases(initialized_db, "pristine") == {"pristine": "queued"}
+    assert _state(pipeline)["phase"] == "ready"
 
 
 def test_native_enrollment_refuses_holds_with_legacy_evidence(

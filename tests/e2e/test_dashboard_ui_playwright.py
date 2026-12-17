@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from tests.unit.dispatcher.test_native_lane import native_reservations
 from tests.unit.test_native_worker import disposable_cgroup as _native_dashboard_cgroup
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
 
 native_dashboard_cgroup = _native_dashboard_cgroup
 native_dashboard_reservations = native_reservations
@@ -815,6 +816,7 @@ def test_enrolled_native_task_in_webapp(
     playwright_dashboard,
     native_dashboard_reservations,
     native_dashboard_cgroup,
+    native_broker_pins,
     tmp_path,
     monkeypatch,
     capsys,
@@ -861,6 +863,7 @@ def test_enrolled_native_task_in_webapp(
         "--cgroup",
         str(native_dashboard_cgroup),
     ]
+    native_broker_pins(workspace, state, native_dashboard_cgroup, mode="pipeline")
     assert native_pipeline.main([*binding, "init"]) == 0
     db = initialized_db.resolve()
     db_identity = db.stat()

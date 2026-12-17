@@ -195,14 +195,15 @@ filesystem paths, delegated cgroup subtree, and which commands get a turn.
 Provide three pre-existing, separate directories: an empty private state
 directory (mode `0700`), an empty dedicated delegated cgroup-v2 child directory
 (not the mount root or a shared service cgroup), and an independent disposable
-checkout on a local POSIX filesystem. Do not use a checkout with bind mounts,
-submounts, externally shared hard links, special files, or host service
-sockets. Keep state, the delegated cgroup, and any input/output files outside
-the checkout. All processes that can write the checkout must coordinate through
-this broker; it cannot fence an editor, Gateway, or other host writer that
-bypasses it. A usable Linux cgroup-v2 delegation and trusted `/usr/bin/bwrap`
-with the required namespace support are mandatory; there is no unsandboxed
-fallback.
+checkout owned by the same account on a local POSIX filesystem. Do not use a
+checkout with bind mounts, submounts, externally shared hard links, special
+files, or host service sockets. Do not move the checkout, state, or cgroup
+while a broker is active. Keep state, the delegated cgroup, and any input/output
+files outside the checkout. All processes that can write the checkout must
+coordinate through this broker; it cannot fence an editor, Gateway, or another
+host writer that bypasses it. A usable Linux cgroup-v2 delegation and trusted
+`/usr/bin/bwrap` with the required namespace support are mandatory; there is
+no unsandboxed fallback.
 
 From the project root, use the same paths for every call:
 
@@ -225,10 +226,17 @@ leave an empty output file. `advance` can run from a separate terminal while
 a worker is live. It seals the specified generation, kills and drains its
 cgroup (including detached children), then prints the next generation as
 JSON. A stale generation cannot run or advance again. If the old cgroup cannot
-be drained, no successor is issued. Leave the `native-worker` reservation
-directory in place. Remove it
-only when permanently retiring the broker, after all generation cgroups have
-been drained and removed.
+be drained, no successor is issued. A checkout can belong to only one native
+broker binding, even if a second broker uses another state directory, cgroup,
+or mode. The account's checkout reservation survives broker restart; do not
+remove it to force a handoff or reuse the checkout. Leave the `native-worker`
+cgroup anchor in place until the broker is permanently retired and all
+generation cgroups have been drained and removed.
+
+If you ran a pre-release broker without checkout-wide reservations, drain
+every old generation using that same executable before switching versions.
+Use a fresh checkout, state directory, and cgroup for the new broker. Do not
+run the old and new brokers against the same checkout.
 
 The real Linux acceptance test is opt-in. Point `ZF_NATIVE_TEST_CGROUP` at an
 empty disposable delegated subtree (never your session cgroup) and run

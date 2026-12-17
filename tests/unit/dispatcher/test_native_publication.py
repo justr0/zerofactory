@@ -20,6 +20,7 @@ from tests.unit.dispatcher.test_native_lane import (
     provisioned as provisioned,
 )
 from tests.unit.test_native_pipeline import _git, _state
+from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
 
 
 _TASK = "native"

@@ -18,6 +18,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
+from native_broker_registry import _read_owner
 from native_pipeline import PACKAGE_BUNDLE_NAME
 from native_worker import _BINDING
 
@@ -178,7 +179,7 @@ def _trusted_repo(conn, job, board, link, *, locks):
 
 def _copy_artifact(job, state, target):
     workspace = Path(job["workspace"])
-    pinned = lane._read_owner(state, _BINDING)["workspace"]
+    pinned = _read_owner(state, _BINDING)["workspace"]
     with _fd(workspace, _DIR) as workspace_fd:
         info = os.fstat(workspace_fd)
         _require(

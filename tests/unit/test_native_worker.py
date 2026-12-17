@@ -5,9 +5,12 @@ import subprocess
 import sys
 import textwrap
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 import pytest
+
+import native_broker_registry
 
 
 _RUNNER = Path(__file__).resolve().parents[2] / "native_worker.py"
@@ -48,17 +51,59 @@ def _populated(cgroup):
 
 
 @pytest.fixture
-def disposable_cgroup():
-    supplied = os.environ.get("ZF_NATIVE_TEST_CGROUP")
-    if sys.platform != "linux" or not supplied:
-        pytest.skip(
-            "set ZF_NATIVE_TEST_CGROUP to an empty disposable Linux cgroup-v2 delegation"
+def native_broker_pins():
+    pins = {}
+
+    def track(workspace, state, cgroup, *, mode):
+        def identity(path):
+            path = Path(path).resolve(strict=True)
+            info = path.stat()
+            return [str(path), info.st_dev, info.st_ino]
+
+        workspace_id, state_id, cgroup_id = map(identity, (workspace, state, cgroup))
+        key = f"broker-workspace-{workspace_id[1]}-{workspace_id[2]}.json"
+        pins.setdefault(key, []).append(
+            {
+                "version": 1,
+                "mode": mode,
+                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                "locations": [workspace_id[0], state_id[0], cgroup_id[0]],
+                "workspace": workspace_id,
+                "state": state_id,
+                "cgroup": cgroup_id,
+            }
         )
-    parent = Path(supplied).resolve(strict=True)
-    assert parent != Path("/sys/fs/cgroup")
-    assert not _populated(parent)
-    assert not any(entry.is_dir() for entry in parent.iterdir())
-    private = parent / f"native-test-{os.getpid()}"
+
+    yield track
+    if not pins:
+        return
+    # Fixtures that own the cgroups finalize first. Match all identities
+    # captured before init; never infer ownership from directory names alone.
+    with ExitStack() as stack:
+        try:
+            registry = stack.enter_context(
+                native_broker_registry._registry(create=False)
+            )
+        except FileNotFoundError:
+            return
+        with native_broker_registry._runner_lock(registry) as lock:
+            assert lock is not None, (
+                "could not lock the broker registry for test cleanup"
+            )
+            removed = False
+            for key, owners in pins.items():
+                with suppress(FileNotFoundError):
+                    actual = native_broker_registry._read_owner(registry, key)
+                    if actual in owners:
+                        assert not Path(actual["locations"][2]).exists()
+                        os.unlink(key, dir_fd=registry)
+                        removed = True
+            if removed:
+                os.fsync(registry)
+
+
+@contextmanager
+def _test_cgroup(private):
     private.mkdir()
     try:
         yield private
@@ -82,6 +127,35 @@ def disposable_cgroup():
                 time.sleep(0.02)
 
 
+@pytest.fixture
+def disposable_cgroup(native_broker_pins):
+    supplied = os.environ.get("ZF_NATIVE_TEST_CGROUP")
+    if sys.platform != "linux" or not supplied:
+        pytest.skip(
+            "set ZF_NATIVE_TEST_CGROUP to an empty disposable Linux cgroup-v2 delegation"
+        )
+    parent = Path(supplied).resolve(strict=True)
+    assert parent != Path("/sys/fs/cgroup")
+    assert not _populated(parent)
+    assert not any(entry.is_dir() for entry in parent.iterdir())
+    with _test_cgroup(parent / f"native-test-{os.getpid()}") as cgroup:
+        yield cgroup
+
+
+@pytest.fixture
+def other_cgroup(disposable_cgroup):
+    sibling = disposable_cgroup.with_name(f"{disposable_cgroup.name}-other")
+    with _test_cgroup(sibling) as cgroup:
+        yield cgroup
+
+
+def _assert_unprovisioned(state, cgroup):
+    assert not any(
+        (state / name).exists() for name in ("binding.json", "handoff.sqlite3")
+    )
+    assert not any(entry.is_dir() for entry in cgroup.iterdir())
+
+
 def test_init_refuses_a_regular_directory_in_place_of_cgroup(tmp_path):
     state = tmp_path / "state"
     fake = tmp_path / "fake-cgroup"
@@ -99,12 +173,16 @@ def test_init_refuses_a_regular_directory_in_place_of_cgroup(tmp_path):
 
 
 def test_native_advance_drains_live_generation_and_fences_stale_clients(
-    tmp_path, disposable_cgroup, monkeypatch
+    tmp_path, disposable_cgroup, other_cgroup, native_broker_pins, monkeypatch
 ):
     state = tmp_path / "state"
+    other_state = tmp_path / "other-state"
     workspace = tmp_path / "checkout"
-    for directory in (state, workspace):
+    for directory in (state, other_state, workspace):
         directory.mkdir(mode=0o700)
+    native_broker_pins(workspace, state, disposable_cgroup, mode="standalone")
+    native_broker_pins(workspace, other_state, other_cgroup, mode="standalone")
+    competing = _cli(other_state, other_cgroup, workspace)
     secret = "ZF_NATIVE_ACCEPTANCE_HOST_ONLY"
     monkeypatch.setenv(secret, "not visible in the sandbox")
     prompt = tmp_path / "input"
@@ -194,7 +272,35 @@ def test_native_advance_drains_live_generation_and_fences_stale_clients(
             assert "isolated worker ready\n" in output.read_text()
             assert worker.poll() is None
             assert _populated(disposable_cgroup)
+            blocked = _call(competing, "init")
+            assert blocked.returncode != 0, blocked.stdout
+            assert not blocked.stdout
+            _assert_unprovisioned(other_state, other_cgroup)
+            assert worker.poll() is None
+            assert _populated(disposable_cgroup)
             assert _call(cli, "run", *predecessor, "--", *replay).returncode != 0
+
+            # The worker still holds the same mounted checkout after a trusted
+            # process moves it away from the pathname in the registry.
+            outer = tmp_path / "relocated"
+            outer.mkdir(mode=0o700)
+            moved = workspace.rename(outer / workspace.name)
+            try:
+                descendant = moved / "descendant"
+                descendant.mkdir(mode=0o700)
+                for candidate in (descendant, outer):
+                    native_broker_pins(
+                        candidate, other_state, other_cgroup, mode="standalone"
+                    )
+                    blocked = _call(_cli(other_state, other_cgroup, candidate), "init")
+                    assert blocked.returncode != 0, (candidate, blocked.stdout)
+                    assert not blocked.stdout
+                    _assert_unprovisioned(other_state, other_cgroup)
+                    assert worker.poll() is None
+                    assert _populated(disposable_cgroup)
+            finally:
+                moved.rename(workspace)
+            assert _generation(cli, "status") == predecessor
 
             successor = _generation(cli, "advance", *predecessor)
             assert successor == (predecessor[0], str(int(predecessor[1]) + 1))
@@ -235,3 +341,38 @@ def test_native_advance_drains_live_generation_and_fences_stale_clients(
     assert result.returncode == 0, result.stderr
     assert (workspace / "successor").read_text() == "successor\n"
     assert not (workspace / "late-predecessor-write").exists()
+    assert _call(competing, "init").returncode != 0
+    _assert_unprovisioned(other_state, other_cgroup)
+
+    native_broker_pins(other_workspace, other_state, other_cgroup, mode="standalone")
+    unrelated = _cli(other_state, other_cgroup, other_workspace)
+    assert _generation(unrelated, "init") == _generation(unrelated, "status")
+
+
+def test_replaced_checkout_does_not_match_or_escape_its_broker_pin(
+    tmp_path, disposable_cgroup, other_cgroup, native_broker_pins
+):
+    state = tmp_path / "state"
+    other_state = tmp_path / "other-state"
+    workspace = tmp_path / "checkout"
+    for directory in (state, other_state, workspace):
+        directory.mkdir(mode=0o700)
+
+    native_broker_pins(workspace, state, disposable_cgroup, mode="standalone")
+    cli = _cli(state, disposable_cgroup, workspace)
+    ticket = _generation(cli, "init")
+    original = workspace.rename(tmp_path / "original-checkout")
+    workspace.mkdir(mode=0o700)
+    native_broker_pins(workspace, other_state, other_cgroup, mode="standalone")
+
+    stale = _call(cli, "status")
+    assert stale.returncode != 0, stale.stdout
+    assert not stale.stdout
+    fresh = _call(_cli(other_state, other_cgroup, workspace), "init")
+    assert fresh.returncode != 0, fresh.stdout
+    assert not fresh.stdout
+    _assert_unprovisioned(other_state, other_cgroup)
+
+    workspace.rmdir()
+    original.rename(workspace)
+    assert _generation(cli, "status") == ticket

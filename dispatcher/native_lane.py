@@ -10,15 +10,22 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from pathlib import Path
+
+if __package__ == "dispatcher":
+    import native_broker_registry as _pins
+else:
+    from .. import native_broker_registry as _pins
+
+LaneRefused = _pins.LaneRefused
+_LOCK = _pins._LOCK
+_overlap = _pins._overlap
+_runner_lock = _pins._runner_lock
 
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
-_OWNER = "lane-owner.json"
-_LOCK = "lane-runner.lock"
-_REGISTRY_PARTS = (".local", "state", "zerofactory-native")
 _DRAINED_PHASES = {
     (3, "packaged"): "packaged",
     (2, "cancelled"): "cancelled",
@@ -26,10 +33,6 @@ _DRAINED_PHASES = {
     (2, "build_failed"): "held",
     (3, "incomplete"): "held",
 }
-
-
-class LaneRefused(ValueError):
-    pass
 
 
 def _has_table(cursor: sqlite3.Cursor, name: str) -> bool:
@@ -104,10 +107,6 @@ def _managed_root() -> Path:
     else:
         from ..paths import get_workspaces_root
     return get_workspaces_root().resolve()
-
-
-def _overlap(a: Path, b: Path) -> bool:
-    return a.is_relative_to(b) or b.is_relative_to(a)
 
 
 def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
@@ -280,41 +279,6 @@ def _state_dir(path: str | Path, *, at: int | None = None):
         os.close(fd)
 
 
-def _private_file(fd: int) -> None:
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or info.st_mode & 0o077
-        or info.st_nlink != 1
-    ):
-        raise LaneRefused("invalid private native lane file")
-
-
-@contextmanager
-def _runner_lock(state: int):
-    import fcntl
-
-    fd = os.open(
-        _LOCK,
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-        0o600,
-        dir_fd=state,
-    )
-    try:
-        _private_file(fd)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
-        else:
-            # Close instead of LOCK_UN so an in-flight broker subprocess also
-            # fences recovery if its supervisor exits unexpectedly.
-            yield fd
-    finally:
-        os.close(fd)
-
-
 def _owner(db: Path, task: str, incarnation: str) -> dict:
     info = db.stat()
     return {
@@ -326,192 +290,64 @@ def _owner(db: Path, task: str, incarnation: str) -> dict:
     }
 
 
-def _read_owner(directory: int, name: str) -> dict:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as file:
-        _private_file(file.fileno())
-        value = json.load(file)
-    if not isinstance(value, dict):
-        raise LaneRefused("invalid native lane reservation")
-    return value
-
-
-def _check_owner(state: int, owner: dict, *, reserve=False, name=_OWNER) -> None:
-    temp = name + ".tmp"
-    if reserve:
-        # Enrollment holds the state runner lock. Clean up a temporary link
-        # left by an interrupted enrollment without removing its reservation.
-        with suppress(FileNotFoundError):
-            os.unlink(temp, dir_fd=state)
-    try:
-        actual = _read_owner(state, name)
-    except FileNotFoundError:
-        if not reserve:
-            raise LaneRefused("native lane state has no owner reservation") from None
-    else:
-        if actual != owner:
-            raise LaneRefused(
-                "native provisioning is reserved by another database, task, or incarnation"
-            )
-        if reserve:
-            os.fsync(state)
-        return
-    # Publish without ever replacing an extant reservation.
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
-    try:
-        with os.fdopen(fd, "w") as file:
-            json.dump(owner, file)
-            file.flush()
-            os.fsync(file.fileno())
-        os.link(temp, name, src_dir_fd=state, dst_dir_fd=state, follow_symlinks=False)
-    finally:
-        os.unlink(temp, dir_fd=state)
-    os.fsync(state)
-
-
-def _account_home() -> Path:
-    import pwd
-
-    try:
-        path = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    except KeyError as error:
-        raise LaneRefused(
-            "native registry requires an operating-system account"
-        ) from error
-    if path.anchor != "/" or len(path.parts) == 1 or ".." in path.parts:
-        raise LaneRefused("native registry requires an absolute account home")
-    return path
-
-
-def _registry_path() -> Path:
-    return _account_home().joinpath(*_REGISTRY_PARTS)
-
-
-@contextmanager
-def _registry(*, create: bool, path: Path | None = None):
-    if path is None:
-        path = _registry_path()
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW
-    uid = os.geteuid()
-    with ExitStack() as stack:
-        parent = os.open(path.anchor, flags | os.O_PATH)
-        stack.callback(os.close, parent)
-        home_depth = len(path.parts) - len(_REGISTRY_PARTS) - 1
-        for depth, name in enumerate(path.parts[1:], start=1):
-            account_owned = depth >= home_depth
-            if create and depth > home_depth:
-                with suppress(FileExistsError):
-                    os.mkdir(name, mode=0o700, dir_fd=parent)
-                # Also persist a directory just installed by another process.
-                os.fsync(parent)
-            try:
-                access = os.O_RDONLY if account_owned else os.O_PATH
-                child = os.open(name, flags | access, dir_fd=parent)
-            except FileNotFoundError as error:
-                if depth <= home_depth:
-                    raise LaneRefused(
-                        "native registry account home is unavailable"
-                    ) from error
-                raise
-            stack.callback(os.close, child)
-            info = os.fstat(child)
-            # A sticky ancestor allows a private account directory below /tmp;
-            # neither its owner nor any intervening directory may be untrusted.
-            sticky_ancestor = not account_owned and info.st_mode & stat.S_ISVTX
-            if (info.st_uid != uid and (account_owned or info.st_uid != 0)) or (
-                info.st_mode & 0o022 and not sticky_ancestor
-            ):
-                raise LaneRefused(
-                    "native registry path has an unsafe owner or permissions"
-                )
-            parent = child
-        if info.st_mode & 0o077:
-            raise LaneRefused("native registry directory must be private")
-        yield parent
-
-
-def _workspace_key(workspace: str | Path) -> str:
-    path = Path(workspace)
-    identity = path.lstat()
-    if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
-        raise LaneRefused(
-            "native workspace is no longer the enrolled canonical directory"
-        )
-    return f"workspace-{identity.st_dev}-{identity.st_ino}.json"
-
-
-def _registry_paths(registry: int, *, except_key: str | None = None):
-    for name in os.listdir(registry):
-        if name == except_key or not (
-            name.startswith("workspace-") and name.endswith(".json")
-        ):
-            continue
-        paths = _read_owner(registry, name).get("locations")
-        if not (
-            isinstance(paths, list)
-            and len(paths) == 3
-            and all(
-                isinstance(path, str) and Path(path).is_absolute() for path in paths
-            )
-        ):
-            raise LaneRefused("invalid native workspace reservation")
-        yield from map(Path, paths)
-
-
 def reserved_native_workspace(path: Path) -> bool:
     """Check the account's persistent native reservations without creating them."""
     if sys.platform != "linux" or os.geteuid() == 0:
         return False
     try:
-        registry_path = _registry_path()
+        registry_path = _pins._registry_path()
         # Probe for absence before enforcing the native layout. An ordinary
         # account home need not be suitable for storing native reservations.
         # lstat follows ancestors for this probe only, not the registry entry.
         if not _exists(registry_path):
             return False
-        with _registry(create=False, path=registry_path) as registry:
-            path = path.resolve()
-            return any(_overlap(path, bound) for bound in _registry_paths(registry))
+        with _pins._registry(create=False, path=registry_path) as registry:
+            _pins._check_registry_overlaps(registry, (path.resolve(),))
     except (OSError, ValueError):
         # Even disappearance after the presence probe cannot authorize use.
         return True
-
-
-def _check_registry_separation(locations) -> None:
-    registry_path = _registry_path()
-    if any(_overlap(Path(path), registry_path) for path in locations):
-        raise LaneRefused("native provisioning overlaps its reservation registry")
+    return False
 
 
 def _check_registry(owner: dict, locations, *, reserve=False) -> None:
-    _check_registry_separation(locations)
-    key = _workspace_key(locations[0])
-    record = {**owner, "locations": list(map(str, locations))}
-    with _registry(create=reserve) as registry:
+    _pins._check_registry_separation(locations)
+    key = _pins._workspace_key(locations[0])
+    paths = list(map(str, locations))
+    record = {**owner, "locations": paths}
+    with _pins._registry(create=reserve) as registry:
         if not reserve:
-            _check_owner(registry, record, name=key)
+            _pins._check_owner(registry, record, name=key)
             return
         with _runner_lock(registry) as lock:
             if lock is None:
                 raise LaneRefused("another native workspace enrollment is in progress")
-            for name in os.listdir(registry):
-                if name.startswith("workspace-") and name.endswith(".json.tmp"):
-                    # No other process publishes a registry entry under this lock.
-                    os.unlink(name, dir_fd=registry)
-            if any(
-                _overlap(Path(path), bound)
-                for bound in _registry_paths(registry, except_key=key)
-                for path in locations
-            ):
+            _pins._clean_registry_temps(registry)
+            broker_key = f"broker-{key}"
+            # Status authenticated the pipeline; do not exempt a different pin.
+            broker = _pins._read_owner(registry, broker_key)
+            if broker.get("mode") != "pipeline" or broker.get("locations") != paths:
                 raise LaneRefused(
-                    "native provisioning overlaps a reserved workspace, state, or cgroup"
+                    "native broker pin does not match the enrolled pipeline"
                 )
-            _check_owner(registry, record, reserve=True, name=key)
+            for label, path in zip(("workspace", "state", "cgroup"), paths):
+                info = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or broker.get(label) != [
+                    path,
+                    info.st_dev,
+                    info.st_ino,
+                ]:
+                    raise LaneRefused(
+                        "native broker pin does not match the enrolled pipeline"
+                    )
+            _pins._check_registry_overlaps(
+                registry, locations, except_keys=(key, broker_key)
+            )
+            _pins._check_owner(registry, record, reserve=True, name=key)
 
 
 def _verify_job_owner(state: int, db: Path, job: sqlite3.Row) -> None:
     owner = _owner(db, job["task_id"], job["incarnation"])
-    _check_owner(state, owner)
+    _pins._check_owner(state, owner)
     _check_registry(owner, (job["workspace"], job["state"], job["cgroup"]))
 
 
@@ -676,7 +512,7 @@ def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dic
         path.resolve(strict=True) for path in (args.workspace, args.state, args.cgroup)
     )
     roots = {_managed_root(), (Path.home() / ".zerofactory" / "workspaces").resolve()}
-    _check_registry_separation(locations)
+    _pins._check_registry_separation(locations)
     if any(_overlap(path, root) for path in locations for root in (*roots, db, _ROOT)):
         raise LaneRefused(
             "native paths must be separate from managed workspaces, the database, and the runtime"
@@ -733,7 +569,7 @@ def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dic
                 raise LaneRefused("native provisioning overlaps another enrolled job")
             owner = _owner(db, task, incarnation)
             _check_registry(owner, locations, reserve=True)
-            _check_owner(state_fd, owner, reserve=True)
+            _pins._check_owner(state_fd, owner, reserve=True)
             if current[0]["branch_name"] is not None:
                 conn.execute(
                     "UPDATE tasks SET branch_name = NULL WHERE id = ?", (task,)
@@ -780,11 +616,27 @@ def _finish(
         )
 
 
+def _settle_packaged(conn: sqlite3.Connection, task: str) -> None:
+    # An exact package receipt defeats a cancellation that lost at the broker.
+    # Publishability and removal of its pending cancellation are one DB write.
+    with conn:
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'packaged', reason = NULL, drained = 1, "
+            "cancel_requested = 0 WHERE task_id = ? AND ("
+            "(phase = 'running' AND cancel_requested = 0) OR "
+            "(phase = 'held' AND cancel_requested = 1 AND reason = 'cancel_pending'))",
+            (task,),
+        )
+
+
 def _reconcile(conn: sqlite3.Connection, job: sqlite3.Row, lock: int, reason: str):
     try:
         _, number, phase = _pipeline(job, "status", lock=lock)
     except _BROKER_ERRORS:
         number, phase = 0, "unknown"
+    if (number, phase) == (3, "packaged"):
+        _settle_packaged(conn, job["task_id"])
+        return
     lane_phase = _DRAINED_PHASES.get((number, phase))
     _finish(
         conn,
@@ -869,7 +721,7 @@ def _cancel(conn: sqlite3.Connection, db: Path, task: str) -> dict:
         while receipt[1:] not in ((2, "cancelled"), (3, "cancelled")):
             incarnation, number, phase = receipt
             if (number, phase) == (3, "packaged"):
-                _finish(conn, task, "packaged", drained=True, cancelling=True)
+                _settle_packaged(conn, task)
                 raise LaneRefused("job already has a durable local package")
             if (number, phase) == (3, "incomplete"):
                 _finish(

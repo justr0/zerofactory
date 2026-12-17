@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from dispatcher import native_lane
+import native_broker_registry as registry_pins
 from paths import resolve_local_git_checkout
 
 
@@ -18,7 +18,7 @@ def account(tmp_path, monkeypatch):
     home.mkdir(mode=0o700)
     checkout = root / "checkout"
     (checkout / ".git").mkdir(parents=True)
-    monkeypatch.setattr(native_lane, "_account_home", lambda: home)
+    monkeypatch.setattr(registry_pins, "_account_home", lambda: home)
     return home, checkout
 
 
@@ -33,8 +33,8 @@ def test_unsupported_layout_without_registry_allows_legacy_checkout(account, lay
         home.symlink_to(target, target_is_directory=True)
 
     assert resolve_local_git_checkout(checkout) == checkout
-    with pytest.raises((OSError, native_lane.LaneRefused)):
-        with native_lane._registry(create=True):
+    with pytest.raises((OSError, registry_pins.LaneRefused)):
+        with registry_pins._registry(create=True):
             pytest.fail("native registry opened beneath an unsafe account home")
     assert not (home / ".local").exists()
 
@@ -61,12 +61,15 @@ def reservation(account):
     home, checkout = account
     state = home / "native-state"
     cgroup = home / "native-cgroup"
-    db = home / "board.db"
     state.mkdir()
     cgroup.mkdir()
-    db.touch()
-    owner = native_lane._owner(db, "native", "a" * 32)
-    native_lane._check_registry(owner, (checkout, state, cgroup), reserve=True)
+    with registry_pins._registry(create=True) as registry:
+        registry_pins._check_owner(
+            registry,
+            {"locations": list(map(str, (checkout, state, cgroup)))},
+            reserve=True,
+            name=registry_pins._workspace_key(checkout),
+        )
 
     other = checkout.with_name("unreserved")
     (other / ".git").mkdir(parents=True)
