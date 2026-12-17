@@ -147,15 +147,37 @@ def test_runner_refusal_keeps_caller_child(monkeypatch, tmp_path, capfd, request
     assert sentinel.poll() is None
 
 
-@pytest.mark.parametrize("swap", [False, True])
-def test_child_listens_on_survives_fd_churn(tmp_path, monkeypatch, swap) -> None:
+@pytest.mark.parametrize("mode", ["owned", "replacement", "stale-legacy-record"])
+def test_child_listens_on_survives_fd_churn(tmp_path, monkeypatch, mode) -> None:
     code = "import socket,sys,threading,time\ndef listen(port):\n s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',port)); s.listen(); return s\ns=listen(0); port=s.getsockname()[1]; print(port,flush=True); threading.Thread(target=lambda:[socket.socket().close() for _ in iter(int,1)],daemon=True).start(); sys.stdin.readline(); s.close(); print('closed',flush=True); sys.stdin.readline(); s=listen(port); print('restored',flush=True); time.sleep(15)"
     with _spawn_probe(code, pipes=True) as process, ExitStack() as connections:
         try:
             port = int(process.stdout.readline())
             assert _child_listens_on(port, process)
-            if not swap:
+            if mode == "owned":
                 return
+            url = f"http://127.0.0.1:{port}/probe"
+            if mode == "stale-legacy-record":
+                record = tmp_path / "legacy.pid"
+                tracer = SimpleNamespace(
+                    pid=os.getpid(),
+                    poll=process.poll,
+                    _parity_listener_pid_file=record,
+                )
+                stat = Path(f"/proc/{process.pid}/stat").read_text()
+                starttime = int(stat.rsplit(")", 1)[1].split()[19])
+                record.write_text(f"{process.pid} {starttime}")
+                assert _child_listens_on(port, tracer)
+                record.write_text(f"{process.pid} {starttime + 1}")
+
+                def unexpected_connect(_conn):
+                    pytest.fail("readiness connected with a stale listener identity")
+
+                monkeypatch.setattr(hosts.HTTPConnection, "connect", unexpected_connect)
+                with pytest.raises(RuntimeError, match="did not become ready"):
+                    wait_for_http(url, tracer, 0.1, tmp_path / "log", "legacy", port)
+                return
+
             connect = hosts.HTTPConnection.connect
 
             remote = None
@@ -179,8 +201,7 @@ def test_child_listens_on_survives_fd_churn(tmp_path, monkeypatch, swap) -> None
                 assert _child_listens_on(port, process)
 
             monkeypatch.setattr(hosts.HTTPConnection, "connect", swap_at_connect)
-            url = f"http://127.0.0.1:{port}/probe"
-            with pytest.raises(RuntimeError, match="mismatch"):
+            with pytest.raises(hosts.OwnershipLost, match="mismatch"):
                 wait_for_http(url, process, 3, tmp_path / "log", "standalone", port)
             remote.settimeout(1)
             assert remote.recv(4096) == b""
@@ -615,7 +636,7 @@ def _run_gateway_probe(
     start_host=True,
     worker_factory=None,
     *,
-    optional_legacy_not_ready=False,
+    optional_legacy_start=None,
 ):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -666,10 +687,14 @@ def _run_gateway_probe(
             log_path=run_dir / "logs" / "legacy-double.log",
         )
         _wait_for_file(ready, process)
-        context.process_pid = int(process._parity_listener_pid_file.read_text())
-        if optional_legacy_not_ready:
-            _trigger_gateway(context)
-            raise RuntimeError("legacy double did not become ready")
+        pid, starttime = process._parity_listener_pid_file.read_text().split()
+        context.process_pid = int(pid)
+        assert hosts._listener_identity(context.process_pid) == (
+            process.pid,
+            int(starttime),
+        )
+        if optional_legacy_start is not None:
+            optional_legacy_start(context)
         return handle
 
     def driver_for(name):
@@ -684,8 +709,8 @@ def _run_gateway_probe(
     expect = SimpleNamespace(set_options=lambda **_: None)
     tooling = (lambda: SimpleNamespace(start=lambda: pw), expect, "/chromium")
     mp.setattr(runner, "_require_tooling", lambda: tooling)
-    host_names = ["legacy", "standalone"] if optional_legacy_not_ready else [host]
-    required = ["standalone"] if optional_legacy_not_ready else [host]
+    host_names = [host] if optional_legacy_start is None else ["legacy", "standalone"]
+    required = [host] if optional_legacy_start is None else ["standalone"]
     code = runner.run_parity(host_names, ["probe"], required, keep_temp=True)
     captured = capfd.readouterr()
     return code, run_dir, captured.out + captured.err
@@ -746,17 +771,31 @@ def test_gateway_exec_and_cleanup_fail_closed(
     )
 
 
-def test_gateway_from_unready_optional_legacy_fails_run(monkeypatch, tmp_path, capfd):
+@pytest.mark.parametrize("failure", ["gateway", "ownership"])
+def test_unready_optional_legacy_safety_failure_fails_run(
+    monkeypatch, tmp_path, capfd, failure
+):
+    ownership_message = "legacy readiness ownership mismatch"
+
+    def fail_start(context):
+        if failure == "gateway":
+            _trigger_gateway(context)
+            raise RuntimeError("legacy double did not become ready")
+        raise hosts.OwnershipLost(ownership_message)
+
     code, run_dir, output = _run_gateway_probe(
-        monkeypatch, tmp_path, capfd, lambda _: None, optional_legacy_not_ready=True
+        monkeypatch, tmp_path, capfd, lambda _: None, optional_legacy_start=fail_start
     )
     report = json.loads((run_dir / "parity-matrix.json").read_text())
     assert report["cells"] == {
         "legacy": {"probe": runner.FAIL},
         "standalone": {"probe": runner.PASS},
     }
-    _assert_exec_record(run_dir, int((run_dir / "gateway-finished").read_text()))
-    assert code == 1 and "gateway started" in report["host_notes"]["legacy"], output
+    note = ownership_message
+    if failure == "gateway":
+        _assert_exec_record(run_dir, int((run_dir / "gateway-finished").read_text()))
+        note = "gateway started"
+    assert code == 1 and note in report["host_notes"]["legacy"], output
 
 
 def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):

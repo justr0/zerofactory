@@ -23,7 +23,9 @@ def _posted_to(response, path_suffix: str) -> bool:
 def _view_payload(response) -> dict:
     assert response.status == 200, f"GET {response.url}: HTTP {response.status}"
     payload = response.json()
-    assert payload.get("ok") is True, f"GET {response.url} did not report success"
+    assert isinstance(payload, dict) and payload.get("ok") is True, (
+        f"GET {response.url} did not report success: {payload!r}"
+    )
     return payload
 
 
@@ -183,8 +185,31 @@ def sessions_view(ctx: ScenarioContext) -> None:
         sessions_tab = ctx.page.get_by_role("button", name="💬 AI Sessions")
         ctx.expect(sessions_tab).to_be_visible()
         sessions_tab.click()
-    sessions = _view_payload(loaded.value)["sessions"]
-    assert sessions == [], "The isolated profiles should have no recorded sessions"
+    payload = _view_payload(loaded.value)
+    sessions = payload.get("sessions")
+    assert isinstance(sessions, list) and all(
+        isinstance(item, dict) for item in sessions
+    ), f"Expected a list of session objects, got {payload!r}"
+    session = next(
+        (item for item in sessions if item.get("session_id") == fixtures.SESSION_ID),
+        None,
+    )
+    assert session is not None, (
+        f"Expected {fixtures.SESSION_ID!r} in the sessions response, got {sessions!r}"
+    )
+    expected = {
+        "title": fixtures.SESSION_TITLE,
+        "agent": fixtures.SESSION_PROFILE,
+        "status": "finished",
+        "task_id": fixtures.BLOCKED_ID,
+        "board_slug": fixtures.BOARD,
+    }
+    observed = {key: session[key] for key in expected if key in session}
+    assert observed == expected, (
+        f"Session {fixtures.SESSION_ID!r}: expected {expected!r}, got {observed!r}"
+    )
+    ctx.expect(ctx.page.get_by_text(fixtures.SESSION_TITLE, exact=True)).to_be_visible()
+    ctx.expect(ctx.page.get_by_text(fixtures.SESSION_ID, exact=True)).to_be_visible()
     total = ctx.page.get_by_text("Total AI Sessions", exact=True)
     ctx.expect(total).to_be_visible()
     ctx.expect(total.locator("xpath=preceding-sibling::span[1]")).to_have_text(

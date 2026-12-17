@@ -23,6 +23,10 @@ class DriverUnavailable(RuntimeError):
     pass
 
 
+class OwnershipLost(RuntimeError):
+    pass
+
+
 @dataclass
 class HostRuntime:
     port: int
@@ -102,13 +106,32 @@ def _host_env(runtime: HostRuntime) -> dict[str, str]:
     return env
 
 
-def _owns_tcp(process: subprocess.Popen, matches: Callable) -> bool:
-    pid_file = getattr(process, "_parity_listener_pid_file", None)
-    try:
-        pid = int(pid_file.read_text()) if pid_file is not None else process.pid
-    except (OSError, ValueError):
+def _listener_identity(pid: int) -> tuple[int, int]:
+    # comm (field 2) can contain spaces and closing parentheses.
+    _, sep, tail = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b") ")
+    fields = tail.split()
+    if not sep or len(fields) < 20:
+        raise ValueError(f"incomplete /proc/{pid}/stat")
+    return int(fields[1]), int(fields[19])  # PPID (4), starttime (22)
+
+
+def _owns_tcp(
+    process: subprocess.Popen, matches: Callable, *, legacy: bool = False
+) -> bool:
+    if process.poll() is not None:
         return False
-    with suppress(OSError):
+    pid_file = getattr(process, "_parity_listener_pid_file", None)
+    pid = process.pid
+    expected = None
+    try:
+        if pid_file is not None:
+            pid, starttime = map(int, pid_file.read_text().split())
+            expected = (process.pid, starttime)
+            if pid <= 0 or starttime < 0 or _listener_identity(pid) != expected:
+                return False
+        elif legacy:
+            return False
+
         inodes = set()
         for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
             fields = row.split()
@@ -116,15 +139,26 @@ def _owns_tcp(process: subprocess.Popen, matches: Callable) -> bool:
                 inodes.add(f"socket:[{fields[9]}]")
         if inodes:
             for fd in Path(f"/proc/{pid}/fd").iterdir():
-                with suppress(OSError):
-                    if os.readlink(fd) in inodes:
-                        return True
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target in inodes:
+                    return (
+                        expected is None or _listener_identity(pid) == expected
+                    ) and process.poll() is None
+    except (OSError, ValueError):
+        return False
     return False
 
 
-def _child_listens_on(port: int, process: subprocess.Popen) -> bool:
+def _child_listens_on(
+    port: int, process: subprocess.Popen, *, legacy: bool = False
+) -> bool:
     suffix = f":{port:04X}"
-    return _owns_tcp(process, lambda r: r[3] == "0A" and r[1].endswith(suffix))
+    return _owns_tcp(
+        process, lambda r: r[3] == "0A" and r[1].endswith(suffix), legacy=legacy
+    )
 
 
 def _tcp_endpoint(address: tuple[str, int]) -> str:
@@ -133,11 +167,15 @@ def _tcp_endpoint(address: tuple[str, int]) -> str:
 
 
 def _await_owned_peer(
-    conn: socket.socket, process: subprocess.Popen, deadline: float
+    conn: socket.socket,
+    process: subprocess.Popen,
+    deadline: float,
+    *,
+    legacy: bool = False,
 ) -> bool:
     peer, local = map(_tcp_endpoint, (conn.getpeername(), conn.getsockname()))
     while time.monotonic() < deadline and process.poll() is None:
-        if _owns_tcp(process, lambda r: r[1:4] == [peer, local, "01"]):
+        if _owns_tcp(process, lambda r: r[1:4] == [peer, local, "01"], legacy=legacy):
             return True
         time.sleep(0.01)  # the accepted fd may appear after connect() returns
     return False
@@ -265,7 +303,9 @@ class _OwnedProxy(socketserver.ThreadingTCPServer):
             upstream.settimeout(_PROXY_TIMEOUT)
             deadline = time.monotonic() + _PROXY_TIMEOUT
             upstream.connect(("127.0.0.1", self.port))
-            owned = _await_owned_peer(upstream, self.host.process, deadline)
+            owned = _await_owned_peer(
+                upstream, self.host.process, deadline, legacy=self.host.name == "legacy"
+            )
             return upstream if owned else None
         except OSError:
             return None
@@ -303,6 +343,7 @@ def wait_for_http(
     port: int,
 ) -> None:
     deadline = time.monotonic() + deadline_s
+    legacy = host_name == "legacy"
     request = urlsplit(url)
     target = (request.path or "/") + (f"?{request.query}" if request.query else "")
     while time.monotonic() < deadline:
@@ -310,18 +351,23 @@ def wait_for_http(
             raise RuntimeError(
                 f"{host_name} exited early ({process.returncode}); log tail:\n{_tail(log_path)}"
             )
-        if _child_listens_on(port, process):
+        if _child_listens_on(port, process, legacy=legacy):
             try:
                 with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
                     conn.connect()
                     peer_deadline = min(deadline, time.monotonic() + 2)
                     assert conn.sock is not None
-                    if not _await_owned_peer(conn.sock, process, peer_deadline):
+                    if not _await_owned_peer(
+                        conn.sock, process, peer_deadline, legacy=legacy
+                    ):
                         break
                     conn.request("GET", target)
                     with conn.getresponse() as response:
                         if response.status < 400:
-                            if any(_child_listens_on(port, process) for _ in range(2)):
+                            if any(
+                                _child_listens_on(port, process, legacy=legacy)
+                                for _ in range(2)
+                            ):
                                 return
                             break
             except OSError:
@@ -330,7 +376,7 @@ def wait_for_http(
     else:
         message = f"host did not become ready within {deadline_s:.0f}s; log tail:"
         raise RuntimeError(f"{message}\n{_tail(log_path)}")
-    raise RuntimeError(f"{host_name} port {port} mismatch; {_tail(log_path)}")
+    raise OwnershipLost(f"{host_name} port {port} mismatch; {_tail(log_path)}")
 
 
 def _tail(log_path: Path, lines: int = 25) -> str:

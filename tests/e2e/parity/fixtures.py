@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,52 @@ STOP_ID = "zf-parity-stoppable"
 STOP_TITLE = "Parity stoppable task"
 QUEUED_TITLE = "Parity queued task"
 BLOCKED_ID = "zf-parity-blocked"
+SESSION_ID = "zf-parity-review-session"
+SESSION_TITLE = "Parity fixture review session"
+SESSION_PROFILE = "zf-reviewer"
+
+
+def _seed_profile_session(run_dir: Path, now: int) -> None:
+    state_db = run_dir / "home" / "profiles" / SESSION_PROFILE / "state.db"
+    state_db.parent.mkdir(parents=True)
+    cwd = run_dir / "state" / "workspaces" / BOARD / BLOCKED_ID
+    with closing(sqlite3.connect(state_db)) as conn, conn:
+        conn.execute(
+            """CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, model TEXT, started_at REAL, ended_at REAL,
+                last_activity_at REAL, last_activity_description TEXT,
+                message_count INTEGER, tool_call_count INTEGER, cwd TEXT, title TEXT,
+                profile_name TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO sessions VALUES (
+                ?, 'parity-review-model', ?, ?, ?, 'Reviewed sample changes',
+                2, 0, ?, ?, ?
+            )""",
+            (
+                SESSION_ID,
+                now - 90,
+                now - 30,
+                now - 30,
+                str(cwd),
+                SESSION_TITLE,
+                SESSION_PROFILE,
+            ),
+        )
+        conn.execute(
+            """CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, tool_name TEXT,
+                tool_calls TEXT, content TEXT, reasoning_content TEXT, timestamp REAL
+            )"""
+        )
+        conn.executemany(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+            (
+                (SESSION_ID, "user", "Review the sample changes.", now - 90),
+                (SESSION_ID, "assistant", "Reviewed the sample changes.", now - 30),
+            ),
+        )
 
 
 def seed_database(db_path: Path) -> None:
@@ -41,13 +88,22 @@ def seed_database(db_path: Path) -> None:
             "VALUES (?, ?, 'https://example.com/parity.git', ?, ?)",
             (BOARD, REPO_ALIAS, now, now),
         )
+        # Link the session explicitly: the run directory itself starts with zf-parity-
+        # and would win the session discovery fallback's first task-like path match.
         tasks = (
-            (TODO_ID, QUEUED_TITLE, "todo", "zf-builder", "P2"),
-            (BLOCKED_ID, "Parity blocked task", "blocked", "human", "P3"),
+            (TODO_ID, QUEUED_TITLE, "todo", "zf-builder", "P2", "{}"),
+            (
+                BLOCKED_ID,
+                "Parity blocked task",
+                "blocked",
+                "human",
+                "P3",
+                json.dumps({"session_id": SESSION_ID}),
+            ),
         )
         conn.executemany(
             "INSERT INTO tasks (id, board_slug, repo_alias, title, status, assignee, priority, "
-            "tags, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '{}', ?, ?)",
+            "tags, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)",
             [(*task[:1], BOARD, REPO_ALIAS, *task[1:], now, now) for task in tasks],
         )
         conn.execute(
@@ -55,6 +111,7 @@ def seed_database(db_path: Path) -> None:
             "VALUES (?, 'user', 'comment', 'Parity fixture activity', ?)",
             (TODO_ID, now),
         )
+    _seed_profile_session(db_path.parent, now)
 
 
 @dataclass

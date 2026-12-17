@@ -32,7 +32,9 @@ from tests.e2e.parity.hosts import (
     DriverUnavailable,
     HostHandle,
     HostRuntime,
+    OwnershipLost,
     _apply_scrub,
+    _listener_identity,
     driver_for,
 )
 from tests.e2e.parity.matrix import (
@@ -211,7 +213,8 @@ def _trace_exec() -> int:
         return 1
     options = 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x100000
     _ptrace(0x4200, child, options)
-    Path(pid_path).write_text(str(child), encoding="ascii")
+    _, starttime = _listener_identity(child)
+    Path(pid_path).write_text(f"{child} {starttime}", encoding="ascii")
     _ptrace(7, child)
     tracees, newborn = {child}, set()
     root_code, lost = 1, []
@@ -420,6 +423,8 @@ def _run_parity_supervised(
                 started.append(driver.start(runtime))
             except DriverUnavailable as exc:
                 unavailable[name] = str(exc)
+            except OwnershipLost as exc:
+                safety_failures[name] = failed[name] = str(exc)
             except (RuntimeError, OSError) as exc:
                 failed[name] = f"host failed to start: {exc}"
 
@@ -439,11 +444,7 @@ def _run_parity_supervised(
                         refresh_worker,
                     )
             result = build_matrix(host_names, scenario_names, run_cell)
-            if started:
-                # Cancellation can kill the sync dispatcher greenlet. Do not call
-                # Playwright again on the exceptional path; the reaper owns cleanup.
-                browser.close()
-                pw.stop()
+            # Playwright shutdown RPCs are unbounded; the reaper owns the processes.
         matrix = result
     finally:
         try:
@@ -460,8 +461,8 @@ def _run_parity_supervised(
                 and exec_log.exists()
                 and _gateway_evidence_failed(exec_log)
             ):
-                safety_failures["legacy"] = (
-                    "gateway started or legacy exec evidence was unavailable"
+                safety_failures.setdefault(
+                    "legacy", "gateway started or legacy exec evidence was unavailable"
                 )
             for host, message in safety_failures.items():
                 failed[host] = message
