@@ -32,11 +32,16 @@ uv run --no-project --with pytest==9.0.3 --with fastapi==0.133.1 --with httpx==0
 Prerequisites:
 
 - A dependency-complete `hermes` launcher on PATH inside a private Hermes
-  source tree without `.git` recovery state. The normal installed launcher is
-  not a scratch launcher.
-- A built Webapp bundle in that tree at `apps/desktop/dist-webapp`. If the
-  bundle is missing or stale, the harness reports why Webapp is unavailable;
-  the driver never builds it.
+  source tree with no `.git` recovery state or project `.env` entry (even a
+  dangling symlink is refused). Hermes can load the source tree's `.env` at
+  startup despite a scratch `HOME`. The normal installed launcher is not a
+  scratch launcher.
+- A built Webapp bundle at `apps/desktop/dist-webapp` in that tree, or an
+  absolute path to another built bundle supplied in `HERMES_WEBAPP_DIST`.
+  The driver validates the override before scrubbing the environment; the
+  launcher and bundle must be outside the native Hermes home. If the bundle
+  is missing or stale, the harness reports why Webapp is unavailable; it
+  never builds the bundle.
 - Chromium and the pinned Python stack above.
 - The desktop plugin entry `desktop/plugin.js` (committed; rebuilt by
   `npm run build:desktop`).
@@ -47,6 +52,12 @@ directory, gateway locks, and install state under a short temporary path
 outside the normal Hermes home. The driver never starts or updates a systemd
 unit. The harness cleans up the gateway and its descendants before reporting
 the result.
+
+The verified three-host run also used a private network namespace with
+loopback only, a read-only host filesystem (including the installed Hermes
+home), and writable scratch mounts for the run. Run against a real gateway
+with those extra sandbox protections: the command above does not create
+network namespaces or read-only mounts itself.
 
 The `profile-scope` row runs the board with a second scratch profile selected.
 If that profile isn't available, the report explains why the row is

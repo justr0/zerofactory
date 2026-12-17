@@ -386,6 +386,9 @@ def _run_parity_supervised(
                 strict=True,
             )
         )
+        # Construction only validates launch inputs in the caller environment.
+        # Workers and hosts must not start until after scrub and supervision.
+        drivers = [(name, driver_for(name)) for name in host_names]
         _apply_scrub(os.environ, run_dir)
         _set_child_subreaper(True)
         supervising = True
@@ -416,8 +419,7 @@ def _run_parity_supervised(
                 cell_errors.setdefault(host, {})[scenario] = message[:500]
                 return FAIL
 
-        for name in host_names:
-            driver = driver_for(name)
+        for name, driver in drivers:
             reason = driver.available()
             if reason:
                 unavailable[name] = reason
@@ -440,10 +442,22 @@ def _run_parity_supervised(
                 browser = pw.chromium.launch(executable_path=chromium, headless=True)
                 expect.set_options(timeout=15_000)
                 for handle in started:
+                    with ExitStack() as host_traffic:
+                        try:
+                            page = handle.open_page(browser, host_traffic)
+                        except OwnershipLost as exc:
+                            safety_failures[handle.name] = failed[handle.name] = str(
+                                exc
+                            )
+                            continue
+                        except Exception as exc:  # noqa: BLE001 - host setup boundary
+                            failed[handle.name] = f"browser setup failed: {exc}"
+                            continue
+                        traffic.enter_context(host_traffic.pop_all())
                     contexts[handle.name] = ScenarioContext(
                         handle.name,
                         handle.base_url,
-                        handle.open_page(browser, traffic),
+                        page,
                         expect,
                         db_path,
                         worker_state,
@@ -473,7 +487,9 @@ def _run_parity_supervised(
                     survivors = _reap_owned_processes()
             for handle in started:
                 if handle.traffic_failed:
-                    safety_failures[handle.name] = "browser connection ownership lost"
+                    safety_failures.setdefault(
+                        handle.name, "browser connection ownership lost"
+                    )
             if (
                 exec_log is not None
                 and exec_log.exists()

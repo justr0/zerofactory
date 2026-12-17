@@ -486,6 +486,8 @@ def _signal_probe(
     script.write_text(
         "import inspect,os,signal,sys,time; from pathlib import Path; from types import SimpleNamespace; sys.path.insert(0,sys.argv[1]); from tests.e2e.parity import runner\nbase,mode,signum=Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]); ready,started,pidfile=(base/n for n in ('ready','started','helper.pid')); run=base/'run'; outer=os.getpid(); runner.resolve_default_home=lambda:base/'real-home'; runner._live_factory_db=lambda:base/'live.db'\nos.environ['TMPDIR']=str(base); real=runner.tempfile.mkdtemp\ndef hold(path='ready'):\n mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signum}); ready.write_text(path)\n while signum not in signal.sigpending(): time.sleep(.005)\n signal.pthread_sigmask(signal.SIG_SETMASK,mask)\nif mode=='transition':\n supervise=runner._run_parity_supervised; lines,first=inspect.getsourcelines(supervise); phase=max(n for n,line in enumerate(lines,first) if line.strip()=='stopping = True')\n def trace(frame,event,arg):\n  if frame.f_code is supervise.__code__:\n   if event=='line' and frame.f_lineno==phase: hold()\n   return trace\n sys.settrace(trace)\ndef paused(*a,**k):\n path=real(*a,**k); hold(path); return path\nif mode=='early': runner.tempfile.mkdtemp=paused\nelse: runner._make_run_dir=lambda _: (run.mkdir(),run)[1]\n"
         "reap,dumps,write,remove,exit_,entries=runner._reap_owned_processes,runner.json.dumps,Path.write_text,runner.shutil.rmtree,os._exit,Path.iterdir\nif mode=='reaping': runner._reap_owned_processes=lambda:(hold(),reap())[1]\nif mode=='publishing': runner.json.dumps=lambda *a,**k:(hold(),dumps(*a,**k))[1]\nif mode=='write': Path.write_text=lambda p,*a,**k:(hold() if os.getpid()==outer and p==run/'parity-matrix.json' else None,write(p,*a,**k))[1]\nif mode=='remove': runner.shutil.rmtree=lambda p,*a,**k:(hold() if p==run else None,remove(p,*a,**k))[1]\nif mode in ('handoff','handoff-keep'): os._exit=lambda code:(hold() if os.getpid()!=outer and code==0 else None,exit_(code))[1]\nif mode=='stdout':\n stream=sys.stdout; sys.stdout=SimpleNamespace(flush=stream.flush,write=lambda text:(hold() if os.getpid()==outer and 'parity matrix JSON' in text else None,stream.write(text))[1])\nif mode=='scan-error':\n def scan(path):\n  if path==Path('/proc'):\n   (base/'injected').touch(); Path.iterdir=entries; raise OSError('synthetic proc scan error')\n  return entries(path)\n Path.iterdir=scan\nif mode=='remove-error':\n def denied(path,*a,**k):\n  if path==run: raise PermissionError('synthetic removal error')\n  return remove(path,*a,**k)\n runner.shutil.rmtree=denied\nrunner.fixtures.seed_database=lambda *_:None; runner.fixtures.spawn_fake_worker=lambda *_a,**_k:object(); runner.fixtures.track_running_task=lambda *_:None\n"
+        "if mode=='preflight':\n"
+        " runner.fixtures.spawn_fake_worker=lambda *_a,**_k:(base/'worker-started').touch()\n"
         "if mode=='playwright':\n"
         " url=f'http://127.0.0.1:{sys.argv.pop(5)}/'\n"
         " runner.SCENARIOS={'probe':lambda ctx:ctx.page.goto(ctx.base_url,timeout=0)}\n"
@@ -496,10 +498,17 @@ def _signal_probe(
         " runner.ScenarioContext=lambda *_a,**_k:object()\n"
         " runner.SCENARIOS={'probe':lambda _: (started.write_text('started'),time.sleep(300)) if mode=='running' else None}\n"
         "def fake_host(base_url):\n"
-        " return SimpleNamespace(name='standalone',base_url=base_url,open_page=lambda browser,stack:browser.new_page(),traffic_failed=False,profile=None)\n"
+        " def open_page(browser,stack):\n"
+        "  if mode=='opening': hold()\n"
+        "  return browser.new_page()\n"
+        " return SimpleNamespace(name='standalone',base_url=base_url,open_page=open_page,traffic_failed=False,profile=None)\n"
         "def start(runtime):\n"
         " if mode=='playwright': return fake_host(url)\n"
-        " p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return fake_host('http://127.0.0.1')\nrunner.driver_for=lambda _:SimpleNamespace(available=lambda:None,start=start)\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
+        " p=runtime.spawn(['/bin/sleep','900'],env=os.environ.copy(),cwd=str(runtime.run_dir),log_path=runtime.run_dir/'logs'/'host.log'); pending=pidfile.with_suffix('.tmp'); pending.write_text(str(p.pid)); pending.rename(pidfile)\n while not (base/'release').exists(): time.sleep(.005)\n return fake_host('http://127.0.0.1')\n"
+        "def driver_for(_):\n"
+        " if mode=='preflight': hold()\n"
+        " return SimpleNamespace(available=lambda:None,start=start)\n"
+        "runner.driver_for=driver_for\ntry: result=runner.main(['--hosts','standalone','--scenarios','probe','--required','standalone',*sys.argv[5:]])\nfinally:\n if os.getpid()!=outer: (base/'child-continued').write_text('yes')\nsys.exit(result)\n",
         encoding="utf-8",
     )
     args = [str(runner.REPO_ROOT), str(tmp_path), mode, str(signum.value)]
@@ -524,7 +533,10 @@ def _wait_for_file(path: Path, process: subprocess.Popen | None = None) -> None:
     assert path.exists(), f"child did not create {path.name}"
 
 
-SIGNAL_MODES = "running early transition reaping publishing write remove handoff handoff-keep stdout scan-error remove-error"
+SIGNAL_MODES = (
+    "running early preflight opening transition reaping publishing write remove "
+    "handoff handoff-keep stdout scan-error remove-error"
+)
 
 
 @pytest.mark.parametrize("mode", SIGNAL_MODES.split())
@@ -536,7 +548,7 @@ def test_cli_signal_waits_for_supervisor_cleanup(
     process = _signal_probe(tmp_path, mode, signum, keep)
     pidfd = None
     try:
-        if mode != "early":
+        if mode not in ("early", "preflight"):
             helper = tmp_path / "helper.pid"
             _wait_for_file(helper, process)
             pidfd = os.pidfd_open(int(helper.read_text()))
@@ -554,6 +566,9 @@ def test_cli_signal_waits_for_supervisor_cleanup(
         assert (tmp_path / "injected").exists() == (mode == "scan-error")
         assert (b"synthetic removal error" in stderr) == (mode == "remove-error")
         assert pidfd is None or select.select([pidfd], [], [], 0)[0]
+        if mode == "preflight":
+            assert not (tmp_path / "worker-started").exists()
+            assert not (tmp_path / "helper.pid").exists()
         run_dir = Path(ready.read_text()) if mode == "early" else tmp_path / "run"
         assert run_dir.exists() == (keep or mode == "remove-error")
         if keep:
@@ -817,6 +832,113 @@ def test_unready_optional_legacy_safety_failure_fails_run(
     assert code == 1 and note in report["host_notes"]["legacy"], output
 
 
+@pytest.mark.parametrize(
+    ("failure", "webapp_required", "expected_code", "diagnostic"),
+    [
+        ("ticket", False, 0, "window ticket refused"),
+        ("ticket", True, 1, "window ticket refused"),
+        ("playwright", False, 0, "browser context creation failed"),
+        ("ownership", False, 1, "window ticket peer ownership lost"),
+        ("traffic", False, 1, "browser connection ownership lost"),
+    ],
+)
+def test_browser_handoff_failure_preserves_other_hosts(
+    monkeypatch, tmp_path, capfd, failure, webapp_required, expected_code, diagnostic
+):
+    if failure == "playwright":
+        sync_api = pytest.importorskip("playwright.sync_api")
+        handoff_error = sync_api.Error(diagnostic)
+    elif failure == "ownership":
+        handoff_error = hosts.OwnershipLost(diagnostic)
+    else:
+        handoff_error = RuntimeError("window ticket refused")
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    caller_home = tmp_path / "caller-home"
+    caller_dist = caller_home / "dist"
+    monkeypatch.setenv("HOME", str(caller_home))
+    monkeypatch.setenv("HERMES_WEBAPP_DIST", str(caller_dist))
+    monkeypatch.setattr(runner, "_make_run_dir", lambda _: run_dir)
+    monkeypatch.setattr(runner, "resolve_default_home", lambda: caller_home / ".hermes")
+    monkeypatch.setattr(runner, "_live_factory_db", lambda: caller_home / "live.db")
+    monkeypatch.setattr(runner.fixtures, "seed_database", lambda *_: None)
+    monkeypatch.setattr(runner.fixtures, "spawn_fake_worker", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner.fixtures, "track_running_task", lambda *_: None)
+
+    page = object()
+    ran = tmp_path / "scenario-host"
+    stopped = tmp_path / "traffic-stopped"
+    pidfile = tmp_path / "webapp.pid"
+
+    def scenario(ctx):
+        assert ctx.page is page
+        ran.write_text(ctx.host)
+
+    def driver_for(name):
+        if name == "webapp":
+            assert Path.home() == caller_home
+            assert os.environ["HERMES_WEBAPP_DIST"] == str(caller_dist)
+
+        def start(runtime):
+            assert Path.home() == runtime.hermes_home == run_dir / "home"
+            assert "HERMES_WEBAPP_DIST" not in os.environ
+            handle = SimpleNamespace(
+                name=name,
+                base_url="http://127.0.0.1/",
+                profile=None,
+                traffic_failed=False,
+            )
+
+            if name == "webapp":
+                process = runtime.spawn(
+                    ["/bin/sleep", "300"],
+                    env=os.environ.copy(),
+                    cwd=str(run_dir),
+                    log_path=run_dir / "logs" / "webapp-double.log",
+                )
+                pidfile.write_text(str(process.pid))
+
+            def open_page(_browser, stack):
+                if name == "webapp":
+                    stack.callback(stopped.touch)
+                    handle.traffic_failed = failure == "traffic"
+                    raise handoff_error
+                return page
+
+            handle.open_page = open_page
+            return handle
+
+        return SimpleNamespace(available=lambda: None, start=start)
+
+    browser = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: object()))
+    expect = SimpleNamespace(set_options=lambda **_: None)
+    tooling = (lambda: SimpleNamespace(start=lambda: browser), expect, "/chromium")
+    monkeypatch.setattr(runner, "_require_tooling", lambda: tooling)
+    monkeypatch.setattr(runner, "driver_for", driver_for)
+    monkeypatch.setattr(runner, "SCENARIOS", {"probe": scenario})
+
+    names = ["webapp", "standalone"]
+    required = names if webapp_required else ["standalone"]
+    code = runner.run_parity(names, ["probe"], required)
+    captured = capfd.readouterr()
+    pid = int(pidfile.read_text()) if pidfile.exists() else None
+    try:
+        assert code == expected_code, captured
+        report = json.loads(captured.out.split("--- parity matrix JSON ---\n", 1)[1])
+        assert report["cells"] == {
+            "webapp": {"probe": runner.FAIL},
+            "standalone": {"probe": runner.PASS},
+        }
+        assert diagnostic in report["host_notes"]["webapp"]
+        assert ran.read_text() == "standalone"
+        assert stopped.exists() and not run_dir.exists()
+        assert pid is not None and _pidfd_exited(pid)
+    finally:
+        if pid is not None and not _pidfd_exited(pid):
+            _pidfd_exited(pid, kill=True)
+
+
 def test_reaper_echild_barrier_catches_fork_race(monkeypatch, tmp_path, capfd):
     run_dir = tmp_path / "run"
     child_path, ready = run_dir / "late-child.pid", run_dir / "worker-ready"
@@ -971,12 +1093,8 @@ def test_runner_chromium_isolation(monkeypatch, tmp_path):
             "home hermes xdg/runtime xdg/config xdg/data xdg/cache xdg/state board.db state/lock state/scanner-state.json state/workspaces".split(),
         ):
             assert Path(env[key]) == run_dir / relative
-        assert {env[key] for key in ("TMPDIR", "TEMP", "TMP")} == {
-            str(run_dir / "tmp")
-        }
+        assert {env[key] for key in ("TMPDIR", "TEMP", "TMP")} == {str(run_dir / "tmp")}
         before = set(outer.rglob("*"))
-        assert (
-            runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
-        )
+        assert runner.run_parity(["standalone"], ["settings_view"], ["standalone"]) == 0
         assert not run_dir.exists()
         assert set(outer.rglob("*")) == before

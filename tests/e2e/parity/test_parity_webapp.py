@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import sqlite3
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -17,6 +19,7 @@ from tests.e2e.parity.guards import (
     GuardRefused,
     allocate_free_ports,
     assert_permitted_command,
+    native_hermes_root,
 )
 from tests.e2e.parity.hosts import SECOND_PROFILE, WebappDriver
 
@@ -120,9 +123,7 @@ def make_fake_mirror(tmp_path: Path) -> Path:
     return mirror
 
 
-def make_runtime(
-    tmp_path: Path, port: int, spawn=None, repo_root: Path | None = None
-):
+def make_runtime(tmp_path: Path, port: int, spawn=None, repo_root: Path | None = None):
     run_dir = tmp_path / "run"
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     if spawn is None:
@@ -135,6 +136,15 @@ def make_runtime(
         spawn,
         run_dir,
     )
+
+
+@pytest.fixture
+def seed_runtime_board(monkeypatch: pytest.MonkeyPatch):
+    def seed(runtime: hosts.HostRuntime) -> None:
+        monkeypatch.setenv("ZEROFACTORY_DB", str(runtime.db_path))
+        fixtures.seed_database(runtime.db_path)
+
+    return seed
 
 
 def build_fake_dist(dist: Path) -> None:
@@ -177,18 +187,41 @@ def test_guard_permits_gateway_run_and_refuses_the_rest() -> None:
 
 
 def test_webapp_bundle_override_is_checked_and_passed_to_child(
-    fake_install: Path, monkeypatch: pytest.MonkeyPatch
+    fake_install: Path, monkeypatch: pytest.MonkeyPatch, seed_runtime_board
 ) -> None:
-    override = fake_install.parent / "packaged-dist"
+    tmp_path = fake_install.parent
+    caller_home = tmp_path / "caller"
+    native = caller_home / ".hermes"
+    native.mkdir(parents=True)
+    monkeypatch.setattr(hosts, "native_hermes_root", native_hermes_root)
+    monkeypatch.setenv("HOME", str(caller_home))
+    override = caller_home / "packaged-dist"
     build_fake_dist(override)
-    monkeypatch.setenv("HERMES_WEBAPP_DIST", str(override))
-    launcher, dist = hosts._webapp_launch()
-    runtime = make_runtime(fake_install.parent, 9120)
-    env = hosts._gateway_env(runtime, hosts.webapp_scratch_home(runtime), dist)
-    assert launcher == fake_install / "bin" / "hermes"
-    assert env["HERMES_WEBAPP_DIST"] == str(override)
+    monkeypatch.setenv("HERMES_WEBAPP_DIST", "~/packaged-dist")
 
-    native = hosts.native_hermes_root()
+    def inspect_spawn(argv, *, env, **_kwargs):
+        assert argv == [str(fake_install / "bin" / "hermes"), "gateway", "run"]
+        assert env["HERMES_WEBAPP_DIST"] == str(override)
+        raise InterruptedError("intercepted gateway spawn")
+
+    repo = tmp_path / "checkout"
+    (repo / "desktop").mkdir(parents=True)
+    (repo / "desktop" / "plugin.js").write_text("export default {};")
+    runtime = make_runtime(tmp_path, 9120, spawn=inspect_spawn, repo_root=repo)
+    seed_runtime_board(runtime)
+    home = runtime.run_dir / "webapp-home"
+    home.symlink_to(native, target_is_directory=True)
+    with patch.dict(os.environ):
+        driver = WebappDriver()
+        hosts._apply_scrub(os.environ, runtime.run_dir)
+        assert "HERMES_WEBAPP_DIST" not in os.environ
+        assert driver.available() is None
+        with pytest.raises(RuntimeError, match="outside the native Hermes root"):
+            driver.start(runtime)
+        home.unlink()
+        with pytest.raises(InterruptedError, match="intercepted gateway spawn"):
+            driver.start(runtime)
+
     (override / "index.html").unlink()
     (native / "index.html").write_text("<html></html>", encoding="utf-8")
     (override / "index.html").symlink_to(native / "index.html")
@@ -206,44 +239,53 @@ def test_webapp_refuses_native_launchers_and_global_shims(
     native = hosts.native_hermes_root() / "hermes"
     native.touch()
     shim.symlink_to(native)
-    assert "launcher must be outside the native Hermes root" in WebappDriver().available()
+    assert (
+        "launcher must be outside the native Hermes root" in WebappDriver().available()
+    )
 
 
-def test_webapp_scratch_home_refuses_a_native_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_webapp_scratch_home_refuses_a_native_root(tmp_path: Path) -> None:
     native = tmp_path / "fake-native-hermes"
     native.mkdir()
-    monkeypatch.setattr(hosts, "native_hermes_root", lambda: native)
     inside = hosts.HostRuntime(
-        9120, tmp_path / "db", tmp_path / "home", tmp_path, lambda **_: None,
+        9120,
+        tmp_path / "db",
+        tmp_path / "home",
+        tmp_path,
+        lambda **_: None,
         native / "scratch" / "run",
     )
     with pytest.raises(RuntimeError, match="outside the native Hermes root"):
-        hosts.webapp_scratch_home(inside)
+        hosts.webapp_scratch_home(inside, native)
     outside_run = tmp_path / "run"
     outside_run.mkdir()
     runtime = hosts.HostRuntime(
-        9120, tmp_path / "db", tmp_path / "home", tmp_path, lambda **_: None,
+        9120,
+        tmp_path / "db",
+        tmp_path / "home",
+        tmp_path,
+        lambda **_: None,
         outside_run,
     )
-    home = hosts.webapp_scratch_home(runtime)
+    home = hosts.webapp_scratch_home(runtime, native)
     assert home == outside_run / "webapp-home"
     home.symlink_to(native, target_is_directory=True)
     with pytest.raises(RuntimeError, match="outside the native Hermes root"):
-        hosts.webapp_scratch_home(runtime)
+        hosts.webapp_scratch_home(runtime, native)
 
 
 def test_webapp_provisions_the_scratch_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed_runtime_board
 ) -> None:
     monkeypatch.setattr(
         hosts, "native_hermes_root", lambda: tmp_path / "fake-native-hermes"
     )
     mirror = make_fake_mirror(tmp_path)
-    home = make_runtime(tmp_path, 9120).run_dir / "webapp-home"
+    runtime = make_runtime(tmp_path, 9120)
+    home = runtime.run_dir / "webapp-home"
+    seed_runtime_board(runtime)
 
-    profile = hosts._provision_webapp_home(home, mirror, 9120)
+    profile = hosts._provision_webapp_home(home, mirror, 9120, runtime.db_path)
 
     assert profile == SECOND_PROFILE
     config = (home / "config.yaml").read_text(encoding="utf-8")
@@ -255,9 +297,9 @@ def test_webapp_provisions_the_scratch_home(
     assert (home / "plugins" / "zerofactory").resolve() == mirror.resolve()
     entry = home / "desktop-plugins" / "zerofactory" / "plugin.js"
     assert entry.is_file() and not entry.is_symlink()
-    assert entry.read_text(encoding="utf-8") == (mirror / "desktop" / "plugin.js").read_text(
-        encoding="utf-8"
-    )
+    assert entry.read_text(encoding="utf-8") == (
+        mirror / "desktop" / "plugin.js"
+    ).read_text(encoding="utf-8")
     reviewer = home / "profiles" / fixtures.SESSION_PROFILE
     assert (reviewer / "config.yaml").is_file()
     assert not (reviewer / "state.db").exists()
@@ -265,11 +307,31 @@ def test_webapp_provisions_the_scratch_home(
     assert (profile_home / "config.yaml").is_file()
     assert (profile_home / "plugins" / "zerofactory").resolve() == mirror.resolve()
 
+    default_db = home / "zerofactory.db"
+    profile_db = profile_home / "zerofactory.db"
+    assert default_db.resolve() == runtime.db_path
+    with (
+        closing(sqlite3.connect(default_db)) as default,
+        closing(sqlite3.connect(profile_db)) as scoped,
+    ):
+        query = "SELECT id, title FROM tasks WHERE board_slug = ?"
+        default_tasks = dict(default.execute(query, (fixtures.BOARD,)))
+        scoped_tasks = dict(scoped.execute(query, (fixtures.BOARD,)))
+        assert default_tasks[fixtures.TODO_ID] == fixtures.QUEUED_TITLE
+        assert fixtures.PROFILE_MARKER_ID not in default_tasks
+        assert scoped_tasks == {
+            **default_tasks,
+            fixtures.PROFILE_MARKER_ID: fixtures.PROFILE_MARKER_TITLE,
+        }
+        with default:
+            default.execute("DELETE FROM tasks WHERE id = ?", (fixtures.TODO_ID,))
+        assert fixtures.TODO_ID in dict(scoped.execute(query, (fixtures.BOARD,)))
+
     credential = home / "webapp" / "session-token"
     credential.parent.mkdir()
     credential.write_text("previous credential")
     with pytest.raises(FileExistsError):
-        hosts._provision_webapp_home(home, mirror, 9120)
+        hosts._provision_webapp_home(home, mirror, 9120, runtime.db_path)
     assert credential.read_text() == "previous credential"
 
 
@@ -282,14 +344,23 @@ def test_webapp_gateway_env_scopes_every_state_path_to_the_run_dir(
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     runtime = hosts.HostRuntime(
-        9120, run_dir / "board.db", run_dir / "home", tmp_path,
-        lambda **_: None, run_dir,
+        9120,
+        run_dir / "board.db",
+        run_dir / "home",
+        tmp_path,
+        lambda **_: None,
+        run_dir,
     )
-    home = hosts.webapp_scratch_home(runtime)
+    home = hosts.webapp_scratch_home(runtime, hosts.native_hermes_root())
     for variable in (
-        "HERMES_HOME", "HERMES_GATEWAY_LOCK_DIR", "HERMES_INSTALL_STATE_DIR",
-        "HERMES_WEBAPP_DIST", "HERMES_DASHBOARD_SESSION_TOKEN", "ZEROFACTORY_DB",
-        "OPENAI_API_KEY", "HTTPS_PROXY",
+        "HERMES_HOME",
+        "HERMES_GATEWAY_LOCK_DIR",
+        "HERMES_INSTALL_STATE_DIR",
+        "HERMES_WEBAPP_DIST",
+        "HERMES_DASHBOARD_SESSION_TOKEN",
+        "ZEROFACTORY_DB",
+        "OPENAI_API_KEY",
+        "HTTPS_PROXY",
     ):
         monkeypatch.setenv(variable, "not for the scratch gateway")
     dist = tmp_path / "dist"
@@ -301,10 +372,47 @@ def test_webapp_gateway_env_scopes_every_state_path_to_the_run_dir(
     assert env["HERMES_INSTALL_STATE_DIR"] == str(run_dir / "install-state")
     assert env["ZEROFACTORY_SKIP_DISPATCHER"] == "1"
     assert env["ZEROFACTORY_DISABLE_DISPATCHER"] == "1"
-    assert env["ZEROFACTORY_DB"] == str(run_dir / "board.db")
+    assert "ZEROFACTORY_DB" not in env
     assert env["HERMES_WEBAPP_DIST"] == str(dist)
     assert env["HERMES_DISABLE_LAZY_INSTALLS"] == "1"
-    assert not {"HERMES_DASHBOARD_SESSION_TOKEN", "OPENAI_API_KEY", "HTTPS_PROXY"} & env.keys()
+    assert (
+        not {"HERMES_DASHBOARD_SESSION_TOKEN", "OPENAI_API_KEY", "HTTPS_PROXY"}
+        & env.keys()
+    )
+
+
+@pytest.mark.parametrize("dangling", [False, True], ids=["file", "dangling-symlink"])
+def test_webapp_refuses_project_dotenv_in_resolved_hermes_checkout(
+    fake_install: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+) -> None:
+    tmp_path = fake_install.parent
+    launcher = tmp_path / "hermes"
+    launcher.symlink_to(fake_install / "bin" / "hermes")
+    monkeypatch.setattr(hosts.shutil, "which", lambda _: str(launcher))
+    override = tmp_path / "packaged-dist"
+    build_fake_dist(override)
+    monkeypatch.setenv("HERMES_WEBAPP_DIST", str(override))
+    dotenv = fake_install / ".env"
+    if dangling:
+        dotenv.symlink_to(tmp_path / "missing-credentials")
+    else:
+        dotenv.write_text("OPENAI_API_KEY=secret-value\n")
+
+    def refuse_spawn(*_args, **_kwargs):
+        pytest.fail("spawned Hermes with a project .env")
+
+    runtime = make_runtime(tmp_path, 9120, spawn=refuse_spawn)
+    driver = WebappDriver()
+    with patch.dict(os.environ):
+        hosts._apply_scrub(os.environ, runtime.run_dir)
+        assert (
+            driver.available()
+            == "the scratch Hermes checkout must not include a project .env"
+        )
+        with pytest.raises(
+            hosts.DriverUnavailable, match=r"must not include a project \.env$"
+        ):
+            driver.start(runtime)
 
 
 def test_webapp_driver_available_reports_each_gap(
@@ -329,13 +437,14 @@ def test_webapp_driver_available_reports_each_gap(
 
 
 def test_webapp_driver_lifecycle_starts_waits_and_terminates(
-    tmp_path: Path, fake_gateway, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, fake_gateway, monkeypatch: pytest.MonkeyPatch, seed_runtime_board
 ) -> None:
     fake_gateway("cold-mount")
     (port,) = allocate_free_ports(1)
     origin = f"http://127.0.0.1:{port}"
     runtime = make_runtime(tmp_path, port)
-    home = hosts.webapp_scratch_home(runtime)
+    seed_runtime_board(runtime)
+    home = hosts.webapp_scratch_home(runtime, hosts.native_hermes_root())
     connect = hosts.HTTPConnection.connect
 
     def first_connection(conn):
@@ -375,7 +484,9 @@ def test_webapp_driver_lifecycle_starts_waits_and_terminates(
         assert handle.process.poll() is None
         state_db = home / "profiles" / fixtures.SESSION_PROFILE / "state.db"
         with closing(sqlite3.connect(state_db)) as conn:
-            assert conn.execute("SELECT id, source, title, hidden FROM sessions").fetchall() == [
+            assert conn.execute(
+                "SELECT id, source, title, hidden FROM sessions"
+            ).fetchall() == [
                 (fixtures.SESSION_ID, "cli", fixtures.SESSION_TITLE, 0),
             ]
             assert conn.execute(
@@ -420,7 +531,9 @@ def test_webapp_scenario_boots_selected_profile_then_uses_hermes_navigation(tmp_
         url = urlsplit(route.request.url)
         if route.request.resource_type == "document":
             visited.append((url.path, parse_qs(url.query)))
-        route.fulfill(status=200, content_type="text/html", body=pages.get(url.path, ""))
+        route.fulfill(
+            status=200, content_type="text/html", body=pages.get(url.path, "")
+        )
 
     with playwright.sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=chromium)
@@ -428,8 +541,13 @@ def test_webapp_scenario_boots_selected_profile_then_uses_hermes_navigation(tmp_
             page = browser.new_page()
             page.route(f"{origin}/**", serve)
             ctx = scenarios.ScenarioContext(
-                "webapp", f"{origin}/zerofactory", page, playwright.expect,
-                tmp_path / "unused.db", {}, lambda: None,
+                "webapp",
+                f"{origin}/zerofactory",
+                page,
+                playwright.expect,
+                tmp_path / "unused.db",
+                {},
+                lambda: None,
             )
             ctx.open(f"?profile={SECOND_PROFILE}")
             playwright.expect(page.get_by_role("heading")).to_have_text(
@@ -445,7 +563,7 @@ def test_webapp_scenario_boots_selected_profile_then_uses_hermes_navigation(tmp_
 
 
 @pytest.fixture
-def tracked_gateway(tmp_path: Path):
+def tracked_gateway(tmp_path: Path, seed_runtime_board):
     tracker = runner._ProcessTracker()
     started: list[subprocess.Popen] = []
 
@@ -455,8 +573,10 @@ def tracked_gateway(tmp_path: Path):
         return process
 
     (port,) = allocate_free_ports(1)
+    runtime = make_runtime(tmp_path, port, spawn=spawn)
+    seed_runtime_board(runtime)
     try:
-        yield make_runtime(tmp_path, port, spawn=spawn), started
+        yield runtime, started
     finally:
         for process in started:
             if process.poll() is None:

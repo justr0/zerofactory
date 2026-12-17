@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
-from tests.e2e.parity import runner
+from tests.e2e.parity import fixtures, runner, scenarios
 from tests.e2e.parity.matrix import (
     FAIL,
     PASS,
@@ -35,7 +37,9 @@ def test_matrix_cells_and_exit_codes_cover_all_host_scenario_pairs() -> None:
 
 
 @pytest.mark.parametrize("profile_result", [PASS, FAIL, UNSUPPORTED, None])
-def test_profile_row_does_not_change_canonical_host_requirements(profile_result) -> None:
+def test_profile_row_does_not_change_canonical_host_requirements(
+    profile_result,
+) -> None:
     canonical = ["legacy", "standalone"]
     hosts = [*canonical, "webapp"]
 
@@ -66,7 +70,10 @@ def test_explicit_profile_only_row_is_visible_without_an_applicable_host() -> No
         unexpected_cell,
         scenario_hosts={PROFILE_SCOPE: {"webapp"}},
     )
-    assert format_matrix(matrix).splitlines()[-1].split() == [PROFILE_SCOPE, UNSUPPORTED]
+    assert format_matrix(matrix).splitlines()[-1].split() == [
+        PROFILE_SCOPE,
+        UNSUPPORTED,
+    ]
     assert matrix.exit_code(["legacy"]) == 1
 
 
@@ -103,3 +110,50 @@ def test_explicit_webapp_profile_row_reports_missing_second_profile(
     assert report["errors"]["webapp"][PROFILE_SCOPE] == (
         "the webapp scratch home has no second profile"
     )
+
+
+@pytest.mark.parametrize(
+    "marker_on_default, error",
+    [(True, "default board exposed"), (False, "scoped board response omitted")],
+)
+def test_profile_scope_rejects_the_wrong_board_response(
+    tmp_path, monkeypatch, marker_on_default, error
+):
+    origin = "http://127.0.0.1"
+
+    class BoardPage:
+        @contextmanager
+        def expect_response(self, matches):
+            observed = SimpleNamespace()
+            yield observed
+            assert matches(self.response)
+            observed.value = self.response
+
+        def open_board(self, url):
+            # Both mounts answer with the same tasks, even when the request
+            # correctly names the second profile.
+            tasks = [{"id": fixtures.TODO_ID}]
+            if marker_on_default:
+                tasks.append({"id": fixtures.PROFILE_MARKER_ID})
+            query = urlsplit(url).query
+            api_url = f"{origin}/api/plugins/zerofactory/tasks"
+            self.response = SimpleNamespace(
+                url=f"{api_url}?{query}" if query else api_url,
+                request=SimpleNamespace(method="GET"),
+                status=200,
+                json=lambda: {"ok": True, "tasks": tasks},
+            )
+
+    monkeypatch.setattr(scenarios, "open_webapp_board", BoardPage.open_board)
+    ctx = scenarios.ScenarioContext(
+        "webapp",
+        f"{origin}/zerofactory",
+        BoardPage(),
+        None,
+        tmp_path / "unused.db",
+        {},
+        None,
+        profile="parity-second",
+    )
+    with pytest.raises(AssertionError, match=error):
+        scenarios.profile_scope(ctx)
