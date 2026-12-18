@@ -311,7 +311,10 @@ the same status.
    factory's managed worktrees. Initialize the pipeline, but do not dispatch
    from its standalone CLI.
 2. Create a new, human-held board task with no dependencies, previous worker,
-   checkout, or PR. Enroll it from the trusted scheduler host:
+   checkout, or PR. When using the CLI, omit `--dedup-key` and `--files`;
+   those options add metadata that native enrollment rejects. Check for
+   an existing task with the same title before creating a new hold.
+   Enroll it from the trusted scheduler host:
 
    ```bash
    python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
