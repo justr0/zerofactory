@@ -1,6 +1,5 @@
-"""Unit tests for dashboard stylesheet portability, variant class coverage, and build reproducibility."""
+"""Check dashboard utility selectors, portability, and build reproducibility."""
 
-import os
 import re
 import shutil
 import subprocess
@@ -9,182 +8,168 @@ from pathlib import Path
 import pytest
 
 
-def _zf_css_selectors(tokens):
-    out = []
-    for tok in tokens:
-        esc = "."
-        for ch in tok:
-            if ch in ":/.[]":
-                esc += "\\" + ch
-            else:
-                esc += ch
-        out.append(esc)
-    return out
+_REPO = Path(__file__).resolve().parents[3]
+_DASH = _REPO / "dashboard"
+_STYLE = _DASH / "dist" / "style.css"
+_NODE_MODULES = _REPO / "node_modules"
+
+# These classes are used by the board but had no rule in the broken build.
+_REGRESSION_UTILITIES = """
+ml-auto mr-2 mr-1.5 mr-auto mb-1.5 max-w-full max-w-xl min-h-screen
+translate-x-0 translate-x-4 list-decimal lowercase pl-5 pr-1 pb-2.5 rounded-b-xl
+bg-slate-400 bg-slate-600 bg-slate-950/20 bg-emerald-950/60 bg-indigo-500/30
+bg-indigo-600/30 bg-indigo-950/30 border-slate-800/50 divide-slate-800/50
+to-indigo-600 text-amber-400/90 text-indigo-200/90 text-purple-400/90
+text-rose-200/90 text-slate-600 shadow-indigo-600/20 shadow-indigo-950/20
+shadow-indigo-950/40
+""".split()
 
 
-_ZF_VARIANT_STACK = re.compile(
-    r"^(?:hover|focus|focus-within|active|disabled|group-hover|md|lg|sm|xl|2xl):"
-)
-_ZF_NAMED_COLORS = {
-    "black",
-    "white",
-    "transparent",
-    "currentColor",
-    "inherit",
-    "initial",
-    "unset",
-}
+def _class_selectors(css):
+    # Tailwind emits selector headers on one line. Compare entire selectors,
+    # not substrings that could also occur in comments or longer class names.
+    return {
+        selector
+        for selector in re.findall(r"^[ \t]*([.:][^{}\n]*?) \{$", css, re.MULTILINE)
+        if "." in selector
+    }
 
 
-def _zf_is_genuine_value_utility(token):
-    """True if a non-variant class token is a value-bearing Tailwind utility.
-
-    These are the plain utilities (``bg-sky-950/20``, ``mb-3.5``,
-    ``text-[9px]``, ``max-w-[130px]``) that part (b)'s variant-prefixed check
-    never inspects — so a stale stylesheet can pass the variant delta while
-    silently dropping them. Tailwind v4's dynamic spacing/scale accepts
-    integer or ``.25``/``.75`` steps, so e.g. ``py-0.2`` is not a real
-    utility (the
-    compiler emits nothing for it); we exclude those so the in-sync check
-    cannot flag dead classes.
-    """
-    if _ZF_VARIANT_STACK.match(token):
-        return False
-    body = token
-    if "/" in token:
-        pre, post = token.rsplit("/", 1)
-        if not re.fullmatch(r"\d{1,3}", post):
-            return False  # opacity / not a Tailwind value ratio
-        body = pre
-    m = re.match(r"^(-?[A-Za-z][A-Za-z0-9-]*?)-\[([^\[\]]+)\]$", body)
-    if m:
-        v = m.group(2)
-        return bool(re.search(r"\d", v)) or v in _ZF_NAMED_COLORS
-    m = re.match(r"^(-?[A-Za-z][A-Za-z0-9-]*?)-(\d+(?:\.\d+)?)$", body)
-    if m:
-        # v4 dynamic spacing/scale accepts whole numbers and .25 steps.
-        return re.fullmatch(r"\d+|\d+\.(25|5|75)", m.group(2)) is not None
-    m = re.match(r"^([A-Za-z][A-Za-z0-9-]*?)-([a-zA-Z]+)$", body)
-    if m:
-        return m.group(2) in _ZF_NAMED_COLORS
-    return False
-
-
-def _zf_js_class_tokens(source):
-    token_charset = re.compile(r"[A-Za-z0-9_:\[\]/%#!.-]+")
-    strings = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":  # line comment
-            e = source.find("\n", i)
-            i = n if e == -1 else e + 1
-        elif ch == "/" and i + 1 < n and source[i + 1] == "*":  # block comment
-            e = source.find("*/", i + 2)
-            i = n if e == -1 else e + 2
-        elif ch in ("'", '"', "`"):
-            j = i + 1
-            while j < n:
-                if source[j] == "\\":
-                    j += 2
-                    continue
-                if source[j] == ch:
-                    j += 1
-                    break
-                j += 1
-            strings.append(source[i + 1 : j - 1])
-            i = j
-        else:
-            i += 1
-    tokens = set()
-    for s in strings:
-        for tok in s.split():
-            if (
-                len(tok) >= 2
-                and re.fullmatch(token_charset, tok)
-                and re.search(r"[a-z]", tok)
-                and not tok.startswith("//")
-            ):
-                tokens.add(tok)
-    return tokens
-
-
-def test_dashboard_css_is_portable_and_in_sync_with_js():
-    """Verify stylesheet portability, variant selectors, and build reproducibility."""
-    repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    dash = repo_root / "dashboard"
-    input_css = (dash / "input.css").read_text(encoding="utf-8")
-    style_css = (dash / "dist" / "style.css").read_text(encoding="utf-8")
-    js_src = (dash / "dist" / "index.js").read_text(encoding="utf-8")
-
-    # (a) No machine-specific absolute paths
-    for label, text in (("input.css", input_css), ("style.css", style_css)):
+def test_committed_dashboard_css_is_portable_and_covers_missing_utilities():
+    style = _STYLE.read_text(encoding="utf-8")
+    for file, text in (
+        ("input.css", (_DASH / "input.css").read_text(encoding="utf-8")),
+        ("style.css", style),
+    ):
         assert not re.search(r"/home/|/Users/|C:\\", text), (
-            f"{label} contains absolute machine-specific paths"
+            f"{file} contains absolute machine-specific paths"
         )
 
-    # (b) Every variant-prefixed class token has a selector
-    tokens = _zf_js_class_tokens(js_src)
-    variant_tokens = [t for t in tokens if _ZF_VARIANT_STACK.match(t)]
-    assert len(variant_tokens) >= 10, "Expected UI to reference variant classes"
+    selectors = _class_selectors(style)
+    missing = []
+    for utility in _REGRESSION_UTILITIES:
+        selector = "." + re.sub(r"[./]", lambda match: "\\" + match[0], utility)
+        if utility.startswith("divide-"):
+            selector = f":where({selector} > :not(:last-child))"
+        if selector not in selectors:
+            missing.append(utility)
+    assert not missing, f"dist/style.css is missing rules for: {', '.join(missing)}"
 
-    missing = [
-        t for t in sorted(variant_tokens) if _zf_css_selectors((t,))[0] not in style_css
-    ]
-    assert missing == [], f"dist/style.css missing selectors for: {missing[:10]}"
 
-    # (b2) Every plain (non-variant) value utility has a selector. Pure text
-    # comparison (no node/tailwind required) and non-skippable: this is the
-    # guard that catches a stale committed stylesheet even when node_modules
-    # is absent, so drift can no longer ship silently.
-    value_tokens = [t for t in tokens if _zf_is_genuine_value_utility(t)]
-    assert len(value_tokens) >= 100, "Expected UI to reference plain value utilities"
-    missing_value = [
-        t for t in sorted(value_tokens) if _zf_css_selectors((t,))[0] not in style_css
-    ]
-    assert missing_value == [], (
-        "dist/style.css is stale — missing selectors for plain utilities: "
-        f"{missing_value[:10]}"
+@pytest.fixture
+def node():
+    executable = shutil.which("node")
+    if executable is None:
+        pytest.skip("node not on PATH")
+    if not all(
+        (_NODE_MODULES / pkg / "package.json").is_file()
+        for pkg in ("vite", "tailwindcss")
+    ):
+        pytest.skip("dashboard build dependencies not installed; run npm ci")
+    return executable
+
+
+def _run_node(node, *args, cwd):
+    result = subprocess.run(
+        [node, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_committed_dashboard_css_covers_source_utilities(node):
+    # Parse the original JSX/JS independently of the bundle extractor. Include
+    # strings outside JSX attributes: helper functions and maps supply classes
+    # too. Let Tailwind decide which tokens actually generate selectors.
+    reference = _run_node(
+        node,
+        "--input-type=module",
+        "-e",
+        r"""
+        import { readFileSync } from 'node:fs';
+        import { dirname } from 'node:path';
+        import { fileURLToPath } from 'node:url';
+        import { compile } from 'tailwindcss';
+        import { parseSync, Visitor } from 'vite';
+
+        const candidates = new Set();
+        function add(value) {
+          if (typeof value !== 'string') return;
+          for (const token of value.match(/\S+/g) ?? []) candidates.add(token);
+        }
+        const visitor = new Visitor({
+          Literal: ({value}) => add(value),
+          TemplateElement: ({value}) => add(value.cooked),
+        });
+        for (const file of process.argv.slice(1)) {
+          const { program, errors } = parseSync(file, readFileSync(file, 'utf8'));
+          if (errors.length) throw new Error(`${file}: ${JSON.stringify(errors)}`);
+          visitor.visit(program);
+        }
+        const compiler = await compile(readFileSync('dashboard/input.css', 'utf8'), {
+          base: 'dashboard',
+          loadStylesheet(id) {
+            const filename = fileURLToPath(import.meta.resolve(id));
+            return { content: readFileSync(filename, 'utf8'), base: dirname(filename) };
+          },
+        });
+        process.stdout.write(compiler.build([...candidates]));
+        """,
+        *sorted(p for p in (_DASH / "src").rglob("*") if p.suffix in {".js", ".jsx"}),
+        cwd=_REPO,
+    )
+    missing = _class_selectors(reference) - _class_selectors(
+        _STYLE.read_text(encoding="utf-8")
+    )
+    assert not missing, "dist/style.css missing selectors:\n" + "\n".join(
+        sorted(missing)
     )
 
-    # Smoke: each interaction state family must be present at least once
-    for family in (
-        r"\.hover\\:",
-        r"\.focus-within\\:",
-        r"\.active\\:",
-        r"\.disabled\\:",
-    ):
-        assert re.search(family, style_css), (
-            f"committed stylesheet has no {family} selector"
-        )
 
-    # (c) Build reproducibility check if node is available
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node not on PATH; cannot verify CSS build reproducibility")
+def _build_css(node, tmp_path, bundle):
+    # Build in isolation; a stale asset must fail without rewriting the checkout.
+    (tmp_path / "node_modules").symlink_to(_NODE_MODULES, target_is_directory=True)
+    dash = tmp_path / "dashboard"
+    (dash / "dist").mkdir(parents=True)
+    shutil.copyfile(_DASH / "build_css.mjs", dash / "build_css.mjs")
+    shutil.copyfile(_DASH / "input.css", dash / "input.css")
+    (dash / "dist" / "index.js").write_bytes(bundle)
+    _run_node(node, dash / "build_css.mjs", cwd=tmp_path)
+    return (dash / "dist" / "style.css").read_bytes()
 
-    build_mjs = dash / "build_css.mjs"
-    env = dict(os.environ)
-    env["ZEROFACTORY_SKIP_DISPATCHER"] = "1"
-    try:
-        r = subprocess.run(
-            [node, str(build_mjs)],
-            cwd=str(repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        pytest.skip(f"cannot run node build ({e}); skipping")
 
-    if r.returncode != 0:
-        if "Cannot locate the tailwindcss package" in (r.stderr or ""):
-            pytest.skip("tailwindcss not installed; run npm install")
-        pytest.fail(f"dashboard/build_css.mjs failed:\n{r.stdout}\n{r.stderr}")
+def test_dashboard_css_build_handles_javascript_syntax(node, tmp_path):
+    css = _build_css(
+        node,
+        tmp_path,
+        rb"""
+        // " hidden "
+        /* ` block ` */
+        const marker = /" absolute "/;
+        const width = 12 / 3;
+        const classes = `grid ${width > 2
+            ? `place-items-center ${"justify-center"}`
+            : 'items-start'} p-\x34`;
+        """,
+    )
+    selectors = _class_selectors(css.decode("utf-8"))
+    assert {
+        ".grid",
+        ".place-items-center",
+        ".justify-center",
+        ".items-start",
+        ".p-4",
+    } <= selectors
+    assert selectors.isdisjoint({".hidden", ".block", ".absolute"})
 
-    rebuilt = (dash / "dist" / "style.css").read_text(encoding="utf-8")
-    assert rebuilt == style_css, (
+
+def test_committed_dashboard_css_matches_build(node, tmp_path):
+    rebuilt = _build_css(node, tmp_path, (_DASH / "dist" / "index.js").read_bytes())
+    assert rebuilt == _STYLE.read_bytes(), (
         "committed dist/style.css does not match output of build_css.mjs"
     )
