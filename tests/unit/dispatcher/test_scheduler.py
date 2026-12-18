@@ -10893,6 +10893,8 @@ def test_pr_poll_ignores_sibling_without_adopting_it(
             None,
             pr_url,
         )
+        if operator_hold:
+            assert json.loads(latest["metadata"])["terminal_pr_cleanup"] is False
         with sqlite3.connect(db_path) as conn:
             assert conn.execute(
                 "SELECT 1 FROM task_activity WHERE task_id = ? AND action = ?",
