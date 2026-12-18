@@ -4705,7 +4705,8 @@ var ZeroFactoryDashboard = (function(exports) {
 	function dispatchSkipMessage(reason) {
 		return reason === "dispatcher_disabled" ? "Dispatch skipped: use the default-profile dashboard to run the dispatcher." : "Dispatch skipped: another cycle is already running.";
 	}
-	function ZeroFactoryKanbanApp() {
+	function ZeroFactoryKanbanApp({ hostLayout } = {}) {
+		const isDesktopLayout = hostLayout === "desktop";
 		const [boards, setBoards] = useState([]);
 		const [boardSelection, setBoardSelection] = useState(() => ({ slug: "all" }));
 		const selectedBoard = boardSelection.slug;
@@ -6541,7 +6542,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				setIsTogglingDispatcher(false);
 			}
 		};
-		return React.createElement("div", { className: "zerofactory-root w-full" }, React.createElement("div", { className: "max-w-[1600px] mx-auto p-4 md:p-6 space-y-6 text-slate-100 font-sans antialiased min-h-screen" }, React.createElement(Header, {
+		return React.createElement("div", { className: "zerofactory-root w-full" }, React.createElement("div", { className: "max-w-[1600px] mx-auto p-4 md:p-6 space-y-6 text-slate-100 font-sans antialiased" + (isDesktopLayout ? "" : " min-h-screen") }, React.createElement(Header, {
 			activeView,
 			setActiveView,
 			hasActiveAgents,
