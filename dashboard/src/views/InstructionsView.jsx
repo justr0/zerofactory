@@ -44,6 +44,11 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
               icon: "🔒",
               title: "Standalone Dashboard CSRF Boundary",
               desc: "Standalone rejects cross-site/same-site browser mutations, validates Host as localhost/loopback, and requires any supplied Origin to match the request scheme, host, and port. Headerless API clients remain supported, so standalone mode is not authentication; GitHub issue sync is POST-only."
+            },
+            {
+              icon: "⚠️",
+              title: "Dashboard Error Messages",
+              desc: "Hermes Webapp and Desktop show the API’s error detail or message, then fall back to the HTTP reason or code rather than the raw response. Connection failures keep their own messages."
             }
           ].map((card, idx) =>
             React.createElement(
