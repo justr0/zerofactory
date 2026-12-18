@@ -229,10 +229,22 @@ HOST_HTML = r"""<!doctype html>
       );
     }
 
+    class BrowserApiError extends Error {
+      constructor(response, body) {
+        super(response.status + ": " + body);
+        this.name = "BrowserApiError";
+        this.body = body;
+        this.status = response.status;
+        this.statusText = response.statusText;
+      }
+    }
+
     // Recording PluginContext (contrib/plugin.ts shape) whose rest door
-    // forwards to the real backend and throws the httpStatusError shape.
+    // forwards to the real backend.
     function makePluginContext() {
       const record = window.__ZF_TEST__;
+      const ipcError = (message) =>
+        new Error("Error invoking remote method 'hermes:api': Error: " + message);
       return {
         source: "plugin:zerofactory",
         register(contribution) {
@@ -253,24 +265,23 @@ HOST_HTML = r"""<!doctype html>
           // object and both of them JSON.stringify it for the wire.
           const wireBody =
             opts.body === undefined ? undefined : JSON.stringify(opts.body);
-          const response = await fetch("__BRIDGE_ORIGIN__/api/plugins/zerofactory" + path, {
-            method: (opts.method || "GET").toUpperCase(),
-            headers:
-              wireBody !== undefined ? { "Content-Type": "application/json" } : undefined,
-            body: wireBody,
-          });
+          let response;
+          try {
+            response = await fetch("__BRIDGE_ORIGIN__/api/plugins/zerofactory" + path, {
+              method: (opts.method || "GET").toUpperCase(),
+              headers:
+                wireBody !== undefined ? { "Content-Type": "application/json" } : undefined,
+              body: wireBody,
+            });
+          } catch (error) {
+            throw record.ipcWrapped ? ipcError(error.message) : error;
+          }
           const text = await response.text();
           if (!response.ok) {
-            const error = new Error(response.status + ": " + text);
-            error.statusCode = response.status;
-            // ipcRenderer wraps the Electron transport's rejection as
-            // `Error invoking remote method 'hermes:api': Error: <status>:
-            // <body>`; offer both shell shapes via the ipcWrapped flag.
-            throw (window.__ZF_TEST__.ipcWrapped
-              ? new Error(
-                  "Error invoking remote method 'hermes:api': Error: " + error.message
-                )
-              : error);
+            // ipcRenderer retains the message, not the custom properties.
+            throw record.ipcWrapped
+              ? ipcError(response.status + ": " + text)
+              : new BrowserApiError(response, text);
           }
           return text ? JSON.parse(text) : {};
         },
@@ -592,15 +603,15 @@ def test_desktop_plugin_host_loads_board_playwright(
             assert created and isinstance(created[-1]["body"], dict)
             assert created[-1]["body"]["title"] == "Desktop SDK task"
 
-            # A non-OK result rejects with the server's message (detail, then
-            # error), surfaced by the UI through the shared error contract —
-            # for both shell shapes: the Webapp's plain `<status>: <body>`
-            # rejection and the Electron ipcRenderer-wrapped one.
-            def reject_with(payload):
+            # The same task-creation toast contract applies to Webapp's
+            # structured BrowserApiError and Electron's IPC message alone.
+            def reject_with(reply):
                 def handler(route):
                     if route.request.method != "POST":
                         return route.fallback()
-                    route.fulfill(status=409, json=payload)
+                    if reply is None:
+                        return route.abort()
+                    route.fulfill(**reply)
 
                 return handler
 
@@ -612,19 +623,62 @@ def test_desktop_plugin_host_loads_board_playwright(
                     "(wrapped) => { window.__ZF_TEST__.ipcWrapped = wrapped; }",
                     ipc_wrapped,
                 )
-                for field, message in (
-                    ("detail", "Desktop rest contract: detail wins"),
-                    ("error", "Desktop rest contract: error fallback"),
+                for case, reply, message in (
+                    (
+                        "detail wins",
+                        {
+                            "status": 409,
+                            "json": {
+                                "detail": "Task already exists",
+                                "error": "Conflict",
+                            },
+                        },
+                        "Task already exists",
+                    ),
+                    (
+                        "error fallback",
+                        {
+                            "status": 403,
+                            "json": {"detail": "", "error": "Board is read-only"},
+                        },
+                        "Board is read-only",
+                    ),
+                    (
+                        "non-JSON body",
+                        {"status": 502, "body": "Internal proxy diagnostic"},
+                        "Bad Gateway",
+                    ),
+                    (
+                        "JSON without a message",
+                        {"status": 500, "json": {"trace": "internal diagnostic"}},
+                        "Internal Server Error",
+                    ),
+                    (
+                        "empty body",
+                        {"status": 503, "body": ""},
+                        "Service Unavailable",
+                    ),
+                    (
+                        "unknown status",
+                        {"status": 599, "body": "Unrecognized upstream failure"},
+                        # Playwright supplies "Unknown" as the response reason;
+                        # Electron's serialized error carries no reason phrase.
+                        "HTTP 599" if ipc_wrapped else "Unknown",
+                    ),
+                    ("transport failure", None, "Failed to fetch"),
                 ):
                     page.get_by_role("button", name="+ New Task").click()
-                    handler = reject_with({field: message})
+                    handler = reject_with(reply)
                     page.route(tasks_matcher, handler)
                     page.get_by_placeholder(
                         "e.g. Implement caching layer for Redis"
-                    ).fill(f"{field} contract task")
+                    ).fill(f"{case} contract task")
                     page.get_by_role("button", name="Create Task").click()
                     expect(
-                        page.get_by_text("Failed to create task: " + message)
+                        page.get_by_text(
+                            "Failed to create task: " + message, exact=True
+                        ),
+                        f"{'Electron' if ipc_wrapped else 'Webapp'}: {case}",
                     ).to_be_visible()
                     page.unroute(tasks_matcher, handler)
                     page.get_by_role("button", name="Cancel").click()

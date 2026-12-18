@@ -17,30 +17,85 @@ export function bindDesktopSdk(ctx) {
 const stripApiBase = (url) =>
   typeof url === "string" && url.startsWith(API_BASE) ? url.slice(API_BASE.length) : url;
 
-// The desktop REST door rejects with `Error("<status>: <body text>")`. Keep
-// the dashboard hosts' error contract (standalone.jsx throws the server's
-// `detail || error || statusText`). On Hermes Desktop the rejection arrives
-// wrapped by ipcRenderer as `Error invoking remote method 'hermes:api':
-// Error: <status>: <body>`, so strip that wrapper before parsing the status
-// prefix (the app's own error-page-text.ts does the same).
+// Conventional phrases from Node's http.STATUS_CODES for non-2xx responses
+// that can fail a REST request. Keep the renderer free of Node dependencies.
+const HTTP_REASONS = {
+  300: "Multiple Choices",
+  301: "Moved Permanently",
+  302: "Found",
+  303: "See Other",
+  304: "Not Modified",
+  305: "Use Proxy",
+  307: "Temporary Redirect",
+  308: "Permanent Redirect",
+  400: "Bad Request",
+  401: "Unauthorized",
+  402: "Payment Required",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Method Not Allowed",
+  406: "Not Acceptable",
+  407: "Proxy Authentication Required",
+  408: "Request Timeout",
+  409: "Conflict",
+  410: "Gone",
+  411: "Length Required",
+  412: "Precondition Failed",
+  413: "Payload Too Large",
+  414: "URI Too Long",
+  415: "Unsupported Media Type",
+  416: "Range Not Satisfiable",
+  417: "Expectation Failed",
+  418: "I'm a Teapot",
+  421: "Misdirected Request",
+  422: "Unprocessable Entity",
+  423: "Locked",
+  424: "Failed Dependency",
+  425: "Too Early",
+  426: "Upgrade Required",
+  428: "Precondition Required",
+  429: "Too Many Requests",
+  431: "Request Header Fields Too Large",
+  451: "Unavailable For Legal Reasons",
+  500: "Internal Server Error",
+  501: "Not Implemented",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+  505: "HTTP Version Not Supported",
+  506: "Variant Also Negotiates",
+  507: "Insufficient Storage",
+  508: "Loop Detected",
+  509: "Bandwidth Limit Exceeded",
+  510: "Not Extended",
+  511: "Network Authentication Required",
+};
+
 const restErrorMessage = (error) => {
-  const message = error instanceof Error && error.message ? error.message : String(error);
-  const unwrapped = message.replace(
-    /^Error invoking remote method '[^']+': Error: /,
-    ""
-  );
-  const body = unwrapped.replace(/^\d{3}:\s*/, "");
-  if (body.startsWith("{")) {
+  // Webapp's BrowserApiError carries response fields. Electron's IPC wrapper
+  // preserves only the "<status>: <body>" message, not the reason phrase.
+  let { status, body, statusText } = error ?? {};
+  if (!Number.isInteger(status) || typeof body !== "string") {
+    const message = error?.message || String(error);
+    const unwrapped = message.replace(/^Error invoking remote method 'hermes:api': Error: /, "");
+    const prefix = /^([345]\d{2}):\s*/.exec(unwrapped);
+    if (!prefix) return unwrapped;
+    status = Number(prefix[1]);
+    body = unwrapped.slice(prefix[0].length);
+    statusText = "";
+  }
+
+  // Match the other dashboard hosts: detail, then error, then the HTTP reason.
+  if (body.trimStart().startsWith("{")) {
     try {
       const data = JSON.parse(body);
-      if (data && typeof data === "object" && (data.detail || data.error)) {
-        return String(data.detail || data.error);
-      }
+      const detail = data.detail || data.error;
+      if (detail) return String(detail);
     } catch {
-      // Not a JSON body: fall through to the transport text.
+      // Invalid JSON is not a user-facing API message.
     }
   }
-  return body || message;
+  return statusText || HTTP_REASONS[status] || `HTTP ${status}`;
 };
 
 export const fetchJSON = async (url, options = {}) => {
