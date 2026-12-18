@@ -47,7 +47,7 @@ Today, `status` (the Kanban column) and `assignee` (the actor responsible for th
 
 *   **Given**: Tasks exist across `triage`, `interview`, `spec_approval`, `awaiting_merge`, and `blocked` (all with `assignee = "human"`).
 *   **When**: The operator views the Kanban board or drags a card from the `Human` column into the `Todo` column (or runs `hermes zerofactory move <task_id> todo`).
-*   **Then**: The `Human` column displays all human-gated cards sorted by stage urgency (`awaiting_merge` -> `spec_approval` -> `interview` -> `blocked` -> `triage`). Dropping a card into `Todo` sets `status = "todo"` and `assignee = "zf-builder"` (`stage = "building"`, `ui_column = "todo"`), clears stale `blocked_reason`, failure counters, `awaiting_approval`, and unapproved `triage_phase` flags, and dispatches `zf-builder` on the next cycle.
+*   **Then**: The `Human` column sorts by stage urgency (`awaiting_merge` -> `spec_approval` -> `interview` -> `blocked` -> `triage`) before task priority. An approval park therefore sorts above even a higher-priority generic or explicit PR hold. Dropping a card into `Todo` sets `status = "todo"` and `assignee = "zf-builder"` (`stage = "building"`, `ui_column = "todo"`), clears stale `blocked_reason`, failure counters, `awaiting_approval`, and unapproved `triage_phase` flags, and dispatches `zf-builder` on the next cycle.
 
 ### CUJ 2: Autonomous Failure Diagnosis & Bug Reporting in `recovery` Stage
 
@@ -71,23 +71,20 @@ Today, `status` (the Kanban column) and `assignee` (the actor responsible for th
 
 ### 1. The 4-Column / 13-Stage State Machine
 
-Every task maps deterministically to one of **13 canonical stages** (12 active/human/AI workflow stages plus terminal `done`), one **fixed actor**, and one of **4 Kanban UI columns** (`human`, `todo`, `running`, `done`). Stage derivation evaluates terminal `done` first, then `blocked`, then `triage`, and finally `todo`/`running`:
+Every task maps deterministically to one of **13 canonical stages** (12 active/human/AI workflow stages plus terminal `done`), an actor, and one of **4 Kanban UI columns** (`human`, `todo`, `running`, `done`). The following table describes stage derivation, not board sort order. Within each status branch, the first applicable rule wins.
 
-| Kanban UI Column (`ui_column`) | Canonical `stage` | Fixed Actor (`assignee`) | Underlying State Condition (Evaluated in Priority Order) |
-| :--- | :--- | :--- | :--- |
-| **1. `human`** *(0 tokens, sorted by urgency)* | `awaiting_merge` | `human` | `status == "blocked"` with non-empty `pr_url` and no failure/escalation flags (`changes-requested`, `stuck`, `permanently_blocked`, `conflict_retries`, `precommit_retries`, `review_cap_reached`). |
-| **1. `human`** | `spec_approval` | `human` | `status == "triage"` with `awaiting_approval == True` or `triage_phase == "human_approval"`. |
-| **1. `human`** | `interview` | `human` | `status == "triage"` with `awaiting_interview == True`. |
-| **1. `human`** | `blocked` | `human` | `status == "blocked"` without an approved ready-to-merge PR (retries exhausted after recovery, reported Zero Factory bug, parent task blocker, or manual block). |
-| **1. `human`** | `triage` | `human` | `status == "triage"` with `assignee == "human"` and no interview/approval flags (initial intake). |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `grill` | `zf-orchestrator` | `assignee == "zf-orchestrator"` with `egm == False` and `triage_phase != "recovery"` (`status == "triage"` when queued in `ui_column == "todo"`; `status == "running"` when active in `ui_column == "running"`). |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `spec_draft` | `zf-orchestrator` | `assignee == "zf-orchestrator"` with (`egm == True` or `triage_phase == "elephant_drafting"`) and `triage_phase != "recovery"` (`status == "triage"` when queued; `status == "running"` when active). |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `spec_audit` | `zf-goldfish` | `status in ("todo", "running")` with `assignee == "zf-goldfish"` or `triage_phase == "goldfish_auditing"`. |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `building` | `zf-builder` | `status in ("todo", "running")` with `assignee == "zf-builder"` (and not `awaiting_pr`). |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `review` | `zf-reviewer` | `status in ("todo", "running")` with `assignee == "zf-reviewer"`. |
-| **2. `todo`** *(queued)* / **3. `running`** *(active)* | `recovery` | `zf-orchestrator` | `status in ("todo", "running")` with `assignee == "zf-orchestrator"` and `triage_phase == "recovery"`. |
-| **3. `running`** *(0 LLM tokens)* | `packaging` | `zf-builder` (packaged by `dispatcher`) | `status == "running"` with `awaiting_pr == True` (deterministic precommit, commit, push, PR creation). |
-| **4. `done`** *(Terminal)* | `done` | completing agent | `status == "done"`. |
+| Status branch | Stage precedence and conditions |
+| :--- | :--- |
+| `done` | `done`, regardless of other fields. |
+| `blocked` | `awaiting_merge` only when the normalized assignee is `human`, `blocked_reason_type` is exactly `"approved"`, `pr_url` is a non-blank string, and none of `operator_pr_hold`, `permanently_blocked`, `conflict_retries`, `precommit_retries`, or `review_cap_reached` is truthy. All other cases are `blocked`, including a linked hold without an approval reason. |
+| `triage` | `spec_approval` if awaiting approval or in `human_approval`; otherwise `interview` if awaiting an interview. Otherwise an orchestrator gets `spec_draft` if EGM or `elephant_drafting` is set and the phase is not `recovery`, or `grill` otherwise. Other tasks are `triage`. |
+| `todo` / `running` | `packaging` for `running` with `awaiting_pr`; otherwise `review` for a reviewer; otherwise `spec_audit` for Goldfish or phase `goldfish_auditing`. For an orchestrator, `recovery` comes before `spec_draft` (EGM or `elephant_drafting`), then `grill` is the default. Remaining tasks are `building`. |
+
+#### Human PR stages vs. pipeline status
+
+The stage controls position in the Human lane; it is not evidence of merge readiness. A generic linked hold (including a reasonless hold) or an explicit human gate/operator hold remains `blocked` and normally displays **Human action required** with **Inspect the task activity.** An unconfirmed worker stop takes precedence; other specific outcomes such as a permanent block or dependency wait can also supersede the generic linked-hold label.
+
+On an eligible approval park, **Waiting for Merge** requires a fresh dispatcher observation of the same open GitHub PR and head: approval of that head, a clean, mergeable non-draft PR, and a confirmed absence of a pending merge queue or auto-merge request. The observation expires after 90 seconds and is trusted only while it matches the current park and retained audit history establishes that it has not been invalidated. Fresh confirmed queue or GitHub hold evidence has its own status. A validly linked approval park with missing, stale, or inconclusive evidence shows **Check PR**; missing or invalid links and higher-priority blockers keep their specific statuses. Neither the PR link nor an auto-merge setting supplies approval, and the dashboard status does not authorize a merge.
 
 #### Status-to-Assignee Validation Rules
 
@@ -137,7 +134,8 @@ flowchart TD
     AI_BUILD --> AI_PKG
     AI_PKG --> AI_REV
     AI_REV -->|"Changes Requested"| AI_BUILD
-    AI_REV -->|"Approved"| H_MRG
+    AI_REV -->|"Explicit approval park"| H_MRG
+    AI_REV -->|"Human hold / escalation"| H_BLK
     H_MRG -->|"PR Merged"| DONE
     AI_BUILD -->|"3x Failure (recovery_count < 1)"| AI_REC
     AI_BUILD -->|"3x Failure (recovery_count >= 1)"| H_BLK
@@ -207,15 +205,14 @@ flowchart TD
         *   `"blocked"`: If `blocked_reason_type == "changes-requested"`, candidate is `normalize_assignee(target_assignee if target_assignee is not None else current_assignee)`; return candidate if in `PROFILE_MAP` else `"zf-builder"`. For all other `blocked_reason_type` values, return `"human"`.
         *   `"done"`: Candidate is `normalize_assignee(target_assignee if target_assignee is not None else current_assignee)`. Return candidate if in `PROFILE_MAP` or `candidate == "human"`, else `"zf-builder"`.
     *   Add pure function `derive_task_stage(status: str | None, assignee: str | None, pr_url: str | None = None, metadata: dict[str, Any] | str | None = None) -> str`:
-        *   Parse `metadata` into a dict `meta` if passed as a JSON string.
-        *   If `status == "done"`: return `"done"`.
-        *   If `status == "blocked"`: if `bool(pr_url and str(pr_url).strip())` and `meta.get("blocked_reason_type") not in ("changes-requested", "stuck")` and not `meta.get("permanently_blocked")` and not `meta.get("conflict_retries")` and not `meta.get("precommit_retries")` and not `meta.get("review_cap_reached")`, return `"awaiting_merge"`; else return `"blocked"`.
+        *   Normalize `status` (defaulting to `"triage"`); return `"done"` first. Coerce `metadata` to a dictionary and normalize the assignee and `triage_phase` before the remaining rules.
+        *   If `status == "blocked"`: apply the explicit approval-park rule in the stage table above. Return `"awaiting_merge"` only if every condition passes; otherwise return `"blocked"`, even with a PR link. This check does not consult GitHub or auto-merge settings.
         *   If `status == "triage"`:
             *   If `meta.get("awaiting_approval")` or `meta.get("triage_phase") == "human_approval"`: return `"spec_approval"`.
             *   If `meta.get("awaiting_interview")`: return `"interview"`.
             *   If `normalize_assignee(assignee) == "zf-orchestrator"`: return `"spec_draft"` if ((`meta.get("egm")` or `meta.get("triage_phase") == "elephant_drafting"`) and `meta.get("triage_phase") != "recovery"`) else `"grill"`.
             *   Otherwise: return `"triage"`.
-        *   If `status in ("todo", "running")`:
+        *   For remaining statuses (normally `"todo"` or `"running"`):
             *   If `status == "running"` and `meta.get("awaiting_pr")`: return `"packaging"`.
             *   If `normalize_assignee(assignee) == "zf-reviewer"`: return `"review"`.
             *   If `normalize_assignee(assignee) == "zf-goldfish"` or `meta.get("triage_phase") == "goldfish_auditing"`: return `"spec_audit"`.

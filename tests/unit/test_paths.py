@@ -347,7 +347,7 @@ class TestPathsResolution(unittest.TestCase):
                 "human",
                 "https://github.com/o/r/pull/1",
                 {},
-                "awaiting_merge",
+                "blocked",
                 "human",
             ),
             ("blocked", "human", None, {}, "blocked", "human"),
