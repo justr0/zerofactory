@@ -78,6 +78,11 @@ Hermes Webapp and Desktop show the first non-empty API message (`detail`, then
 falling back to `HTTP <code>` if neither is available. Raw HTTP response bodies
 are not shown; connection failures still display their own messages.
 
+In Hermes Webapp and Desktop, **Test Clone** waits up to 2 minutes 30 seconds.
+**Run Dispatcher** and **Run Now** in the cron panel each wait up to 20 minutes.
+These are dashboard response deadlines only: backend time limits and
+cancellation behavior are unchanged, and other requests keep their defaults.
+
 ### Dashboard Pipeline Status
 
 Task list, detail and session reads expose `pipeline_status`: `key`, `label`,

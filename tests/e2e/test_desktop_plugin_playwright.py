@@ -256,11 +256,13 @@ HOST_HTML = r"""<!doctype html>
           return () => {};
         },
         async rest(path, opts = {}) {
-          record.restCalls.push({
-            path,
-            method: (opts.method || "GET").toUpperCase(),
-            body: opts.body,
-          });
+          const method = (opts.method || "GET").toUpperCase();
+          record.restCalls.push({ path, method, body: opts.body, timeoutMs: opts.timeoutMs });
+          // Model the host deadline without delaying the browser or bridge.
+          const elapsedMs = record.restElapsedMs?.[`${method} ${path}`] ?? 0;
+          if (elapsedMs > (opts.timeoutMs ?? 30_000)) {
+            throw new Error(`REST deadline exceeded for ${method} ${path}`);
+          }
           // Mirror the real transports: ctx.rest receives the plugin's plain
           // object and both of them JSON.stringify it for the wire.
           const wireBody =
@@ -268,7 +270,7 @@ HOST_HTML = r"""<!doctype html>
           let response;
           try {
             response = await fetch("__BRIDGE_ORIGIN__/api/plugins/zerofactory" + path, {
-              method: (opts.method || "GET").toUpperCase(),
+              method,
               headers:
                 wireBody !== undefined ? { "Content-Type": "application/json" } : undefined,
               body: wireBody,
@@ -498,6 +500,112 @@ def test_desktop_plugin_board_uses_host_scroll_playwright(
             pane.evaluate("el => { el.scrollTop = el.scrollHeight; }")
             assert pane.evaluate("el => el.scrollTop") == max_scroll
             expect(last_card).to_be_in_viewport(ratio=1)
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.usefixtures("default_board")
+def test_desktop_plugin_slow_actions_use_scoped_deadlines_playwright(monkeypatch):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if not PLUGIN_JS.is_file():
+        pytest.skip("desktop/plugin.js not built (run npm run build:desktop)")
+
+    chromium_bin = _find_chromium_executable()
+    monkeypatch.setenv("ZEROFACTORY_DISABLE_DISPATCHER", "1")
+    import profile_manager
+
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
+
+    clone_path = "/boards/test-clone"
+    dispatch_path = "/dispatch/run"
+    cron_id = "zero-factory-task-queue-check"
+    cron_path = f"/cron/{cron_id}/run"
+    clone_result = "Verified the scratch repository"
+    dispatch_result = "Scratch dispatch cycle finished"
+    cron_result = "Scratch queue check finished"
+    action_replies = {
+        clone_path: {"ok": True, "message": clone_result},
+        dispatch_path: {"ok": True, "message": dispatch_result},
+        cron_path: {"ok": True, "message": cron_result, "returncode": 0},
+    }
+
+    httpd, thread, port = _start_http_bridge(_build_desktop_host_app())
+    origin = f"http://127.0.0.1:{port}"
+    api_prefix = f"{origin}/api/plugins/zerofactory"
+
+    def stub_api(route):
+        path = route.request.url.removeprefix(api_prefix).split("?", 1)[0]
+        if route.request.method == "GET":
+            if path == "/cron":
+                route.fulfill(
+                    json={
+                        "jobs": [
+                            {"id": cron_id, "name": "Queue check", "enabled": True}
+                        ]
+                    }
+                )
+            else:
+                route.fallback()
+        elif route.request.method == "POST" and path in action_replies:
+            route.fulfill(json=action_replies[path])
+        else:
+            # No write from this test should reach the scratch backend.
+            route.abort()
+
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, executable_path=chromium_bin
+            )
+            page = browser.new_page()
+            page.route(f"{origin}/api/**", stub_api)
+            page.goto(f"{origin}/desktop")
+            page.evaluate(
+                "(elapsed) => { window.__ZF_TEST__.restElapsedMs = elapsed; }",
+                {
+                    f"POST {clone_path}": 135_000,
+                    f"POST {dispatch_path}": 900_000,
+                    f"POST {cron_path}": 900_000,
+                },
+            )
+
+            page.locator('button[aria-haspopup="listbox"]').click()
+            page.get_by_role("button", name="Create New Board").click()
+            page.get_by_placeholder(
+                "git@github.com:org/repo.git or https://github.com/org/repo.git"
+            ).fill("https://example.invalid/scratch.git")
+            page.get_by_role("button", name="Test Clone").click()
+            expect(page.get_by_text(clone_result, exact=True)).to_be_visible()
+            page.get_by_role("button", name="Close dialog").click()
+
+            page.get_by_role("button", name="Activities").click()
+            page.get_by_role("button", name="Run Dispatcher").click()
+            expect(page.get_by_text(dispatch_result, exact=True)).to_be_visible()
+
+            page.get_by_role("button", name="Cron Config").click()
+            page.get_by_role("button", name="Run Now").click()
+            cron_toast = f"Job completed successfully ({cron_result})"
+            expect(page.get_by_text(cron_toast, exact=True)).to_be_visible()
+
+            calls = _test_record(page)["restCalls"]
+            assert [
+                (call["path"], call.get("timeoutMs"))
+                for call in calls
+                if call["method"] == "POST"
+            ] == [
+                (clone_path, 150_000),
+                (dispatch_path, 1_200_000),
+                (cron_path, 1_200_000),
+            ]
+            ordinary_reads = [call for call in calls if call["method"] == "GET"]
+            assert any(call["path"] == "/boards" for call in ordinary_reads)
+            assert all(call.get("timeoutMs") is None for call in ordinary_reads)
             browser.close()
     finally:
         httpd.shutdown()

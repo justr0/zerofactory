@@ -107,6 +107,7 @@ export const fetchJSON = async (url, options = {}) => {
   try {
     return await rest(stripApiBase(url), {
       method: options.method,
+      timeoutMs: options.timeoutMs,
       // ctx.rest serializes `body` itself (both transports run
       // JSON.stringify(request.body)), while call sites hand us an already
       // JSON.stringify'd string. Hand the object back so the wire body is
