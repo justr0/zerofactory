@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 from . import review_cap_arbitration as _cap_arb
@@ -26,6 +27,60 @@ def take_review_park_cleanup(metadata: dict[str, Any]) -> tuple[bool, bool]:
 
 
 _LEGACY_REVIEW_CAP_CHECKOUT = "review_cap_checkout"
+
+_OPERATOR_PR_REVIEW = "operator_pr_review"
+
+
+def _legacy_operator_review_hold(cursor, task_id, row, meta) -> bool:
+    """Recognize old Human moves only when the row still has operator audit proof."""
+    if (
+        row["status"] != "blocked"
+        or row["assignee"] != "human"
+        or not row["pr_url"]
+        or meta.get("blocked_reason_type") not in ("human-gate", "changes-requested")
+        or not row["blocked_reason"]
+        or row["blocked_reason"] == "AI session stopped by user"
+        or meta.get("zf_bug_report")
+        or meta.get("review_cap_reached")
+        or meta.get("reviewer_handoff_pending")
+        or meta.get("reviewer_handoff_worker_stop_unconfirmed")
+        or _LEGACY_REVIEW_CAP_CHECKOUT in meta
+    ):
+        return False
+    with closing(
+        cursor.connection.execute(
+            "SELECT actor, action, details FROM task_activity WHERE task_id = ? "
+            "AND action IN ('blocked', 'status_change', 'move', 'update', 'recover_task', "
+            "'changes_requested', 'stop_session') ORDER BY id DESC",
+            (task_id,),
+        )
+    ) as events:
+        for actor, action, details in events:
+            if action == "update" and details in (
+                "title updated; checkout ownership unchanged",
+                "description updated; checkout ownership unchanged",
+                "title updated; description updated; checkout ownership unchanged",
+            ):
+                continue
+            operator = (
+                actor
+                and not actor.startswith("zf-")
+                and actor not in ("dispatcher", "system")
+            )
+            if (
+                operator
+                and action == "move"
+                and details
+                in (
+                    "Moved from todo to blocked",
+                    "Moved from running to blocked",
+                )
+            ):
+                continue
+            return bool(
+                operator and action == "blocked" and details == row["blocked_reason"]
+            )
+    return False
 
 
 def _take_legacy_review_cap_checkout(metadata: dict[str, Any], *, now: int) -> bool:
