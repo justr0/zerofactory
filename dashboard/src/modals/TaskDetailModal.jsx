@@ -668,11 +668,13 @@ export function TaskDetailModal(props) {
                   const agentIcon = currentSession.agent_icon || (agentRole === "zf-reviewer" ? "🔍" : agentRole === "zf-orchestrator" ? "🧭" : "🔨");
                   const agentLabel = currentSession.agent_label || (agentRole === "zf-reviewer" ? "Reviewer" : agentRole === "zf-orchestrator" ? "Orchestrator" : "Builder");
 
-                  const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
-                    ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
-                    : "";
+                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
+                    ? window.__HERMES_BASE_PATH__
+                    : null;
                   const curSid = currentSession.session_id;
-                  const chatUrl = curSid ? (basePath + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : "")) : null;
+                  const chatUrl = curSid && basePath !== null
+                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : ""))
+                    : null;
 
                   return React.createElement(
                     "div",

@@ -526,10 +526,12 @@ export function SessionsView(props) {
                     }
                   }
 
-                  const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
-                    ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
-                    : "";
-                  const chatUrl = basePath + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : "");
+                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
+                    ? window.__HERMES_BASE_PATH__
+                    : null;
+                  const chatUrl = basePath !== null
+                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : ""))
+                    : null;
 
                   return React.createElement(
                     "div",
@@ -693,6 +695,7 @@ export function SessionsView(props) {
                           "• updated " + lastUpdateStr
                         )
                       ),
+                      chatUrl &&
                       React.createElement(
                         "a",
                         {
