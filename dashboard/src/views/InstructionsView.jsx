@@ -48,7 +48,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             {
               icon: "⚠️",
               title: "Dashboard Error Messages",
-              desc: "Hermes Webapp and Desktop show the API’s error detail or message, then fall back to the HTTP reason or code rather than the raw response. Connection failures keep their own messages."
+              desc: "Hermes Webapp and Desktop show the API’s error detail or message, then fall back to the HTTP reason or code rather than the raw response. Connection failures keep their own messages. Test Clone waits up to 2 minutes 30 seconds; Run Dispatcher and the cron panel’s Run Now each wait up to 20 minutes. These waits do not change backend time limits or cancellation behavior. Other requests keep their defaults."
             }
           ].map((card, idx) =>
             React.createElement(

@@ -21,6 +21,11 @@ import { SettingsModal } from "./modals/SettingsModal.jsx";
 import { CronModal } from "./modals/CronModal.jsx";
 import { AddMemoryModal } from "./modals/AddMemoryModal.jsx";
 
+// Allow time for both the remote check and the clone.
+const TEST_CLONE_TIMEOUT_MS = 150_000;
+// A manual dispatch or cron run can wait for a cycle that includes packaging.
+const DISPATCH_CYCLE_TIMEOUT_MS = 1_200_000;
+
 function dispatchSkipMessage(reason) {
   return reason === "dispatcher_disabled"
     ? "Dispatch skipped: use the default-profile dashboard to run the dispatcher."
@@ -786,7 +791,8 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
         setRunningCronId(jobId);
         showToast(`Triggering execution for ${jobId}...`, "info");
         const res = await fetchJSON(API_BASE + `/cron/${jobId}/run`, {
-          method: "POST"
+          method: "POST",
+          timeoutMs: DISPATCH_CYCLE_TIMEOUT_MS,
         });
         if (res && res.ok) {
           if (res.skipped) {
@@ -1681,6 +1687,7 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
       try {
         const res = await fetchJSON(API_BASE + "/boards/test-clone", {
           method: "POST",
+          timeoutMs: TEST_CLONE_TIMEOUT_MS,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ git_url: url, slug: slug || undefined, repo_alias: repoAlias || undefined })
         });
@@ -1908,7 +1915,10 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
     const handleRunDispatcher = async () => {
       setIsDispatching(true);
       try {
-        const res = await fetchJSON(API_BASE + "/dispatch/run", { method: "POST" });
+        const res = await fetchJSON(API_BASE + "/dispatch/run", {
+          method: "POST",
+          timeoutMs: DISPATCH_CYCLE_TIMEOUT_MS,
+        });
         if (!res.ok) throw new Error(res.error || res.message);
         if (res.skipped) {
           showToast(dispatchSkipMessage(res.reason));

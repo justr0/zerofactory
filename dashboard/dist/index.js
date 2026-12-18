@@ -1774,7 +1774,7 @@ var ZeroFactoryDashboard = (function(exports) {
 				{
 					icon: "⚠️",
 					title: "Dashboard Error Messages",
-					desc: "Hermes Webapp and Desktop show the API’s error detail or message, then fall back to the HTTP reason or code rather than the raw response. Connection failures keep their own messages."
+					desc: "Hermes Webapp and Desktop show the API’s error detail or message, then fall back to the HTTP reason or code rather than the raw response. Connection failures keep their own messages. Test Clone waits up to 2 minutes 30 seconds; Run Dispatcher and the cron panel’s Run Now each wait up to 20 minutes. These waits do not change backend time limits or cancellation behavior. Other requests keep their defaults."
 				}
 			].map((card, idx) => React.createElement("div", {
 				key: idx,
@@ -4707,6 +4707,8 @@ var ZeroFactoryDashboard = (function(exports) {
 	}
 	//#endregion
 	//#region dashboard/src/App.jsx
+	var TEST_CLONE_TIMEOUT_MS = 15e4;
+	var DISPATCH_CYCLE_TIMEOUT_MS = 12e5;
 	function dispatchSkipMessage(reason) {
 		return reason === "dispatcher_disabled" ? "Dispatch skipped: use the default-profile dashboard to run the dispatcher." : "Dispatch skipped: another cycle is already running.";
 	}
@@ -5406,7 +5408,10 @@ var ZeroFactoryDashboard = (function(exports) {
 			try {
 				setRunningCronId(jobId);
 				showToast(`Triggering execution for ${jobId}...`, "info");
-				const res = await fetchJSON(API_BASE + `/cron/${jobId}/run`, { method: "POST" });
+				const res = await fetchJSON(API_BASE + `/cron/${jobId}/run`, {
+					method: "POST",
+					timeoutMs: DISPATCH_CYCLE_TIMEOUT_MS
+				});
 				if (res && res.ok) {
 					if (res.skipped) {
 						showToast(dispatchSkipMessage(res.reason));
@@ -6301,6 +6306,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			try {
 				const res = await fetchJSON(API_BASE + "/boards/test-clone", {
 					method: "POST",
+					timeoutMs: TEST_CLONE_TIMEOUT_MS,
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({
 						git_url: url,
@@ -6508,7 +6514,10 @@ var ZeroFactoryDashboard = (function(exports) {
 		const handleRunDispatcher = async () => {
 			setIsDispatching(true);
 			try {
-				const res = await fetchJSON(API_BASE + "/dispatch/run", { method: "POST" });
+				const res = await fetchJSON(API_BASE + "/dispatch/run", {
+					method: "POST",
+					timeoutMs: DISPATCH_CYCLE_TIMEOUT_MS
+				});
 				if (!res.ok) throw new Error(res.error || res.message);
 				if (res.skipped) {
 					showToast(dispatchSkipMessage(res.reason));

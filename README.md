@@ -124,6 +124,10 @@ Open **`http://localhost:9119/zerofactory`** in your browser to view your boards
 In Hermes Webapp and Desktop, failed requests show the API's error detail first.
 If the API provides no message, the dashboard shows the HTTP reason or code
 instead of the raw response. Connection errors still show what went wrong.
+The dashboard waits up to 2 minutes 30 seconds for **Test Clone**, and up to
+20 minutes each for **Run Dispatcher** and **Run Now** in the cron panel.
+These limits only change how long the dashboard waits for a response, not
+backend time limits or cancellation behavior. Other requests keep their defaults.
 
 Board cards and task details in both dashboards show the same pipeline status,
 reason, and suggested next action. The Running lane does not prove that a
