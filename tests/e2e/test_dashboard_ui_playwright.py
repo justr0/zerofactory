@@ -629,6 +629,93 @@ def _open_paused_dashboard(page, url, at=None):
     return page.get_by_role("dialog")
 
 
+@pytest.mark.parametrize(
+    ("playwright_dashboard", "base_prefix"),
+    [
+        pytest.param("embedded", "/hermes/", id="embedded-prefixed"),
+        pytest.param("embedded", "", id="embedded-root"),
+        pytest.param("standalone", None, id="standalone"),
+    ],
+    indirect=["playwright_dashboard"],
+)
+@pytest.mark.parametrize("entry", ["task-modal", "sessions-view"])
+def test_open_chat_preserves_dashboard_tab_playwright(
+    default_board,
+    make_dashboard_task,
+    monkeypatch,
+    playwright_dashboard,
+    base_prefix,
+    entry,
+):
+    page, expect, url = playwright_dashboard
+    session = {
+        "session_id": "review/42 +?#&=",
+        "agent": "zf-reviewer",
+        "board_slug": default_board,
+        "status": "finished",
+    }
+    if entry == "task-modal":
+        from dashboard.routes import tasks
+
+        task_id = make_dashboard_task(
+            "Reviewed task", status="todo", assignee="zf-builder"
+        )
+        monkeypatch.setattr(
+            tasks,
+            "resolve_task_session_progress",
+            lambda *args, **kwargs: {"has_session": True, "sessions": [session]},
+        )
+    else:
+        sessions_path = "/api/plugins/zerofactory/sessions"
+        page.route(
+            lambda candidate: urlparse(candidate).path == sessions_path,
+            lambda route: route.fulfill(json={"ok": True, "sessions": [session]}),
+        )
+
+    context = page.context
+    expected_url = None
+    if base_prefix is not None:
+        page.add_init_script(
+            f"window.__HERMES_BASE_PATH__ = {json.dumps(base_prefix)};"
+        )
+        chat_path = f"{base_prefix.rstrip('/')}/chat"
+        expected_url = urljoin(
+            url,
+            f"{chat_path}?resume=review%2F42%20%2B%3F%23%26%3D&profile=zf-reviewer",
+        )
+        context.route(
+            lambda candidate: urlparse(candidate).path == chat_path,
+            lambda route: route.fulfill(
+                content_type="text/html", body="<h1>Hermes Chat</h1>"
+            ),
+        )
+
+    page.goto(url)
+
+    if entry == "task-modal":
+        page.get_by_role("button", name=f"Open task {task_id}: Reviewed task").click()
+        scope = page.get_by_role("dialog")
+    else:
+        page.get_by_role("button", name="🤖 Agents").click()
+        scope = page
+    session_label = f"Session ID: {session['session_id']}"
+    expect(scope.get_by_title(session_label, exact=True)).to_be_visible()
+    open_chat = scope.get_by_role("link", name="Open Chat", exact=True)
+    if expected_url is None:
+        expect(open_chat).to_have_count(0)
+        expect(scope.locator("a[href*='/chat?']")).to_have_count(0)
+        expect(page).to_have_url(url)
+        return
+
+    page.evaluate("sessionStorage.setItem('test-grant', 'dashboard-tab')")
+    open_chat.click(timeout=5000)
+
+    expect(page).to_have_url(expected_url)
+    expect(page.get_by_role("heading", name="Hermes Chat")).to_be_visible()
+    assert page.evaluate("sessionStorage.getItem('test-grant')") == "dashboard-tab"
+    assert context.pages == [page]
+
+
 @pytest.mark.parametrize("action", ["manual", "watchdog", "start"])
 def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, action):
     page, expect, url = playwright_dashboard

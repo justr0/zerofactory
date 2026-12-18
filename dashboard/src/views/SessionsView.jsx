@@ -526,10 +526,12 @@ export function SessionsView(props) {
                     }
                   }
 
-                  const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
-                    ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
-                    : "";
-                  const chatUrl = basePath + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : "");
+                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
+                    ? window.__HERMES_BASE_PATH__
+                    : null;
+                  const chatUrl = basePath !== null
+                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : ""))
+                    : null;
 
                   return React.createElement(
                     "div",
@@ -693,15 +695,14 @@ export function SessionsView(props) {
                           "• updated " + lastUpdateStr
                         )
                       ),
+                      chatUrl &&
                       React.createElement(
                         "a",
                         {
                           href: chatUrl,
-                          target: "_blank",
-                          rel: "noreferrer",
-                          className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
+                          className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
                         },
-                        "Open Chat ↗"
+                        "Open Chat"
                       )
                     )
                   );

@@ -668,11 +668,13 @@ export function TaskDetailModal(props) {
                   const agentIcon = currentSession.agent_icon || (agentRole === "zf-reviewer" ? "🔍" : agentRole === "zf-orchestrator" ? "🧭" : "🔨");
                   const agentLabel = currentSession.agent_label || (agentRole === "zf-reviewer" ? "Reviewer" : agentRole === "zf-orchestrator" ? "Orchestrator" : "Builder");
 
-                  const basePath = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__)
-                    ? ("/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, ""))
-                    : "";
+                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
+                    ? window.__HERMES_BASE_PATH__
+                    : null;
                   const curSid = currentSession.session_id;
-                  const chatUrl = curSid ? (basePath + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : "")) : null;
+                  const chatUrl = curSid && basePath !== null
+                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : ""))
+                    : null;
 
                   return React.createElement(
                     "div",
@@ -753,12 +755,10 @@ export function TaskDetailModal(props) {
                           "a",
                           {
                             href: chatUrl,
-                            className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
-                            target: "_blank",
-                            rel: "noreferrer",
+                            className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
                             title: "Open session in Hermes Chat"
                           },
-                          "Open Chat ↗"
+                          "Open Chat"
                         ),
                         React.createElement(
                           "button",

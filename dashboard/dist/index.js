@@ -1591,7 +1591,8 @@ var ZeroFactoryDashboard = (function(exports) {
 				const matchedTask = tasks.find((t) => t.id && t.id.toLowerCase() === matchedTaskId.toLowerCase());
 				if (matchedTask && matchedTask.board_slug) matchedBoardSlug = matchedTask.board_slug;
 			}
-			const chatUrl = (typeof window !== "undefined" && window.__HERMES_BASE_PATH__ ? "/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : "");
+			const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string" ? window.__HERMES_BASE_PATH__ : null;
+			const chatUrl = basePath !== null ? (basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : "") : null;
 			return React.createElement("div", {
 				key: s.session_id,
 				className: "bg-slate-900/70 backdrop-blur-md border border-slate-800/90 hover:border-slate-700/80 rounded-xl p-4 transition-all duration-150 shadow-sm space-y-3 flex flex-col justify-between"
@@ -1635,12 +1636,10 @@ var ZeroFactoryDashboard = (function(exports) {
 			}, s.session_id), lastUpdateStr && React.createElement("span", {
 				className: "text-[10px] text-slate-500 font-mono shrink-0 flex items-center gap-1",
 				title: lastUpdateFull ? "Last updated: " + lastUpdateFull : void 0
-			}, "• updated " + lastUpdateStr)), React.createElement("a", {
+			}, "• updated " + lastUpdateStr)), chatUrl && React.createElement("a", {
 				href: chatUrl,
-				target: "_blank",
-				rel: "noreferrer",
-				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
-			}, "Open Chat ↗")));
+				className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
+			}, "Open Chat")));
 		}))) : React.createElement("div", { className: "space-y-6" }, React.createElement("div", { className: "flex flex-col md:flex-row md:items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800/80" }, React.createElement("div", { className: "flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0 zfk-scrollbar" }, memoryCategories.map((cat) => React.createElement("button", {
 			key: cat.id,
 			type: "button",
@@ -3384,9 +3383,9 @@ var ZeroFactoryDashboard = (function(exports) {
 			const agentRole = currentSession.agent || selectedTask.assignee || "zf-builder";
 			const agentIcon = currentSession.agent_icon || (agentRole === "zf-reviewer" ? "🔍" : agentRole === "zf-orchestrator" ? "🧭" : "🔨");
 			const agentLabel = currentSession.agent_label || (agentRole === "zf-reviewer" ? "Reviewer" : agentRole === "zf-orchestrator" ? "Orchestrator" : "Builder");
-			const basePath = typeof window !== "undefined" && window.__HERMES_BASE_PATH__ ? "/" + String(window.__HERMES_BASE_PATH__).replace(/^\/|\/$/g, "") : "";
+			const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string" ? window.__HERMES_BASE_PATH__ : null;
 			const curSid = currentSession.session_id;
-			const chatUrl = curSid ? basePath + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : "") : null;
+			const chatUrl = curSid && basePath !== null ? (basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : "") : null;
 			return React.createElement("div", { className: "bg-slate-950/80 border border-indigo-500/30 rounded-xl p-4 space-y-3.5 shadow-sm" }, taskSessions.length > 1 && React.createElement("div", { className: "space-y-1.5 pb-3 border-b border-slate-800/80" }, React.createElement("div", { className: "text-[11px] font-semibold text-slate-400 uppercase tracking-wider flex items-center justify-between" }, React.createElement("span", null, "AI Sessions (" + taskSessions.length + ")"), React.createElement("span", { className: "text-slate-500 font-normal lowercase" }, "click session to inspect")), React.createElement("div", { className: "flex items-center gap-1.5 overflow-x-auto pb-1 zfk-scrollbar" }, taskSessions.map((s, sIdx) => {
 				const sIsOngoing = Boolean(liveSessionId && s.session_id === liveSessionId);
 				const sIcon = s.agent_icon || (s.agent === "zf-reviewer" ? "🔍" : s.agent === "zf-orchestrator" ? "🧭" : "🔨");
@@ -3403,11 +3402,9 @@ var ZeroFactoryDashboard = (function(exports) {
 				title: "Session ID: " + curSid
 			}, curSid)), React.createElement("div", { className: "flex items-center gap-2" }, chatUrl && React.createElement("a", {
 				href: chatUrl,
-				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
-				target: "_blank",
-				rel: "noreferrer",
+				className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
 				title: "Open session in Hermes Chat"
-			}, "Open Chat ↗"), React.createElement("button", {
+			}, "Open Chat"), React.createElement("button", {
 				type: "button",
 				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/60 transition-colors cursor-pointer",
 				onClick: () => refreshSessionProgress(selectedTask.id),
