@@ -19,7 +19,7 @@ const STYLESHEET_SELECTOR = `link[rel="stylesheet"][href="${STYLESHEET_HREF}"]`;
 const INLINE_STYLE_SELECTOR = "style[data-zerofactory-stylesheet]";
 
 function BoardRoute() {
-  return <ZeroFactoryKanbanApp />;
+  return <ZeroFactoryKanbanApp hostLayout="desktop" />;
 }
 
 export default {

@@ -323,7 +323,9 @@ HOST_HTML = r"""<!doctype html>
 </html>"""
 
 
-def _host_page(bridge_origin: str = "", auto_boot: bool = True) -> str:
+def _host_page(
+    bridge_origin: str = "", auto_boot: bool = True, *, constrained_route: bool = False
+) -> str:
     """The synthetic Desktop host page.
 
     ``bridge_origin`` points the page's classic script tags and rest door at
@@ -334,10 +336,22 @@ def _host_page(bridge_origin: str = "", auto_boot: bool = True) -> str:
     html = HOST_HTML.replace("__BRIDGE_ORIGIN__", bridge_origin.rstrip("/"))
     if not auto_boot:
         html = html.replace("    window.__ZF_TEST__.boot();\n", "")
+    if constrained_route:
+        # Match the host's scroll pane below its chrome, absolute route frame,
+        # and transparent mount wrapper.
+        html = html.replace(
+            '<div id="root"></div>',
+            """
+  <main id="route-pane" style="position:absolute;inset:48px 0 0;overflow:auto">
+    <div style="position:absolute;inset:0">
+      <div id="root" style="display:contents"></div>
+    </div>
+  </main>""",
+        )
     return html
 
 
-def _build_desktop_host_app():
+def _build_desktop_host_app(*, constrained_route: bool = False):
     app = _build_test_app()
 
     # The file:// host copy fetches the bridge cross-origin with an opaque
@@ -372,7 +386,7 @@ def _build_desktop_host_app():
 
     @app.get("/desktop", response_class=HTMLResponse)
     def _host():
-        return _host_page()
+        return _host_page(constrained_route=constrained_route)
 
     return app
 
@@ -413,6 +427,71 @@ def test_desktop_plugin_bundle_contract():
     assert "register(" in source
     # The Desktop SDK binding is compiled in, not read off window.* globals.
     assert "not bound yet" in source
+
+
+def test_desktop_plugin_board_uses_host_scroll_playwright(
+    api_client, default_board, monkeypatch
+):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if not PLUGIN_JS.is_file():
+        pytest.skip("desktop/plugin.js not built (run npm run build:desktop)")
+
+    chromium_bin = _find_chromium_executable()
+    monkeypatch.setenv("ZEROFACTORY_DISABLE_DISPATCHER", "1")
+    import profile_manager
+
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
+    for number in range(1, 5):
+        api_client.post(
+            "/api/plugins/zerofactory/tasks",
+            json={
+                "title": f"Desktop layout task {number}",
+                "board_slug": default_board,
+                "status": "todo",
+                "assignee": "zf-builder",
+            },
+        ).raise_for_status()
+
+    httpd, thread, port = _start_http_bridge(
+        _build_desktop_host_app(constrained_route=True)
+    )
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, executable_path=chromium_bin
+            )
+            page = browser.new_page(viewport={"width": 1440, "height": 1800})
+            page.goto(f"http://127.0.0.1:{port}/desktop")
+            pane = page.locator("#route-pane")
+            board = page.locator(".zerofactory-root")
+            cards = page.get_by_role(
+                "button", name=re.compile(r"^Open task .+: Desktop layout task \d+$")
+            )
+            expect(cards).to_have_count(4, timeout=15000)
+            last_card = cards.last
+
+            expect(last_card).to_be_in_viewport(ratio=1)
+            pane_height = pane.evaluate("el => el.clientHeight")
+            assert pane.evaluate("el => el.scrollHeight") == pane_height
+            assert (
+                board.evaluate("el => el.getBoundingClientRect().height") <= pane_height
+            )
+
+            page.set_viewport_size({"width": 1440, "height": 480})
+            expect(last_card).not_to_be_in_viewport()
+            max_scroll = pane.evaluate("el => el.scrollHeight - el.clientHeight")
+            assert max_scroll > 0
+            pane.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+            assert pane.evaluate("el => el.scrollTop") == max_scroll
+            expect(last_card).to_be_in_viewport(ratio=1)
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
 
 
 def test_desktop_plugin_host_loads_board_playwright(
