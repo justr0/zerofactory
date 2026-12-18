@@ -27,10 +27,11 @@ graph TD
     Builder -->|Precommit & PR Opened| Reviewer
     Builder -->|3x Retries Exhausted| Recovery
     Recovery -->|recover --guidance| Todo
-    Recovery -->|report-bug / block| Blocked["Kanban: Human (awaiting_merge / blocked)"]:::kanban
+    Recovery -->|report-bug / block| Blocked["Kanban: Human (blocked)"]:::kanban
     Reviewer -->|Changes Requested| Todo
-    Reviewer -->|Approved| Blocked
-    Blocked -->|Human Merges PR| Done["Kanban: Done"]:::kanban
+    Reviewer -->|Human hold or escalation| Blocked
+    Reviewer -->|Explicit approval park| Approved["Kanban: Human (awaiting_merge)"]:::kanban
+    Approved -->|PR Merged on GitHub| Done["Kanban: Done"]:::kanban
 ```
 
 > 📘 **Deep-dive reference**: every flow and its exact logic — deterministic engine and agentic workers — is documented step-by-step with Mermaid diagrams in [`docs/FLOWS.md`](docs/FLOWS.md).
@@ -55,7 +56,7 @@ graph TD
 | **Plugin-First Architecture** | Self-contained Hermes plugin with zero external Node.js or `hermes-profile-manager` dependencies. |
 | **Isolated Profiles** | Profiles are cleanly namespaced (`zf-orchestrator`, `zf-goldfish`, `zf-builder`, `zf-reviewer`) in `~/.hermes/profiles/` and never clash with personal user profiles. |
 | **Isolated Git Worktrees** | Every task runs in its own dedicated Git worktree (`~/.zerofactory/workspaces/<board>/worktrees/<task_id>`). Sibling repositories on the board check out side-by-side. Agents never touch `main` directly. |
-| **Thematic Continuous Review** | Layered code review capping at 2 focused rounds (Correctness & Tests → Verification & Polish), then, only with `ZEROFACTORY_REVIEW_CAP_ARBITRATION=1` and a `zf-gatekeeper` profile installed, arbitration by the gatekeeper (fix / merge / escalate) before handing off to human merge. A park at the cap waits on a person: it holds through PR conflicts and stale GitHub review state, a reviewer approval parks the task for human merge even while an earlier request-changes review still stands, and the request deadline is measured from GitHub's timestamp for the request comment, never the host clock. |
+| **Thematic Continuous Review** | Layered code review capping at 2 focused rounds (Correctness & Tests → Verification & Polish), then, only with `ZEROFACTORY_REVIEW_CAP_ARBITRATION=1` and a `zf-gatekeeper` profile installed, arbitration by the gatekeeper (fix / merge / escalate). A park at the cap waits on a person and holds through PR conflicts and stale GitHub review state. The dispatcher can record reviewer approval even while an earlier request-changes review still stands; that does not mean the current PR is ready to merge. The arbitration deadline uses GitHub's timestamp for the request comment, never the host clock. |
 | **Deterministic Precommit Gate** | Standardized format ➔ build ➔ test pipeline (`.zerofactory/precommit.sh`) ensuring zero broken builds or lint errors before PRs. |
 | **Self-Healing & Autonomous Recovery** | 3-tier fault tolerance: deterministic process reaper recovers dead/orphaned tasks (0 tokens), `zf-orchestrator` diagnoses failure logs to auto-recover with advice (strictly capped at 1 attempt), and human operators retain full override control via CLI and web UI. |
 | **OpenWiki Context Optimization** | Machine-readable architecture wiki (`openwiki/`) that slashes agent context bloat and exploratory tool calls by 30–40%. |
@@ -122,9 +123,14 @@ Open **`http://localhost:9119/zerofactory`** in your browser to view your boards
 
 Board cards and task details in both dashboards show the same pipeline status,
 reason, and suggested next action. The Running lane does not prove that a
-worker is active, and an approval or auto-merge policy does not prove a PR is
-ready. Expired worker or packaging activity becomes unconfirmed; expired merge
-observations fall back to **Check PR**. Verify the current PR on GitHub.
+worker is active, and expired worker or packaging activity becomes unconfirmed.
+A generic linked hold or explicit human hold normally shows **Human action
+required** with **Inspect the task activity.** An explicit approval park shows
+**Waiting for Merge** only when fresh, trusted GitHub evidence for the current
+PR and head confirms it is ready for manual merge. Missing, stale, or
+inconclusive evidence for an otherwise eligible approval park yields **Check
+PR**. A PR link or an auto-merge setting is not approval. Verify the current PR
+on GitHub before merging.
 
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
@@ -442,7 +448,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
 
 | UI Column | Purpose | Stages (`task.stage`) |
 |---|---|---|
-| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by urgency) | `awaiting_merge` (check PR on GitHub) ➔ `spec_approval` ➔ `interview` ➔ `blocked` ➔ `triage` |
+| **`Human`** | All human decision gates & escalations (0 LLM tokens, sorted by stage before priority) | `awaiting_merge` (explicit approval park) ➔ `spec_approval` ➔ `interview` ➔ `blocked` (includes linked human holds) ➔ `triage` |
 | **`Todo`** | AI execution queue waiting for concurrency slots | `grill` (`zf-orchestrator`), `spec_draft` (`zf-orchestrator`), `spec_audit` (`zf-goldfish`), `building` (`zf-builder`), `review` (`zf-reviewer`), `recovery` (`zf-orchestrator`) |
 | **`Running`** | Active AI worker sessions & deterministic packaging | `grill`, `spec_draft`, `spec_audit`, `building`, `packaging` (precommit & PR, 0 LLM tokens), `review`, `recovery` |
 | **`Done`** | Terminal completed & merged tasks | `done` |
@@ -465,14 +471,14 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
           ▼
    [Running: review] (zf-reviewer: Multi-round Thematic Review)
           │
-       Approved?
-       ├── Yes ──► [Human: awaiting_merge] (Human Action: Review & Merge)
-       │                         │
-       │                  (Merged on GitHub)
-       │                         │
-       │                         ▼
-       │                      [Done]
+       Review outcome
+       ├── Explicit approval park ──► [Human: awaiting_merge] (Verify current PR on GitHub)
+       │                                      │
+       │                               (Merged on GitHub)
+       │                                      ▼
+       │                                    [Done]
        │
+       ├── Human hold or escalation ──► [Human: blocked] (Inspect task activity)
        └── Changes Requested ──► [Todo: building] (Re-assigned to zf-builder)
 ```
 
@@ -493,7 +499,7 @@ Zero Factory organizes the Kanban dashboard into **4 Actor-Based Columns** (`Hum
      2. **Zero Factory internal platform bug**: `hermes zerofactory report-bug --task <task_id> --title-file <file> --body-file <file>` (files a sanitized issue on `hotcode-dev/zerofactory` and parks in `Human` / `blocked`).
      3. **External / human blocker**: `hermes zerofactory block <task_id> --reason-file <file>` (parks in `Human` / `blocked`).
    - **1-Attempt Guardrail & Escalation**: Autonomous orchestrator recovery is strictly capped at **1 attempt** per task. If a recovered task exhausts retries a second time, it moves directly to `Human` (`blocked`).
-6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: Approved PRs surface at the top of the `Human` column (`awaiting_merge`). Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`). Recovery requeues without signaling a live worker group or letting a previous PR handoff stop it. The previous worker still occupies an LLM slot until dispatch confirms its group is gone; only then can dispatch clear stale worker/session markers and respawn.
+6. **Human Action & Merge (`Human`: `awaiting_merge` / `blocked`)**: A blocked, human-owned task with a PR link sorts as `awaiting_merge` only when the task has recorded explicit PR approval and has no operator hold, permanent block, conflict or precommit retries, or review-cap latch. Otherwise it remains `blocked`; neither a generic linked hold nor an explicit operator hold is approval. Human operators can also unblock or recover stuck tickets at any time using the dashboard's **"⚡ Recover Task"** button or CLI (`hermes zerofactory recover <task_id> [--guidance "..."]`). Recovery requeues without signaling a live worker group or letting a previous PR handoff stop it. The previous worker still occupies an LLM slot until dispatch confirms its group is gone; only then can dispatch clear stale worker/session markers and respawn.
 7. **Completion (`Done`)**: The human merges the PR on GitHub, and the dispatcher automatically marks the ticket as `Done`, prunes the worktree, and triggers automated background repository memory extraction and vectorization via Mem0 (no separate manual task required). A human may instead close without a PR using the explicit `--no-pr` decision; an agent's prose-only blocked message is not completion.
 
 `PATCH /tasks/{id}` rejects the `blocked_reason` and `blocked_reason_type` metadata fields (HTTP 400). To change the reason, use `POST /tasks/{id}/move` with `status: "blocked"` and `reason`.

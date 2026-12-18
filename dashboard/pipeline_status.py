@@ -198,13 +198,14 @@ def project(
         # not what GitHub says about the currently linked PR.
         if approval_park or kind == "changes-requested":
             return result("check_pr", "Check PR", next_action="Check the PR on GitHub.")
-        if stage == "awaiting_merge":
-            return result(
-                "human_gate",
-                "Human action required",
-                "This task is parked for human attention.",
-                INSPECT,
-            )
+        pr_url = task.get("pr_url")
+        if (
+            kind != "approved"
+            and task.get("assignee") == "human"
+            and isinstance(pr_url, str)
+            and pr_url.strip()
+        ):
+            return result("human_gate", "Human action required", next_action=INSPECT)
         return result("blocked", "Blocked", next_action=INSPECT)
     if stage == "packaging" and status == "running":
         if held:
