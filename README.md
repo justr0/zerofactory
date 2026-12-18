@@ -121,6 +121,10 @@ hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
 
+In Hermes Webapp and Desktop, failed requests show the API's error detail first.
+If the API provides no message, the dashboard shows the HTTP reason or code
+instead of the raw response. Connection errors still show what went wrong.
+
 Board cards and task details in both dashboards show the same pipeline status,
 reason, and suggested next action. The Running lane does not prove that a
 worker is active, and expired worker or packaging activity becomes unconfirmed.

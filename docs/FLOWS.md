@@ -71,6 +71,13 @@ not authentication, so do not expose the standalone API through a non-loopback
 proxy. GitHub issue synchronization is POST-only so its importer cannot be invoked
 by a cross-origin GET.
 
+### Dashboard Error Messages
+
+Hermes Webapp and Desktop show the first non-empty API message (`detail`, then
+`error`). Without either, they show the HTTP status text or standard reason,
+falling back to `HTTP <code>` if neither is available. Raw HTTP response bodies
+are not shown; connection failures still display their own messages.
+
 ### Dashboard Pipeline Status
 
 Task list, detail and session reads expose `pipeline_status`: `key`, `label`,
