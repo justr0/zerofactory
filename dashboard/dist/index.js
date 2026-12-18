@@ -1637,10 +1637,8 @@ var ZeroFactoryDashboard = (function(exports) {
 				title: lastUpdateFull ? "Last updated: " + lastUpdateFull : void 0
 			}, "• updated " + lastUpdateStr)), React.createElement("a", {
 				href: chatUrl,
-				target: "_blank",
-				rel: "noreferrer",
-				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
-			}, "Open Chat ↗")));
+				className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
+			}, "Open Chat")));
 		}))) : React.createElement("div", { className: "space-y-6" }, React.createElement("div", { className: "flex flex-col md:flex-row md:items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800/80" }, React.createElement("div", { className: "flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0 zfk-scrollbar" }, memoryCategories.map((cat) => React.createElement("button", {
 			key: cat.id,
 			type: "button",
@@ -3403,11 +3401,9 @@ var ZeroFactoryDashboard = (function(exports) {
 				title: "Session ID: " + curSid
 			}, curSid)), React.createElement("div", { className: "flex items-center gap-2" }, chatUrl && React.createElement("a", {
 				href: chatUrl,
-				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
-				target: "_blank",
-				rel: "noreferrer",
+				className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
 				title: "Open session in Hermes Chat"
-			}, "Open Chat ↗"), React.createElement("button", {
+			}, "Open Chat"), React.createElement("button", {
 				type: "button",
 				className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/60 transition-colors cursor-pointer",
 				onClick: () => refreshSessionProgress(selectedTask.id),

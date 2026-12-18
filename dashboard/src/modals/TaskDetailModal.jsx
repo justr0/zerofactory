@@ -753,12 +753,10 @@ export function TaskDetailModal(props) {
                           "a",
                           {
                             href: chatUrl,
-                            className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
-                            target: "_blank",
-                            rel: "noreferrer",
+                            className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
                             title: "Open session in Hermes Chat"
                           },
-                          "Open Chat ↗"
+                          "Open Chat"
                         ),
                         React.createElement(
                           "button",

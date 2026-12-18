@@ -629,6 +629,63 @@ def _open_paused_dashboard(page, url, at=None):
     return page.get_by_role("dialog")
 
 
+@pytest.mark.parametrize("playwright_dashboard", ["embedded"], indirect=True)
+@pytest.mark.parametrize("entry", ["task-modal", "sessions-view"])
+def test_open_chat_preserves_dashboard_tab_playwright(
+    default_board, make_dashboard_task, monkeypatch, playwright_dashboard, entry
+):
+    page, expect, url = playwright_dashboard
+    session = {
+        "session_id": "review/42 +?#&=",
+        "agent": "zf-reviewer",
+        "board_slug": default_board,
+        "status": "finished",
+    }
+    if entry == "task-modal":
+        from dashboard.routes import tasks
+
+        task_id = make_dashboard_task(
+            "Reviewed task", status="todo", assignee="zf-builder"
+        )
+        monkeypatch.setattr(
+            tasks,
+            "resolve_task_session_progress",
+            lambda *args, **kwargs: {"has_session": True, "sessions": [session]},
+        )
+    else:
+        page.route(
+            "**/api/plugins/zerofactory/sessions?*",
+            lambda route: route.fulfill(json={"ok": True, "sessions": [session]}),
+        )
+
+    page.add_init_script("window.__HERMES_BASE_PATH__ = '/hermes/';")
+    expected_url = urljoin(
+        url, "hermes/chat?resume=review%2F42%20%2B%3F%23%26%3D&profile=zf-reviewer"
+    )
+    context = page.context
+    context.route(
+        lambda candidate: urlparse(candidate).path == "/hermes/chat",
+        lambda route: route.fulfill(
+            content_type="text/html", body="<h1>Hermes Chat</h1>"
+        ),
+    )
+    page.goto(url)
+    page.evaluate("sessionStorage.setItem('test-grant', 'dashboard-tab')")
+
+    if entry == "task-modal":
+        page.get_by_role("button", name=f"Open task {task_id}: Reviewed task").click()
+        scope = page.get_by_role("dialog")
+    else:
+        page.get_by_role("button", name="🤖 Agents").click()
+        scope = page
+    scope.get_by_role("link", name="Open Chat", exact=True).click(timeout=5000)
+
+    expect(page).to_have_url(expected_url)
+    expect(page.get_by_role("heading", name="Hermes Chat")).to_be_visible()
+    assert page.evaluate("sessionStorage.getItem('test-grant')") == "dashboard-tab"
+    assert context.pages == [page]
+
+
 @pytest.mark.parametrize("action", ["manual", "watchdog", "start"])
 def test_dispatch_outcomes_playwright(default_board, playwright_dashboard, action):
     page, expect, url = playwright_dashboard

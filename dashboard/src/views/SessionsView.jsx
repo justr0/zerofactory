@@ -697,11 +697,9 @@ export function SessionsView(props) {
                         "a",
                         {
                           href: chatUrl,
-                          target: "_blank",
-                          rel: "noreferrer",
-                          className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
+                          className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
                         },
-                        "Open Chat ↗"
+                        "Open Chat"
                       )
                     )
                   );
