@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import copy_context
 from importlib import import_module
 
@@ -44,6 +44,8 @@ else:
 
 from .block_reason import (
     _LEGACY_REVIEW_CAP_CHECKOUT,
+    _OPERATOR_PR_REVIEW,
+    _legacy_operator_review_hold,
     _legacy_review_checkout_retired,
     park_task_with_reason,
     record_block_reason_change,
@@ -2402,7 +2404,7 @@ def _waits_on_a_decision(task_meta: Any, *, status: Any, assignee: Any) -> bool:
         return True
     if not isinstance(task_meta, dict):
         return False
-    if task_meta.get("operator_pr_hold") is True:
+    if task_meta.get("operator_pr_hold") is True or _OPERATOR_PR_REVIEW in task_meta:
         return True
     if _cap_arb.is_review_cap_park(task_meta, status=status, assignee=assignee):
         return True
@@ -2442,6 +2444,8 @@ def _recover_pending_reviewer_handoffs(
             meta = {}
         if not isinstance(meta, dict) or not meta.get("reviewer_handoff_pending"):
             continue
+        if _OPERATOR_PR_REVIEW in meta or meta.get("operator_pr_hold") is True:
+            continue  # The PR poll can reconcile a terminal PR, not replay handoff.
         if "pending_checkout_add" in meta:
             pending_ids.add(task_id)
             attempted_ids.add(task_id)
@@ -3149,6 +3153,7 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         if (
                             not isinstance(cand_meta, dict)
                             or cand_meta.get("operator_pr_hold") is True
+                            or _OPERATOR_PR_REVIEW in cand_meta
                             or _has_pending_worker_outcome(cand_meta)
                         ):
                             continue
@@ -4216,13 +4221,19 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             _finalize_terminal_done(cursor, row, meta, repo_alias, now)
                             continue
 
+                        operator_hold = meta.get(
+                            "operator_pr_hold"
+                        ) is True or _legacy_operator_review_hold(
+                            cursor, task_id, row, meta
+                        )
+                        operator_review = _OPERATOR_PR_REVIEW in meta
                         if isinstance(meta, dict) and "pending_checkout_add" in meta:
                             pending_checkout = meta["pending_checkout_add"]
                             if (
                                 isinstance(pending_checkout, dict)
                                 and pending_checkout.get("purpose") == "pr_conflict"
                             ):
-                                if meta.get("operator_pr_hold") is True:
+                                if operator_hold:
                                     continue
                                 try:
                                     repo_path, binding = _resolve_conflict_repository(
@@ -4300,7 +4311,9 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                         siblings_remain = False
                         # Only the fenced review handoff may publish a replacement.
                         review_checkout_pinned = (
-                            _pending_arbitration_fix(row, meta) is not None
+                            operator_hold
+                            or operator_review
+                            or _pending_arbitration_fix(row, meta) is not None
                             or _pending_review_builder_route(row, meta) is not None
                             or _LEGACY_REVIEW_CAP_CHECKOUT in meta
                             or "pr_conflict_checkout_journal" in meta
@@ -4410,7 +4423,8 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                             isinstance(meta.get("pr_conflict_checkout_journal"), dict)
                             and workspace_path
                             and not os.path.lexists(workspace_path)
-                            and meta.get("operator_pr_hold") is not True
+                            and not operator_hold
+                            and not operator_review
                         ):
                             repaired = _repair_conflict_checkout_path(
                                 cursor,
@@ -4424,7 +4438,6 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 workspace_path = row["workspace_path"]
 
                         # Siblings cannot authorize routing or packaging for a missing primary.
-                        operator_hold = meta.get("operator_pr_hold") is True
                         if (
                             siblings_remain
                             or operator_hold
@@ -4454,7 +4467,11 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
                                 )
                             continue
 
-                        if meta.get("reviewer_handoff_pending") and row["pr_url"]:
+                        if (
+                            not operator_review
+                            and meta.get("reviewer_handoff_pending")
+                            and row["pr_url"]
+                        ):
                             if _package_candidate_safely(
                                 conn,
                                 cursor,
@@ -6701,7 +6718,10 @@ def _poll_pr_and_route_review_impl(
         and row["status"] == "todo"
         and assignee == "zf-reviewer"
     )
-    operator_hold = meta.get("operator_pr_hold") is True
+    operator_hold = meta.get(
+        "operator_pr_hold"
+    ) is True or _legacy_operator_review_hold(cursor, task_id, row, meta)
+    released_review = None if operator_hold else meta.get(_OPERATOR_PR_REVIEW)
     pr_state = None
     owner_db = database_path_for_connection(conn)
 
@@ -6948,6 +6968,7 @@ def _poll_pr_and_route_review_impl(
     pinned_poll = (
         native_review is not None
         or operator_hold
+        or released_review is not None
         or pending_fix is not None
         or pending_refresh is not None
         or isinstance(pending_park, dict)
@@ -7596,6 +7617,7 @@ def _poll_pr_and_route_review_impl(
             "pending_review_builder_route",
             "conflict_review_feedback",
             "reviewer_orphan_recovered",
+            _OPERATOR_PR_REVIEW,
         ):
             routed_meta.pop(key, None)
         routed_meta["review_round"] = routed_meta["commit_review_count"] = pending[
@@ -7805,6 +7827,7 @@ def _poll_pr_and_route_review_impl(
         if (
             not checkout_probe_failed
             and not (operator_hold or terminal_only)
+            and released_review is None
             and row["status"] in ("blocked", "done")
             and pending_fix is None
             and bound_request_url is None
@@ -7879,6 +7902,8 @@ def _poll_pr_and_route_review_impl(
         # the task branch. An unowned park intent cannot override either pin.
         if native_review is not None:
             requested_pr_url = native_review.pr_url
+        elif operator_hold or released_review is not None:
+            requested_pr_url = row["pr_url"]
         elif pending_fix is not None:
             requested_pr_url = pending_fix.get("decision_pr_url")
             if _github_pr_identity(requested_pr_url) is None:
@@ -7897,14 +7922,10 @@ def _poll_pr_and_route_review_impl(
             requested_pr_url = legacy_park_pr["pr_url"]
         elif queued_approval is not None and not operator_hold:
             requested_pr_url = queued_approval["pr_url"]
-        elif (
-            operator_hold
-            or (isinstance(pending_park, dict) and not pending_park_owned)
-            or (
-                row["status"] == "blocked"
-                and assignee == "human"
-                and meta.get("terminal_pr_cleanup") is False
-            )
+        elif (isinstance(pending_park, dict) and not pending_park_owned) or (
+            row["status"] == "blocked"
+            and assignee == "human"
+            and meta.get("terminal_pr_cleanup") is False
         ):
             requested_pr_url = row["pr_url"]
         elif pending_park_owned:
@@ -8125,6 +8146,14 @@ def _poll_pr_and_route_review_impl(
             )
             return True
         _check_poll_owner()
+        if released_review is not None and (
+            released_review.get("pr_url") != row["pr_url"]
+            or (
+                released_review.get("pr_id")
+                and released_review["pr_id"] != pr_data.get("id")
+            )
+        ):
+            return True
 
         if (
             native_review is not None
@@ -8358,7 +8387,10 @@ def _poll_pr_and_route_review_impl(
                 is not None
             )
 
-        if operator_hold and pr_state in ("MERGED", "CLOSED"):
+        if (operator_hold or released_review is not None) and pr_state in (
+            "MERGED",
+            "CLOSED",
+        ):
             # The GitHub result belongs to the hold we polled, not to a task
             # the operator has since released, reassigned, or paired to another PR.
             latest = cursor.execute(
@@ -8440,6 +8472,7 @@ def _poll_pr_and_route_review_impl(
             meta.pop("blocked_reason", None)
             meta.pop("blocked_reason_type", None)
             meta.pop("operator_pr_hold", None)
+            meta.pop(_OPERATOR_PR_REVIEW, None)
             meta.pop("legacy_review_park_pr", None)
             meta.pop("pending_review_builder_route", None)
             meta.pop("conflict_review_feedback", None)
@@ -8586,6 +8619,7 @@ def _poll_pr_and_route_review_impl(
             row["status"] in ("running", "todo")
             and not meta.get("awaiting_pr")
             and not reviewer_orphan_recovered
+            and released_review is None
         ):
             _persist_poll_metadata()
             log_step_state(
@@ -8597,6 +8631,14 @@ def _poll_pr_and_route_review_impl(
             return True
         pending = _pending_review_builder_route(row, meta)
         head = (pr_data.get("headRefOid") or "").strip()
+        if released_review is not None and (
+            row["status"] != "todo"
+            or assignee != "zf-reviewer"
+            or pr_state != "OPEN"
+            or renamed_from is not None
+            or re.fullmatch(r"[0-9a-f]{40}", head) is None
+        ):
+            return True
         journal_retired_at = meta.get("review_checkout_journal_retired_at")
         if _legacy_review_checkout_retired(meta):
             journal_retired_at = journal_retired_at["at"]
@@ -8757,7 +8799,9 @@ def _poll_pr_and_route_review_impl(
             return None
 
         def _checkout_matches_approval_head() -> bool:
-            if not _matches_validated_checkout(row["workspace_path"], workspace_path):
+            if not workspace_path or not _matches_validated_checkout(
+                row["workspace_path"], workspace_path
+            ):
                 return False
             try:
                 checkout_head = subprocess.run(
@@ -8772,6 +8816,29 @@ def _poll_pr_and_route_review_impl(
             return (
                 checkout_head.returncode == 0 and checkout_head.stdout.strip() == head
             )
+
+        if released_review is not None:
+            original_checkout = released_review.get("checkout")
+            checkout_changed = (
+                list(polled_checkout[:2]) if polled_checkout is not None else None
+            ) != original_checkout
+            if released_review.get("head", head) != head:
+                # A different head needs a new review. Do not replay the
+                # previous head's aggregate verdict or comments against it.
+                if (
+                    not checkout_probe_failed
+                    and not checkout_changed
+                    and _checkout_matches_approval_head()
+                    and _checkout_revision(workspace_path) == polled_checkout
+                ):
+                    requeued = dict(meta)
+                    requeued.pop(_OPERATOR_PR_REVIEW)
+                    requeued.pop("pending_review_builder_route", None)
+                    with conn:
+                        _persist_review_park(
+                            cursor, row, requeued, now, metadata_only=True
+                        )
+                return True
 
         fresh_local_block_id = None
         if (
@@ -8814,6 +8881,8 @@ def _poll_pr_and_route_review_impl(
             )
             or (approval_allowed and not meta.get("awaiting_pr") and head_approved)
         )
+        if released_review is not None:
+            _pr_approval = _pr_approval and head_approved and not checkout_changed
         if isinstance(journal_retired_at, int):
             _pr_approval = (
                 _pr_approval
@@ -8918,6 +8987,7 @@ def _poll_pr_and_route_review_impl(
         if (
             mergeable == "CONFLICTING"
             and pending is None
+            and released_review is None
             and not isinstance(journal_retired_at, int)
             and row["status"] in ("blocked", "done")
             and not _approval_answered
@@ -8978,7 +9048,16 @@ def _poll_pr_and_route_review_impl(
                 and not isinstance(journal_retired_at, int)
                 and (checkpoint is None or checkpoint.get("decision") != decision)
             )
-            or (pending is None and blocked_type == "changes-requested")
+            or (
+                pending is None
+                and (
+                    blocked_type == "changes-requested"
+                    or (
+                        released_review is not None
+                        and released_review.get("changes_requested") is True
+                    )
+                )
+            )
             or bool(actionable_comments)
         )
         is_approved = (
@@ -9091,6 +9170,7 @@ def _poll_pr_and_route_review_impl(
                 or _has_registered_worker_for_db(task_id, db_path.resolve())
             ):
                 return False
+            task_meta.pop(_OPERATOR_PR_REVIEW, None)
             anchored_park = isinstance(pending_park, dict) and pending_park.get(
                 "checkout_anchor"
             )
@@ -9296,15 +9376,38 @@ def _poll_pr_and_route_review_impl(
                 ):
                     return True
 
-                request = _request_review_cap_arbitration(
-                    row=row,
-                    task_meta=task_meta,
-                    head_sha=head_commit_sha,
-                    rounds=max_review_rounds,
-                    now=now,
-                    pr_url=pr_data.get("url"),
-                    repo_path=repo_path,
+                cap_fence = (
+                    _review_checkout_fence(
+                        conn, task_id, db_path, _review_poll_snapshot(row)
+                    )
+                    if released_review is not None
+                    else nullcontext(True)
                 )
+                with cap_fence as fd:
+                    if fd is None:
+                        return True
+                    if released_review is not None:
+                        observed = _read_pr_response(
+                            _view_pr(current_pr_url, repo_path)
+                        )
+                        if (
+                            observed is None
+                            or observed.get("state") != "OPEN"
+                            or _github_pr_identity(observed.get("url"))
+                            != _github_pr_identity(current_pr_url)
+                            or observed.get("id") != pr_data.get("id")
+                            or observed.get("headRefOid") != head
+                        ):
+                            return True
+                    request = _request_review_cap_arbitration(
+                        row=row,
+                        task_meta=task_meta,
+                        head_sha=head_commit_sha,
+                        rounds=max_review_rounds,
+                        now=now,
+                        pr_url=pr_data.get("url"),
+                        repo_path=repo_path,
+                    )
                 commit_tag = (
                     f" on commit {head_commit_sha[:7]}" if head_commit_sha else ""
                 )
@@ -9363,6 +9466,16 @@ def _poll_pr_and_route_review_impl(
                         else None
                     ),
                 )
+                return True
+
+            if released_review is not None and (
+                checkout_probe_failed
+                or checkout_changed
+                or (
+                    polled_checkout is not None
+                    and not _checkout_matches_approval_head()
+                )
+            ):
                 return True
 
             builder_author = (
@@ -9465,6 +9578,8 @@ def _poll_pr_and_route_review_impl(
                     _record_poll_memory(_record_feedback_memory)
                 return True
 
+            if released_review is not None and checkout_source.get("capture_lost"):
+                return True
             accepted = _checkpoint_feedback(
                 initial=True, checkout_source=checkout_source
             )
@@ -9474,6 +9589,36 @@ def _poll_pr_and_route_review_impl(
                 _record_poll_memory(_record_feedback_memory)
             if checkout_ready and head_commit_sha:
                 _finish_builder_route(accepted, task_meta, pending)
+            elif released_review is not None and mergeable == "CONFLICTING":
+                repository = _polled_conflict_repository()
+                if repository is not None and _within_conflict_retry_limit():
+                    _dispatch_polled_conflict(accepted, repository)
+            return True
+        elif released_review is not None and not is_approved and pending is None:
+            if (
+                checkout_ready
+                and not checkout_probe_failed
+                and not checkout_changed
+                and (
+                    native_review is not None
+                    or row["workspace_path"] is None
+                    or _checkout_matches_approval_head()
+                )
+                and _checkout_revision(workspace_path) == polled_checkout
+            ):
+                task_meta.pop(_OPERATOR_PR_REVIEW)
+                for c in new_pr_comments:
+                    processed_cmt_ids.update(_review_comment_identity_ids(c))
+                task_meta["processed_review_comment_ids"] = list(processed_cmt_ids)
+                with conn:
+                    _persist_review_park(
+                        cursor,
+                        row,
+                        task_meta,
+                        now,
+                        metadata_only=True,
+                        record_followup=lambda _changed: _record_comments(),
+                    )
             return True
         elif not is_approved and (new_pr_comments or pending is not None):
             accepted = row
@@ -9609,11 +9754,14 @@ def _poll_pr_and_route_review_impl(
                         return True
                     expected_head = (
                         head
-                        if require_head_approval
-                        and (
-                            head_approved
-                            or fresh_local_block_id is not None
-                            or approval_fence.get("approved_head") == head
+                        if (
+                            released_review is not None
+                            or require_head_approval
+                            and (
+                                head_approved
+                                or fresh_local_block_id is not None
+                                or approval_fence.get("approved_head") == head
+                            )
                         )
                         else None
                     )
@@ -9673,6 +9821,7 @@ def _poll_pr_and_route_review_impl(
                     task_meta.pop("blocked_reason", None)
                     task_meta.pop("blocked_reason_type", None)
                     task_meta.pop("review_approval_requires_head", None)
+                    task_meta.pop(_OPERATOR_PR_REVIEW, None)
 
                     def _record_automerge(_history_changed: bool) -> None:
                         _record_voided_request()

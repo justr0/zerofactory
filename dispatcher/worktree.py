@@ -3363,13 +3363,16 @@ def _handle_pr_conflict_from_github(
     pr_id: str | None = None,
 ) -> None:
     """Route an observed conflict using pre-poll source proof or its accepted journal."""
+    from .block_reason import _OPERATOR_PR_REVIEW, _legacy_operator_review_hold
     from .native_lane import native_owned
     from .scheduler import (
         _checkout_revision,
         _git_common_dir,
+        _github_pr_identity,
         _owns_committed_snapshot,
         _pending_review_builder_route,
         _pin_checkout_inode,
+        _read_pr_response,
         _recover_review_checkout_fence,
         _require_missing_checkout_pr_repository,
         _review_checkout_fence,
@@ -3377,6 +3380,7 @@ def _handle_pr_conflict_from_github(
         _safe_task_workspace_path,
         _stop_polled_review_worker,
         _stop_worker_for_cleanup,
+        _view_pr,
     )
 
     if native_owned(cursor, task_id):
@@ -3445,11 +3449,34 @@ def _handle_pr_conflict_from_github(
     if _REVIEW_CAP_CHECKOUT in meta:
         return  # A parent checkout fact cannot authorize a child inventory.
     pending = _pending_review_builder_route(row, meta)
-    if meta.get("operator_pr_hold") is True or (
-        isinstance(meta.get("pending_review_builder_route"), dict)
-        and (pending is None or pending.get("repo_path") != str(repo_path.resolve()))
+    if (
+        meta.get("operator_pr_hold") is True
+        or _legacy_operator_review_hold(cursor, task_id, row, meta)
+        or (_OPERATOR_PR_REVIEW in meta and pending is None)
+        or (
+            isinstance(meta.get("pending_review_builder_route"), dict)
+            and (pending is None or pending.get("repo_path") != str(repo_path.resolve()))
+        )
     ):
         return
+
+    released_review = _OPERATOR_PR_REVIEW in meta
+
+    def matches_released_head() -> bool:
+        if not pr_url or not pr_head:
+            return False
+        try:
+            observed = _read_pr_response(_view_pr(pr_url, repo_path))
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return (
+            observed is not None
+            and observed.get("state") == "OPEN"
+            and observed.get("mergeable") == "CONFLICTING"
+            and _github_pr_identity(observed.get("url")) == _github_pr_identity(pr_url)
+            and observed.get("id") == pr_id
+            and observed.get("headRefOid") == pr_head
+        )
 
     retries = int(meta.get("conflict_retries", 0))
     if retries > max_conflict_retries:
@@ -3569,7 +3596,10 @@ def _handle_pr_conflict_from_github(
     else:
         provisioned: dict[str, dict[str, str]] = {}
         with _review_checkout_fence(conn, task_id, db_path, (where, expected)) as fd:
-            if fd is None or native_owned(cursor, task_id) or not owns_repository() or worker_present():
+            if (
+                fd is None or native_owned(cursor, task_id) or not owns_repository()
+                or worker_present() or released_review and not matches_released_head()
+            ):
                 return
             # The accepted source, not an unfenced Git probe, proves that the
             # primary belongs to this repository. Retries use that same journal.
@@ -3600,13 +3630,18 @@ def _handle_pr_conflict_from_github(
                     intent=intent,
                     provisioned=provisioned,
                     expected_repository=expected_repository,
+                    verify_before_retirement=matches_released_head if released_review else None,
                 )
                 if not wt_path:
                     return
+            if released_review and not matches_released_head():
+                return
 
     if pending is not None:
         # Retain the verdict watermark, not a second runnable review handoff.
         meta["pending_review_builder_route"] = meta["reviewer_orphan_recovered"] = None
+        if _OPERATOR_PR_REVIEW in meta:
+            meta[_OPERATOR_PR_REVIEW] = None
         meta["conflict_review_feedback"] = pending.get("feedback_verdict", pending["verdict"])
         meta["review_round"] = meta["commit_review_count"] = pending["round"]
         meta["last_reviewed_commit"] = pending["head"]

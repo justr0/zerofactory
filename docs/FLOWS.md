@@ -183,7 +183,7 @@ Zero Factory organizes work into **Project Boards** that contain one or more equ
 | `worker_failure_retries`, `last_worker_failure` | reaper | Crash/timeout retry budget (`DEFAULT_MAX_WORKER_RETRIES = 3`) |
 | `precommit_retries`, `last_precommit_error` | `_handle_precommit_failure` | Precommit gate retry budget (max 3) |
 | `conflict_retries` | conflict handlers | Merge-conflict retry budget (`ZEROFACTORY_MAX_CONFLICT_RETRIES = 3`) |
-| `processed_review_comment_ids`, `last_reviewed_commit`, `review_round`, `commit_review_count`, `review_cap_reached` | step-3 review routing | Review-round bookkeeping, cumulative per PR across rework commits (reset on human `recover`) |
+ | `processed_review_comment_ids`, `last_reviewed_commit`, `review_round`, `commit_review_count`, `review_cap_reached` | step-3 review routing | Review-round bookkeeping, cumulative per PR across rework commits; Recover used to release an operator hold still applies the existing cap to deferred feedback |
 | `permanently_blocked`, `blocked_reason` | reaper / dispatcher | Hard-stop marker + human-readable cause (display only) |
 | `blocked_reason_type` | `move_task` (from `block --reason <code>`), dispatcher | Canonical routing code — `changes-requested` / `approved` / `human-gate` / `stuck` (retry budget exhausted), matched exactly, never prose |
 | `awaiting_interview`, `last_interview_reply` | orchestrator grill flow | Human interview state |
@@ -301,8 +301,14 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
    worktree, if `close_pr` → `gh pr close <pr_url>` + delete remote branch + `manual_done`
    activity, clear `workspace_path`, `continue`. Never commit/push/PR/reroute again.
 2. **PR poll** (`gh pr view --json reviewDecision,state,url,mergeable,headRefOid`):
-   - `MERGED` / `CLOSED` → stop worker, remove worktree, delete remote branch,
-     status `done`.
+    - `MERGED` / `CLOSED` → stop worker, remove worktree, delete remote branch,
+      status `done`.
+   - **Explicit operator hold** → **Move to Human** on a task with a linked open PR
+     holds it even without a reason. Neither reviewer approval nor actionable
+     feedback releases the hold. Review routing and conflict handling wait; no
+     review IDs or rounds are consumed while held. **Move to Todo** or **Recover**
+     releases the hold and lets PR polling handle deferred feedback before any new
+     builder work starts. The existing review cap still applies.
    - `CONFLICTING` → conflict resolution flow (unless a builder already resolved and is
      handing off — then fall through to packaging). Parks are the exception: with no new PR comment
      a plain review-cap park or a stuck park holds (`park_hold`), because it waits on a person, not on

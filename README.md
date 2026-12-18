@@ -140,6 +140,12 @@ inconclusive evidence for an otherwise eligible approval park yields **Check
 PR**. A PR link or an auto-merge setting is not approval. Verify the current PR
 on GitHub before merging.
 
+Use **Move to Human** on a task with a linked open PR to pause review-driven
+work, even without entering a reason. Neither reviewer approval nor a request
+for changes releases the hold. Use **Move to Todo** or **Recover** to release
+it. Deferred feedback is handled before new builder work starts and still
+counts toward the PR's review cap.
+
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
 comments** to prepend earlier pages without losing the latest messages. The

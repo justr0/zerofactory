@@ -2171,7 +2171,7 @@ var ZeroFactoryDashboard = (function(exports) {
 					title: "Human Merge",
 					badge: "Human ➔ Done",
 					bcolor: "text-teal-100 bg-teal-900/90 border-teal-500/70",
-					desc: "Human sorts explicit approval parks (awaiting_merge) above blocked tasks, regardless of task priority. A linked hold without approval and an explicit operator hold both stay blocked. Once the PR is merged on GitHub, the dispatcher marks the task Done, prunes the worktree, and extracts Mem0 memory."
+					desc: "Human sorts explicit approval parks (awaiting_merge) above blocked tasks, regardless of task priority. Use Move to Human on a task with a linked open PR to pause review-driven work, even without a reason. Reviewer approval and requests for changes do not release the hold. Use Move to Todo or Recover to release it; deferred feedback is handled before new builder work and still counts toward the PR's review cap. Once the PR is merged on GitHub, the dispatcher marks the task Done, prunes the worktree, and extracts Mem0 memory."
 				}
 			].map((step, idx) => React.createElement("div", {
 				key: idx,
