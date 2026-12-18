@@ -611,6 +611,47 @@ def test_webapp_scenario_boots_selected_profile_then_uses_hermes_navigation(tmp_
             browser.close()
 
 
+def test_webapp_opens_board_when_sidebar_button_is_covered():
+    playwright = pytest.importorskip("playwright.sync_api")
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+    if chromium is None:
+        pytest.skip("no Chromium executable")
+
+    origin = "http://127.0.0.1:9120"
+    sidebar = """
+        <nav aria-label="Hermes" style="position: relative; width: max-content">
+            <button type="button" class="portal-nav-row"
+                    onclick="document.querySelector('h1').hidden = false">
+                Zero Factory
+            </button>
+            <div aria-hidden="true" style="position: absolute; inset: 0; z-index: 1"></div>
+        </nav>
+        <h1 hidden>Zero Factory board</h1>
+    """
+
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=chromium)
+        try:
+            page = browser.new_page()
+            page.route(
+                f"{origin}/",
+                lambda route: route.fulfill(content_type="text/html", body=sidebar),
+            )
+            page.goto(f"{origin}/")
+            button = page.get_by_role("button", name="Zero Factory", exact=True)
+            board = page.get_by_role("heading", name="Zero Factory board")
+            playwright.expect(button).to_be_visible()
+            with pytest.raises(playwright.TimeoutError):
+                button.click(timeout=250)
+            playwright.expect(board).to_be_hidden()
+
+            hosts.open_webapp_board(page, f"{origin}/zerofactory")
+
+            playwright.expect(board).to_be_visible()
+        finally:
+            browser.close()
+
+
 @pytest.fixture
 def tracked_gateway(tmp_path: Path, seed_runtime_board):
     tracker = runner._ProcessTracker()

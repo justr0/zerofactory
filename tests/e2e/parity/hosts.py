@@ -137,7 +137,9 @@ def open_webapp_board(page, url: str) -> None:
     if later.is_visible():
         later.click(timeout=5_000)
         later.wait_for(state="hidden", timeout=5_000)
-    nav.click(timeout=15_000)
+    # The leading Hermes shell can intercept pointer input over this button.
+    nav.focus(timeout=15_000)
+    page.keyboard.press("Enter")
 
 
 _INHERITED_KEYS = ("PATH", "LANG", "LC_ALL")
