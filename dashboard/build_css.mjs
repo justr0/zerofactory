@@ -19,14 +19,13 @@
  *
  * Candidate extraction:
  *   Tailwind v4's JS `compile().build(candidates)` API does not auto-scan the
- *   `@source` file (only the CLI does), so we extract the class tokens that
- *   dist/index.js actually uses and hand them to the compiler explicitly.
- *   Every `className` literal in index.js is a static string (no template
- *   interpolation), so a static token scan is complete.
+ *   `@source` file (only the CLI does), so we collect static class candidates
+ *   from the shipped bundle and hand them to the compiler explicitly.
  */
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { parseAst, Visitor } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const inputPath = path.join(__dirname, 'input.css');
@@ -77,62 +76,22 @@ function resolveTailwindRoot() {
   );
 }
 
-/**
- * Extract the utility/variant class tokens that dist/index.js actually uses.
- * Scans every string literal for whitespace separated tokens that look like
- * Tailwind candidates (letters/digits and the chars Tailwind allows in a
- * class: _ : . / % # ! [ ]). This is what feeds the v4 compiler so it only
- * emits rules the UI references (and — crucially — the variant-prefixed rules
- * such as hover:bg-slate-800 and disabled:opacity-40).
- *
- * QUOTE & COMMENT CORRECTNESS: the scan is a small character-level lexer
- * (not a `[^"]*` / `[^']*` regex) because dist/index.js contains a line
- * comment with an embedded apostrophe (`// Bottom row: Today's actions`). A
- * naive quote regex starts a phantom single-quoted string at that apostrophe
- * that swallows ~140KB of source — every className literal after it (including
- * `hover:bg-slate-800/80` and `hover:bg-slate-800/60`) is silently dropped
- * from the candidate list. The lexer skips line/block comments first and only
- * recognises quotes in code position, honouring backslash escapes.
- */
+// Use Vite's bundled parser so JS syntax (including regex literals, comments,
+// and nested template expressions) cannot be mistaken for string content.
+// Scan all strings, not just className props: class lists also live in maps
+// and helper functions. Class names must appear in full; we don't evaluate JS.
 function extractCandidates(source) {
-  const strings = [];
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === '/' && source[i + 1] === '/') { // line comment
-      const e = source.indexOf('\n', i);
-      i = e === -1 ? source.length : e + 1;
-    } else if (ch === '/' && source[i + 1] === '*') { // block comment
-      const e = source.indexOf('*/', i + 2);
-      i = e === -1 ? source.length : e + 2;
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      const quote = ch;
-      const endRe = quote === '"' ? /"/ : quote === "'" ? /'/ : /`/;
-      let j = i + 1;
-      while (j < source.length) {
-        if (source[j] === '\\') { j += 2; continue; }
-        if (endRe.test(source[j])) { j += 1; break; }
-        j += 1;
-      }
-      strings.push(source.slice(i + 1, j - 1));
-      i = j;
-    } else {
-      i += 1;
-    }
-  }
-
   const candidates = new Set();
-  const tokenRe = /^[A-Za-z0-9_:\[\]/%#!. -]+$/; // conservative charset
-  for (const s of strings) {
-    for (const raw of s.split(/\s+/)) {
-      const tok = raw.trim();
-      if (!tok || tok.length < 2) continue;
-      if (tok.startsWith('//')) continue; // skip URLs
-      if (!tokenRe.test(tok)) continue;
-      if (!/[a-z]/.test(tok)) continue; // skip pure-numeric / symbol noise
-      candidates.add(tok);
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    for (const token of value.split(/\s+/)) {
+      if (token) candidates.add(token);
     }
-  }
+  };
+  new Visitor({
+    Literal: (node) => add(node.value),
+    TemplateElement: (node) => add(node.value.cooked),
+  }).visit(parseAst(source));
   return [...candidates];
 }
 
