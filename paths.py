@@ -326,11 +326,12 @@ def derive_task_stage(
     t_phase = str(meta.get("triage_phase") or "").strip().lower()
 
     if stat == "blocked":
-        has_pr = bool(pr_url and str(pr_url).strip())
-        b_type = str(meta.get("blocked_reason_type") or "").strip().lower()
         if (
-            has_pr
-            and b_type not in ("changes-requested", "stuck")
+            asgn == HUMAN
+            and meta.get("blocked_reason_type") == "approved"
+            and isinstance(pr_url, str)
+            and pr_url.strip()
+            and not meta.get("operator_pr_hold")
             and not meta.get("permanently_blocked")
             and not meta.get("conflict_retries")
             and not meta.get("precommit_retries")

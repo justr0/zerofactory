@@ -74,7 +74,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
               "div",
               { className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs" },
               [
-                { step: "1. Human", color: "bg-rose-950/80 border-rose-500/70 text-rose-100", role: "All Human Gates (0 Tokens)", actor: "human", desc: "Sorted by urgency: awaiting_merge (check PR on GitHub), spec_approval, interview, blocked, and triage. Consumes zero LLM tokens until activated or merged." },
+                { step: "1. Human", color: "bg-rose-950/80 border-rose-500/70 text-rose-100", role: "All Human Gates (0 Tokens)", actor: "human", desc: "Sorted by stage before task priority: awaiting_merge (explicit approval park), spec_approval, interview, blocked (including human PR holds), and triage." },
                 { step: "2. Todo", color: "bg-sky-950/90 border-sky-500/70 text-sky-100", role: "AI Execution Queue", actor: "zf-* (Queued)", desc: "Tasks waiting for concurrency slots across 6 AI stages: grill, spec_draft, spec_audit, building, review, and recovery." },
                 { step: "3. Running", color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100", role: "Active AI & Packaging", actor: "zf-* / dispatcher", desc: "Active worker subprocesses in isolated Git worktrees plus deterministic packaging (precommit & PR). Packaging waits for the reaper to reconcile the worker outcome. An exit code of zero alone is not a builder completion; the current execution must report completion. A no-commit result requeues the builder once, then waits for a human decision and shows the worker log tail in a comment. Workerless rows recover after the spawn grace; recovered reviewers stay eligible for PR polling without a redundant spawn." },
                 { step: "4. Done", color: "bg-slate-900 border-violet-500/70 text-violet-200", role: "Terminal Completed", actor: "System (Closed)", desc: "PR merged on GitHub or a human explicitly closes without a PR (--no-pr). Worktree pruned and background Mem0 repository memory extracted." }
@@ -248,7 +248,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   node(32, 302, 174, 58, "#064e3b", "#10b981", "building", "Todo ➔ Running", "zf-builder"),
                   node(276, 302, 180, 58, "#0c4a6e", "#38bdf8", "packaging", "Running (awaiting_pr)", "dispatcher • 0 tokens"),
                   node(526, 302, 180, 58, "#064e3b", "#10b981", "review", "Todo ➔ Running", "zf-reviewer (≤2 rnds)"),
-                  node(776, 302, 174, 58, "#134e4a", "#14b8a6", "awaiting_merge", "Human Column (Top)", "human • check PR"),
+                  node(776, 302, 174, 58, "#134e4a", "#14b8a6", "awaiting_merge", "Human Column (Top)", "explicit approval park"),
                   node(1010, 302, 118, 58, "#2e1065", "#a78bfa", "done", "Done Column", "terminal • Mem0"),
 
                   // --- PHASE 3 NODES ---
@@ -308,14 +308,14 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   title: "Thematic Review",
                   badge: "Running: review",
                   bcolor: "text-cyan-100 bg-cyan-900/90 border-cyan-500/70",
-                  desc: "zf-reviewer inspects the pre-digested Diff Hygiene Scorecard (including mock-overload warnings) and conducts up to 2 cumulative rounds per PR (Correctness & Tests ➔ Verification & Polish). Round 1 rework loops to Todo (building); an unresolved Round 2 parks the task and posts ONE [AI:zf-dispatcher] ARBITRATION REQUEST comment for the zf-gatekeeper profile (24h timeout, at most 2 per task). The request lists three ready-to-paste verdict lines. Only a PR conversation comment from an authorized GitHub account whose FIRST line is exactly one of them counts: [AI:zf-gatekeeper] ARBITRATION VERDICT: FIX | REQUEST: <key> | HEAD: <sha>, or the same line with MERGE or ESCALATE in place of FIX. FIX opens exactly one fix round scoped to the verdict, MERGE stays parked until the arbiter merges the PR, ESCALATE and an unanswered timeout stay parked for a human; approval moves to Human (awaiting_merge). Every park at the cap waits on a person: it holds through PR conflicts and stale GitHub review state, and a reviewer approval parks the task for human merge even while GitHub still shows an earlier request-changes review. The request deadline is measured from GitHub's own timestamp for the request comment (resolved by id when the thread cannot be read back; until it is verified nothing is consumed or expired), and a corrupt attempt counter reads as 0, so the next request is a valid attempt 1. A recovered reviewer remains queued for PR polling until a verdict routes it, without a redundant reviewer spawn."
+                  desc: "zf-reviewer inspects the pre-digested Diff Hygiene Scorecard (including mock-overload warnings) and conducts up to 2 cumulative rounds per PR (Correctness & Tests ➔ Verification & Polish). Round 1 rework loops to Todo (building); an unresolved Round 2 parks the task and posts ONE [AI:zf-dispatcher] ARBITRATION REQUEST comment for the zf-gatekeeper profile (24h timeout, at most 2 per task). The request lists three ready-to-paste verdict lines. Only a PR conversation comment from an authorized GitHub account whose FIRST line is exactly one of them counts: [AI:zf-gatekeeper] ARBITRATION VERDICT: FIX | REQUEST: <key> | HEAD: <sha>, or the same line with MERGE or ESCALATE in place of FIX. FIX opens exactly one fix round scoped to the verdict, MERGE stays parked until the arbiter merges the PR, and ESCALATE or an unanswered timeout stays parked for a human. Every park at the cap waits on a person and holds through PR conflicts and stale GitHub review state. The dispatcher can record reviewer approval even if GitHub still shows an earlier request-changes review; that does not make the current PR ready to merge. The request deadline is measured from GitHub's own timestamp for the request comment (resolved by id when the thread cannot be read back; until it is verified nothing is consumed or expired), and a corrupt attempt counter reads as 0, so the next request is a valid attempt 1. A recovered reviewer remains queued for PR polling until a verdict routes it, without a redundant reviewer spawn."
                 },
                 {
                   num: "7",
                   title: "Human Merge",
                   badge: "Human ➔ Done",
                   bcolor: "text-teal-100 bg-teal-900/90 border-teal-500/70",
-                  desc: "Approved PRs surface at the top of Human (awaiting_merge). Once merged on GitHub, dispatcher marks Done, prunes the worktree, and extracts Mem0 memory."
+                  desc: "Human sorts explicit approval parks (awaiting_merge) above blocked tasks, regardless of task priority. A linked hold without approval and an explicit operator hold both stay blocked. Once the PR is merged on GitHub, the dispatcher marks the task Done, prunes the worktree, and extracts Mem0 memory."
                 }
               ].map((step, idx) =>
                 React.createElement(
@@ -375,9 +375,9 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 "p",
                 { className: "text-slate-100 text-xs leading-relaxed m-0 font-normal" },
                 React.createElement("strong", { className: "text-amber-200 font-bold" }, "PR Merge Gate: "),
-                "Agents NEVER auto-merge to main. Every task produces an isolated PR; approved tasks surface at the top of ",
+                "An explicit approval park can appear in ",
                 React.createElement("span", { className: "font-mono text-teal-200 bg-slate-900 px-1.5 py-0.5 rounded border border-teal-500/60 font-bold" }, "Human (awaiting_merge)"),
-                " until a human reviews and merges on GitHub. ",
+                "; a PR link or auto-merge setting is not approval. Verify the current PR on GitHub before merging. ",
                 React.createElement("strong", { className: "text-amber-200 font-bold" }, "Autonomous Recovery & Escalation: "),
                 "3× failure-exhausted tasks route once to ",
                 React.createElement("span", { className: "font-mono text-amber-200 bg-slate-900 px-1.5 py-0.5 rounded border border-amber-500/60 font-bold" }, "Todo (recovery)"),
@@ -453,7 +453,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             "Round 1: Testing coverage, edge cases, and functional correctness",
             "Round 2: Verification, polish, clean code & Ponytail anti-overengineering review",
             "Pre-digested git diff and commit history provided directly in prompt context to minimize redundant exploration",
-            "Approves PR and moves task to Human (awaiting_merge) for merge"
+            "Records approval for the human merge gate; the dashboard still checks current PR evidence"
           ],
           dir: "~/.hermes/profiles/zf-reviewer/"
         }
@@ -500,7 +500,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
 
     const renderLifecycleSection = () => {
       const columns = [
-        { id: "human", title: "Human", desc: "All human decision gates & escalations (0 LLM tokens), sorted by urgency: awaiting_merge, spec_approval, interview, blocked, triage.", trigger: "Goal created, PR approved, or escalation" },
+        { id: "human", title: "Human", desc: "All human decision gates and escalations (0 LLM tokens), sorted by stage before priority: awaiting_merge, spec_approval, interview, blocked, triage.", trigger: "Goal created, PR approval parked, human hold, or escalation" },
         { id: "todo", title: "Todo", desc: "AI execution queue waiting for concurrency slots across 6 stages: grill, spec_draft, spec_audit, building, review, and recovery.", trigger: "Activated by human, approved, scanner, or rework" },
         { id: "running", title: "Running", desc: "Active AI worker sessions inside isolated Git worktrees plus deterministic packaging (precommit & PR, 0 LLM tokens).", trigger: "Autonomous pickup by dispatcher" },
         { id: "done", title: "Done", desc: "Terminal completed & merged tickets. Worktrees pruned and background Mem0 repository memory extracted.", trigger: "PR merged on GitHub or closed" }
@@ -549,12 +549,14 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           React.createElement(
             "p",
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
-            "Tasks with active GitHub Pull Requests display an interactive PR link badge directly on the Kanban card. You can click the badge to jump straight to the GitHub review interface. Use the toolbar's ",
+            "Tasks with GitHub PR links display an interactive link badge on the Kanban card. Click it to open the PR on GitHub. Use the toolbar's ",
             React.createElement("span", { className: "font-mono text-purple-200 bg-slate-900 px-1.5 py-0.5 rounded border border-purple-500/60 font-bold text-xs" }, "Has PR"),
-            " filter button to isolate tickets with a PR link. A link alone does not prove active review or merge readiness."
+            " filter button to isolate tickets with a PR link. A link alone does not prove active review, approval, or merge readiness."
           ),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
-            "Cards and task details share the same pipeline status and suggested next action. The Running lane does not prove activity. Only a confirmed worker can be stopped from these views; packaging belongs to the dispatcher. Expired activity becomes unconfirmed and expired merge observations show Check PR. Verify the PR on GitHub before merging."),
+            "Cards and task details share the same pipeline status and suggested next action. The Running lane does not prove activity. Only a confirmed worker can be stopped from these views; packaging belongs to the dispatcher. Expired activity becomes unconfirmed."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "An explicit human PR hold, or a generic linked hold without approval, normally shows Human action required with Inspect the task activity. The awaiting_merge stage is reserved for blocked, human-owned tasks with recorded PR approval and a PR link, without an operator hold, permanent block, conflict or precommit retries, or a review-cap latch. Waiting for Merge requires fresh, trusted GitHub evidence that the current PR and head are ready for manual merge. An otherwise eligible approval park with no conclusive fresh evidence shows Check PR. Verify the current PR on GitHub before merging."),
           React.createElement(
             "p",
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },

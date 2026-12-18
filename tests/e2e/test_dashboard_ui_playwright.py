@@ -964,8 +964,23 @@ def test_pipeline_status_on_cards_and_details(
         "Approved PR",
         status="blocked",
         assignee="human",
+        priority="P3",
         pr_url=first_pr,
         metadata={"blocked_reason_type": "approved"},
+    )
+    human_gate = make_dashboard_task(
+        "PR needs human attention",
+        status="blocked",
+        assignee="human",
+        pr_url="https://github.com/example/repo/pull/4",
+        metadata={"blocked_reason_type": "human-gate"},
+    )
+    linked_hold = make_dashboard_task(
+        "Linked PR hold",
+        status="blocked",
+        assignee="human",
+        priority="P0",
+        pr_url="https://github.com/example/repo/pull/5",
     )
     execution = "execution-1"
     session = dict(session_id="session-1", status="ongoing", pid=12345, started_at=now)
@@ -1056,8 +1071,16 @@ def test_pipeline_status_on_cards_and_details(
     close = dialog.get_by_role("button", name="Close dialog")
     ongoing = dialog.get_by_text("Ongoing Execution", exact=False)
     packaging_label = "Packaging in progress"
+    expect(card(human_gate).locator(status)).to_contain_text("🛑 Human action required")
+    expect(card(linked_hold).locator(status)).to_contain_text(
+        "🛑 Human action required"
+    )
     parked_status = card(parked).locator(status)
-    expect(parked_status).to_contain_text("Waiting for Merge")
+    expect(parked_status).to_contain_text("🔎 Waiting for Merge")
+    # Human lane urgency puts the approved PR ahead of even a P0 linked hold.
+    expect(card(parked).or_(card(linked_hold)).get_by_role("heading")).to_have_text(
+        ["Approved PR", "Linked PR hold"]
+    )
     card(parked).click()
     expect(detail_status).to_contain_text("Verify the PR on GitHub")
     parked_path = f"{base}/{parked}"
@@ -1069,6 +1092,13 @@ def test_pipeline_status_on_cards_and_details(
     server_now += 10
     expect(detail_status).to_contain_text("Check the PR on GitHub.")
     expect(parked_status).to_contain_text("Check PR")
+    close.click()
+
+    card(linked_hold).click()
+    expect(detail_status).to_contain_text("🛑 Human action required")
+    expect(
+        detail_status.get_by_text("Inspect the task activity.", exact=True)
+    ).to_be_visible()
     close.click()
 
     for task, card_label, detail_label in (
