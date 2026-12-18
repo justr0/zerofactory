@@ -184,7 +184,16 @@ from dispatcher.worktree import _handle_precommit_failure
             "Waiting for PR verdict",
             None,
         ),
-        ("blocked", "blocked", {}, False, False, "blocked", "Blocked", None),
+        (
+            "blocked",
+            "blocked",
+            {},
+            False,
+            False,
+            "human_gate",
+            "Human action required",
+            None,
+        ),
         (
             "blocked",
             "blocked",
@@ -216,7 +225,7 @@ from dispatcher.worktree import _handle_precommit_failure
             None,
         ),
         (
-            "awaiting_merge",
+            "blocked",
             "blocked",
             {"blocked_reason_type": "human-gate"},
             False,
@@ -257,7 +266,7 @@ def test_status_matrix(
 
 def test_fixed_blocker_reason_and_dependency_precedence():
     task = dict(
-        stage="awaiting_merge",
+        stage="blocked",
         status="blocked",
         blocking_parent_count=2,
         metadata={"blocked_reason_type": "human-gate", "conflict_retries": 1},

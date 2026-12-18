@@ -967,6 +967,13 @@ def test_pipeline_status_on_cards_and_details(
         pr_url=first_pr,
         metadata={"blocked_reason_type": "approved"},
     )
+    human_gate = make_dashboard_task(
+        "PR needs human attention",
+        status="blocked",
+        assignee="human",
+        pr_url="https://github.com/example/repo/pull/4",
+        metadata={"blocked_reason_type": "human-gate"},
+    )
     execution = "execution-1"
     session = dict(session_id="session-1", status="ongoing", pid=12345, started_at=now)
     with get_db_conn() as conn, conn:
@@ -1056,8 +1063,9 @@ def test_pipeline_status_on_cards_and_details(
     close = dialog.get_by_role("button", name="Close dialog")
     ongoing = dialog.get_by_text("Ongoing Execution", exact=False)
     packaging_label = "Packaging in progress"
+    expect(card(human_gate).locator(status)).to_contain_text("🛑 Human action required")
     parked_status = card(parked).locator(status)
-    expect(parked_status).to_contain_text("Waiting for Merge")
+    expect(parked_status).to_contain_text("🔎 Waiting for Merge")
     card(parked).click()
     expect(detail_status).to_contain_text("Verify the PR on GitHub")
     parked_path = f"{base}/{parked}"
