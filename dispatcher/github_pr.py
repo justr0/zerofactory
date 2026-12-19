@@ -632,6 +632,22 @@ def _has_change_request(lower_body: str) -> bool:
     return any(phrase in cleaned for phrase in _CHANGE_REQUEST_PHRASES)
 
 
+_SEVERITY_TAG_RE = re.compile(
+    r"\bp[0-3]\b|\b(?:priority|severity)\s*[:#]?\s*[0-3]\b", re.IGNORECASE
+)
+_HISTORICAL_CHANGE_REQUEST_RE = re.compile(
+    r"(\breplaces pr #[0-9]+ \(head `[0-9a-f]{7,40}`, )changes requested"
+    r"(?= in review [0-9]+\))"
+)
+_EXPLICIT_APPROVAL_HEADLINE_RE = re.compile(
+    r"^(?:\[ai:[a-z0-9_-]+\][ \t]*)?(?:#{1,6}[ \t]+)?"
+    r"(?:\[reviewer feedback\][ \t]*)?(?:round [0-9]+:[ \t]*)?"
+    r"(?:\*\*)?(?:(?:verdict|status)(?:\*\*)?:[ \t]*(?:\*\*[ \t]*)?"
+    r"approve(?:d)?|approved)(?: for human (?:review|merge))?(?:\*\*)?"
+    r"(?: [—-] no changes (?:requested|needed))?(?=[ \t]*(?:[.!;]|\r?\n|$))"
+)
+
+
 def is_reviewer_approval_comment(comment_body: str, state: str | None = None) -> bool:
     """Return True if a PR review comment or review summary represents an approval verdict.
 
@@ -648,7 +664,15 @@ def is_reviewer_approval_comment(comment_body: str, state: str | None = None) ->
     lower = body.lower()
 
     if _has_change_request(lower):
-        return False
+        # An exact predecessor citation can explain a change request, but it
+        # cannot turn incidental approval language into a current verdict.
+        if (
+            not _EXPLICIT_APPROVAL_HEADLINE_RE.match(lower)
+            or _SEVERITY_TAG_RE.search(lower)
+        ):
+            return False
+        current = _HISTORICAL_CHANGE_REQUEST_RE.sub(r"\1", lower)
+        return not _has_change_request(current)
 
     # Positive approval indicators
     approval_phrases = [
@@ -702,13 +726,6 @@ _REVIEWER_TAG_RE = re.compile(r"^\s*\[ai:zf-reviewer\]", re.IGNORECASE)
 _NEGATED_CHANGE_REQUEST_RE = re.compile(
     r"\b(?:no|without|zero)\s+(?:\w+\s+){0,3}?changes\s+(?:requested|needed)\b",
     re.IGNORECASE,
-)
-_SEVERITY_TAG_RE = re.compile(
-    r"\bp[0-3]\b|\b(?:priority|severity)\s*[:#]?\s*[0-3]\b", re.IGNORECASE
-)
-_HISTORICAL_CHANGE_REQUEST_RE = re.compile(
-    r"(\breplaces pr #[0-9]+ \(head `[0-9a-f]{7,40}`, )changes requested"
-    r"(?= in review [0-9]+\))"
 )
 
 
