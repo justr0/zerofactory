@@ -3528,6 +3528,61 @@ class TestApprovedParkIdempotent:
         assert _git(workspace, "rev-parse", "HEAD") == head
         assert _git(workspace, "status", "--porcelain") == ""
 
+    def test_historical_approval_citation_does_not_bounce_until_current_critique(
+        self, db_path: Path, review_repo: Path
+    ):
+        task_id = "t-historical-approval"
+        _seed_approval_task(
+            db_path,
+            task_id,
+            {
+                "blocked_reason_type": "approved",
+                "blocked_reason": "Reviewer approved; awaiting human merge",
+                "packaged_by": "zf-builder",
+            },
+            assignee="human",
+        )
+        body = (
+            "[AI:zf-reviewer] Approved for human review. This replaces PR #219 "
+            "(head `2b8d109e`, changes requested in review 6419647685)."
+        )
+        comments = [
+            dict(
+                comment_id="review_221",
+                type="review_summary",
+                author="reviewer1",
+                body=body,
+                state="COMMENTED",
+            )
+        ]
+        head = _git(review_repo, "rev-parse", "HEAD")
+        query = "SELECT status, assignee, metadata FROM tasks WHERE id = ?"
+        with (
+            _mock_pr_poll(
+                db_path, review_repo, PARK_PR_URL, head, comments=comments,
+                env={"ZEROFACTORY_MAX_REVIEW_ROUNDS": "2"}, real_git=True,
+            ),
+            closing(sqlite3.connect(db_path)) as conn,
+        ):
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            status, assignee, raw_meta = conn.execute(query, (task_id,)).fetchone()
+            assert (status, assignee) == ("blocked", "human")
+            assert json.loads(raw_meta)["processed_review_comment_ids"] == ["review_221"]
+
+            comments.append(
+                dict(
+                    comments[0],
+                    comment_id="review_222",
+                    body=body + "\nP1 — the lookup must be fixed.",
+                )
+            )
+            assert run_dispatch_cycle(db_path)["ok"] is True
+            status, assignee, raw_meta = conn.execute(query, (task_id,)).fetchone()
+            assert (status, assignee) == ("todo", "zf-builder")
+            assert sorted(json.loads(raw_meta)["processed_review_comment_ids"]) == [
+                "review_221", "review_222",
+            ]
+
 
 # Verbatim review of aesop-engine PR #23 (2026-11-25). The reviewer passed the code and
 # withheld only the merge decision; the dispatcher read it as an actionable critique and

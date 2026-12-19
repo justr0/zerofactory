@@ -14,6 +14,7 @@ from dispatcher.github_pr import (  # noqa: E402
 )
 
 _CODE_PASS = "[AI:zf-reviewer] Code checks passed. No code changes requested."
+_APPROVAL = "[AI:zf-reviewer] [Reviewer Feedback] Round 2: Approved for human review."
 _CITATION = "PR #219 (head `2b8d109e`, changes requested in review 6419647685)"
 _PREDECESSOR = f"This replaces {_CITATION}"
 
@@ -26,6 +27,35 @@ def _actionable(body, state="COMMENTED", author="reviewer"):
 
 
 class ReviewClassifierTests(unittest.TestCase):
+    def test_explicit_approval_with_historical_citation_does_not_request_rework(self):
+        for headline in (
+            _APPROVAL,
+            "[AI:zf-reviewer] Approved for human review.",
+            "Approved.",
+            "[AI:zf-reviewer] Verdict: **Approve**.",
+            "**Status:** Approved.",
+        ):
+            with self.subTest(headline=headline):
+                body = f"{headline} {_PREDECESSOR}."
+                self.assertTrue(is_reviewer_approval_comment(body, "COMMENTED"))
+                self.assertFalse(_actionable(body))
+
+    def test_historical_citation_needs_an_explicit_current_approval_headline(self):
+        for body in (
+            f"No changes requested. {_PREDECESSOR}.",
+            f"Approve. {_PREDECESSOR}.",
+            f"{_PREDECESSOR}.\nVerdict: Approve",
+            f"> Verdict: Approve\n\n{_PREDECESSOR}.",
+            f"`Approved for human review.` {_PREDECESSOR}.",
+            f"Earlier reviewer wrote: Approved for human review. {_PREDECESSOR}.",
+            f"{_CODE_PASS} Verdict: Approve. {_PREDECESSOR}.",
+            "[AI:zf-reviewer] [Reviewer Feedback] Round 2: Code checks passed; "
+            "merge authorization required. No changes requested.\n"
+            f"{_PREDECESSOR}.\nVerdict: Approve",
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(is_reviewer_approval_comment(body, "COMMENTED"))
+
     def test_historical_citation_does_not_request_rework(self):
         body = f"{_CODE_PASS}\n\n{_PREDECESSOR}."
         self.assertTrue(is_reviewer_pass_verdict(body, "COMMENTED"))
@@ -40,12 +70,16 @@ class ReviewClassifierTests(unittest.TestCase):
             f"Changes requested. {_PREDECESSOR}.",
             f"Please fix the lookup. {_PREDECESSOR}.",
             f"{_PREDECESSOR}; the lookup must be fixed.",
+            f"{_PREDECESSOR}.\nChanges needed: cover missing parameters.",
             f"{_PREDECESSOR}. P1 — stale lookup.",
+            f"Severity: 3 — stale lookup.\n{_PREDECESSOR}.",
         ):
             with self.subTest(finding=finding):
-                body = f"{_CODE_PASS}\n{finding}"
-                self.assertFalse(is_reviewer_pass_verdict(body, "COMMENTED"))
-                self.assertTrue(_actionable(body))
+                for headline in (_CODE_PASS, _APPROVAL):
+                    body = f"{headline} {finding}"
+                    self.assertFalse(is_reviewer_approval_comment(body, "COMMENTED"))
+                    self.assertFalse(is_reviewer_pass_verdict(body, "COMMENTED"))
+                    self.assertTrue(_actionable(body))
 
     def test_unscoped_change_requests_remain_actionable(self):
         for finding in (
@@ -56,9 +90,19 @@ class ReviewClassifierTests(unittest.TestCase):
             "This replaces PR #219 (head `2b8d109e`, changes requested in review notes).",
         ):
             with self.subTest(finding=finding):
-                body = f"{_CODE_PASS}\n{finding}"
-                self.assertFalse(is_reviewer_pass_verdict(body, "COMMENTED"))
-                self.assertTrue(_actionable(body))
+                for headline in (_CODE_PASS, _APPROVAL):
+                    body = f"{headline}\n{finding}"
+                    self.assertFalse(is_reviewer_approval_comment(body, "COMMENTED"))
+                    self.assertFalse(is_reviewer_pass_verdict(body, "COMMENTED"))
+                    self.assertTrue(_actionable(body))
+
+    def test_github_state_overrides_historical_citation_and_headline(self):
+        approval = f"{_APPROVAL} {_PREDECESSOR}."
+        self.assertFalse(is_reviewer_approval_comment(approval, "CHANGES_REQUESTED"))
+        self.assertTrue(_actionable(approval, "CHANGES_REQUESTED"))
+        critique = f"Please fix the lookup. {_PREDECESSOR}."
+        self.assertTrue(is_reviewer_approval_comment(critique, "APPROVED"))
+        self.assertFalse(_actionable(critique, "APPROVED"))
 
     def test_github_change_request_overrides_approval_text_but_not_filters(self):
         body = f"{_CODE_PASS} Verdict: Approve."
