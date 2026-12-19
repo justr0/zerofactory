@@ -17,6 +17,8 @@ from dispatcher import fcntl
 from dispatcher.native_lane import native_phases
 from dispatcher.scheduler import run_dispatch_cycle
 from native_broker_registry import _read_owner, _registry, _workspace_key
+from native_pipeline import _RECEIPT
+from tests.unit.dispatcher.native_lane_wait import wait_for_package
 from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
 from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
@@ -239,15 +241,14 @@ def test_native_scheduler_packages_locally_once_and_projects_board_ownership(
     assert all(r["ok"] and not r.get("skipped") for r in results), results
     assert sorted(r.get("native_claimed", 0) for r in results) == [0, 1], results
 
+    # Keep the builder held for a separate cycle before waiting on the runner.
+    assert _cycle(db).get("native_claimed", 0) == 0
     (workspace / ".git/release-builder").touch()
-    deadline = time.monotonic() + _TIMEOUT
-    while (phases := _phases(db, "native", "ordinary")).get("native") in (
-        "starting",
-        "running",
-    ):
-        assert time.monotonic() < deadline, phases
-        assert _cycle(db).get("native_claimed", 0) == 0
-        time.sleep(0.02)
+    # Read the durable receipt directly so diagnostics don't wait on the broker.
+    phases = wait_for_package(
+        lambda: _phases(db, "native", "ordinary"),
+        lambda: Path(options[3], _RECEIPT).read_text(encoding="utf-8", errors="replace"),
+    )
     assert phases == {"native": "packaged"}
     assert _state(pipeline)["phase"] == "packaged"
     assert _cycle(db).get("native_claimed", 0) == 0
