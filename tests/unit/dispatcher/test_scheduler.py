@@ -7118,7 +7118,18 @@ def test_packaging_retry_preserves_reason_and_timeout_semantics(
         assert build.is_dir()
 
     final = _read_task(db_path, "package")
-    if outcome in {"history-rejected", "superseded", "stop-refused"}:
+    if outcome == "stop-refused":
+        final_meta = json.loads(final.pop("metadata"))
+        original_meta = json.loads(original.pop("metadata"))
+        final.pop("updated_at")
+        original.pop("updated_at")
+        assert final == original
+        assert final_meta["precommit_retries"] == original_meta["precommit_retries"] + 1
+        assert final_meta["last_precommit_error"] == "gate failed"
+        assert not events
+        return
+
+    if outcome in {"history-rejected", "superseded"}:
         if outcome == "superseded":
             original["workspace_path"] = None
         assert final == original

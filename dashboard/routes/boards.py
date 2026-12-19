@@ -22,6 +22,11 @@ if _DASHBOARD_ROOT not in sys.path:
 from fastapi import APIRouter, HTTPException
 
 try:
+    from ...paths import _PENDING_PRECOMMIT_FAILURE
+except (ImportError, ValueError):
+    from paths import _PENDING_PRECOMMIT_FAILURE
+
+try:
     from ..db import get_db_conn, init_db, parse_git_url
     from ..models import (
         BoardCreate,
@@ -898,6 +903,15 @@ def delete_board(slug: str):
             raise HTTPException(
                 status_code=409,
                 detail="Resolve pending checkout provisioning on this board before deleting it.",
+            )
+        if cursor.execute(
+            "SELECT 1 FROM tasks WHERE board_slug = ? AND CASE WHEN json_valid(metadata) "
+            "THEN json_type(metadata, ?) IS NOT NULL END LIMIT 1",
+            (slug, f"$.{_PENDING_PRECOMMIT_FAILURE}"),
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="A task on this board has a worker outcome or teardown pending.",
             )
         cursor.execute("DELETE FROM board_memories WHERE board_slug = ?", (slug,))
         cursor.execute("DELETE FROM tasks WHERE board_slug = ?", (slug,))

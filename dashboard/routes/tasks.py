@@ -50,6 +50,7 @@ try:
     from ...paths import (
         AGENT_ROLES,
         INTERVIEW_QUESTION_PREFIX,
+        _PENDING_PRECOMMIT_FAILURE,
         get_active_profile,
         is_egm_spec,
         normalize_assignee,
@@ -62,6 +63,7 @@ except (ImportError, ValueError):
     from paths import (  # type: ignore
         AGENT_ROLES,
         INTERVIEW_QUESTION_PREFIX,
+        _PENDING_PRECOMMIT_FAILURE,
         get_active_profile,
         is_egm_spec,
         normalize_assignee,
@@ -240,6 +242,7 @@ _TASK_INTENT_METADATA = frozenset(
         "manual_close_renewal_pr",
         "operator_pr_hold",
         _OPERATOR_PR_REVIEW,
+        _PENDING_PRECOMMIT_FAILURE,
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
@@ -301,12 +304,21 @@ def _require_legacy_task(cursor: sqlite3.Cursor, task_id: str) -> None:
         )
 
 
+def _require_precommit_failure_settled(metadata: dict[str, Any]) -> None:
+    if _PENDING_PRECOMMIT_FAILURE in metadata:
+        raise HTTPException(
+            status_code=409,
+            detail="The current worker's outcome or teardown is pending.",
+        )
+
+
 def _require_checkout_provisioned(metadata: dict[str, Any], action: str) -> None:
     if "pending_checkout_add" in metadata:
         raise HTTPException(
             status_code=409,
             detail=f"Resolve pending checkout provisioning before {action}.",
         )
+    _require_precommit_failure_settled(metadata)
 
 
 def _automation_actor(actor: str | None) -> bool:
@@ -523,7 +535,11 @@ def _has_detached_legacy_handoff(
         )
         and not any(
             key in meta
-            for key in ("pending_worker_transition", "pending_worker_timeout")
+            for key in (
+                "pending_worker_transition",
+                "pending_worker_timeout",
+                _PENDING_PRECOMMIT_FAILURE,
+            )
         )
         and not any(
             meta.get(key)
@@ -1978,6 +1994,8 @@ def update_task(task_id: str, req: TaskUpdate):
                 cursor, effective_board, req.target_repos
             )
         cleaned_metadata = dict(req.metadata) if req.metadata is not None else None
+        if cleaned_metadata or req.target_repos is not None:
+            _require_precommit_failure_settled(existing_meta)
         egm_spec = is_egm_spec(existing_meta)
         pending_spec = egm_spec and not existing_meta.get("approved_at")
         if pending_spec and set(cleaned_metadata or {}).intersection(
@@ -2634,6 +2652,7 @@ def move_task(
                 locked_meta = {}
             if not isinstance(locked_meta, dict):
                 locked_meta = {}
+            _require_precommit_failure_settled(locked_meta)
             is_agent_actor = bool(req.actor and req.actor.startswith("zf-"))
             is_orchestrator_actor = req.actor == "zf-orchestrator"
             wants_packaging = is_agent_actor and not is_orchestrator_actor
@@ -3939,15 +3958,10 @@ def delete_task(task_id: str):
         cursor = conn.cursor()
         conn.execute("BEGIN IMMEDIATE")
         _require_legacy_task(cursor, task_id)
-        if cursor.execute(
-            "SELECT 1 FROM tasks WHERE id = ? AND CASE WHEN json_valid(metadata) "
-            "THEN json_type(metadata, '$.pending_checkout_add') IS NOT NULL END",
-            (task_id,),
-        ).fetchone():
-            raise HTTPException(
-                status_code=409,
-                detail="Resolve pending checkout provisioning before deleting this task.",
-            )
+        task = _read_task(cursor, task_id)
+        _require_checkout_provisioned(
+            _editable_task_metadata(task), "deleting this task"
+        )
         cursor.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")

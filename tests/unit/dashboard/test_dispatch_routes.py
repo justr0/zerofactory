@@ -86,6 +86,106 @@ def test_dispatch_start_and_stop_lifecycle(dispatch_setup, monkeypatch):
         sched.stop_background_dispatcher()
 
 
+@pytest.mark.parametrize("winner", ["receipt", "recover", "reassign"])
+def test_gate_rejection_and_public_task_ownership_are_ordered(
+    api_client, initialized_db, tmp_path, monkeypatch, winner
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import dispatcher
+    from dispatcher.worktree import _handle_precommit_failure
+
+    task_id = "zf-gate-receipt"
+    base = "/api/plugins/zerofactory"
+    task_url = f"{base}/tasks/{task_id}"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    original = {"awaiting_pr": True}
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO boards (slug, description, created_at, updated_at) "
+            "VALUES ('gate-receipt', 'Gate receipt board', 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, "
+            "workspace_path, workspace_kind, metadata, created_at, updated_at) "
+            "VALUES (?, 'gate-receipt', 'Gate rejection', 'running', 'zf-builder', "
+            "?, 'dir', ?, 1, 1)",
+            (task_id, str(workspace), json.dumps(original)),
+        )
+
+    def stop(*args, **kwargs):
+        if winner == "recover":
+            response = api_client.post(f"{task_url}/recover", json={"actor": "human"})
+            assert response.status_code == 200, response.text
+        elif winner == "reassign":
+            response = api_client.patch(task_url, json={"assignee": "zf-reviewer"})
+            assert response.status_code == 200, response.text
+        return False
+
+    monkeypatch.setattr(dispatcher, "stop_task_worker", stop)
+    with closing(sqlite3.connect(initialized_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        _handle_precommit_failure(
+            conn.cursor(),
+            task_id,
+            str(workspace),
+            "new gate failure",
+            2,
+            expected_row=row,
+            db_path=initialized_db,
+        )
+
+        def stored():
+            return conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+
+        current = stored()
+        metadata = json.loads(current["metadata"])
+        if winner != "receipt":
+            if winner == "recover":
+                assert current["status"] == "todo"
+            else:
+                assert current["assignee"] == "zf-reviewer"
+            assert (
+                not {
+                    "pending_precommit_failure",
+                    "precommit_retries",
+                    "last_precommit_error",
+                }
+                & metadata.keys()
+            )
+            return
+
+        assert metadata["last_precommit_error"] == "new gate failure"
+        assert metadata["precommit_retries"] == 1
+        forged = {"metadata": {"pending_precommit_failure": {}}}
+        for method, url, body in (
+            ("POST", f"{base}/tasks", {"title": "Forged failure", **forged}),
+            ("PATCH", task_url, forged),
+        ):
+            response = api_client.request(method, url, json=body)
+            assert response.status_code == 400, response.text
+
+        for method, url, body in (
+            ("POST", f"{task_url}/recover", {"actor": "human"}),
+            ("POST", f"{task_url}/move", {"status": "todo", "actor": "human"}),
+            ("PATCH", task_url, {"assignee": "zf-reviewer"}),
+            ("PATCH", task_url, {"workspace_path": str(tmp_path / "replacement")}),
+            ("PATCH", task_url, {"metadata": {"precommit_retries": 0}}),
+            ("DELETE", task_url, None),
+            ("DELETE", f"{base}/boards/gate-receipt", None),
+        ):
+            response = api_client.request(method, url, json=body)
+            assert response.status_code == 409, response.text
+            assert "teardown" in response.json()["detail"]
+            assert tuple(stored()) == tuple(current)
+
+
 def test_single_task_reap_reports_deferred_worker_stop(tmp_path, monkeypatch):
     import dispatcher
     from dashboard.routes import dispatch as dispatch_routes
