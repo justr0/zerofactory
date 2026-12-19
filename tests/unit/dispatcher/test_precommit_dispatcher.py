@@ -124,6 +124,7 @@ def test_packaging_precommit_formats_only_task_python(
         _git(git_repo, *args)
 
     git("branch", "-m", "task/format")
+    git("config", "core.autocrlf", "false")
     baseline = git_repo / "baseline.py"
     dirty = git_repo / "dirty.py"
     staged = git_repo / "nested" / "staged.pyi"
@@ -145,17 +146,17 @@ def test_packaging_precommit_formats_only_task_python(
 
     filename = "-task file\nname.py" if os.name == "posix" else "-task file.py"
     committed = git_repo / filename
-    committed.write_text("value=  1\n", encoding="utf-8")
+    committed.write_bytes(b"value=  1\n")
     git("add", "--", filename)
     git("commit", "-m", "Task Python change")
     # Using HEAD~1 for a valid target would miss the committed Python file.
     git("commit", "--allow-empty", "-m", "Later task commit")
-    dirty.write_text("value=  1\n", encoding="utf-8")
+    dirty.write_bytes(b"value=  1\n")
     drifted.write_bytes(b"value=  1\n")
     staged.write_bytes(b'value: str=  "after"\n')
     git("add", "nested/staged.pyi")
     untracked = git_repo / "untracked file.py"
-    untracked.write_text("value=  1\n", encoding="utf-8")
+    untracked.write_bytes(b"value=  1\n")
 
     format_script = format_gate(git_repo)
 
@@ -165,7 +166,7 @@ def test_packaging_precommit_formats_only_task_python(
 
     assert passed and code == 0, out
     for path in (committed, dirty, untracked):
-        assert path.read_text(encoding="utf-8") == "value = 1\n", path
+        assert path.read_bytes() == b"value = 1\n", path
     assert staged.read_bytes() == b"value: str = 'after'\n"
     assert drifted.read_bytes() == b"value=  1\n"
     assert drifted.name in out
