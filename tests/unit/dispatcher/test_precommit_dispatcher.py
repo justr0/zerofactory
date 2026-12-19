@@ -423,7 +423,9 @@ def test_run_precommit_success_and_format(tmp_path: Path):
         "#!/usr/bin/env bash\n"
         "set -e\n"
         "echo 'formatted code' > formatted.txt\n"
-        "echo 'All checks passed'\n"
+        "echo 'All checks passed'\n",
+        encoding="utf-8",
+        newline="\n",
     )
 
     passed, out, code = run_deterministic_precommit(tmp_path)
@@ -442,7 +444,9 @@ def test_run_precommit_failure(tmp_path: Path):
         "#!/usr/bin/env bash\n"
         "echo 'Running tests...'\n"
         "echo 'Test failed: assert 1 == 2' >&2\n"
-        "exit 1\n"
+        "exit 1\n",
+        encoding="utf-8",
+        newline="\n",
     )
 
     passed, out, code = run_deterministic_precommit(tmp_path)
@@ -609,7 +613,9 @@ def test_run_deterministic_precommit_honors_timeout_env(tmp_path: Path, monkeypa
     message reflects the configured value."""
     zf_dir = tmp_path / ".zerofactory"
     zf_dir.mkdir()
-    (zf_dir / "precommit.sh").write_text("#!/usr/bin/env bash\nsleep 2\n")
+    (zf_dir / "precommit.sh").write_text(
+        "#!/usr/bin/env bash\nsleep 2\n", encoding="utf-8", newline="\n"
+    )
     monkeypatch.setenv("ZEROFACTORY_PRECOMMIT_TIMEOUT_SECONDS", "1")
     passed, out, code = run_deterministic_precommit(tmp_path)
     assert passed is False
