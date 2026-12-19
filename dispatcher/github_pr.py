@@ -640,6 +640,8 @@ def is_reviewer_approval_comment(comment_body: str, state: str | None = None) ->
     """
     if state == "APPROVED":
         return True
+    if state == "CHANGES_REQUESTED":
+        return False
     body = (comment_body or "").strip()
     if not body:
         return False
@@ -704,6 +706,10 @@ _NEGATED_CHANGE_REQUEST_RE = re.compile(
 _SEVERITY_TAG_RE = re.compile(
     r"\bp[0-3]\b|\b(?:priority|severity)\s*[:#]?\s*[0-3]\b", re.IGNORECASE
 )
+_HISTORICAL_CHANGE_REQUEST_RE = re.compile(
+    r"(\breplaces pr #[0-9]+ \(head `[0-9a-f]{7,40}`, )changes requested"
+    r"(?= in review [0-9]+\))"
+)
 
 
 def is_reviewer_pass_verdict(comment_body: str, state: str | None = None) -> bool:
@@ -727,7 +733,9 @@ def is_reviewer_pass_verdict(comment_body: str, state: str | None = None) -> boo
         return False
     if _SEVERITY_TAG_RE.search(body):
         return False
-    return not _has_change_request(body.lower())
+    # The quoted disposition belongs to the cited head, not this verdict.
+    current = _HISTORICAL_CHANGE_REQUEST_RE.sub(r"\1", body.lower())
+    return not _has_change_request(current)
 
 
 def is_actionable_review_comment(
@@ -781,11 +789,7 @@ def is_actionable_review_comment(
     if any(marker in lower_body for marker in builder_markers):
         return False
 
-    # Explicit change requests from GitHub PR review state
-    if state == "CHANGES_REQUESTED":
-        return True
-
-    # Inline diff review comments or PR comments from reviewer/human with substance
+    # GitHub change requests and other substantive reviewer/human comments
     return True
 
 
