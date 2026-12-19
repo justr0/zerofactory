@@ -86,6 +86,257 @@ def test_dispatch_start_and_stop_lifecycle(dispatch_setup, monkeypatch):
         sched.stop_background_dispatcher()
 
 
+def test_fenced_recovery_and_retry_preserve_existing_operator_hold(
+    api_client, initialized_db, tmp_path
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from dispatcher import legacy_checkout_fence
+
+    task_id = "zf-fenced-hold"
+    url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    metadata = json.dumps(
+        {"operator_pr_hold": True, "blocked_reason_type": "human-gate"}
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, workspace_path, "
+            "metadata, blocked_reason, created_at, updated_at) "
+            "VALUES (?, 'Held checkout', 'blocked', 'human', ?, ?, 'Owner hold', 1, 1)",
+            (task_id, str(workspace), metadata),
+        )
+    (tmp_path / "hermes").mkdir(exist_ok=True)
+    legacy_checkout_fence.activate()
+
+    before = api_client.get(url)
+    assert before.status_code == 200, before.text
+    for route, body in (
+        ("recover", {"actor": "human"}),
+        ("move", {"status": "todo", "actor": "human"}),
+    ):
+        refused = api_client.post(f"{url}/{route}", json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == legacy_checkout_fence.REFUSAL
+    after = api_client.get(url)
+    assert after.status_code == 200, after.text
+    assert after.json() == before.json()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "current",
+        "wrong-token",
+        "missing-token",
+        "omitted-actor",
+        "other-profile",
+        "unbound-legacy",
+        "foreign-pr",
+        "foreign-repository",
+        "already-todo",
+        "reassigned",
+        "redirect",
+        "pending-verdict",
+        "operator-hold",
+        "requeue",
+        "concurrent-replacement",
+    ],
+)
+def test_fenced_native_reviewer_running_probe(
+    api_client, default_board, tmp_path, monkeypatch, case
+):
+    import json
+    import uuid
+    from contextlib import contextmanager
+
+    from dashboard.db import get_db_conn
+    from dashboard.routes import tasks
+    from dispatcher import legacy_checkout_fence, native_lane
+
+    task_id = "native-review"
+    branch = f"task/{task_id}"
+    repository = "example/native-review"
+    pr_url = f"https://github.com/{repository}/pull/42"
+    execution_id = uuid.uuid4().hex
+    metadata = {
+        "worker_execution_id": execution_id,
+        "worker_failure_retries": 2,
+        "last_worker_failure": "earlier dispatch ended",
+    }
+    if case == "pending-verdict":
+        metadata["pending_worker_transition"] = {"worker_execution_id": execution_id}
+    if case == "operator-hold":
+        metadata["operator_pr_hold"] = True
+
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "INSERT INTO board_repositories (board_slug, repo_alias, git_url, target_branch, "
+            "created_at, updated_at) VALUES (?, 'review', ?, 'main', 1, 1)",
+            (default_board, f"https://github.com/{repository}.git"),
+        )
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, repo_alias, "
+            "branch_name, pr_url, created_at, updated_at) "
+            "VALUES (?, ?, 'Review publication', 'todo', 'zf-reviewer', 'review', ?, ?, 1, 1)",
+            (task_id, default_board, branch, pr_url),
+        )
+        conn.execute(
+            "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, "
+            "incarnation, generation, builder_argv, check_argv, phase, drained, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'test', 1, '[]', '[]', 'packaged', 1, 1)",
+            (
+                task_id,
+                default_board,
+                str(tmp_path / "sandbox"),
+                str(tmp_path / "state"),
+                str(tmp_path / "cgroup"),
+            ),
+        )
+        job = conn.execute(
+            "SELECT * FROM native_jobs WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        native_lane._archive_native_job(conn, job, 3, "packaged")
+        conn.execute(
+            "INSERT INTO native_publications (task_id, board_slug, repo_alias, "
+            "repository, target_branch, task_branch, base_sha, head_sha, artifact_sha256, pr_url) "
+            "VALUES (?, ?, 'review', ?, 'main', ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                default_board,
+                repository,
+                branch,
+                "a" * 40,
+                "b" * 40,
+                "c" * 64,
+                pr_url,
+            ),
+        )
+
+        if case == "unbound-legacy":
+            # A copied PR URL and matching token do not transfer the receipt.
+            task_id = "legacy-review"
+            conn.execute(
+                "INSERT INTO tasks (id, board_slug, title, status, assignee, repo_alias, "
+                "branch_name, pr_url, created_at, updated_at) "
+                "VALUES (?, ?, 'Legacy review', 'running', 'zf-reviewer', 'review', ?, ?, 1, 1)",
+                (task_id, default_board, f"task/{task_id}", pr_url),
+            )
+        conn.execute(
+            "UPDATE tasks SET status = ?, assignee = ?, pr_url = ?, metadata = ?, "
+            "worker_pid = 4242, started_at = 2 WHERE id = ?",
+            (
+                "todo" if case == "already-todo" else "running",
+                "zf-builder" if case == "reassigned" else "zf-reviewer",
+                pr_url.replace("/42", "/43") if case == "foreign-pr" else pr_url,
+                json.dumps(metadata),
+                task_id,
+            ),
+        )
+        if case == "foreign-repository":
+            conn.execute(
+                "UPDATE board_repositories SET git_url = 'https://github.com/other/repo.git' "
+                "WHERE board_slug = ? AND repo_alias = 'review'",
+                (default_board,),
+            )
+
+    (tmp_path / "hermes").mkdir(exist_ok=True)
+    fence = legacy_checkout_fence.activate()
+
+    def snapshot():
+        with get_db_conn() as conn:
+            return tuple(
+                conn.execute(f"SELECT * FROM {table}").fetchall()
+                for table in (
+                    "tasks",
+                    "task_activity",
+                    "task_comments",
+                    "native_publications",
+                )
+            )
+
+    before = snapshot()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An ownership probe must not call a mutation or dispatch hook")
+
+    for hook in ("transition_task", "log_activity", "_trigger_async_dispatch"):
+        monkeypatch.setattr(tasks, hook, unexpected)
+
+    # CLI payload of `move <task> running --actor zf-reviewer --execution-id ...`.
+    payload = {
+        "status": "running",
+        "actor": "zf-reviewer",
+        "worker_execution_id": execution_id,
+        "assignee": None,
+        "reason": None,
+        "no_pr": False,
+    }
+    if case == "wrong-token":
+        payload["worker_execution_id"] = uuid.uuid4().hex
+    elif case == "missing-token":
+        del payload["worker_execution_id"]
+        monkeypatch.setenv("ZEROFACTORY_WORKER_EXECUTION_ID", execution_id)
+    elif case == "omitted-actor":
+        del payload["actor"]
+        monkeypatch.setenv("HERMES_PROFILE", "zf-reviewer")
+    elif case == "other-profile":
+        monkeypatch.setenv("HERMES_PROFILE", "zf-builder")
+    elif case == "redirect":
+        payload["assignee"] = "zf-builder"
+    elif case == "requeue":
+        payload["status"] = "todo"
+    elif case == "concurrent-replacement":
+        # Another writer wins immediately before the route acquires its lock.
+        # The old request must not succeed on an earlier snapshot.
+        replacement = json.dumps(metadata | {"worker_execution_id": uuid.uuid4().hex})
+
+        @contextmanager
+        def interleaved_connection():
+            def before_lock(sql):
+                if sql == "BEGIN IMMEDIATE":
+                    with get_db_conn() as writer, writer:
+                        writer.execute(
+                            "UPDATE tasks SET metadata = ? WHERE id = ?",
+                            (replacement, task_id),
+                        )
+
+            with get_db_conn() as conn:
+                conn.set_trace_callback(before_lock)
+                yield conn
+
+        monkeypatch.setattr(tasks, "get_db_conn", interleaved_connection)
+
+    response = api_client.post(
+        f"/api/plugins/zerofactory/tasks/{task_id}/move", json=payload
+    )
+    if case == "current":
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "ok": True,
+            "id": task_id,
+            "status": "running",
+            "prev_status": "running",
+            "reason": None,
+            "outcome": "moved",
+        }
+    else:
+        assert response.status_code == 409, response.text
+
+    if case == "concurrent-replacement":
+        after = snapshot()
+        assert after[1:] == before[1:]
+        assert [dict(row) for row in after[0]] == [
+            dict(row) | {"metadata": replacement} for row in before[0]
+        ]
+    else:
+        assert snapshot() == before
+    assert not tuple(fence.iterdir())
+
+
 @pytest.mark.parametrize("winner", ["receipt", "recover", "reassign"])
 def test_gate_rejection_and_public_task_ownership_are_ordered(
     api_client, initialized_db, tmp_path, monkeypatch, winner

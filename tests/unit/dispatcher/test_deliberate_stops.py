@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +21,7 @@ import pytest
 
 import dispatcher.process_manager as process_manager
 from dispatcher.config import _active_workers
+from dispatcher.legacy_checkout_fence import REFUSAL, active
 from dispatcher.process_manager import (
     ProcessGroupSignalSentUnconfirmed,
     ProcessState,
@@ -38,7 +40,7 @@ from dispatcher.process_manager import (
     terminate_worker_process,
 )
 from dispatcher.reaper import reap_active_workers
-from dispatcher.state_machine import transition_task
+from dispatcher.state_machine import InvalidStateTransitionError, transition_task
 
 TASK_ID = "zf-jz-stop0001"
 MALFORMED_MARKER_TASK_ID = "zf-jz-stop0002"
@@ -406,43 +408,68 @@ def test_stale_marker_cleanup_preserves_unrelated_and_malformed_files(tmp_path):
     assert malformed.read_text() == "not a marker record"
 
 
-def test_obstructed_marker_root_prevents_signal_and_state_transition(
-    tmp_path, monkeypatch
+@pytest.fixture
+def running_task_with_worker_pid():
+    with closing(_board_db()) as conn:
+        conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
+        conn.execute("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT")
+        conn.execute("UPDATE tasks SET worker_pid = 7171 WHERE id = ?", (TASK_ID,))
+        conn.commit()
+        yield conn
+
+
+def test_obstructed_marker_root_refuses_requeue_before_teardown(
+    tmp_path, running_task_with_worker_pid
 ):
-    conn = _board_db()
-    conn.execute("ALTER TABLE tasks ADD COLUMN worker_pid INTEGER")
-    conn.execute("ALTER TABLE tasks ADD COLUMN started_at INTEGER")
-    conn.execute("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT")
-    conn.execute("UPDATE tasks SET worker_pid = 7171 WHERE id = ?", (TASK_ID,))
-    conn.commit()
+    conn = running_task_with_worker_pid
+    before = conn.total_changes
     hermes_home = tmp_path / "hermes"
     hermes_home.mkdir()
-    (hermes_home / "zerofactory-stop-markers").write_text("obstructed")
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    root = hermes_home / "zerofactory-stop-markers"
+    root.write_text("obstructed")
 
     with (
+        patch("dispatcher.state_machine.terminate_task_worker") as teardown,
+        pytest.raises(InvalidStateTransitionError) as exc_info,
+    ):
+        transition_task(conn, TASK_ID, "todo", actor="zf-reviewer")
+
+    assert str(exc_info.value) == REFUSAL
+    teardown.assert_not_called()
+    assert conn.total_changes == before
+    assert root.read_text() == "obstructed"
+
+
+def test_marker_write_failure_prevents_signal_and_state_transition(
+    running_task_with_worker_pid,
+):
+    conn = running_task_with_worker_pid
+    before = conn.total_changes
+    assert not active()
+    marker = _stop_marker_path(TASK_ID, None)
+    write_error = PermissionError("cannot replace stop marker")
+
+    with (
+        patch("dispatcher.process_manager.os.replace", side_effect=write_error),
         patch("dispatcher.process_manager.is_pid_alive") as is_alive,
         patch("dispatcher.process_manager.inspect_process_identity") as inspect,
         patch("dispatcher.process_manager._worker_process_group_gone") as group_probe,
         patch("dispatcher.process_manager.terminate_process_group") as terminate,
-        patch("dispatcher.process_manager.cleanup_process_artifacts"),
+        pytest.raises(process_manager.WorkerTeardownUnconfirmed) as exc_info,
     ):
-        with pytest.raises(process_manager.WorkerTeardownUnconfirmed) as exc_info:
-            transition_task(conn, TASK_ID, "todo", actor="zf-reviewer")
-        assert exc_info.value.is_worker_teardown_unconfirmed
-        assert exc_info.value.is_stop_marker_error
-        assert isinstance(exc_info.value.__cause__, StopMarkerError)
-        assert isinstance(exc_info.value.__cause__.__cause__, FileExistsError)
+        transition_task(conn, TASK_ID, "todo", actor="zf-reviewer")
 
+    assert exc_info.value.is_worker_teardown_unconfirmed
+    assert exc_info.value.is_stop_marker_error
+    assert isinstance(exc_info.value.__cause__, StopMarkerError)
+    assert exc_info.value.__cause__.__cause__ is write_error
     is_alive.assert_not_called()
     inspect.assert_not_called()
     group_probe.assert_not_called()
     terminate.assert_not_called()
-    assert (
-        conn.execute("SELECT status FROM tasks WHERE id = ?", (TASK_ID,)).fetchone()[0]
-        == "running"
-    )
-    conn.close()
+    assert conn.total_changes == before
+    assert not marker.exists()
 
 
 def test_database_path_inside_reserved_marker_root_is_rejected(tmp_path, monkeypatch):

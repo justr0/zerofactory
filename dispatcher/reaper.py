@@ -11,6 +11,7 @@ from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator
 
+from . import legacy_checkout_fence as _legacy_fence
 from .block_reason import record_block_reason_change, resolve_block_reason
 from .config import (
     _active_workers,
@@ -712,7 +713,12 @@ def _apply_timeout_failure(
         "failed_at": now,
     }
     max_worker_retries = _d().get_max_worker_retries()
-    if fail_retries >= max_worker_retries:
+    if _legacy_fence.active():
+        reason = f"{stuck_reason}. {_legacy_fence.REFUSAL}"
+        target_status, target_assignee, comment = "blocked", "human", None
+        meta["blocked_reason_type"] = "stuck"
+        action, details = "worker_timeout", reason
+    elif fail_retries >= max_worker_retries:
         reason = f"Worker timeout/inactivity {fail_retries} times (limit {max_worker_retries}): {stuck_reason}"
         if (
             curr_asgn != "zf-orchestrator"
@@ -823,7 +829,12 @@ def _apply_exit_failure(
     failure = missing_output or f"Worker process exited with code {retcode}"
     assignee = snapshot["assignee"]
     target_assignee = None
-    if attempts >= limit:
+    if _legacy_fence.active():
+        reason = f"{failure}. {_legacy_fence.REFUSAL}"
+        target_status, target_assignee, comment = "blocked", "human", None
+        meta["blocked_reason_type"] = "stuck"
+        action, details = "worker_failed", reason
+    elif attempts >= limit:
         reason = f"Worker process failed {attempts} times (limit {limit})"
         if missing_output:
             reason += f": {failure}"
@@ -1477,12 +1488,16 @@ def reap_active_workers(
     post_commit_callbacks: list[Callable[[], None]] | None = None,
 ) -> int:
     """Check running tasks and reap finished, crashed, or stuck worker processes."""
+    fenced = _legacy_fence.active()
+    native_review_ids = _legacy_fence.native_review_tasks(cursor) if fenced else None
+    if native_review_ids is not None and not native_review_ids:
+        return 0
     marker_db_path = database_path_for_connection(cursor.connection, fallback=db_path)
     conn = cursor.connection
     reaped = 0
     # Resolve committed gate receipts before ordinary reaping can open a
     # writer. Never interpret a rejected gate as an orphan or worker timeout.
-    if not conn.in_transaction:
+    if not fenced and not conn.in_transaction:
         rows = cursor.execute(
             "SELECT * FROM tasks WHERE metadata LIKE ?",
             (f'%"{_PENDING_PRECOMMIT_FAILURE}"%',),
@@ -1536,7 +1551,10 @@ def reap_active_workers(
 
     for row in running_rows:
         task_id = str(row["id"])
-        if task_id in excluded_task_ids:
+        if task_id in excluded_task_ids or (
+            native_review_ids is not None
+            and (task_id not in native_review_ids or row["assignee"] != "zf-reviewer")
+        ):
             continue
         row_status = str(row["status"]) if "status" in row.keys() else "running"
         teardown_snapshot = _worker_teardown_snapshot(row)
@@ -2760,6 +2778,18 @@ def reap_stuck_tasks(
     warning and returns a clean failure dict instead of raising, so a busy DB
     can never abort the watchdog tick again.
     """
+    if _legacy_fence.active():
+        deferred = [{"id": task_id, "reason": _legacy_fence.REFUSAL}] if task_id else []
+        return {
+            "ok": False,
+            "reason": _legacy_fence.REFUSAL,
+            "reaped_count": 0,
+            "reaped_tasks": [],
+            "reaped": [],
+            "deferred_count": len(deferred),
+            "deferred_tasks": deferred,
+        }
+
     db: Path = db_path if db_path is not None else _d().get_db_path()
     _paths.validate_zerofactory_db_path(db)
 

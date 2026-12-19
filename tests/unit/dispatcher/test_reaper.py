@@ -2854,6 +2854,59 @@ def test_exited_worker_transition_does_not_attempt_teardown_again(
         conn.close()
 
 
+@pytest.mark.parametrize(
+    ("retcode", "action"), [(1, "worker_failed"), (None, "worker_timeout")]
+)
+def test_fenced_reaper_parks_native_review_failure_without_reaping_legacy(
+    retcode, action, tmp_path, monkeypatch
+):
+    import dispatcher
+    from dispatcher import legacy_checkout_fence
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    legacy_checkout_fence.activate()
+    task_id, legacy_id, now = "native-review-reaper", "legacy-review-reaper", 7300
+    with closing(_running_task_conn(tmp_path / "board.db")) as conn:
+        for offset, owner in enumerate((task_id, legacy_id)):
+            _insert_live_reaper_task(conn, owner, 7181 + offset, now)
+        conn.execute("UPDATE tasks SET assignee = 'zf-reviewer'")
+        conn.execute("CREATE TABLE native_publications (task_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO native_publications VALUES (?)", (task_id,))
+        conn.commit()
+        select = "SELECT * FROM tasks WHERE id = ?"
+        legacy = conn.execute(select, (legacy_id,)).fetchone()
+        try:
+            for offset, owner in enumerate((task_id, legacy_id)):
+                proc = MagicMock(pid=7181 + offset)
+                proc.poll.return_value = retcode
+                _register_test_worker(conn, owner, proc)
+            if retcode is None:
+                monkeypatch.setattr(
+                    dispatcher,
+                    "_compute_stuck_state",
+                    lambda **_: (True, "timed out", 0),
+                )
+            with patch(
+                "dispatcher.terminate_worker_process", return_value=True
+            ) as stop:
+                assert reap_active_workers(conn.cursor(), now=now) == 1
+            stop.assert_called_once()
+            assert stop.call_args.kwargs["task_id"] == task_id
+            review = conn.execute(select, (task_id,)).fetchone()
+            assert (review["status"], review["assignee"]) == ("blocked", "human")
+            assert conn.execute(select, (legacy_id,)).fetchone() == legacy
+            assert conn.execute(
+                "SELECT 1 FROM task_activity WHERE task_id = ? AND action = ? "
+                "AND instr(details, ?) > 0",
+                (task_id, action, legacy_checkout_fence.REFUSAL),
+            ).fetchone()
+        finally:
+            for owner in (task_id, legacy_id):
+                _active_workers.pop(owner, None)
+
+
 @pytest.mark.parametrize("missing_worker", [False, True], ids=["nonzero-exit", "lost-worker"])
 def test_worker_retry_does_not_clear_replacement_attached_after_observation(
     tmp_path: Path, monkeypatch, missing_worker: bool
