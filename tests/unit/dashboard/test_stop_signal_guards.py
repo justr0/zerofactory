@@ -53,7 +53,8 @@ class _SignalRecorder:
 def _install_recorder(monkeypatch, live_pids=()):
     recorder = _SignalRecorder(live_pids)
     monkeypatch.setattr(tasks_routes.os, "kill", recorder.kill)
-    monkeypatch.setattr(tasks_routes.os, "killpg", recorder.killpg)
+    if hasattr(tasks_routes.os, "killpg"):
+        monkeypatch.setattr(tasks_routes.os, "killpg", recorder.killpg)
     return recorder
 
 
