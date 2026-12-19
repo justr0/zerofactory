@@ -101,6 +101,7 @@ from .state_machine import transition_task
 from .worktree import (
     _CHECKOUT_OWNER_MATCH,
     _PENDING_CHECKOUT_ADD,
+    _PENDING_PRECOMMIT_FAILURE,
     _CheckoutRepositoryBinding,
     _checkout_file_lock,
     _checkout_owner,
@@ -321,7 +322,14 @@ def _spawn_failure_has_no_child_evidence(
 
 
 def _has_pending_worker_outcome(meta: dict[str, Any]) -> bool:
-    return "pending_worker_transition" in meta or "pending_worker_timeout" in meta
+    return any(
+        key in meta
+        for key in (
+            "pending_worker_transition",
+            "pending_worker_timeout",
+            _PENDING_PRECOMMIT_FAILURE,
+        )
+    )
 
 
 def _has_unresolved_worker_evidence(
@@ -1493,8 +1501,7 @@ def _reclaim_prior_boot_reservation(
                     or meta.get("superseded_worker_stop_pending") is not None
                     or has_ongoing_session
                     or (sessions is not None and not isinstance(sessions, list))
-                    or "pending_worker_transition" in meta
-                    or "pending_worker_timeout" in meta
+                    or _has_pending_worker_outcome(meta)
                 ):
                     return abort()
                 released_meta = dict(meta)
@@ -2011,6 +2018,7 @@ def _clear_superseded_worker_stop(
             # Hand the exact target back to the reaper, not to a new execution.
             if (
                 not current_claim_matches
+                or _PENDING_PRECOMMIT_FAILURE in meta
                 or raw_status not in ("running", "triage")
                 or not _identity_is_valid(worker_identity)
                 or worker_identity.get("pid") != pid
@@ -2222,6 +2230,7 @@ def _reap_active_workers_excluding(
             "WHERE status IN ('running', 'triage') "
             "AND (metadata LIKE '%pending_worker_transition%' "
             "OR metadata LIKE '%pending_worker_timeout%' "
+            f"OR metadata LIKE '%{_PENDING_PRECOMMIT_FAILURE}%' "
             "OR (worker_pid IS NOT NULL AND metadata LIKE '%awaiting_pr%'))"
         )
         for task_id, status, assignee, pid, raw_metadata in cursor.fetchall():

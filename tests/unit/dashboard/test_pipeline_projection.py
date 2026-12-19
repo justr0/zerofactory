@@ -507,6 +507,33 @@ def test_pr_link_patch_pauses_and_restores_pr_projection(
             assert _read_task_pipeline_status(conn, initialized_db) == expected
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [{"worker_teardown_unconfirmed": True}, {"pending_precommit_failure": {}}],
+    ids=["unconfirmed-stop", "deferred-gate-retry"],
+)
+def test_unconfirmed_worker_teardown_explains_awaiting_packaging(metadata):
+    status = project(
+        {
+            "stage": "packaging",
+            "status": "running",
+            "metadata": {"awaiting_pr": True, **metadata},
+        },
+        100,
+    )
+    assert (
+        status["key"],
+        status["label"],
+        status["reason"],
+        status["next_action"],
+    ) == (
+        "awaiting_packaging",
+        "Awaiting packaging",
+        "The worker stop or transition is unconfirmed.",
+        "Inspect the task activity.",
+    )
+
+
 def test_precommit_failure_does_not_identify_queued_or_active_builder(
     initialized_db, monkeypatch
 ):

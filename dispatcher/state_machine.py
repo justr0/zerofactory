@@ -8,9 +8,9 @@ import time
 from typing import Any, Dict, Mapping, Optional
 
 try:
-    from ..paths import is_egm_spec
+    from ..paths import _PENDING_PRECOMMIT_FAILURE, is_egm_spec
 except ImportError:
-    from paths import is_egm_spec
+    from paths import _PENDING_PRECOMMIT_FAILURE, is_egm_spec
 
 from .block_reason import (
     _take_legacy_review_cap_checkout,
@@ -196,6 +196,23 @@ def transition_task(
         )
     except Exception:
         current_meta = {}
+    if _PENDING_PRECOMMIT_FAILURE in current_meta and not (
+        worker_teardown_done
+        and worker_teardown_snapshot is not None
+        and {"worker_pid", "started_at"}.issubset(worker_teardown_snapshot)
+        and caller_managed_transaction
+        and actor == "dispatcher"
+        and target_status != "running"
+        and metadata_patch
+        and _PENDING_PRECOMMIT_FAILURE in metadata_patch
+        and metadata_patch[_PENDING_PRECOMMIT_FAILURE] is None
+    ):
+        raise WorkerTeardownUnconfirmed(
+            f"Task {task_id} has a gate rejection awaiting worker teardown",
+            task_id=task_id,
+            pid=current_worker_pid,
+            db_path=database_path_for_connection(conn),
+        )
     pending_transition = current_meta.get("pending_worker_transition")
     pending_timeout = current_meta.get("pending_worker_timeout")
     pending_outcome = pending_transition is not None or pending_timeout is not None

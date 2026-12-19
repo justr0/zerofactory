@@ -21,6 +21,7 @@ if "." in __package__:
         packaging_active,
     )
     from ..dispatcher.reaper import _valid_worker_identity
+    from ..paths import _PENDING_PRECOMMIT_FAILURE
 else:
     from dispatcher import process_manager as pm
     from dispatcher.native_lane import native_phases
@@ -34,6 +35,7 @@ else:
         packaging_active,
     )
     from dispatcher.reaper import _valid_worker_identity
+    from paths import _PENDING_PRECOMMIT_FAILURE
 
 AGENT_STAGES = {
     "building": ("Queued for implementation", "Implementing"),
@@ -57,6 +59,7 @@ PR_OBSERVATION_TTL = 90
 STOP_FLAGS = (
     "pending_worker_transition",
     "pending_worker_timeout",
+    _PENDING_PRECOMMIT_FAILURE,
     "reviewer_handoff_worker_stop_unconfirmed",
     "worker_teardown_unconfirmed",
 )

@@ -1043,9 +1043,14 @@ def test_pipeline_status_on_cards_and_details(
         f"https://github.com/example/repo/pull/{i}" for i in (1, 2, 3)
     )
 
-    worker, stale, packaging = map(
+    worker, stale, packaging, deferred = map(
         make_dashboard_task,
-        ("Verified worker", "Unverified worker", "Dispatcher packaging"),
+        (
+            "Verified worker",
+            "Unverified worker",
+            "Dispatcher packaging",
+            "Packaging retry awaiting teardown",
+        ),
     )
     parked = make_dashboard_task(
         "Approved PR",
@@ -1086,6 +1091,13 @@ def test_pipeline_status_on_cards_and_details(
                     (stale, "unconfirmed-execution"),
                 )
             ],
+        )
+        conn.execute(
+            "UPDATE tasks SET status='running', assignee='zf-builder', metadata=? WHERE id=?",
+            (
+                json.dumps({"awaiting_pr": True, "pending_precommit_failure": {}}),
+                deferred,
+            ),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (parked,)).fetchone()
 
@@ -1158,6 +1170,14 @@ def test_pipeline_status_on_cards_and_details(
     close = dialog.get_by_role("button", name="Close dialog")
     ongoing = dialog.get_by_text("Ongoing Execution", exact=False)
     packaging_label = "Packaging in progress"
+    card(deferred).click()
+    for scope in (card(deferred), dialog):
+        held = scope.locator("[data-pipeline-status='awaiting_packaging']")
+        expect(held).to_contain_text("Awaiting packaging")
+        expect(held).to_contain_text("The worker stop or transition is unconfirmed.")
+        expect(held).to_contain_text("Inspect the task activity.")
+        expect(stop(scope)).to_have_count(0)
+    close.click()
     expect(card(human_gate).locator(status)).to_contain_text("🛑 Human action required")
     expect(card(linked_hold).locator(status)).to_contain_text(
         "🛑 Human action required"

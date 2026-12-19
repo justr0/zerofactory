@@ -81,7 +81,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
               [
                 { step: "1. Human", color: "bg-rose-950/80 border-rose-500/70 text-rose-100", role: "All Human Gates (0 Tokens)", actor: "human", desc: "Sorted by stage before task priority: awaiting_merge (explicit approval park), spec_approval, interview, blocked (including human PR holds), and triage." },
                 { step: "2. Todo", color: "bg-sky-950/90 border-sky-500/70 text-sky-100", role: "AI Execution Queue", actor: "zf-* (Queued)", desc: "Tasks waiting for concurrency slots across 6 AI stages: grill, spec_draft, spec_audit, building, review, and recovery." },
-                { step: "3. Running", color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100", role: "Active AI & Packaging", actor: "zf-* / dispatcher", desc: "Active worker subprocesses in isolated Git worktrees plus deterministic packaging (precommit & PR). Packaging waits for the reaper to reconcile the worker outcome. An exit code of zero alone is not a builder completion; the current execution must report completion. A no-commit result requeues the builder once, then waits for a human decision and shows the worker log tail in a comment. Workerless rows recover after the spawn grace; recovered reviewers stay eligible for PR polling without a redundant spawn." },
+                { step: "3. Running", color: "bg-emerald-950/90 border-emerald-500/70 text-emerald-100", role: "Active AI & Packaging", actor: "zf-* / dispatcher", desc: "Active worker subprocesses in isolated Git worktrees plus deterministic packaging (precommit & PR). Packaging waits for the reaper to reconcile the worker outcome. If a gate rejects packaging and teardown is unconfirmed, the card stays at Awaiting packaging and points to task activity. An exit code of zero alone is not a builder completion; the current execution must report completion. A no-commit result requeues the builder once, then waits for a human decision and shows the worker log tail in a comment. Workerless rows without a pending rejection recover after the spawn grace; recovered reviewers stay eligible for PR polling without a redundant spawn." },
                 { step: "4. Done", color: "bg-slate-900 border-violet-500/70 text-violet-200", role: "Terminal Completed", actor: "System (Closed)", desc: "PR merged on GitHub or a human explicitly closes without a PR (--no-pr). Worktree pruned and background Mem0 repository memory extracted." }
               ].map((col, idx) =>
                 React.createElement(
@@ -306,7 +306,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                   title: "Precommit, Slop Gate & PR",
                   badge: "Running: packaging",
                   bcolor: "text-sky-100 bg-sky-900/90 border-sky-500/70",
-                  desc: "Dispatcher runs .zerofactory/precommit.sh (format ➔ build ➔ tests) and the zero-token Anti-Slop Gate (blocking debuggers, placeholder comments, skipped or assertion-free tests, untested >20-line production diffs, Do Not Touch file edits, and >800-line diffs, up to 3 retries), merges latest main, pushes, and opens a GitHub PR (0 LLM tokens). Workerless packaging gets the spawn grace to proceed; stalled packaging is then recovered so it cannot hold a running slot forever."
+                  desc: "Dispatcher runs .zerofactory/precommit.sh (format ➔ build ➔ tests) and the zero-token Anti-Slop Gate (blocking debuggers, placeholder comments, skipped or assertion-free tests, untested >20-line production diffs, Do Not Touch file edits, and >800-line diffs, up to 3 retries), merges latest main, pushes, and opens a GitHub PR (0 LLM tokens). A gate rejection counts once. If worker teardown is unconfirmed, the dispatcher records the wait in task activity. The reaper routes the recorded failure only after confirming teardown for that attempt."
                 },
                 {
                   num: "6",
@@ -585,14 +585,16 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           React.createElement(
             "p",
             { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
-            "Tasks that fail build or test gates, hit worker crashes, or hang never get silently stranded. Zero Factory employs a three-tier recovery model combining deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates:"
+            "Zero Factory uses three levels of recovery for build or test failures, worker crashes, and hangs: deterministic zero-token process reaping, autonomous agent diagnosis, and human override gates."
           ),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "Use Run Dispatcher from the default-profile dashboard. When the dashboard runs under a zf-* profile such as zf-gatekeeper, POST /dispatch/run skips the shared board with reason dispatcher_disabled; no tasks are changed."),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
-            "Moving a running task that has no current worker execution (the packaging phase after its worker exited) answers 409 and changes nothing; the message says so, and Recover is the way to requeue it. For a task with a live worker, operator moves need no worker_execution_id: the row's current ID is used, and a supplied value must match it. Agents keep sending theirs."),
+            "Moving a running task without a current worker execution returns HTTP 409. Recover can requeue it unless a gate rejection is waiting for worker teardown. During that wait, Recover, Move, Stop, task or containing board deletion, and edits to task ownership, metadata, or target repositories return HTTP 409. Inspect Activities → Timeline for the deferred retry. When hermes zerofactory check-stuck --reap encounters it, the command reports “Deterministic gate retry awaiting worker teardown” instead of reaping it as stuck."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "For a task with a live worker, operator moves need no worker_execution_id: the row's current ID is used, and a supplied value must match it. Agents keep sending theirs."),
           React.createElement(
             "div",
             { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" },
@@ -601,7 +603,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
                 title: "1. Deterministic Reaper (0 Tokens)",
                 badge: "Dispatcher Reaper",
                 badgeColor: "bg-emerald-950 border-emerald-500/70 text-emerald-200",
-                desc: "The built-in dispatcher reaper (dispatcher/reaper.py) audits active processes every 30s without invoking LLMs. Dead or orphaned sessions and expired workerless packaging are restored to Todo (worker_recovered), and invalid (status, assignee) pairs are auto-repaired."
+                desc: "The built-in dispatcher reaper (dispatcher/reaper.py) audits active processes every 30s without invoking LLMs. Dead or orphaned sessions and expired workerless packaging without a pending gate rejection are restored to Todo (worker_recovered), and invalid (status, assignee) pairs are auto-repaired."
               },
               {
                 title: "2. Autonomous Recovery Stage (Max 1)",

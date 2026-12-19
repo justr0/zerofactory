@@ -244,6 +244,7 @@ def resolve_status_assignee(
 
 
 INTERVIEW_QUESTION_PREFIX = "### 🎯 Grill-with-Docs: Decision Required\n**Question:** "
+_PENDING_PRECOMMIT_FAILURE = "pending_precommit_failure"
 
 
 def should_draft_egm(meta: dict[str, Any]) -> bool:
@@ -281,6 +282,7 @@ def spec_worker_pending(task: dict[str, Any], meta: dict[str, Any]) -> bool:
                 "spawning_at",
                 "pending_worker_transition",
                 "pending_worker_timeout",
+                _PENDING_PRECOMMIT_FAILURE,
                 "superseded_worker_stop_pending",
                 "worker_teardown_unconfirmed",
                 "reviewer_handoff_worker_stop_unconfirmed",
