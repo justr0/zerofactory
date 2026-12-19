@@ -21,6 +21,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from uuid import uuid4
 
+from . import legacy_checkout_fence as _legacy_fence
 from .config import (
     _REMOTE_BRANCH_DELETE_TIMEOUT,
     _WORKTREE_ADD_TIMEOUT,
@@ -622,7 +623,9 @@ def _require_native_review_checkout(
         raise ValueError("review checkout HEAD does not match the approved native publication")
 
 
-def _run_native_review_add(repo, publication, run_git, command, **options):
+def _run_native_review_add(
+    repo, publication, run_git, command, *, disable_hooks=False, **options
+):
     adding = command[:3] == ["git", "worktree", "add"]
     if adding or command[:2] == ["git", "read-tree"]:
         _require_native_review_ref(repo, publication, run_git)
@@ -632,6 +635,9 @@ def _run_native_review_add(repo, publication, run_git, command, **options):
     if adding:
         # Git must never create a branch by guessing a remote-tracking ref.
         command = [*command[:3], "--no-guess-remote", *command[3:]]
+        if disable_hooks:
+            # A shared repository's post-checkout hook is not part of this grant.
+            command = [command[0], "-c", f"core.hooksPath={os.devnull}", *command[1:]]
     return run_git(command, **options)
 
 
@@ -881,10 +887,15 @@ def setup_worktree(
     review_refresh_journal: _ReviewCheckoutJournal | None = None,
     review_provisioned: dict[str, dict[str, str]] | None = None,
     _before_finish: Callable[[Path, dict[str, str]], Callable[[str], None]] | None = None,
+    _fresh_review: _legacy_fence._FreshNativeReview | None = None,
 ) -> str | None:
     """Provision an ordinary checkout or refresh under the caller's review fence."""
     from .native_lane import native_owned
 
+    fenced = _legacy_fence.active()
+    if fenced and _fresh_review is None:
+        _log.info("Refusing checkout setup for %s: %s", task_id, _legacy_fence.REFUSAL)
+        return None
     if (review_refresh_owner is None) != (review_refresh_journal is None) or (
         review_refresh_owner is not None and (checkout_fence_fd is None or persist)
     ) or (checkout_fence_fd is not None and persist):
@@ -938,6 +949,19 @@ def setup_worktree(
         ):
             raise ValueError("invalid pending checkout add for setup purpose")
         needs_fresh_checkout = _REVIEW_CAP_CHECKOUT in eligible_meta
+        if fenced and (
+            not _fresh_review.matches(task_id, native_review)
+            or eligible["status"] != "todo"
+            or eligible["workspace_path"] is not None
+            or eligible["worker_pid"] is not None
+            or eligible["started_at"] is not None
+            or not persist
+            or has_pending
+            or needs_fresh_checkout
+            or _before_finish is not None
+            or os.environ.get("ZEROFACTORY_SKIP_GIT")
+        ):
+            raise ValueError(_legacy_fence.REFUSAL)
         guarded = needs_fresh_checkout or (has_pending and _REVIEW_CAP_CHECKOUT in pending)
         if _before_finish is not None:
             purpose = "pr_conflict"
@@ -1036,12 +1060,45 @@ def setup_worktree(
         run_primary_git = run_checkout_git
         if native_review is not None:
             _require_native_review_ref(repo_path, native_review, run_checkout_git)
-            run_primary_git = partial(_run_native_review_add, repo_path, native_review, run_checkout_git)
+            run_primary_git = partial(
+                _run_native_review_add,
+                repo_path,
+                native_review,
+                run_checkout_git,
+                disable_hooks=fenced,
+            )
         if (
             (has_pending or strict_owner or review_refresh_journal is not None)
             and not supports_durable_checkout_add(repo_path)
         ):
             raise ValueError("this repository cannot safely provision the guarded checkout")
+        if fenced:
+            if not supports_durable_checkout_add(repo_path):
+                raise ValueError(
+                    "Native review requires durable fresh checkout provisioning"
+                )
+            if (
+                cursor.execute(
+                    "SELECT 1 FROM task_activity WHERE task_id = ? AND action = 'start' LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                is not None
+            ):
+                raise ValueError(_legacy_fence.REFUSAL)
+            if _find_checked_out_worktree(repo_path, branch_name) is not None:
+                raise ValueError(_legacy_fence.REFUSAL)
+            # Never adopt an existing root (including siblings) or resume an
+            # incomplete add. Reserve before creating a previously unused path.
+            try:
+                task_root.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError(_legacy_fence.REFUSAL)
+            _fresh_review.reserve()
+            task_root.parent.mkdir(parents=True, exist_ok=True)
+            task_root.mkdir()
+            worktree_dir = task_root / f"{target_name}.native-review-{token_hex(16)}"
         provisioned = {} if review_provisioned is None else review_provisioned
         provision_inventory = review_refresh_owner is not None or (
             persist and meta.get("terminal_pr_cleanup") is False
@@ -1105,6 +1162,8 @@ def setup_worktree(
             if not has_pending:
                 exists = os.path.lexists(worktree_dir)
                 checked_out = None if exists else _find_checked_out_worktree(repo_path, branch_name)
+                if fenced and (exists or checked_out is not None):
+                    raise ValueError(_legacy_fence.REFUSAL)
                 if needs_fresh_checkout:
                     fact = eligible_meta[_REVIEW_CAP_CHECKOUT]
                     retained_path = fact.get("path") if isinstance(fact, dict) else None
@@ -1129,7 +1188,8 @@ def setup_worktree(
             if new_checkout and not persist:
                 return None
             durable = has_pending or (
-                new_checkout and (guarded or supports_durable_checkout_add(repo_path))
+                new_checkout
+                and (fenced or guarded or supports_durable_checkout_add(repo_path))
             )
             expected_head = native_review.head if native_review is not None else None
             if not has_pending and not new_checkout and not _reusable_primary_checkout(
@@ -1282,8 +1342,8 @@ def setup_worktree(
                 "inventory": provisioned,
             })
 
-        # Provision side-by-side sibling repositories
-        if board_slug and _before_finish is None:
+        # The first fenced native review is limited to its published repository.
+        if board_slug and _before_finish is None and not fenced:
             primary_alias = repository_link[1] if repository_link is not None else target_name
             try:
                 cursor.execute(
@@ -1416,6 +1476,13 @@ def setup_worktree(
                     claim_repository=(board_slug, repo_alias, repository_link),
                     normalization=normalization, followup=followup,
                 )
+        if fenced:
+
+            def verify_fresh_add() -> bool:
+                actual = load_checkout_add(intent)
+                return actual is not None and not actual.locked and actual == proof
+
+            _fresh_review.provisioned(worktree_dir, verify_fresh_add)
         steps.end("ok", f"{worktree_dir} branch={branch_name}")
         return str(worktree_dir)
     except Exception as e:
@@ -1427,8 +1494,12 @@ def setup_worktree(
             e,
         )
         if (
-            checkout_fence_fd is not None and review_refresh_owner is None
-            and not guarded and not has_pending and task_root.exists()
+            not fenced
+            and checkout_fence_fd is not None
+            and review_refresh_owner is None
+            and not guarded
+            and not has_pending
+            and task_root.exists()
         ):
             try:
                 if not any(task_root.iterdir()):
@@ -1612,6 +1683,8 @@ def _handle_local_merge_conflict(
     db_path: Path | None = None,
 ) -> None:
     """Handle a local merge conflict when syncing task branch with main before push."""
+    if _legacy_fence.active():
+        return
     max_conflict_retries = int(os.environ.get("ZEROFACTORY_MAX_CONFLICT_RETRIES", "3"))
 
     from .scheduler import _lock_packaging_snapshot
@@ -1681,7 +1754,7 @@ def _handle_local_merge_conflict(
 
 def _delete_remote_branch(task_id: str, repo_path: Path) -> None:
     """Best-effort deletion of the remote ``task/<task_id>`` branch on origin."""
-    if not task_id:
+    if _legacy_fence.active() or not task_id:
         return
     if not repo_path or not Path(repo_path).exists():
         return
@@ -2129,6 +2202,8 @@ def _remove_clean_review_worktrees(
     workspace: Path, repo_path: Path, task_root: Path | None, fence_fd: int,
 ) -> bool:
     """Preflight all checkouts before dropping any, and never force or sweep."""
+    if _legacy_fence.active():
+        return False
     checkouts = []
     try:
         try:
@@ -2241,6 +2316,8 @@ def _remove_worktree(
     park_fence_fd: int | None = None,
 ) -> bool | None:
     """Remove the exact checkout, or also its siblings outside a first-park fence."""
+    if _legacy_fence.active():
+        return False
     parking = park_fence_fd is not None
     if not workspace_path:
         return True if checkout_fence_fd is not None or parking else None
@@ -2576,6 +2653,8 @@ def _remove_terminal_task_checkout(
     verify_before_retirement: Callable[[], bool] | None = None,
 ) -> bool:
     """Retire only the saved inventory; only opted-in feedback can retain artifacts."""
+    if _legacy_fence.active():
+        return False
     if not workspace_path:
         return not expected_inventory
     boundary = _terminal_workspace_boundary(workspace_path, repo_path, board_slug, task_id)
@@ -2962,6 +3041,8 @@ def _retire_review_source(
     verify_before_retirement: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Use only the first captured inventory, including across a failed Git probe."""
+    if _legacy_fence.active():
+        return None
     conn = cursor.connection
     event_id, details = event
     saved = json.loads(details)
@@ -3105,6 +3186,8 @@ def _refresh_review_checkout(
     from .native_lane import native_owned
     from .scheduler import _safe_task_workspace_path
 
+    if _legacy_fence.active():
+        return None
     if cursor.connection.in_transaction:
         raise RuntimeError("review checkout refresh requires a committed connection")
     task_id = row["id"]
@@ -3329,6 +3412,8 @@ def _resume_pending_pr_conflict_checkout(
     *, expected_repository: _CheckoutRepositoryBinding | None,
 ) -> None:
     """Publish or replay a parent-style checkout after teardown authorization."""
+    if _legacy_fence.active():
+        return
     task_id = row["id"]
     owner_db = database_path_for_connection(cursor.connection, db_path)
     if _pr_conflict_worker_present(cursor, task_id, owner_db):
@@ -3395,6 +3480,8 @@ def _handle_pr_conflict_from_github(
     pr_id: str | None = None,
 ) -> None:
     """Route an observed conflict using pre-poll source proof or its accepted journal."""
+    if _legacy_fence.active():
+        return
     from .block_reason import _OPERATOR_PR_REVIEW, _legacy_operator_review_hold
     from .native_lane import native_owned
     from .scheduler import (
@@ -3844,6 +3931,8 @@ def run_deterministic_precommit(
     Returns:
         (passed, output_or_error, exit_code)
     """
+    if _legacy_fence.active():
+        return False, _legacy_fence.REFUSAL, 1
     if os.environ.get("ZEROFACTORY_SKIP_PRECOMMIT"):
         return True, "ZEROFACTORY_SKIP_PRECOMMIT enabled", 0
 
@@ -3951,6 +4040,8 @@ def _handle_precommit_failure(
     db_path: Path | None = None,
 ) -> None:
     """Account for a rejected gate once, without releasing an unconfirmed writer."""
+    if _legacy_fence.active():
+        return
     from .scheduler import _has_pending_worker_outcome, _lock_packaging_snapshot
 
     conn = cursor.connection
@@ -4046,6 +4137,8 @@ def _resume_precommit_failure(
     now: int,
 ) -> bool:
     """Resume only the rejection that still owns this task and worker."""
+    if _legacy_fence.active():
+        return False
     receipt = meta[_PENDING_PRECOMMIT_FAILURE]
     if not isinstance(receipt, dict) or receipt.get(
         "owner"
@@ -4097,6 +4190,8 @@ def _route_precommit_failure(
         _review_poll_snapshot,
     )
 
+    if _legacy_fence.active():
+        return False
     max_retries = int(os.environ.get("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3"))
     retries = meta["precommit_retries"]
     conn = cursor.connection

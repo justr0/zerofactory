@@ -12,6 +12,7 @@ try:
 except ImportError:
     from paths import _PENDING_PRECOMMIT_FAILURE, is_egm_spec
 
+from . import legacy_checkout_fence as _legacy_fence
 from .block_reason import (
     _take_legacy_review_cap_checkout,
     keeps_block_reason,
@@ -97,6 +98,11 @@ def transition_task(
     """
     if target_status not in KNOWN_STATUSES:
         raise InvalidStateTransitionError(f"Unknown status '{target_status}'")
+    if _legacy_fence.active() and (
+        target_status in ("todo", "running")
+        or (target_status == "triage" and target_assignee != "human")
+    ):
+        raise InvalidStateTransitionError(_legacy_fence.REFUSAL)
     if finalize_worker_session and (
         not worker_teardown_done or target_status == "running"
     ):

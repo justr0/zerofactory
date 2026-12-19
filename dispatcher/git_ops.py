@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from . import legacy_checkout_fence as _legacy_fence
 from .config import _d, _log
 
 try:  # Windows port ships zf_wincompat at the package root; POSIX has no such module
@@ -75,6 +76,8 @@ def _push_terminal_pr_branch_deletion(
     remote: str, ref: str, head: str, repo_path: Path, fd: int, env: dict,
 ) -> bool:
     """Push the verified lease; any failure requires fresh evidence on retry."""
+    if _legacy_fence.active():
+        return False
     from .worktree import _run_fenced_checkout_git
 
     # Git can rewrite literal URLs. Pin a fresh alias to the verified endpoint
@@ -137,6 +140,8 @@ def get_default_branch(repo_path: Path) -> str:
 
 def sync_repo_main(repo_path: Path, default_branch: str | None = None) -> str:
     """Fetch latest changes from origin for repository default branch."""
+    if _legacy_fence.active():
+        raise ValueError(_legacy_fence.REFUSAL)
     if not default_branch:
         default_branch = _d().get_default_branch(repo_path)
     assert default_branch is not None
@@ -463,7 +468,7 @@ def clean_stale_git_locks(
 ) -> list[Path]:
     """Find and clean stale git lock files (e.g. index.lock) in workspace git dir."""
     removed: list[Path] = []
-    if not workspace_path or not workspace_path.exists():
+    if _legacy_fence.active() or not workspace_path or not workspace_path.exists():
         return removed
     git_dir = _d().get_git_dir(workspace_path)
     if not git_dir or not git_dir.exists():
@@ -495,6 +500,8 @@ def pull_and_merge_main(
     Returns:
         tuple[bool, List[str], str]: (success, list_of_conflicted_files, message)
     """
+    if _legacy_fence.active():
+        return False, [], _legacy_fence.REFUSAL
     if not workspace_path.exists():
         return False, [], f"Workspace path does not exist: {workspace_path}"
     run_checkout_git = run_checkout_git or subprocess.run

@@ -592,9 +592,16 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             'Task PATCH rejects the blocked_reason and blocked_reason_type metadata fields (HTTP 400). To change the reason, POST to /tasks/{id}/move with status: "blocked" and reason. Read previous reasons under Activities → Timeline.'),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
-            "Moving a running task without a current worker execution returns HTTP 409. Recover can requeue it unless a gate rejection is waiting for worker teardown. During that wait, Recover, Move, Stop, task or containing board deletion, and edits to task ownership, metadata, or target repositories return HTTP 409. Inspect Activities → Timeline for the deferred retry. When hermes zerofactory check-stuck --reap encounters it, the command reports “Deterministic gate retry awaiting worker teardown” instead of reaping it as stuck."),
+            "Moving a running task without a current worker execution returns HTTP 409. Recover can requeue it only when checkout safety permits and no gate rejection is waiting for worker teardown. During that wait, Recover, Move, Stop, task or containing board deletion, and edits to task ownership, metadata, or target repositories return HTTP 409. Inspect Activities → Timeline for the deferred retry. When hermes zerofactory check-stuck --reap encounters it, the command reports “Deterministic gate retry awaiting worker teardown” instead of reaping it as stuck."),
           React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
             "For a task with a live worker, operator moves need no worker_execution_id: the row's current ID is used, and a supplied value must match it. Agents keep sending theirs."),
+          React.createElement("h4", { className: "text-sm font-bold text-white m-0" }, "Legacy checkout safety"),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Installation and upgrades do not turn on the legacy checkout guard. Activation is a separate, one-way installation change that requires owner approval and stopping and draining old-version writers first. Task and board settings cannot turn it off."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Once active, ordinary legacy workers do not start. Recover, Move to Todo, retry, packaging, and changing or removing existing legacy checkouts are refused. Existing holds stay in place. An interrupt, idle or ended Hermes session, missing PID, or hold is not proof that Hermes can no longer write. The guard refuses unsafe Zero Factory operations; it does not revoke Hermes access."),
+          React.createElement("p", { className: "text-xs text-slate-100 leading-relaxed m-0 font-normal" },
+            "Leave guarded checkouts in place, even if their history is unknown. You can still inspect task activity and linked PR status. The native broker still packages after sealing and draining its builder. Publication requires explicit approval of the exact artifact, and the designated PR reviewer gets one launch attempt in a separate fresh checkout."),
           React.createElement(
             "div",
             { className: "grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 text-xs" },
@@ -667,7 +674,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             [
               { title: "No Branch Conflicts", desc: "Workers branch cleanly from main without touching your active unstaged edits." },
               { title: "Parallel Test Suites", desc: "Multiple test runs execute simultaneously without file lock collisions." },
-              { title: "Automated Cleanup", desc: "When the PR is merged, the worktree is automatically pruned from disk." }
+              { title: "Automated Cleanup", desc: "After a merge, worktree cleanup runs only when authorized. The legacy checkout guard can leave an existing checkout in place." }
             ].map((item, idx) =>
               React.createElement(
                 "div",

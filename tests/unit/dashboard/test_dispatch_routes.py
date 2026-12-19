@@ -86,6 +86,46 @@ def test_dispatch_start_and_stop_lifecycle(dispatch_setup, monkeypatch):
         sched.stop_background_dispatcher()
 
 
+def test_fenced_recovery_and_retry_preserve_existing_operator_hold(
+    api_client, initialized_db, tmp_path
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from dispatcher import legacy_checkout_fence
+
+    task_id = "zf-fenced-hold"
+    url = f"/api/plugins/zerofactory/tasks/{task_id}"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    metadata = json.dumps(
+        {"operator_pr_hold": True, "blocked_reason_type": "human-gate"}
+    )
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, assignee, workspace_path, "
+            "metadata, blocked_reason, created_at, updated_at) "
+            "VALUES (?, 'Held checkout', 'blocked', 'human', ?, ?, 'Owner hold', 1, 1)",
+            (task_id, str(workspace), metadata),
+        )
+    (tmp_path / "hermes").mkdir(exist_ok=True)
+    legacy_checkout_fence.activate()
+
+    before = api_client.get(url)
+    assert before.status_code == 200, before.text
+    for route, body in (
+        ("recover", {"actor": "human"}),
+        ("move", {"status": "todo", "actor": "human"}),
+    ):
+        refused = api_client.post(f"{url}/{route}", json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == legacy_checkout_fence.REFUSAL
+    after = api_client.get(url)
+    assert after.status_code == 200, after.text
+    assert after.json() == before.json()
+
+
 @pytest.mark.parametrize("winner", ["receipt", "recover", "reassign"])
 def test_gate_rejection_and_public_task_ownership_are_ordered(
     api_client, initialized_db, tmp_path, monkeypatch, winner

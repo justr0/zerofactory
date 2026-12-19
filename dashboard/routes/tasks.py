@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BeforeValidator
 
 try:
+    from ...dispatcher import legacy_checkout_fence as _legacy_fence
     from ...dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from ...dispatcher.native_lane import native_owned
     from ...dispatcher.worktree import _native_review_publication, _review_git_output
@@ -37,6 +38,7 @@ try:
     )
     from ..pipeline_status import apply_status, read_facts, worker_active
 except ImportError:
+    from dispatcher import legacy_checkout_fence as _legacy_fence
     from dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from dispatcher.native_lane import native_owned
     from dispatcher.worktree import _native_review_publication, _review_git_output
@@ -302,6 +304,11 @@ def _require_legacy_task(cursor: sqlite3.Cursor, task_id: str) -> None:
         raise HTTPException(
             status_code=409, detail="This task is managed by the native pipeline."
         )
+
+
+def _require_legacy_retry_allowed() -> None:
+    if _legacy_fence.active():
+        raise HTTPException(409, _legacy_fence.REFUSAL)
 
 
 def _require_precommit_failure_settled(metadata: dict[str, Any]) -> None:
@@ -1406,6 +1413,8 @@ def stop_task_session(
         except Exception:
             meta = {}
 
+        if to_status == "todo":
+            _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "stopping this task")
         legacy_review_hold = not meta.get(
             "operator_pr_hold"
@@ -2558,6 +2567,8 @@ def move_task(
                 else None
             )
             if done_snapshot is not None and snapshot_execution_conflict is None:
+                if _legacy_fence.active() and done_snapshot["pr_url"]:
+                    raise HTTPException(409, _legacy_fence.REFUSAL)
                 no_pr_error = _no_pr_request_error(
                     req, operator_move=operator_move, target_status=req.status
                 )
@@ -2669,6 +2680,15 @@ def move_task(
                     else "blocked"
                 )
                 effective_assignee = "human"
+            if _legacy_fence.active() and (
+                effective_status in ("todo", "running")
+                or (effective_status == "triage" and effective_assignee != "human")
+                or (
+                    effective_status == "done"
+                    and (wants_packaging or (operator_move and curr["pr_url"]))
+                )
+            ):
+                raise HTTPException(409, _legacy_fence.REFUSAL)
             is_agent_block_report = is_agent_actor and effective_status == "blocked"
             is_agent_running_report = is_agent_actor and effective_status == "running"
             is_orchestrator_triage_report = (
@@ -4350,6 +4370,7 @@ def triage_task(
         task = _read_task(cursor, task_id)
         meta = _editable_task_metadata(task)
 
+        _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "sending this task to triage")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         if mode is not None:
@@ -4697,6 +4718,7 @@ def reply_interview(task_id: str, req: InterviewReply):
                 status_code=400,
                 detail=f"Task '{task_id}' does not have a pending interview",
             )
+        _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "resuming triage for this task")
         if is_egm_spec(meta) and not meta.get("approved_at"):
             if _automation_actor(_spec_actor(None)):
@@ -4793,6 +4815,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
         task = _read_task(cursor, task_id)
         meta = _editable_task_metadata(task)
 
+        _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "recovering this task")
         pending_spec = is_egm_spec(meta) and not meta.get("approved_at")
         spec_phase = meta.get("triage_phase")
@@ -5507,6 +5530,7 @@ def approve_task(task_id: str, req: TaskApproveRequest | None = None):
         task = _read_task(cursor, task_id)
         meta = _editable_task_metadata(task)
 
+        _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "approving this task")
 
         egm = is_egm_spec(meta)
@@ -5592,6 +5616,7 @@ def reject_task(task_id: str, req: TaskRejectRequest):
         task = _read_task(cursor, task_id)
         meta = _editable_task_metadata(task)
 
+        _require_legacy_retry_allowed()
         _require_checkout_provisioned(meta, "requesting a revision of this task")
 
         _require_spec_gate(task, meta, req, actor)

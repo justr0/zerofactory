@@ -106,7 +106,7 @@ the way to requeue it, whether or not the request carries
 `worker_execution_id` (the row's current ID is used, and a supplied value must
 match it); agents keep sending theirs. Any other teardown refusal, such as the
 pending-outcome guard, answers 409 with its own message instead of a server
-error.
+error. Recover also cannot override the legacy checkout guard.
 Existing lanes, session history and auto-merge badges do not prove activity
 or merge readiness; **Check PR** asks the operator to verify GitHub state.
 
@@ -253,6 +253,32 @@ stateDiagram-v2
 Runs every `DISPATCH_INTERVAL_SECONDS = 30` in the gateway background thread
 (`_dispatcher_loop`) and on demand (API `move`, watchdog cron). A cross-process file lock makes
 concurrent cycles skip safely.
+
+### Legacy checkout safety
+
+Activation is a separate, owner-approved, one-way installation change after
+all old-version dispatcher, dashboard, and CLI writers are stopped and drained.
+The installation records activation under the shared Hermes home at
+`zerofactory-stop-markers/legacy-checkout-fence`. Installation and upgrade do
+not activate the guard; until activation, the normal paths below are unchanged.
+Changing task metadata, board settings, repository alias, or worker backend
+cannot disable the guard or grant writer access.
+
+Once active, ordinary legacy workers do not start. Automatic retries and
+runnable transitions such as **Recover** and **Move to Todo** are refused;
+existing holds stay in place. Do not refresh, resolve conflicts, package, or
+remove an existing legacy checkout. This applies to known exposure and unknown
+checkout history alike. A process exit, Hermes interrupt, idle or ended session
+snapshot, or task hold is not proof of writer revocation. Zero Factory does
+not revoke Hermes access. Task and read-only PR status checks remain available;
+a terminal PR does not authorize checkout removal.
+
+The [native lane](../README.md#native-tasks-on-the-zero-factory-board) continues
+using its own broker to seal and drain the builder before allowing packaging.
+Publication still requires exact-artifact approval. For the designated review
+of a published native package, dispatch records its single launch attempt
+before provisioning a separate fresh checkout in that same dispatch. A failed
+or interrupted attempt is not resumed, and the checkout is never reused.
 
 ```mermaid
 flowchart TD
