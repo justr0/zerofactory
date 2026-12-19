@@ -366,6 +366,16 @@ the native checkout for use as a legacy worktree. The account's native
 checkout reservations persist after reboot; a reservation does not make
 an old broker binding valid on the new boot.
 
+Keep the native checkout, private broker state, and delegated cgroup available
+until retirement succeeds. Put the checkout and state outside directories that
+temporary-file cleanup can remove. If the original broker state is missing,
+retirement refuses even if the board records the job as drained. Keep the task
+on human hold rather than recreating broker state or retrying the checkout.
+
+After retiring an unpublished job, record why it is being closed and run
+`hermes zerofactory move <task_id> done --actor user --no-pr` to close its board
+task without creating a PR.
+
 To send a package for human-gated review, first fetch the target branch in
 the board's trusted repository and run:
 
