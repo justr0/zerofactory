@@ -41,7 +41,11 @@ from .process_manager import (
 
 from .state_machine import transition_task
 from .worker_handoff import WORKER_LOG_DISPATCH_SEPARATOR
-from .worktree import _PENDING_CHECKOUT_ADD
+from .worktree import (
+    _PENDING_CHECKOUT_ADD,
+    _PENDING_PRECOMMIT_FAILURE,
+    _resume_precommit_failure,
+)
 
 
 def _canonical_path(path: str | Path | None) -> Path | None:
@@ -1474,6 +1478,23 @@ def reap_active_workers(
 ) -> int:
     """Check running tasks and reap finished, crashed, or stuck worker processes."""
     marker_db_path = database_path_for_connection(cursor.connection, fallback=db_path)
+    conn = cursor.connection
+    reaped = 0
+    # Resolve committed gate receipts before ordinary reaping can open a
+    # writer. Never interpret a rejected gate as an orphan or worker timeout.
+    if not conn.in_transaction:
+        rows = cursor.execute(
+            "SELECT * FROM tasks WHERE metadata LIKE ?",
+            (f'%"{_PENDING_PRECOMMIT_FAILURE}"%',),
+        ).fetchall()
+        for row in rows:
+            if str(row["id"]) in excluded_task_ids:
+                continue
+            meta = _parse_task_metadata(row["metadata"])
+            if _PENDING_PRECOMMIT_FAILURE in meta and _resume_precommit_failure(
+                cursor, row, meta, marker_db_path, now
+            ):
+                reaped += 1
     timeout_snapshot_columns = (
         "status",
         "assignee",
@@ -1509,11 +1530,9 @@ def reap_active_workers(
     timeout_snapshot_where = "id IS ? AND " + " AND ".join(
         f"{column} IS ?" for column in timeout_snapshot_columns
     )
-    reaped = 0
 
     task_timeout = _d().get_task_timeout_seconds(cursor)
     inactivity_timeout = _d().get_inactivity_timeout_seconds(cursor)
-    conn = cursor.connection
 
     for row in running_rows:
         task_id = str(row["id"])
@@ -1527,6 +1546,8 @@ def reap_active_workers(
             else ""
         )
         meta = _parse_task_metadata(row["metadata"])
+        if _PENDING_PRECOMMIT_FAILURE in meta:
+            continue
         if row_status == "triage" and meta.get("last_recovered_at") is not None:
             continue  # Recover can preserve an ongoing session in the triage queue.
         metadata_pid = meta.get("worker_pid")
@@ -2929,6 +2950,14 @@ def reap_stuck_tasks(
                                 "snapshot_metadata", _row["metadata"]
                             )
                             _meta = _parse_task_metadata(original_metadata)
+                            if _PENDING_PRECOMMIT_FAILURE in _meta:
+                                deferred_tasks.append(
+                                    {
+                                        "id": t_id,
+                                        "reason": "Deterministic gate retry awaiting worker teardown",
+                                    }
+                                )
+                                continue
                             metadata_pid = _meta.get("worker_pid")
                             column_pid = item.get(
                                 "snapshot_worker_pid_column", _row["worker_pid"]

@@ -33,7 +33,12 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
-from .process_manager import database_path_for_connection
+from .process_manager import (
+    WorkerTeardownUnconfirmed,
+    _identity_matches_database,
+    _identity_pid,
+    database_path_for_connection,
+)
 from .state_machine import transition_task
 from .worktree_provision import (
     CheckoutAddIntent,
@@ -277,6 +282,7 @@ def resolve_task_repo_path(
 
 
 _PENDING_CHECKOUT_ADD = "pending_checkout_add"
+_PENDING_PRECOMMIT_FAILURE = _paths._PENDING_PRECOMMIT_FAILURE
 _REVIEW_CAP_CHECKOUT = "review_cap_checkout"
 _CheckoutRepositoryBinding = tuple[str | None, str | None, tuple | None]
 _CHECKOUT_OWNER_COLUMNS = (
@@ -1453,6 +1459,8 @@ def _confirm_packaging_worker_stop(
     expected_row: sqlite3.Row | dict[str, Any],
     meta: dict[str, Any],
     db_path: Path | None,
+    *,
+    require_target: bool = False,
 ) -> bool:
     from .scheduler import (
         _has_confirmed_reaped_builder,
@@ -1469,19 +1477,41 @@ def _confirm_packaging_worker_stop(
     ):
         return False
     if _has_confirmed_reaped_builder(expected_row, meta):
-        from .process_manager import database_path_for_connection
-
         if not _has_registered_worker_for_db(
             expected_row["id"],
             db_path.resolve() if db_path else database_path_for_connection(cursor.connection),
         ):
             return True
+    if require_target:
+        identity = meta.get("worker_process_identity")
+        execution = meta.get("worker_execution_id")
+        if (
+            not isinstance(execution, str)
+            or not execution
+            or not _identity_matches_database(identity, db_path)
+        ):
+            return False
+        pid = _identity_pid(identity)
+        if any(
+            evidence is not None and evidence != pid
+            for evidence in (expected_row["worker_pid"], meta.get("worker_pid"))
+        ) or any(
+            isinstance(session, dict)
+            and session.get("status") == "ongoing"
+            and (
+                session.get("pid") != pid
+                or session.get("worker_execution_id") not in (None, execution)
+            )
+            for session in meta.get("sessions") or ()
+        ):
+            return False
     return _stop_polled_review_worker(
         cursor,
         expected_row,
         "package.failure",
         require_target=(
-            not _has_detached_worker_fields(expected_row, meta)
+            require_target
+            or not _has_detached_worker_fields(expected_row, meta)
             or _has_unresolved_worker_evidence(expected_row, meta, db_path)
         ),
     )
@@ -1523,6 +1553,7 @@ def _transition_retry(
     *,
     worker_snapshot: dict[str, Any] | None,
     expected_assignee: str | None = None,
+    finalize_worker_session: bool = False,
 ) -> None:
     """Transition within the transaction and ownership scope set by the caller."""
     guarded = worker_snapshot is not None
@@ -1539,6 +1570,7 @@ def _transition_retry(
         worker_execution_id=meta.get("worker_execution_id") if guarded else None,
         expected_assignee=expected_assignee,
         caller_managed_transaction=guarded,
+        finalize_worker_session=finalize_worker_session,
     )
 
 
@@ -3918,94 +3950,231 @@ def _handle_precommit_failure(
     expected_row: sqlite3.Row | dict[str, Any] | None = None,
     db_path: Path | None = None,
 ) -> None:
-    """Handle deterministic precommit check failure before git commit/push."""
-    max_retries = int(os.environ.get("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3"))
+    """Account for a rejected gate once, without releasing an unconfirmed writer."""
+    from .scheduler import _has_pending_worker_outcome, _lock_packaging_snapshot
 
+    conn = cursor.connection
+    if expected_row is not None and (
+        conn.in_transaction
+        or expected_row["id"] != task_id
+        or not _matches_validated_checkout(
+            expected_row["workspace_path"], workspace_path
+        )
+    ):
+        return
+    try:
+        meta = _load_retry_metadata(cursor, task_id, expected_row)
+        if _has_pending_worker_outcome(meta):
+            return
+        retries = int(meta.get("precommit_retries", 0)) + 1
+        snippet = err_output.strip()[-1500:]
+        if expected_row is not None and not _confirm_packaging_worker_stop(
+            cursor, expected_row, meta, db_path
+        ):
+            # Commit the result and accounting together against the original
+            # gate snapshot, not whatever task now happens to have this ID.
+            with conn:
+                if _lock_packaging_snapshot(cursor, expected_row) is None:
+                    return
+                meta["precommit_retries"] = retries
+                meta["last_precommit_error"] = err_output[:2500]
+                meta[_PENDING_PRECOMMIT_FAILURE] = {
+                    "owner": _precommit_failure_owner(expected_row, meta),
+                    "snippet": snippet,
+                    "cleanup_timeout": code == -1,
+                }
+                cursor.execute(
+                    "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(meta), now, task_id),
+                )
+                cursor.execute(
+                    "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                    "VALUES (?, 'dispatcher', 'precommit_retry_deferred', ?, ?)",
+                    (
+                        task_id,
+                        "Deterministic gate rejected packaging; retry is waiting for "
+                        "confirmed worker teardown.",
+                        now,
+                    ),
+                )
+            return
+
+        meta["precommit_retries"] = retries
+        meta["last_precommit_error"] = err_output[:2500]
+        _route_precommit_failure(
+            cursor, task_id, workspace_path, snippet, now, code, meta, expected_row
+        )
+    except sqlite3.Error as exc:
+        if expected_row is None:
+            raise
+        _log.warning("Task %s could not record precommit retry: %s", task_id, exc)
+
+
+def _precommit_failure_owner(
+    row: sqlite3.Row | dict[str, Any], meta: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "row": {
+            key: row[key]
+            for key in (*_CHECKOUT_OWNER_COLUMNS, "created_at")
+            if key in row.keys()
+        },
+        "metadata": {
+            key: meta.get(key)
+            for key in (
+                "worker_execution_id",
+                "worker_process_identity",
+                "worker_pid",
+                "session_id",
+                "started_at",
+                "spawning_at",
+                "last_recovered_at",
+                "awaiting_pr",
+                "precommit_retries",
+                "last_precommit_error",
+                "orchestrator_recovery_count",
+            )
+        },
+    }
+
+
+def _resume_precommit_failure(
+    cursor: sqlite3.Cursor,
+    row: sqlite3.Row,
+    meta: dict[str, Any],
+    db_path: Path,
+    now: int,
+) -> bool:
+    """Resume only the rejection that still owns this task and worker."""
+    receipt = meta[_PENDING_PRECOMMIT_FAILURE]
+    if not isinstance(receipt, dict) or receipt.get(
+        "owner"
+    ) != _precommit_failure_owner(row, meta):
+        return False
+    try:
+        # The receipt itself is not evidence of an attached worker.
+        del meta[_PENDING_PRECOMMIT_FAILURE]
+        if not _confirm_packaging_worker_stop(
+            cursor, row, meta, db_path, require_target=True
+        ):
+            return False
+        meta.update(
+            {
+                _PENDING_PRECOMMIT_FAILURE: None,
+                "legacy_packaging_worker_detached": None,
+                "worker_teardown_unconfirmed": None,
+                "spawning_at": None,
+            }
+        )
+        return _route_precommit_failure(
+            cursor,
+            row["id"],
+            row["workspace_path"],
+            receipt["snippet"],
+            now,
+            -1 if receipt["cleanup_timeout"] else 0,
+            meta,
+            row,
+        )
+    except (sqlite3.Error, WorkerTeardownUnconfirmed) as exc:
+        _log.warning("Task %s could not resume precommit retry: %s", row["id"], exc)
+        return False
+
+
+def _route_precommit_failure(
+    cursor: sqlite3.Cursor,
+    task_id: str,
+    workspace_path: str | None,
+    snippet: str,
+    now: int,
+    code: int,
+    meta: dict[str, Any],
+    expected_row: sqlite3.Row | dict[str, Any] | None,
+) -> bool:
     from .scheduler import (
         _lock_packaging_snapshot,
         _owns_committed_snapshot,
         _review_poll_snapshot,
     )
 
+    max_retries = int(os.environ.get("ZEROFACTORY_MAX_PRECOMMIT_RETRIES", "3"))
+    retries = meta["precommit_retries"]
     conn = cursor.connection
     guarded = expected_row is not None
-    try:
-        if guarded and expected_row["id"] != task_id:
-            return
-        meta = _load_retry_metadata(cursor, task_id, expected_row)
-        if guarded and not _confirm_packaging_worker_stop(
-            cursor, expected_row, meta, db_path
+
+    # A timeout may leave partial build output. Clean it after confirming
+    # the worker stopped but before taking the SQLite writer lock.
+    if retries <= max_retries and code == -1 and workspace_path:
+        if guarded and (
+            not _matches_validated_checkout(
+                expected_row["workspace_path"], workspace_path
+            )
+            or not _owns_committed_snapshot(conn, *_review_poll_snapshot(expected_row))
         ):
-            return
-
-        retries = int(meta.get("precommit_retries", 0)) + 1
-        meta["precommit_retries"] = retries
-        meta["last_precommit_error"] = err_output[:2500]
-
-        # A timeout may leave partial build output. Clean it after confirming
-        # the worker stopped but before taking the SQLite writer lock.
-        if retries <= max_retries and code == -1 and workspace_path:
-            if guarded and (
-                not _matches_validated_checkout(
-                    expected_row["workspace_path"], workspace_path
+            return False
+        stale_build = Path(workspace_path) / "build"
+        try:
+            if stale_build.exists():
+                shutil.rmtree(stale_build)
+                _log.info(
+                    "Task %s: cleared stale %s after precommit timeout",
+                    task_id,
+                    stale_build,
                 )
-                or not _owns_committed_snapshot(
-                    conn, *_review_poll_snapshot(expected_row)
-                )
-            ):
-                return
-            stale_build = Path(workspace_path) / "build"
-            try:
-                if stale_build.exists():
-                    shutil.rmtree(stale_build)
-                    _log.info(
-                        "Task %s: cleared stale %s after precommit timeout", task_id, stale_build
-                    )
-            except OSError as exc:
-                _log.warning(
-                    "Task %s: failed to clear stale build dir %s: %s", task_id, stale_build, exc
-                )
-
-        snippet = err_output.strip()[-1500:]
-        reason = None
-        if retries > max_retries:
-            reason = f"Deterministic precommit failed after {max_retries} attempts"
-            meta["blocked_reason"] = reason
-            status, assignee, purpose = _retry_exhausted_destination(meta, "for inspection")
-            if status == "todo":
-                meta.pop("awaiting_pr", None)
-            action = "precommit_failed"
-            details = f"{reason}. Moved to {status} {purpose}."
-            comment = (
-                "🚨 **Deterministic Precommit Failed**: Execution of `.zerofactory/precommit.sh` "
-                f"failed after {max_retries} attempts.\n\n```\n{snippet}\n```\n"
-                f"Moved task to **{status}** {purpose}."
-            )
-        else:
-            # Builder work again, not the packaging phase.
-            meta.pop("awaiting_pr", None)
-            status, assignee = "todo", "zf-builder"
-            action = "precommit_failed_retry"
-            details = (
-                f"Deterministic precommit failed (attempt {retries}/{max_retries}); routing back to zf-builder"
-            )
-            comment = (
-                f"🚨 **Deterministic Precommit Failed** (Attempt {retries}/{max_retries})\n\n"
-                f"Execution of `.zerofactory/precommit.sh` failed with output:\n```\n{snippet}\n```\n"
-                "Please fix the formatting, build, or test failures and mark done."
+        except OSError as exc:
+            _log.warning(
+                "Task %s: failed to clear stale build dir %s: %s",
+                task_id,
+                stale_build,
+                exc,
             )
 
-        with conn if guarded else nullcontext():
-            if guarded and _lock_packaging_snapshot(cursor, expected_row) is None:
-                return
-            _transition_retry(
-                cursor, task_id, status, assignee, reason, meta,
-                worker_snapshot=dict(expected_row) if guarded else None,
-            )
-            _record_retry_activity(
-                cursor, task_id, now, action, details, comment, warn_on_comment_error=True,
-            )
-    except sqlite3.Error as exc:
-        if not guarded:
-            raise
-        _log.warning("Task %s could not record precommit retry: %s", task_id, exc)
+    reason = None
+    if retries > max_retries:
+        reason = f"Deterministic precommit failed after {max_retries} attempts"
+        meta["blocked_reason"] = reason
+        status, assignee, purpose = _retry_exhausted_destination(meta, "for inspection")
+        action = "precommit_failed"
+        details = f"{reason}. Moved to {status} {purpose}."
+        comment = (
+            "🚨 **Deterministic Precommit Failed**: Execution of `.zerofactory/precommit.sh` "
+            f"failed after {max_retries} attempts.\n\n```\n{snippet}\n```\n"
+            f"Moved task to **{status}** {purpose}."
+        )
+    else:
+        status, assignee = "todo", "zf-builder"
+        action = "precommit_failed_retry"
+        details = f"Deterministic precommit failed (attempt {retries}/{max_retries}); routing back to zf-builder"
+        comment = (
+            f"🚨 **Deterministic Precommit Failed** (Attempt {retries}/{max_retries})\n\n"
+            f"Execution of `.zerofactory/precommit.sh` failed with output:\n```\n{snippet}\n```\n"
+            "Please fix the formatting, build, or test failures and mark done."
+        )
+
+    resuming = _PENDING_PRECOMMIT_FAILURE in meta
+    if status == "todo" or resuming:
+        meta["awaiting_pr"] = None
+
+    with conn if guarded else nullcontext():
+        if guarded and _lock_packaging_snapshot(cursor, expected_row) is None:
+            return False
+        _transition_retry(
+            cursor,
+            task_id,
+            status,
+            assignee,
+            reason,
+            meta,
+            worker_snapshot=dict(expected_row) if guarded else None,
+            finalize_worker_session=resuming,
+        )
+        _record_retry_activity(
+            cursor,
+            task_id,
+            now,
+            action,
+            details,
+            comment,
+            warn_on_comment_error=True,
+        )
+    return True

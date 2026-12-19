@@ -182,6 +182,7 @@ Zero Factory organizes work into **Project Boards** that contain one or more equ
 | `sessions[]` | worker spawner / reaper | Per-handoff session log (`ongoing` → `finished`/`aborted`/`timed_out`/`failed`) |
 | `worker_failure_retries`, `last_worker_failure` | reaper | Crash/timeout retry budget (`DEFAULT_MAX_WORKER_RETRIES = 3`) |
 | `precommit_retries`, `last_precommit_error` | `_handle_precommit_failure` | Precommit gate retry budget (max 3) |
+| `pending_precommit_failure` | `_handle_precommit_failure`; cleared by the dispatcher reaper | Recorded gate rejection awaiting confirmed teardown of the worker that owns the attempt; does not authorize a retry |
 | `conflict_retries` | conflict handlers | Merge-conflict retry budget (`ZEROFACTORY_MAX_CONFLICT_RETRIES = 3`) |
 | `processed_review_comment_ids`, `last_reviewed_commit`, `review_round`, `commit_review_count`, `review_cap_reached` | step-3 review routing | Review-round bookkeeping, cumulative per PR across rework commits; Recover used to release an operator hold still applies the existing cap to deferred feedback |
 | `permanently_blocked`, `blocked_reason` | reaper / dispatcher | Hard-stop marker + human-readable cause (display only) |
@@ -414,7 +415,7 @@ flowchart TD
 
 - Agent `move running` / `move done` reports are accepted only when their execution ID matches the currently dispatched worker and the task is still `running` under that agent. The API serializes this ownership check with dispatcher claims/recovery; matching an assignee role alone is insufficient. A tracked worker's same-status `running` report is a pure ownership acknowledgement — it returns `outcome: moved` without writing task state or metadata, so the reviewer prompt's pre-GitHub-write dispatch probe never resets the live worker's failure-retry budget. The CLI resolves the reported ID as `--execution-id` > `ZEROFACTORY_WORKER_EXECUTION_ID` > the newest complete dispatch header among the reporting session's user messages (`HERMES_SESSION_ID`, read-only from the actor profile's own `state.db`; `human`, `unassigned` and unknown actors resolve nothing before any file is probed, and the scan pages past malformed header candidates). Only a header at the very top of a user message counts. The session id is the caller's own context, not an authenticated identity — what gates the report is the token match plus the route's ownership checks. Missing or stale execution identity is recorded as `move_rejected` without changing task state or metadata.
 - Native protected-write observers use the hook's session ID, not gateway environment variables. The worker profile's first stored user prompt and session workspace must match a private dispatcher launch record in the shared Hermes logs. That record selects the board database; the observer rechecks the running task's assignee and execution in the same transaction that records the sanitized comment and activity. The session, turn and tool-call IDs distinguish a new write from a replay. Desktop delivery is best-effort after commit, and the observers never grant approval or change task state.
-- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists. Stalled packaging therefore releases its slot; healthy deterministic packaging gets that grace window to proceed.
+- Workerless `running` rows, including `awaiting_pr` packaging rows, recover after `ZEROFACTORY_SPAWN_GRACE_SECONDS` (default **180s**) if no process, live PID, or ongoing session exists and no gate rejection is awaiting teardown. Stalled packaging without a pending rejection releases its slot; healthy deterministic packaging gets that grace window to proceed.
 - Manual recovery requeues without signaling a live worker process group. In the same transaction, Recover retires any pending accepted-PR handoff without removing the PR link or worker identity. The scheduler reaps tracked exited children and checks each validated previous group once per unchanged task snapshot. Live or unconfirmed recovered workers still occupy an LLM slot. When the groups are gone, stale markers are cleared before replacement. The reaper checks that the scanned task still owns the worker under the same SQLite writer lock used by Recover before stopping residual descendants.
 - A recovered reviewer stays queued for PR polling instead of being respawned. Polling happens before any reviewer restart and the orphan marker persists through polls with no verdict until feedback routes the task or ownership changes.
 - Stuck detection: `running > 3600s` (`ZEROFACTORY_TASK_TIMEOUT_SECONDS`) **or**
@@ -476,10 +477,14 @@ flowchart LR
     B --> T["phase: test<br/>pytest with pinned test stack<br/>self-bootstrapping, no unittest fallback"]
     T --> P{"exit 0?"}
     P -->|yes| OK["staged, packaging continues"]
-    P -->|no| R{"precommit_retries++"}
-    R -->|"within limit (3)"| FIX["zf-builder session:<br/>failure output + fix loop"]
+    P -->|no| R["Record gate rejection and charge one retry"]
+    R --> TORN{"Worker teardown confirmed?"}
+    TORN -->|no| WAIT["Stay in packaging; record pending retry and task activity"]
+    WAIT -->|"reaper confirms teardown for the same attempt"| ROUTE{"Retry budget remaining?"}
+    TORN -->|yes| ROUTE
+    ROUTE -->|"within limit (3)"| FIX["zf-builder session:<br/>failure output + fix loop"]
     FIX --> F
-    R -->|"over limit"| BLOCK["blocked for inspection"]
+    ROUTE -->|"over limit"| BLOCK["Recovery or human inspection"]
 ```
 
 - **Self-bootstrapping**: missing `ruff` or the pinned test stack (`pytest==9.0.3`,
@@ -489,9 +494,20 @@ flowchart LR
   (the suite is pytest-based; fallback produced bogus collection errors).
 - Setup for a repository: dashboard per-repo cards/banners or `hermes zerofactory setup-repo --board <slug> [--repo <alias>]` files a P0 task
   (§13) that generates the repository's `.zerofactory/precommit.sh` script.
-- Failure handling: `_handle_precommit_failure` records `precommit_retries` +
-  `last_precommit_error`, re-spawns `zf-builder` with the exact output (≤ 3 retries), then
-  blocks the task for human inspection.
+- Failure handling: A precommit or anti-slop rejection charges `precommit_retries` once
+  and records `last_precommit_error`. If worker teardown cannot be confirmed, the task
+  stays in packaging and records `pending_precommit_failure` with a task activity entry.
+  Only after the reaper confirms teardown for the same attempt does it route the saved
+  failure through the usual retry or exhaustion policy, without rerunning the gate or
+  charging the same rejection again. The builder gets the saved diagnostic only when
+  the retry actually routes.
+- While the receipt is pending, Recover, Move, Stop, task deletion, deletion of the
+  containing board, and task edits to ownership, metadata, or target repositories
+  return HTTP 409. The receipt itself is dispatcher-managed; clients cannot set it.
+  The dashboard says the worker stop or transition is unconfirmed and points to the
+  task activity. When `hermes zerofactory check-stuck --reap` encounters the receipt,
+  it reports **Deterministic gate retry awaiting worker teardown** instead of reaping
+  the task as stuck; it does not bypass the teardown check.
 - **Deterministic Anti-Slop Gate** (`dispatcher/slop_gate.py`, `run_deterministic_slop_gate`):
   runs immediately after `.zerofactory/precommit.sh` in `packaging` (0 LLM tokens, skippable via
   `ZEROFACTORY_SKIP_SLOP_GATE=1`). Scans added `+` lines (including untracked files) and bounces
@@ -608,7 +624,7 @@ stateDiagram-v2
 ```
 
 - **Agent** `move done` (actor `zf-*`): only the current dispatcher-tracked execution may report completion; stale/untracked reports are rejected. A valid builder completion → the task stays **`running`** with `awaiting_pr` → packaging pipeline → `todo` + reviewer. `done` appears only after merge/close/human close.
-- **Workerless recovery**: `running` tasks with no process, live PID, or ongoing session recover to `todo` after the spawn grace even if `awaiting_pr` is set. A recovered reviewer remains eligible for PR verdict polling before any reviewer worker can be started.
+- **Workerless recovery**: `running` tasks with no process, live PID, ongoing session, or pending gate rejection recover to `todo` after the spawn grace even if `awaiting_pr` is set. A recovered reviewer remains eligible for PR verdict polling before any reviewer worker can be started.
 - **Human** `move done` (actor `user`): **terminal** — without a linked PR,
   requires `--no-pr` in the CLI, `no_pr: true` in the API, or confirmation in the dashboard (including drag-and-drop). It aborts sessions,
   stops the worker, and if a PR is open sets `close_pr` so the next cycle

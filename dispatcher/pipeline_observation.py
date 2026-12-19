@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 if __package__ == "dispatcher":
-    from paths import get_zerofactory_stop_marker_root
+    from paths import _PENDING_PRECOMMIT_FAILURE, get_zerofactory_stop_marker_root
 else:
-    from ..paths import get_zerofactory_stop_marker_root
+    from ..paths import _PENDING_PRECOMMIT_FAILURE, get_zerofactory_stop_marker_root
 
 DIGEST_FIELDS = (
     "id",
@@ -81,6 +81,7 @@ def approved_park(row: Mapping[str, Any]) -> bool:
             for k in (
                 "pending_worker_transition",
                 "pending_worker_timeout",
+                _PENDING_PRECOMMIT_FAILURE,
                 "reviewer_handoff_worker_stop_unconfirmed",
                 "worker_teardown_unconfirmed",
             )
