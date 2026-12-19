@@ -3604,7 +3604,16 @@ class TestWithheldMergeVerdictStaysAtGate:
             is_actionable_review_comment(comment, builder_assignee="zf-builder") is True
         )
 
-    def test_parked_task_is_not_sent_back_to_builder(self, db_path: Path):
+    @pytest.mark.parametrize(
+        "body",
+        [
+            WITHHELD_MERGE_REVIEW,
+            WITHHELD_MERGE_REVIEW
+            + "\n\nThis replaces PR #219 (head `2b8d109e`, changes requested in review 6419647685).",
+        ],
+        ids=["original", "historical-review-citation"],
+    )
+    def test_parked_task_is_not_sent_back_to_builder(self, db_path: Path, body: str):
         task_id = "t-withheld-merge"
         _seed_approval_task(
             db_path,
@@ -3623,7 +3632,7 @@ class TestWithheldMergeVerdictStaysAtGate:
         )
 
         mock_stop, mock_remove = _run_approval_polls(
-            db_path, n=2, comments=[self._review(WITHHELD_MERGE_REVIEW)]
+            db_path, n=2, comments=[self._review(body)]
         )
 
         with sqlite3.connect(str(db_path)) as conn:
