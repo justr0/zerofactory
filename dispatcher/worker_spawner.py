@@ -39,6 +39,7 @@ from .process_manager import (
     terminate_worker_process,
     worker_identity_capture_supported,
 )
+from . import legacy_checkout_fence as _legacy_fence
 from . import review_cap_arbitration as _cap_arb
 
 if __package__ == "dispatcher":
@@ -439,8 +440,15 @@ def spawn_agent_worker(
     db_path: str | Path | None = None,
     *,
     native_review: _NativeReviewPublication | None = None,
+    _fresh_review: _legacy_fence._FreshNativeReview | None = None,
 ) -> tuple[int | None, str | None]:
     """Spawn an isolated hermes worker subprocess for the assigned specialist agent."""
+    if _legacy_fence.active() and (
+        assignee != "zf-reviewer"
+        or _fresh_review is None
+        or not _fresh_review.consume(task_id, native_review, workspace_path)
+    ):
+        raise WorkerSpawnRejected(_legacy_fence.REFUSAL)
     steps = StepTracker(task_id)
     steps.start("worker.spawn", f"agent={assignee}")
     if os.environ.get("ZEROFACTORY_SKIP_WORKER_SPAWN"):

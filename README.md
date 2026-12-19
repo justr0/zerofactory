@@ -58,7 +58,7 @@ graph TD
 | **Isolated Git Worktrees** | Every task runs in its own dedicated Git worktree (`~/.zerofactory/workspaces/<board>/worktrees/<task_id>`). Sibling repositories on the board check out side-by-side. Agents never touch `main` directly. |
 | **Thematic Continuous Review** | Layered code review capping at 2 focused rounds (Correctness & Tests → Verification & Polish), then, only with `ZEROFACTORY_REVIEW_CAP_ARBITRATION=1` and a `zf-gatekeeper` profile installed, arbitration by the gatekeeper (fix / merge / escalate). A park at the cap waits on a person and holds through PR conflicts and stale GitHub review state. The dispatcher can record reviewer approval even while an earlier request-changes review still stands; that does not mean the current PR is ready to merge. The arbitration deadline uses GitHub's timestamp for the request comment, never the host clock. |
 | **Deterministic Precommit Gate** | Standardized format ➔ build ➔ test pipeline (`.zerofactory/precommit.sh`) ensuring zero broken builds or lint errors before PRs. |
-| **Self-Healing & Autonomous Recovery** | 3-tier fault tolerance: deterministic process reaper recovers dead/orphaned tasks (0 tokens), `zf-orchestrator` diagnoses failure logs to auto-recover with advice (strictly capped at 1 attempt), and human operators retain full override control via CLI and web UI. |
+| **Self-Healing & Autonomous Recovery** | 3-tier fault tolerance: deterministic process reaping (0 tokens), diagnosis by `zf-orchestrator` (at most 1 attempt), and human review through the CLI and web UI. Recovery does not override checkout safety. |
 | **OpenWiki Context Optimization** | Machine-readable architecture wiki (`openwiki/`) that slashes agent context bloat and exploratory tool calls by 30–40%. |
 | **Mem0 Vector Memory Substrate** | Hybrid semantic vector memory powered by Mem0 + embedded Qdrant with dual embedder support (FastEmbed 100% local ONNX CPU or OpenAI). Auto-extracts repository lessons upon task completion / PR merge, with dual-write to `kanban.db` SQLite. |
 | **Durable Kanban Storage** | Embedded SQLite backend with Write-Ahead Logging (`WAL` mode) and a glassmorphic web dashboard UI. |
@@ -143,9 +143,10 @@ on GitHub before merging.
 Use **Move to Human** on a task with a linked open PR to pause review-driven
 work, even without entering a reason. Neither reviewer approval nor a request
 for changes releases the hold. Use **Move to Todo** or **Recover** to release
-it. Deferred feedback for the same PR head is handled before new builder work
-starts and still counts toward the PR's review cap. If the head advanced while
-held, the release queues a fresh review instead of replaying the old verdict.
+it when checkout safety permits. Deferred feedback for the same PR head is
+handled before new builder work starts and still counts toward the PR's review
+cap. If the head advanced while held, the release queues a fresh review instead
+of replaying the old verdict.
 
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
@@ -165,6 +166,29 @@ if a previously mirrored numeric ID of the same type still lacks a confirmed
 node ID; once the IDs are paired, partial REST responses do not hold up new
 feedback. Mirroring keeps successfully read pages when a later page fails;
 arbitration verdicts still require a complete conversation read.
+
+### Legacy checkout safety
+
+Installing or upgrading Zero Factory does not activate this guard. Activation
+is a separate, one-way installation change: obtain owner approval and stop
+and drain all old-version dispatcher, dashboard, and CLI writers first. Until
+activation, legacy behavior is unchanged. Board settings and task edits cannot
+turn the guard off.
+
+Once active, ordinary legacy workers do not start. Zero Factory refuses
+**Recover**, runnable moves such as **Move to Todo**, and packaging, changes,
+or removal of existing legacy checkouts. Existing holds stay in place. A
+Hermes interrupt, idle or ended session, missing PID, or human hold does not
+prove that Hermes can no longer write. The guard does not revoke Hermes access
+or certify an existing checkout, even if it looks clean or its history is
+unknown.
+
+Leave guarded checkouts in place. Task status and read-only PR checks remain
+available. The [native lane](#native-tasks-on-the-zero-factory-board) still
+packages through its own broker, which seals and drains the builder before
+admitting the packager. Publication still requires explicit approval of the
+exact artifact. The published PR's designated reviewer gets one launch
+attempt in a separately provisioned fresh checkout, never a retry in place.
 
 ### Standalone dashboard and external worker adapter
 
