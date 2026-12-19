@@ -13,6 +13,7 @@ from contextlib import ExitStack, closing
 from contextvars import copy_context
 from hashlib import sha256
 from pathlib import Path
+from subprocess import CalledProcessError, SubprocessError
 from threading import Thread
 from typing import Annotated, Any
 
@@ -29,7 +30,7 @@ from pydantic import BeforeValidator
 try:
     from ...dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from ...dispatcher.native_lane import native_owned
-    from ...dispatcher.worktree import _native_review_publication
+    from ...dispatcher.worktree import _native_review_publication, _review_git_output
     from ...dispatcher.process_manager import (
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
@@ -38,7 +39,7 @@ try:
 except ImportError:
     from dispatcher.github_pr import NATIVE_REVIEW_VERDICTS, verify_native_review
     from dispatcher.native_lane import native_owned
-    from dispatcher.worktree import _native_review_publication
+    from dispatcher.worktree import _native_review_publication, _review_git_output
     from dispatcher.process_manager import (  # type: ignore
         WorkerTeardownUnconfirmed,
         database_path_for_connection,
@@ -72,6 +73,9 @@ except (ImportError, ValueError):
 
 try:
     from ...dispatcher.block_reason import (
+        _LEGACY_REVIEW_CAP_CHECKOUT,
+        _OPERATOR_PR_REVIEW,
+        _legacy_operator_review_hold,
         _legacy_review_checkout_retired,
         _take_legacy_review_cap_checkout,
         keeps_block_reason,
@@ -84,6 +88,9 @@ try:
     )
 except (ImportError, ValueError):
     from dispatcher.block_reason import (  # type: ignore
+        _LEGACY_REVIEW_CAP_CHECKOUT,
+        _OPERATOR_PR_REVIEW,
+        _legacy_operator_review_hold,
         _legacy_review_checkout_retired,
         _take_legacy_review_cap_checkout,
         keeps_block_reason,
@@ -232,6 +239,7 @@ _TASK_INTENT_METADATA = frozenset(
         "legacy_review_park_pr",
         "manual_close_renewal_pr",
         "operator_pr_hold",
+        _OPERATOR_PR_REVIEW,
         "pending_review_builder_route",
         "pending_review_park_cleanup",
         "pr_conflict_checkout_journal",
@@ -1383,6 +1391,20 @@ def stop_task_session(
             meta = {}
 
         _require_checkout_provisioned(meta, "stopping this task")
+        legacy_review_hold = not meta.get(
+            "operator_pr_hold"
+        ) and _legacy_operator_review_hold(cursor, task_id, task, meta)
+        if to_status == "todo" and (_OPERATOR_PR_REVIEW in meta or legacy_review_hold):
+            raise HTTPException(
+                409, "Release the PR hold with Move to Todo or Recover."
+            )
+        retired_review_keys = {}
+        if legacy_review_hold:
+            old_keys = set(meta)
+            _record_operator_pr_review(
+                cursor, task_id, task, meta, actor="user", now=now
+            )
+            retired_review_keys = dict.fromkeys(old_keys - meta.keys())
 
         # The dispatcher writes the deliberate-stop marker before signalling;
         # refuse to signal or transition state if that support is unavailable.
@@ -1676,6 +1698,13 @@ def stop_task_session(
         meta.pop("session_id", None)
         meta.pop("started_at", None)
 
+        if target_status == "blocked" and _OPERATOR_PR_REVIEW in meta:
+            meta["operator_pr_hold"] = True
+            transition_metadata_patch = {
+                **transition_metadata_patch,
+                **retired_review_keys,
+                "operator_pr_hold": True,
+            }
         if target_status == "todo" and meta.get("operator_pr_hold") is True:
             meta.pop("operator_pr_hold")
             transition_metadata_patch = {
@@ -1901,7 +1930,8 @@ def update_task(task_id: str, req: TaskUpdate):
             )
         cursor.execute(
             "SELECT status, assignee, metadata, board_slug, repo_alias, tenant, pr_url, "
-            "workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?",
+            "workspace_kind, workspace_path, branch_name, blocked_reason, created_at "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         )
         m_row = cursor.fetchone()
@@ -2132,6 +2162,26 @@ def update_task(task_id: str, req: TaskUpdate):
             # A legacy title audit could also include an unlogged workspace
             # change. Record that this edit preserved the checkout owner.
             changes.append("checkout ownership unchanged")
+        if (
+            (changes or meta_changes)
+            and not existing_meta.get("operator_pr_hold")
+            and _OPERATOR_PR_REVIEW not in existing_meta
+            and _legacy_operator_review_hold(cursor, task_id, m_row, existing_meta)
+        ):
+            if not checkout_owner_changed:
+                _record_operator_pr_review(
+                    cursor, task_id, m_row, existing_meta, actor="user", now=now
+                )
+            else:
+                existing_meta[_OPERATOR_PR_REVIEW] = {"needs_pin": True}
+            existing_meta["operator_pr_hold"] = True
+            meta_changes = True
+        if checkout_owner_changed and _OPERATOR_PR_REVIEW in existing_meta:
+            # A new binding needs its own explicit release. Never reuse the
+            # previous PR's verdict or the previous checkout's identity.
+            existing_meta[_OPERATOR_PR_REVIEW] = {"needs_pin": True}
+            existing_meta["operator_pr_hold"] = True
+            meta_changes = True
         builder_route_retired = (
             checkout_owner_changed and "pending_review_builder_route" in existing_meta
         )
@@ -2248,6 +2298,73 @@ def _legacy_manual_close_renewal_event(
     return None
 
 
+def _record_operator_pr_review(cursor, task_id, row, meta, *, actor, now):
+    """Pin the held review, not an old handoff's checkout removal authority."""
+    try:
+        from ...dispatcher.scheduler import _pending_review_builder_route
+    except (ImportError, ValueError):
+        from dispatcher.scheduler import _pending_review_builder_route
+
+    repinning = meta.get(_OPERATOR_PR_REVIEW, {}).get("needs_pin")
+    review = {"pr_url": row["pr_url"]}
+    workspace = row["workspace_path"]
+    if workspace:
+        # Under the task writer lock, read only local Git state for the pinned checkout.
+        try:
+            stat = os.lstat(workspace)
+            try:
+                head = _review_git_output(
+                    Path(workspace), "rev-parse", "--verify", "HEAD"
+                )
+            except CalledProcessError:
+                head = ""
+            current = os.lstat(workspace)
+            if (stat.st_dev, stat.st_ino) == (current.st_dev, current.st_ino):
+                review["checkout"] = [stat.st_dev, stat.st_ino]
+                if re.fullmatch(r"[0-9a-f]{40}", head):
+                    review["head"] = head
+        except (OSError, SubprocessError):
+            pass
+
+    pending = _pending_review_builder_route(row, meta)
+    retired_pending = meta.pop("pending_review_builder_route", None)
+    if (
+        not repinning
+        and row["status"] == "blocked"
+        and meta.get("blocked_reason_type") == "changes-requested"
+        and review.get("head")
+    ):
+        review["changes_requested"] = True
+    if not repinning and pending is not None:
+        verdict = pending.get("verdict")
+        head = pending.get("head")
+        if (
+            isinstance(verdict, dict)
+            and verdict.get("pr_url") == row["pr_url"]
+            and isinstance(head, str)
+            and re.fullmatch(r"[0-9a-f]{40}", head)
+            and review.get("head", head) == head
+        ):
+            # Mirrored feedback can be reconsidered on its exact head without
+            # replaying its checkout journal or mirroring it twice.
+            review.update(head=head, pr_id=verdict.get("pr_id"), changes_requested=True)
+
+    retire_review_park(cursor, task_id, meta, actor=actor, now=now)
+    retired = take_terminal_checkout_cleanup(meta) or retired_pending is not None
+    for key in (
+        "pr_conflict_checkout_journal",
+        "review_fix_checkout_journal",
+        "reviewer_handoff_pending",
+        "last_reviewer_handoff_error",
+    ):
+        retired |= meta.pop(key, None) is not None
+    if retired:
+        record_terminal_checkout_cleanup_retirement(
+            cursor, task_id, actor=actor, now=now
+        )
+    meta.update({_OPERATOR_PR_REVIEW: review, "terminal_pr_cleanup": False})
+
+
 def _running_move_execution_conflict(
     status: object,
     current_worker_execution_id: object,
@@ -2333,10 +2450,7 @@ def move_task(
     if req.review_id is not None and not reviewer_verdict:
         raise HTTPException(400, "A review ID is only valid for a reviewer verdict.")
 
-    operator_move = not (req.actor or "").startswith("zf-") and req.actor not in (
-        "system",
-        "dispatcher",
-    )
+    operator_move = not _automation_actor(req.actor)
     human_lane_move = req.status == "human"
     operator_human_move = operator_move and human_lane_move
     # The Done preflight uses the request target; after locking, classify the
@@ -2371,13 +2485,8 @@ def move_task(
         done_snapshot = None
         legacy_renewal_event = None
         preflight_refusal = None
-        move_query = (
-            "SELECT status, assignee, metadata, board_slug, title, pr_url, "
-            "worker_pid, started_at, blocked_reason FROM tasks WHERE id = ?"
-        )
+        move_query = "SELECT * FROM tasks WHERE id = ?"
         verified_publication = None
-        if reviewer_report:
-            move_query = "SELECT * FROM tasks WHERE id = ?"
         if req.review_id is not None:
             snapshot = cursor.execute(move_query, (task_id,)).fetchone()
             if snapshot is None:
@@ -2407,7 +2516,6 @@ def move_task(
         if operator_move and req.status == "done":
             # Treat the read and the locked move as one optimistic operation.
             # A task relinked during the GitHub lookup needs a new Done action.
-            move_query = "SELECT * FROM tasks WHERE id = ?"
             done_snapshot = cursor.execute(move_query, (task_id,)).fetchone()
             if done_snapshot is None:
                 preflight_refusal = HTTPException(
@@ -2901,14 +3009,17 @@ def move_task(
             }
 
         new_status = "running" if is_packaging_completion_report else effective_status
+        legacy_review_hold = not meta.get(
+            "operator_pr_hold"
+        ) and _legacy_operator_review_hold(cursor, task_id, curr, meta)
+        operator_review = _OPERATOR_PR_REVIEW in meta
+        has_operator_hold = meta.get("operator_pr_hold") is True or legacy_review_hold
         release_operator_pr_hold = (
-            operator_move
-            and new_status in ("todo", "done")
-            and meta.get("operator_pr_hold") is True
+            operator_move and new_status in ("todo", "done") and has_operator_hold
         )
-        if meta.get("operator_pr_hold") is True and (
+        if (has_operator_hold or operator_review) and (
             new_status == "running"
-            or (new_status in ("todo", "done") and not release_operator_pr_hold)
+            or (new_status in ("todo", "done") and not operator_move)
         ):
             raise HTTPException(
                 status_code=409,
@@ -2944,9 +3055,59 @@ def move_task(
                 "reason": req.reason,
                 "outcome": "moved",
             }
-        if release_operator_pr_hold:
-            meta.pop("operator_pr_hold")
+        stop_handoff_for_human = (
+            operator_human_move
+            and prev_status == "running"
+            and meta.get("reviewer_handoff_worker_stop_unconfirmed") is True
+        )
+        hold_review = (
+            operator_human_move
+            and new_status == "blocked"
+            and bool(curr["pr_url"])
+            and not pending_spec
+            and not stop_handoff_for_human
+            and (
+                operator_review
+                or legacy_review_hold
+                or (
+                    not has_operator_hold
+                    and not meta.get("review_cap_reached")
+                    and _LEGACY_REVIEW_CAP_CHECKOUT not in meta
+                    and previous_reason_type != "approved"
+                )
+            )
+        )
+        release_review = new_status == "todo" and (
+            operator_review or legacy_review_hold
+        )
+        if release_review and not curr["pr_url"]:
+            raise HTTPException(
+                409, "Link the pull request before releasing its review hold."
+            )
+        retired_review_keys = {}
+        if (
+            hold_review
+            and (not operator_review or not has_operator_hold)
+            or release_review
+            and (legacy_review_hold or meta[_OPERATOR_PR_REVIEW].get("needs_pin"))
+        ):
+            old_keys = meta.keys() - {_OPERATOR_PR_REVIEW}
+            _record_operator_pr_review(
+                cursor, task_id, curr, meta, actor=req.actor or "user", now=now
+            )
+            retired_review_keys = dict.fromkeys(old_keys - meta.keys())
+            operator_review = True
+        if hold_review:
+            meta["operator_pr_hold"] = True
             meta_updated = True
+        if release_operator_pr_hold:
+            meta.pop("operator_pr_hold", None)
+            meta_updated = True
+        if operator_review and new_status == "todo":
+            effective_assignee = "zf-reviewer"
+        elif operator_review and new_status == "done":
+            meta.pop(_OPERATOR_PR_REVIEW)
+            retired_review_keys[_OPERATOR_PR_REVIEW] = None
         # Test the original locked evidence, before requeue removes awaiting_pr
         # or changes session state.
         clear_legacy_handoff = (
@@ -3021,12 +3182,7 @@ def move_task(
                 )
             meta_updated = True
 
-        stop_handoff_for_human = (
-            operator_human_move
-            and prev_status == "running"
-            and meta.get("reviewer_handoff_worker_stop_unconfirmed") is True
-        )
-        if stop_handoff_for_human and new_status == "blocked":
+        if (stop_handoff_for_human or hold_review) and new_status == "blocked":
             meta["blocked_reason_type"] = "human-gate"
         should_stop_worker = stop_handoff_for_human
         worker_teardown_done = False
@@ -3430,6 +3586,11 @@ def move_task(
             meta_updated = True
             worker_teardown_done = True
 
+        if retired_review_keys:
+            transition_metadata_patch = {
+                **transition_metadata_patch,
+                **retired_review_keys,
+            }
         transition_result: dict[str, Any] | None = None
         if prev_status != effective_status or meta_updated or assignee_changed:
             if transition_task and prev_status != new_status:
@@ -4634,8 +4795,12 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 )
             _clear_spec_gate(meta)
 
-        if meta.get("operator_pr_hold") is True and (
-            is_agent or actor in ("system", "dispatcher")
+        legacy_review_hold = not meta.get(
+            "operator_pr_hold"
+        ) and _legacy_operator_review_hold(cursor, task_id, task, meta)
+        resume_operator_review = legacy_review_hold or _OPERATOR_PR_REVIEW in meta
+        if (meta.get("operator_pr_hold") is True or resume_operator_review) and (
+            _automation_actor(actor)
         ):
             raise HTTPException(
                 status_code=409,
@@ -4680,6 +4845,19 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                     detail=f"Task '{task_id}' has already reached the maximum orchestrator recovery limit (1 attempt). Human intervention is required.",
                 )
             meta["orchestrator_recovery_count"] = recovery_count + 1
+
+        if resume_operator_review and not task.get("pr_url"):
+            raise HTTPException(
+                409, "Link the pull request before releasing its review hold."
+            )
+        if resume_operator_review and (
+            legacy_review_hold
+            or meta[_OPERATOR_PR_REVIEW].get("needs_pin")
+            or "pending_review_builder_route" in meta
+        ):
+            _record_operator_pr_review(
+                cursor, task_id, task, meta, actor=actor, now=now
+            )
 
         spawn_failure_origin = meta.get("spawn_failure_origin")
         current_spawn_failure_park = (
@@ -4787,7 +4965,7 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
             record_terminal_checkout_cleanup_retirement(
                 cursor, task_id, actor=actor, now=now
             )
-        if not resume_reviewer_pr:
+        if not (resume_reviewer_pr or resume_operator_review):
             meta.pop("review_round", None)
             meta.pop("commit_review_count", None)
         # Supersede a reaper-proven detachment in this same locked requeue.
@@ -4841,6 +5019,9 @@ def recover_task(task_id: str, req: TaskRecoverRequest | None = None):
                 meta.pop("triage_phase", None)
         else:
             meta.pop("triage_phase", None)
+
+        if resume_operator_review:
+            target_status, assignee = "todo", "zf-reviewer"
 
         if pending_spec:
             if (
