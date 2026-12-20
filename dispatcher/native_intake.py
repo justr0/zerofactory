@@ -536,7 +536,9 @@ class _Intake:
             with lane._write(self.conn):
                 self.preflight(self.locations)
                 with self.registry(self.locations) as registry:
-                    self.keeper = systemd.provision(unit, args.job_dir)
+                    self.keeper = systemd.provision(
+                        unit, args.job_dir, job_fd=self.job_fd
+                    )
                     locations = self.verify_keeper()
                     self.check_metadata_paths(locations)
                     lane._pins._check_registry_overlaps(registry, (self.cgroup,))

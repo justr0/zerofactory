@@ -72,12 +72,12 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
     )
     monkeypatch.setattr(intake.systemd, "boot_id", lambda: fixture.boot)
 
-    def provision(unit, job_dir):
+    def provision(unit, job_dir, *, job_fd):
         fixture.keeper_calls.append(unit)
         assert fixture.keeper is None
         assert (job_dir / intake._REQUEST).is_file()
-        with lane._state_dir(job_dir) as fd:
-            intake._save(fd, intake.systemd.LAUNCH_RECEIPT, {"unit": unit})
+        assert os.path.samestat(os.fstat(job_fd), job_dir.stat())
+        intake._save(job_fd, intake.systemd.LAUNCH_RECEIPT, {"unit": unit})
         path, *identity = intake._location(job_dir, intake.stat.S_ISDIR)
         fixture.keeper = {
             "unit": unit,
@@ -170,9 +170,9 @@ def _run(host, **changes):
     return intake._intake(Namespace(**(host.args | changes)))
 
 
-def _cli(host):
+def _cli(args):
     cli = []
-    for key, value in host.args.items():
+    for key, value in args.items():
         cli.extend(
             (
                 f"--{key.replace('_', '-')}",
@@ -183,7 +183,7 @@ def _cli(host):
 
 
 def test_enrolled_retry_reports_current_phase_without_resetting_task(host, capsys):
-    assert intake.main(_cli(host)) == 0
+    assert intake.main(_cli(host.args)) == 0
     first = json.loads(capsys.readouterr().out)
     assert first == {
         "task_id": host.args["task"],
@@ -288,8 +288,8 @@ def test_interrupted_keeper_provision_does_not_start_again(host, lost):
 def test_keeper_binding_must_match_reserved_job_directory(host, monkeypatch, field):
     provision = intake.systemd.provision
 
-    def wrong_binding(unit, job_dir):
-        keeper = provision(unit, job_dir)
+    def wrong_binding(unit, job_dir, *, job_fd):
+        keeper = provision(unit, job_dir, job_fd=job_fd)
         keeper[field] = None
         return keeper
 
@@ -632,7 +632,7 @@ def test_competing_job_dir_cannot_replace_ambiguous_task_request(host, monkeypat
 
 
 @pytest.mark.parametrize("pin_kind", ("interrupted", "directory", "dangling symlink"))
-def test_manual_enroll_refuses_exact_intake_pin(host, pin_kind):
+def test_manual_enroll_refuses_exact_intake_pin(host, capsys, pin_kind):
     db, task = host.args["db"], host.args["task"]
     workspace = host.args["workspace"]
     state = workspace.with_name("manual-state")
@@ -654,12 +654,53 @@ def test_manual_enroll_refuses_exact_intake_pin(host, pin_kind):
             else:
                 pin.symlink_to(pin.with_name("missing"))
 
-        args = Namespace(**(host.args | {"state": state, "cgroup": cgroup}))
-        with pytest.raises(lane.LaneRefused, match="durable native intake reservation"):
-            lane._enroll(conn, db, args)
+    args = host.args | {"state": state, "cgroup": cgroup}
+    assert _manual_enroll(args) == 1
+    assert "durable native intake reservation" in capsys.readouterr().err
     assert list(state.iterdir()) == []
     assert host.sql("SELECT phase FROM native_jobs") == []
     assert host.broker_calls == []
+
+
+def _manual_enroll(args):
+    return lane.main(
+        ["enroll", *_cli({k: v for k, v in args.items() if k != "job_dir"})]
+    )
+
+
+@pytest.mark.parametrize("when", ("before enrollment", "before reserve"))
+def test_manual_enroll_refuses_hard_linked_database(host, monkeypatch, capsys, when):
+    db = host.args["db"]
+    alias = db.with_name("alias.db")
+    workspace = host.args["workspace"]
+    state = workspace.with_name("manual-state")
+    cgroup = workspace.with_name("manual-cgroup")
+    state.mkdir(mode=0o700)
+    cgroup.mkdir()
+    args = host.args | {"state": state, "cgroup": cgroup}
+    if when == "before enrollment":
+        host.fail_keeper = True
+        with pytest.raises(subprocess.CalledProcessError):
+            _run(host)
+    lane._ticket(workspace, state, cgroup, "init")
+    if when == "before enrollment":
+        alias.hardlink_to(db)
+        assert _manual_enroll(args | {"db": alias}) == 1
+        assert "singly linked" in capsys.readouterr().err
+        assert not alias.with_name(f".{alias.name}.checkout-locks").exists()
+    else:
+        check_registry = lane._check_registry
+
+        def link_before_reserve(owner, locations, **kwargs):
+            alias.hardlink_to(db)
+            check_registry(owner, locations, **kwargs)
+
+        monkeypatch.setattr(lane, "_check_registry", link_before_reserve)
+        assert _manual_enroll(args) == 1
+        assert "database identity changed" in capsys.readouterr().err
+        assert not (host.registry / lane._pins._workspace_key(workspace)).exists()
+    assert not (state / lane._pins._OWNER).exists()
+    assert host.sql("SELECT phase FROM native_jobs") == []
 
 
 def test_prior_unreleased_request_schema_fails_closed(host):
@@ -721,7 +762,7 @@ def test_release_preserves_archive_and_review_checkout(
     assert not (host.args["job_dir"] / intake._RELEASE).exists()
 
     host.receipt = receipt
-    assert intake.main([*_cli(host), "--release"]) == 0
+    assert intake.main([*_cli(host.args), "--release"]) == 0
     assert json.loads(capsys.readouterr().out) == {**first, "phase": "released"}
     assert host.broker_calls[-2:] == ["status", "finalize"]
     assert host.release_calls == [first["unit"]]

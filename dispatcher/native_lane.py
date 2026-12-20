@@ -641,10 +641,10 @@ def _enroll(
     db: Path,
     args: argparse.Namespace,
     *,
+    db_fds: tuple[int, int],
     intake_lock: int | None = None,
     expected_incarnation: str | None = None,
     intake_repo: dict | None = None,
-    db_fds: tuple[int, int] | None = None,
     checkout_fd: int | None = None,
     runner_fd: int | None = None,
     intake_check=None,
@@ -652,6 +652,7 @@ def _enroll(
     """Enroll while holding the checkout lock, borrowing it for intake callers."""
     from .worktree import _checkout_file_lock, _task_checkout_lock_path
 
+    _verify_intake_db(conn, db, *db_fds)
     task = args.task
     before = _enrollment_task(conn, task, intake=intake_repo is not None)
     if intake_repo is not None and _intake_repo(conn, before[0]) != intake_repo:
@@ -723,33 +724,29 @@ def _enroll(
                 native_workspace_conflicts(conn.cursor(), path) for path in candidates
             ):
                 raise LaneRefused("native provisioning overlaps another enrolled job")
-            if db_fds is None:
-                owner = _owner(db, task, incarnation)
-                _check_registry(owner, locations, reserve=True)
-            else:
 
-                def before_reserve():
+            def before_reserve():
+                if checkout_fd is not None:
                     _verify_checkout_fd(checkout_lock, checkout_fd)
                     _verify_checkout_fd(state / _LOCK, runner_fd)
                     intake_check(state_fd)
-                    _verify_intake_db(conn, db, *db_fds)
-
-                owner = _owner(db, task, incarnation, db_fd=db_fds[0])
-                _check_registry(
-                    owner,
-                    locations,
-                    reserve=True,
-                    job_fd=intake_lock,
-                    before_reserve=before_reserve,
-                )
                 _verify_intake_db(conn, db, *db_fds)
+
+            owner = _owner(db, task, incarnation, db_fd=db_fds[0])
+            _check_registry(
+                owner,
+                locations,
+                reserve=True,
+                job_fd=intake_lock,
+                before_reserve=before_reserve,
+            )
+            _verify_intake_db(conn, db, *db_fds)
             _pins._check_owner(state_fd, owner, reserve=True)
             if current[0]["branch_name"] is not None:
                 conn.execute(
                     "UPDATE tasks SET branch_name = NULL WHERE id = ?", (task,)
                 )
-            if db_fds is not None:
-                _verify_intake_db(conn, db, *db_fds)
+            _verify_intake_db(conn, db, *db_fds)
             conn.execute(
                 "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, incarnation, "
                 "generation, builder_argv, check_argv, phase, created_at) "
@@ -765,8 +762,7 @@ def _enroll(
                     time.time_ns(),
                 ),
             )
-            if db_fds is not None:
-                _verify_intake_db(conn, db, *db_fds)
+            _verify_intake_db(conn, db, *db_fds)
     return {"task_id": task, "phase": "queued"}
 
 
@@ -1073,18 +1069,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.action != "status" and (sys.platform != "linux" or os.geteuid() == 0):
             raise LaneRefused("native lane requires an unprivileged Linux user")
         db = args.db.resolve(strict=True)
-        with closing(_connect(db)) as conn:
-            if args.action == "_run":
-                _run(conn, db, args.task)
-                return 0
-            if args.action == "enroll":
-                result = _enroll(conn, db, args)
-            elif args.action == "cancel":
-                result = _cancel(conn, db, args.task)
-            elif args.action == "retire":
-                result = _retire(conn, db, args.task)
-            else:
-                result = _status(conn, args.task)
+        if args.action == "enroll":
+            from .native_intake import _open_intake_db, _pin_db
+
+            with _pin_db(db) as db_fd, _open_intake_db(db, db_fd) as (conn, sqlite_fd):
+                result = _enroll(conn, db, args, db_fds=(db_fd, sqlite_fd))
+        else:
+            with closing(_connect(db)) as conn:
+                if args.action == "_run":
+                    _run(conn, db, args.task)
+                    return 0
+                if args.action == "cancel":
+                    result = _cancel(conn, db, args.task)
+                elif args.action == "retire":
+                    result = _retire(conn, db, args.task)
+                else:
+                    result = _status(conn, args.task)
         print(json.dumps(result))
         return 0
     except subprocess.SubprocessError:

@@ -112,9 +112,11 @@ def host(tmp_path, monkeypatch):
         if state.start_error:
             raise subprocess.CalledProcessError(1, argv)
         if state.publish:
+            job_hex, device, inode = argv[-3:]
             startup._publish(
-                str(job),
-                *job_id,
+                os.fsdecode(bytes.fromhex(job_hex)),
+                int(device),
+                int(inode),
                 startup._receipt(
                     state.fields["InvocationID"],
                     int(state.fields["MainPID"]),
@@ -142,11 +144,15 @@ def host(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(keeper, "boot_id", lambda: state.boot)
     monkeypatch.setattr(keeper.subprocess, "run", systemd)
-    return state
+    state.job_fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield state
+    finally:
+        os.close(state.job_fd)
 
 
 def test_provision_starts_only_a_proven_absent_unit(host):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert binding["cgroup"] == str(host.child)
     keeper.verify(_UNIT, json.loads(json.dumps(binding)))
     assert host.launches == [host.expected_start]
@@ -167,7 +173,7 @@ def test_replacement_before_first_post_start_snapshot_is_not_adopted(host, chang
 
     host.after_start = replace
     with pytest.raises(keeper.LaneRefused, match="launch receipt does not match"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert not host.child.exists()
     assert json.loads(host.launch.read_bytes()) == {
         "invocation_id": "b" * 32,
@@ -179,7 +185,7 @@ def test_replacement_before_first_post_start_snapshot_is_not_adopted(host, chang
 def test_success_without_launch_receipt_never_creates_child(host):
     host.publish = False
     with pytest.raises(keeper.LaneRefused, match="cannot open.*launch receipt"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert not host.child.exists()
 
 
@@ -236,7 +242,7 @@ def test_startup_notifies_only_after_syncing_its_own_launch_receipt(
 
 
 def test_same_job_cannot_republish_launch_evidence(host):
-    keeper.provision(_UNIT, host.job)
+    keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     contents = host.launch.read_bytes()
     info = host.job.stat()
     with pytest.raises(FileExistsError):
@@ -248,7 +254,7 @@ def test_same_job_cannot_republish_launch_evidence(host):
         )
     host.active = False
     with pytest.raises(keeper.LaneRefused, match="launch receipt already exists"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launch.read_bytes() == contents
     assert host.launches == [host.expected_start]
 
@@ -260,7 +266,7 @@ def test_exact_looking_preexisting_keeper_is_never_adopted(host, has_child):
         host.child.mkdir()
         _controls(host.child)
     with pytest.raises(keeper.LaneRefused, match="unit already exists"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launches == []
     assert host.child.exists() == has_child
 
@@ -268,20 +274,20 @@ def test_exact_looking_preexisting_keeper_is_never_adopted(host, has_child):
 def test_failed_start_cannot_adopt_unit_that_appears_during_start(host):
     host.start_error = True
     with pytest.raises(keeper.LaneRefused, match="cannot start"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     with pytest.raises(keeper.LaneRefused, match="unit already exists"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launches == [host.expected_start]
     assert not host.child.exists()
 
 
-def test_invalid_unit_cannot_reach_systemd(monkeypatch, tmp_path):
+def test_invalid_unit_cannot_reach_systemd(host, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("invalid unit reached systemd")
 
     monkeypatch.setattr(keeper.subprocess, "run", unexpected)
     with pytest.raises(keeper.LaneRefused, match="invalid.*unit name"):
-        keeper.provision(_UNIT.upper(), tmp_path)
+        keeper.provision(_UNIT.upper(), host.job, job_fd=host.job_fd)
 
 
 @pytest.mark.parametrize(
@@ -297,7 +303,7 @@ def test_wrong_or_ambiguous_unit_is_not_adopted_or_replaced(host, field, value):
     host.active = True
     host.fields[field] = value
     with pytest.raises(keeper.LaneRefused):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launches == []
 
 
@@ -309,13 +315,13 @@ def test_unavailable_manager_does_not_mean_absent(host, monkeypatch):
 
     monkeypatch.setattr(keeper.subprocess, "run", unavailable)
     with pytest.raises(keeper.LaneRefused, match="cannot query"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
 
 
 def test_same_flattened_command_does_not_prove_exact_execstart(host):
     host.execstart[0][1] = [" ".join(host.execstart[0][1])]
     with pytest.raises(keeper.LaneRefused, match="unexpected ExecStart"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launches == [host.expected_start]
 
 
@@ -325,7 +331,7 @@ def test_provision_refuses_to_reuse_an_existing_cgroup(host, directory):
     existing.mkdir()
     _controls(existing)
     with pytest.raises(keeper.LaneRefused, match="already has a task cgroup|shared"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert existing.is_dir()
     assert host.launches == [host.expected_start]
 
@@ -335,7 +341,7 @@ def test_symlink_ancestor_is_not_followed(host):
     moved = slice_group.rename(slice_group.with_name("other.slice"))
     slice_group.symlink_to(moved, target_is_directory=True)
     with pytest.raises(keeper.LaneRefused, match="cannot establish"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert host.launches == [host.expected_start]
 
 
@@ -343,7 +349,7 @@ def test_symlink_ancestor_is_not_followed(host):
     "changed", ["invocation", "boot", "inode", "unit", "child", "process_start"]
 )
 def test_verify_never_recreates_lost_or_changed_keeper(host, changed):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     if changed == "invocation":
         host.fields["InvocationID"] = "c" * 32
     elif changed == "boot":
@@ -373,10 +379,30 @@ def _replace_launch(host):
 
 
 def test_verify_rejects_a_new_receipt_inode_with_identical_bytes(host):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     _replace_launch(host)
     with pytest.raises(keeper.LaneRefused, match="keeper identity changed"):
         keeper.verify(_UNIT, binding)
+
+
+@pytest.mark.parametrize("during_query", [False, True])
+def test_provision_refuses_replaced_job_directory_before_start(host, during_query):
+    retired = host.job.with_name("retired-job")
+
+    def replace():
+        host.job.rename(retired)
+        host.job.mkdir(mode=0o700)
+
+    if during_query:
+        host.after_show = replace
+    else:
+        replace()
+    with pytest.raises(keeper.LaneRefused, match="job directory identity changed"):
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    assert host.launches == []
+    assert not host.launch.exists()
+    assert not (retired / host.launch.name).exists()
+    assert not host.child.exists()
 
 
 def test_provision_refuses_job_directory_replaced_after_launch(host):
@@ -387,12 +413,12 @@ def test_provision_refuses_job_directory_replaced_after_launch(host):
 
     host.after_start = replace
     with pytest.raises(keeper.LaneRefused, match="job directory identity changed"):
-        keeper.provision(_UNIT, host.job)
+        keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     assert not host.child.exists()
 
 
 def test_verify_allows_pinned_job_to_have_active_descendants(host):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     (host.child / "existing-writer").mkdir()
     _controls(host.child, populated=1)
     keeper.verify(_UNIT, binding)
@@ -448,7 +474,7 @@ def kernel(host, monkeypatch):
 
 @pytest.mark.parametrize("descendants", [False, True])
 def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendants):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     if descendants:
         (host.child / "empty-descendant").mkdir()
     keeper.release(_UNIT, binding)
@@ -470,7 +496,7 @@ def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendan
 def test_release_does_not_signal_a_replaced_or_disappeared_keeper(
     host, kernel, changed
 ):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     if changed == "invocation":
         # Change the invocation after the first manager snapshot, keeping its PID.
         host.after_show = lambda: host.fields.update(InvocationID="f" * 32)
@@ -489,7 +515,7 @@ def test_release_does_not_signal_a_replaced_or_disappeared_keeper(
 
 
 def test_release_refuses_receipt_replaced_after_open_identity_checks(host, kernel):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     kernel.before_signal = lambda: _replace_launch(host)
     with pytest.raises(keeper.LaneRefused, match="launch receipt does not match"):
         keeper.release(_UNIT, binding)
@@ -497,7 +523,7 @@ def test_release_refuses_receipt_replaced_after_open_identity_checks(host, kerne
 
 
 def test_release_checks_child_path_after_open_identity_checks(host, kernel):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
 
     def replace_child():
         host.child.rename(host.service / "previous-child")
@@ -512,7 +538,7 @@ def test_release_checks_child_path_after_open_identity_checks(host, kernel):
 
 @pytest.mark.parametrize("descriptor", ["wrong-pid", "readable", "missing"])
 def test_release_refuses_an_unproven_pidfd(host, kernel, descriptor):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     if descriptor == "wrong-pid":
         kernel.pidfd_pid = 4321
     elif descriptor == "readable":
@@ -528,7 +554,7 @@ def test_release_refuses_an_unproven_pidfd(host, kernel, descriptor):
     "events", ["populated 1\nfrozen 0\n", "", "populated 0\npopulated 1\n"]
 )
 def test_release_refuses_populated_or_ambiguous_descendants(host, kernel, events):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     descendant = host.child / "existing-writer"
     descendant.mkdir()
     _controls(descendant, pid="5678\n", populated=1)
@@ -540,7 +566,7 @@ def test_release_refuses_populated_or_ambiguous_descendants(host, kernel, events
 
 
 def test_release_refuses_disappearance_at_signal(host, kernel):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     kernel.send_failed = True
     with pytest.raises(keeper.LaneRefused, match="cannot signal exact"):
         keeper.release(_UNIT, binding)
@@ -549,7 +575,7 @@ def test_release_refuses_disappearance_at_signal(host, kernel):
 
 @pytest.mark.parametrize("mask", [None, "POLLNVAL", "POLLERR"])
 def test_release_requires_a_positive_exit_notification(host, kernel, mask):
-    binding = keeper.provision(_UNIT, host.job)
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
     kernel.exit_mask = getattr(keeper.select, mask) if mask is not None else 0
     with pytest.raises(keeper.LaneRefused, match="cannot confirm.*exit"):
         keeper.release(_UNIT, binding)

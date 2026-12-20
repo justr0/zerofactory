@@ -251,12 +251,12 @@ def _open_job(stack: ExitStack, path: Path) -> int:
     return fd
 
 
-def _check_job_path(path: Path, fd: int) -> None:
+def _check_job_path(path: Path, fd: int) -> os.stat_result:
     try:
         info = os.fstat(fd)
         _check_job(info)
         if path.resolve(strict=True) == path and os.path.samestat(path.lstat(), info):
-            return
+            return info
     except (OSError, ValueError) as exc:
         raise LaneRefused("cannot pin native intake keeper job directory") from exc
     raise LaneRefused("native intake keeper job directory identity changed")
@@ -399,20 +399,21 @@ def _inspect(
         )
 
 
-def provision(unit: str, job_dir: Path) -> dict:
-    """Start a provably absent unit once; never adopt a preexisting keeper."""
+def provision(unit: str, job_dir: Path, *, job_fd: int) -> dict:
+    """Start a provably absent unit once for the caller's locked directory."""
     _validate_unit(unit)
     boot = boot_id()
     with _cgroup_error(), ExitStack() as stack:
-        job = _open_job(stack, job_dir)
+        _check_job_path(job_dir, job_fd)
         if _show(unit) is not None:
             raise LaneRefused("native intake keeper unit already exists")
         try:
-            os.stat(LAUNCH_RECEIPT, dir_fd=job, follow_symlinks=False)
+            os.stat(LAUNCH_RECEIPT, dir_fd=job_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             raise LaneRefused("native intake keeper launch receipt already exists")
+        info = _check_job_path(job_dir, job_fd)
         _query(
             [
                 "/usr/bin/systemd-run",
@@ -427,13 +428,13 @@ def provision(unit: str, job_dir: Path) -> dict:
                 "--property=KillMode=process",
                 "--expand-environment=no",
                 "--",
-                *_command(job_dir, _identity(job)),
+                *_command(job_dir, [info.st_dev, info.st_ino]),
             ],
             "start",
         )
         # Type=notify makes start completion conditional on the main process
         # publishing its no-replace receipt. A later same-name unit is not it.
-        launch = _Launch(stack, job_dir, job)
+        launch = _Launch(stack, job_dir, job_fd)
         fields = _show(unit)
         if fields is None:
             raise LaneRefused("native intake keeper unit is absent after start")
