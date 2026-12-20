@@ -362,11 +362,13 @@ factory's managed worktrees.
 **Automated local intake.** From the trusted scheduler host, run as the
 unprivileged account that runs the dispatcher. This requires Linux with a
 working user systemd manager, cgroup v2 delegation, and the native broker's
-trusted `/usr/bin/bwrap` and namespace support. Create an empty, owner-only
-directory (mode `0700`) for `--job-dir` on private persistent storage outside
-the workspace. Use absolute paths for `--db`, `--workspace`, and `--job-dir`.
-Supply only trusted operator-selected commands as JSON argument arrays; never
-include secrets or pass input from untrusted users, issues, or task text.
+trusted `/usr/bin/bwrap` and namespace support. The workspace's Git `origin`
+URL must exactly match the repository URL configured on the task's board.
+Create an empty, owner-only directory (mode `0700`) for `--job-dir` on private
+persistent storage outside the workspace. Use absolute paths for `--db`,
+`--workspace`, and `--job-dir`. Supply only trusted operator-selected commands
+as JSON argument arrays; never include secrets or pass input from untrusted
+users, issues, or task text.
 
 ```bash
 python3 -m dispatcher.native_intake --db "$db" --task "$task_id" \
@@ -380,17 +382,30 @@ keeper), initializes broker state under `--job-dir`, and enrolls only the
 named task. Success reports `task_id`, `phase`, and `unit` as JSON. The
 command does not run the builder or start the dispatcher. The existing
 scheduler runs the builder and packages locally only with the explicit
-`ZEROFACTORY_NATIVE_DISPATCH=1` opt-in. Without it, enrolled tasks stay
-parked rather than falling back to a legacy worker.
+`ZEROFACTORY_NATIVE_DISPATCH=1` opt-in. Run that dispatcher inside the same
+`user@UID.service` cgroup subtree as the keeper, for example as a persistent
+`systemd --user` service. An ordinary SSH session scope outside that subtree
+does not work, even for the same account. Without the opt-in, enrolled tasks
+stay parked rather than falling back to a legacy worker.
 
-Retry only with the exact original request on the same boot, when the
-original live keeper and broker binding can still be verified. If setup was
-only partially completed and the binding cannot be proven, the keeper is
-lost or replaced, or the host rebooted, leave the task on human hold. Keep
-the original keeper, checkout, and private job directory in place until
-successful retirement or normal closure of the reviewed task. Do not kill
-or recreate the keeper, reclaim its cgroup, or recreate broker state to
-force recovery.
+Retry only the exact original request on the same boot, when the original
+live keeper and broker binding can still be verified. A saved request
+without a durable original keeper binding refuses retry even if a unit
+with the same name exists. If setup is partial and the binding cannot be
+proven, the keeper is lost or replaced, or the host rebooted, leave the task
+on human hold. Do not kill or recreate the keeper, reclaim its cgroup, or
+recreate broker state to force recovery.
+
+**Keeper release is explicit.** Keep the original keeper, checkout, and
+private job directory in place through retirement or finalization. Append
+`--release` to the exact original intake command to stop the verified,
+quiescent keeper only after the job is archived as retired or finalized and
+its broker is proven drained, or to abandon a request with the exact
+recorded keeper and proof that broker initialization never began. Release
+refuses active jobs, lost or replaced keepers, and partial or uncertain
+initialization. It does not change the board database, tasks, or checkout
+reservations. Neither retirement nor finalization shuts down the keeper
+automatically.
 
 **Manual enrollment remains available.** Prepare a separate private state
 directory and delegated cgroup as described above, initialize the pipeline

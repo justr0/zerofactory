@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ _REQUEST = "request.json"
 _KEEPER = "keeper.json"
 _INIT = "init-start.json"
 _STATE = "state"
+_RELEASE = "release-start.json"
 _UNIT = re.compile(r"zerofactory-native-intake-[0-9a-f]{32}\.service")
 
 
@@ -59,9 +60,9 @@ def _check_paths(args, request, job_fd):
         raise lane.LaneRefused("native intake job directory identity changed")
 
 
-def _clean_checkout(workspace: Path) -> None:
+def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
     git_dir = workspace / ".git"
-    if any(
+    if clean and any(
         lane._exists(git_dir / name)
         for name in (
             "MERGE_HEAD",
@@ -74,7 +75,7 @@ def _clean_checkout(workspace: Path) -> None:
         )
     ):
         raise lane.LaneRefused("native intake checkout has an unfinished Git operation")
-    if lane._exists(git_dir / "info" / "grafts"):
+    if clean and lane._exists(git_dir / "info" / "grafts"):
         raise lane.LaneRefused("native intake checkout must not have Git grafts")
 
     command = [
@@ -109,10 +110,31 @@ def _clean_checkout(workspace: Path) -> None:
             timeout=5,
         )
         if result.returncode not in allowed or result.stderr:
+            if argv[0] == "remote":
+                raise lane.LaneRefused("could not verify native intake origin")
             raise lane.LaneRefused(
                 f"could not verify native intake checkout with Git {argv[0]}"
             )
         return result
+
+    # Compare the effective URL after Git's own include and insteadOf rules;
+    # no provider-specific parsing and no remote access.
+    target = os.fsencode(origin)
+    if (
+        not target
+        or b"\n" in target
+        or b"\r" in target
+        or any(
+            git("remote", "get-url", "--all", *options, "origin").stdout
+            != target + b"\n"
+            for options in ((), ("--push",))
+        )
+    ):
+        raise lane.LaneRefused(
+            "native intake origin must exactly match the linked repository"
+        )
+    if not clean:
+        return
 
     # Status may execute clean/process filters from repository config, including
     # config includes. Do not invoke any of them on the host.
@@ -155,21 +177,6 @@ def _clean_checkout(workspace: Path) -> None:
         raise lane.LaneRefused("native intake requires a clean Git checkout")
 
 
-def _preflight(conn, args, roots, locations, *, expected_repo=None):
-    if lane.native_owned(conn.cursor(), args.task):
-        raise lane.LaneRefused("task is already enrolled in the native lane")
-    task, _ = lane._enrollment_task(conn, args.task, intake=True)
-    repo = lane._intake_repo(conn, task)
-    if expected_repo is not None and expected_repo != repo:
-        raise lane.LaneRefused("native intake task repository binding changed")
-    if any(lane.native_workspace_conflicts(conn.cursor(), path) for path in locations):
-        raise lane.LaneRefused("native intake overlaps an existing native job")
-    lane._ordinary_workspace(args.workspace)
-    lane._legacy_checkouts(task, lane._board_repos(conn), roots, locations)
-    _clean_checkout(args.workspace)
-    return repo
-
-
 def _state_identity(state: Path, state_fd: int) -> dict:
     location = _location(state, stat.S_ISDIR)
     if list(lane._pins._identity(os.fstat(state_fd))) != location[1:]:
@@ -177,29 +184,230 @@ def _state_identity(state: Path, state_fd: int) -> dict:
     return {"state": location}
 
 
-def _broker(args, cgroup, action, lock):
+@contextmanager
+def _pin_db(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        return lane._ticket(
-            args.workspace, args.state, cgroup, action, intake_lock=lock
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise lane.LaneRefused(
+                "native intake database must be a singly linked regular file"
+            )
+        if _location(path, stat.S_ISREG)[1:] != [info.st_dev, info.st_ino]:
+            raise lane.LaneRefused("native intake database identity changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _separate_checkout(workspace: Path, job: Path, job_fd: int) -> None:
+    workspace_id = lane._pins._directory_identity(workspace)
+    job_id = lane._pins._identity(os.fstat(job_fd))
+    if (
+        lane._overlap(workspace, job)
+        or workspace_id == job_id
+        or lane._pins._lineage_overlaps(job, job_fd, {workspace_id})
+        or lane._pins._lineage_overlaps(workspace, None, {job_id})
+    ):
+        raise lane.LaneRefused(
+            "native intake workspace and job directory must be separate"
         )
-    except subprocess.SubprocessError as error:
-        if action == "init":
-            message = "native broker initialization did not complete"
-        else:
-            message = "native broker status could not authenticate the existing initialization"
-        raise lane.LaneRefused(message) from error
 
 
-def _existing(conn, args, cgroup, state_fd, lock, repo):
-    def bound_job():
-        job = lane._job(conn, args.task)
-        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (args.task,)).fetchone()
+class _Intake:
+    def __init__(self, args, conn, db_fd, job_fd, request, roots):
+        self.args, self.conn = args, conn
+        self.job_fd, self.db_fd = job_fd, db_fd
+        self.request, self.roots = request, roots
+        self.locations = args.workspace, args.job_dir
+
+    def check_paths(self):
+        lane._verify_intake_db(self.conn, self.args.db, self.db_fd)
+        _check_paths(self.args, self.request, self.job_fd)
+        _separate_checkout(*self.locations, self.job_fd)
+
+    def row(self):
+        row = self.conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (self.args.task,)
+        ).fetchone()
+        if row is None:
+            raise lane.LaneRefused("native intake requires an existing task")
+        return row
+
+    def preflight(self, locations):
+        if lane.native_owned(self.conn.cursor(), self.args.task):
+            raise lane.LaneRefused("task is already enrolled in the native lane")
+        self.check_overlaps(locations)
+        task, _ = lane._enrollment_task(self.conn, self.args.task, intake=True)
+        repo = lane._intake_repo(self.conn, task)
+        if self.request.get("repo", repo) != repo:
+            raise lane.LaneRefused("native intake task repository binding changed")
+        lane._ordinary_workspace(self.args.workspace)
+        lane._legacy_checkouts(
+            task, lane._board_repos(self.conn), self.roots, locations
+        )
+        _check_checkout(self.args.workspace, repo["git_url"])
+        return repo
+
+    def check_overlaps(self, locations, *, except_task=None):
+        if any(
+            lane._native_conflicts(self.conn.cursor(), path, except_task=except_task)
+            for path in locations
+        ):
+            raise lane.LaneRefused("native intake overlaps an existing native job")
+
+    def check_metadata_paths(self, locations, *, except_task=None):
+        self.check_overlaps(locations, except_task=except_task)
+        lane._legacy_checkouts(
+            self.row(),
+            lane._board_repos(self.conn),
+            self.roots,
+            locations,
+            check_refs=False,
+        )
+
+    @contextmanager
+    def registry(self, locations, *, initialized=False, incarnation=None):
+        # Same order as enrollment: database writer, then account registry.
+        # Init reserves at the broker and must run outside this lock. Status
+        # and finalize authenticate via read-only access to the registry.
+        lane._pins._check_registry_separation(locations)
+        with (
+            lane._pins._registry(create=True) as registry,
+            lane._runner_lock(registry) as lock,
+        ):
+            if lock is None:
+                raise lane.LaneRefused("another native reservation is in progress")
+            keys = ()
+            if initialized:
+                bound = self.args.workspace, self.args.state, self.cgroup
+                key = lane._pins._workspace_key(self.args.workspace)
+                broker_key = f"broker-{key}"
+                try:
+                    lane._verify_broker_pin(registry, broker_key, bound)
+                except FileNotFoundError:
+                    if incarnation is not None:
+                        raise
+                else:
+                    keys = (broker_key,)
+                    owner = _read(registry, key)
+                    if owner is not None:
+                        bound_incarnation = owner.get("incarnation")
+                        if not isinstance(bound_incarnation, str) or not re.fullmatch(
+                            r"[0-9a-f]{32}", bound_incarnation
+                        ):
+                            raise lane.LaneRefused(
+                                "invalid native intake board reservation"
+                            )
+                        expected = lane._owner(
+                            self.args.db,
+                            self.args.task,
+                            bound_incarnation,
+                            db_fd=self.db_fd,
+                        )
+                        if owner != {
+                            **expected,
+                            "locations": list(map(str, bound)),
+                        } or (
+                            incarnation is not None and incarnation != bound_incarnation
+                        ):
+                            raise lane.LaneRefused(
+                                "native intake board reservation changed"
+                            )
+                        keys += (key,)
+            lane._pins._check_registry_overlaps(
+                registry,
+                locations,
+                except_keys=keys,
+                directory_fds={self.args.job_dir: self.job_fd},
+            )
+            self.check_paths()
+            yield
+
+    def load_request(self, task_fd, lock_path, *, release):
+        name = lock_path.name + ".native-intake.json"
+        saved = _read(self.job_fd, _REQUEST)
+        pin = _read(task_fd, name)
+        if saved is None:
+            if pin is not None:
+                raise lane.LaneRefused(
+                    "task already has a different or incomplete intake request"
+                )
+            if release:
+                raise lane.LaneRefused(
+                    "native intake release requires an exact recorded request"
+                )
+            if os.listdir(self.job_fd):
+                raise lane.LaneRefused(
+                    "native intake requires an empty job directory for a new request"
+                )
+            with lane._write(self.conn):
+                repo = self.preflight(self.locations)
+                task_dir = lock_path.parent
+                self.check_metadata_paths((task_dir,))
+                with self.registry((*self.locations, task_dir)):
+                    lane._verify_checkout_fd(lock_path, self.checkout_fd)
+                    if not os.path.samestat(os.fstat(task_fd), task_dir.lstat()):
+                        raise lane.LaneRefused(
+                            "native intake task checkout lock directory changed"
+                        )
+                    # Persist the directory entry as well as the pin inside it.
+                    parent = os.open(
+                        task_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    )
+                    try:
+                        os.fsync(parent)
+                    finally:
+                        os.close(parent)
+                    self.request.update(
+                        unit=f"zerofactory-native-intake-{uuid4().hex}.service",
+                        repo=repo,
+                    )
+                    # The per-task pin is first. Either incomplete half of the
+                    # two-directory commit permanently prevents reprovisioning.
+                    _save(task_fd, name, self.request)
+                    _save(self.job_fd, _REQUEST, self.request)
+            return True
+
+        unit, repo = saved.get("unit"), saved.get("repo")
+        if not isinstance(unit, str) or not _UNIT.fullmatch(unit):
+            raise lane.LaneRefused("invalid native intake unit identity")
+        if not isinstance(repo, dict) or not isinstance(repo.get("board_slug"), str):
+            raise lane.LaneRefused("invalid native intake task repository binding")
+        self.request.update(unit=unit, repo=repo)
+        if saved != self.request or pin != saved:
+            raise lane.LaneRefused(
+                "native intake request, path identities, or boot changed"
+            )
+        return False
+
+    def broker(self, action, state_fd, ticket=()):
+        try:
+            return lane._ticket(
+                self.args.workspace,
+                self.args.state,
+                self.cgroup,
+                action,
+                ticket,
+                intake_lock=self.job_fd,
+                checkout_lock=self.checkout_fd,
+                state_lock=state_fd,
+            )
+        except subprocess.SubprocessError as error:
+            message = {
+                "init": "native broker initialization did not complete",
+                "status": "native broker status could not authenticate the existing initialization",
+                "finalize": "native broker could not confirm the exact finalized pipeline",
+            }[action]
+            raise lane.LaneRefused(message) from error
+
+    def bound_job(self, job):
+        args = self.args
+        repo = self.request["repo"]
         if (
-            row is None
-            or job["board_slug"] != repo["board_slug"]
-            or lane._intake_repo(conn, row) != repo
+            job["board_slug"] != repo["board_slug"]
             or tuple(job[key] for key in ("workspace", "state", "cgroup"))
-            != tuple(map(str, (args.workspace, args.state, cgroup)))
+            != tuple(map(str, (args.workspace, args.state, self.cgroup)))
             or json.loads(job["builder_argv"]) != args.builder_argv
             or json.loads(job["check_argv"]) != args.check_argv
         ):
@@ -208,113 +416,261 @@ def _existing(conn, args, cgroup, state_fd, lock, repo):
             )
         return job
 
-    job = bound_job()
-    lane._verify_job_owner(state_fd, args.db, job)
-    incarnation, _, _ = _broker(args, cgroup, "status", lock)
-    current = bound_job()
-    if incarnation != job["incarnation"] or incarnation != current["incarnation"]:
-        raise lane.LaneRefused("existing native job broker incarnation changed")
-    return {"task_id": args.task, "phase": current["phase"]}
+    def verify_keeper(self):
+        systemd.verify(self.request["unit"], self.keeper)
+        cgroup = Path(self.keeper["cgroup"])
+        _location(cgroup, stat.S_ISDIR)
+        lane._enrollment_paths(self.args.db, (*self.locations, cgroup))
+        if any(lane._overlap(cgroup, path) for path in self.locations):
+            raise lane.LaneRefused("native intake cgroup overlaps a request path")
+        self.check_paths()
+        self.cgroup = cgroup
+        return (*self.locations, cgroup)
 
+    def run(self, stack, *, release):
+        from .worktree import _checkout_file_lock, _task_checkout_lock_path
 
-def _intake_locked(conn, args, request, roots, job_fd, lock):
-    locations = args.workspace, args.job_dir
-    saved = _read(job_fd, _REQUEST)
-    if saved is None:
-        if set(os.listdir(job_fd)) != {lane._LOCK}:
+        args = self.args
+        lock_path = _task_checkout_lock_path(self.conn, args.db, args.task)
+        task_dir = lock_path.parent
+        lane._enrollment_paths(args.db, (task_dir,))
+        if any(lane._overlap(task_dir, path) for path in self.locations):
+            raise lane.LaneRefused("native intake paths overlap the task checkout lock")
+        with lane._write(self.conn):
+            self.check_metadata_paths((task_dir,))
+            with self.registry((task_dir,)):
+                self.checkout_fd = stack.enter_context(_checkout_file_lock(lock_path))
+                if self.checkout_fd is None:
+                    raise lane.LaneRefused("task checkout is already in use")
+                lane._verify_checkout_fd(lock_path, self.checkout_fd)
+                task_fd = stack.enter_context(lane._state_dir(task_dir))
+        fresh = self.load_request(task_fd, lock_path, release=release)
+        unit = self.request["unit"]
+        entries = set(os.listdir(self.job_fd))
+        if entries - {_REQUEST, _KEEPER, _INIT, _STATE, _RELEASE}:
             raise lane.LaneRefused(
-                "native intake requires an empty job directory for a new request"
+                "native intake job directory contains unexplained state"
             )
-        request["repo"] = _preflight(conn, args, roots, locations)
-        unit = f"zerofactory-native-intake-{uuid4().hex}.service"
-        request["unit"] = unit
-        _check_paths(args, request, job_fd)
-        _save(job_fd, _REQUEST, request)
-    else:
-        unit, repo = saved.get("unit"), saved.get("repo")
-        if not isinstance(unit, str) or not _UNIT.fullmatch(unit):
-            raise lane.LaneRefused("invalid native intake unit identity")
-        if not isinstance(repo, dict) or not isinstance(repo.get("board_slug"), str):
-            raise lane.LaneRefused("invalid native intake task repository binding")
-        request.update(unit=unit, repo=repo)
-        if saved != request:
-            raise lane.LaneRefused(
-                "native intake request, path identities, or boot changed"
-            )
-        os.fsync(job_fd)
+        if not release and _RELEASE in entries:
+            raise lane.LaneRefused("native intake keeper release was requested")
+        self.keeper = _read(self.job_fd, _KEEPER)
+        if self.keeper is None:
+            if not fresh or release:
+                raise lane.LaneRefused("native intake has no recorded keeper binding")
+            self.keeper = systemd.provision(unit)
+            locations = self.verify_keeper()
+            with lane._write(self.conn):
+                self.check_metadata_paths(locations)
+                with self.registry(locations):
+                    _save(self.job_fd, _KEEPER, self.keeper)
+        else:
+            locations = self.verify_keeper()
 
-    keeper = _read(job_fd, _KEEPER)
-    if keeper is None:
-        if set(os.listdir(job_fd)) != {lane._LOCK, _REQUEST}:
-            raise lane.LaneRefused("native intake has state but no keeper binding")
-        if saved is not None:
-            _preflight(conn, args, roots, locations, expected_repo=request["repo"])
-        keeper = systemd.provision(unit, start=saved is None)
-        _save(job_fd, _KEEPER, keeper)
-    systemd.verify(unit, keeper)
-    cgroup = Path(keeper["cgroup"])
-    locations = (*locations, cgroup)
-    lane._enrollment_paths(args.db, locations)
-    if any(lane._overlap(cgroup, path) for path in locations[:-1]):
-        raise lane.LaneRefused("native intake cgroup overlaps a request path")
-    _check_paths(args, request, job_fd)
+        if release:
+            return self.release(locations, stack)
+        return self.enroll(locations, stack)
 
-    init = _read(job_fd, _INIT)
-    enrolled = lane.native_owned(conn.cursor(), args.task)
-    if not enrolled:
-        _preflight(conn, args, roots, locations, expected_repo=request["repo"])
-    if init is None:
-        if enrolled:
-            raise lane.LaneRefused(
-                "existing native job has no intake initialization binding"
-            )
-        with suppress(FileExistsError):
-            os.mkdir(_STATE, mode=0o700, dir_fd=job_fd)
-        os.fsync(job_fd)
-
-    with lane._state_dir(_STATE, at=job_fd) as state_fd:
-        state = _state_identity(args.state, state_fd)
+    def enroll(self, locations, stack):
+        args, conn = self.args, self.conn
+        init = _read(self.job_fd, _INIT)
+        enrolled = lane.native_owned(conn.cursor(), args.task)
         if init is None:
-            if os.listdir(state_fd):
+            if enrolled:
                 raise lane.LaneRefused(
-                    "native intake found nonempty state without an initialization binding"
+                    "existing native job has no intake initialization binding"
                 )
-            systemd.verify(unit, keeper)
-            _save(job_fd, _INIT, state)
-            action = "init"
-        elif init != state:
-            raise lane.LaneRefused("native intake state directory identity changed")
+            with lane._write(conn):
+                self.preflight(locations)
+                with self.registry(locations):
+                    with suppress(FileExistsError):
+                        os.mkdir(_STATE, mode=0o700, dir_fd=self.job_fd)
+                    state_fd = stack.enter_context(
+                        lane._state_dir(_STATE, at=self.job_fd)
+                    )
+                    state = _state_identity(args.state, state_fd)
+                    if os.listdir(state_fd):
+                        raise lane.LaneRefused(
+                            "native intake found nonempty state without an initialization binding"
+                        )
+                    self.verify_keeper()
+                    _save(self.job_fd, _INIT, state)
         else:
-            os.fsync(job_fd)
-            action = "status"
+            state_fd = stack.enter_context(lane._state_dir(_STATE, at=self.job_fd))
+            state = _state_identity(args.state, state_fd)
+            if init != state:
+                raise lane.LaneRefused("native intake state directory identity changed")
+        if init is None:
+            incarnation, generation, phase = self.broker("init", state_fd)
+        else:
+            with lane._write(conn):
+                job = self.bound_job(lane._job(conn, args.task)) if enrolled else None
+                if job is not None:
+                    if lane._intake_repo(conn, self.row()) != self.request["repo"]:
+                        raise lane.LaneRefused(
+                            "native intake task repository binding changed"
+                        )
+                    lane._verify_job_owner(state_fd, args.db, job, db_fd=self.db_fd)
+                    self.check_metadata_paths(locations, except_task=args.task)
+                else:
+                    self.preflight(locations)
+                with self.registry(
+                    locations,
+                    initialized=True,
+                    incarnation=job["incarnation"] if job is not None else None,
+                ):
+                    if _state_identity(args.state, state_fd) != state:
+                        raise lane.LaneRefused(
+                            "native intake state directory identity changed"
+                        )
+                    incarnation, generation, phase = self.broker("status", state_fd)
+
+        def check_state(fd):
+            self.verify_keeper()
+            if _state_identity(args.state, fd) != state:
+                raise lane.LaneRefused("native intake state directory identity changed")
+
+        check_state(state_fd)
         if enrolled:
-            result = _existing(conn, args, cgroup, state_fd, lock, request["repo"])
+            current = self.bound_job(lane._job(conn, args.task))
+            if (
+                incarnation != job["incarnation"]
+                or incarnation != current["incarnation"]
+            ):
+                raise lane.LaneRefused("existing native job broker incarnation changed")
+            result = {"task_id": args.task, "phase": current["phase"]}
         else:
-            incarnation, generation, phase = _broker(args, cgroup, action, lock)
             if (generation, phase) != (1, "ready"):
                 raise lane.LaneRefused(
                     "native intake requires an exact ready generation-1 pipeline"
                 )
-        systemd.verify(unit, keeper)
-        _check_paths(args, request, job_fd)
-        if _state_identity(args.state, state_fd) != state:
-            raise lane.LaneRefused("native intake state directory identity changed")
-        if not enrolled:
-            args.cgroup = cgroup
+            with lane._write(conn):
+                self.check_metadata_paths(locations)
+                with self.registry(
+                    locations, initialized=True, incarnation=incarnation
+                ):
+                    check_state(state_fd)
+                    runner = stack.enter_context(lane._runner_lock(state_fd))
+                    if runner is None:
+                        raise lane.LaneRefused("native pipeline is already in use")
+            args.cgroup = self.cgroup
+
+            def check_enrollment(fd):
+                check_state(fd)
+                _check_checkout(
+                    args.workspace, self.request["repo"]["git_url"], clean=False
+                )
+
             result = lane._enroll(
                 conn,
                 args.db,
                 args,
-                intake_lock=lock,
+                intake_lock=self.job_fd,
+                checkout_fd=self.checkout_fd,
+                runner_fd=runner,
                 expected_incarnation=incarnation,
-                intake_repo=request["repo"],
+                intake_repo=self.request["repo"],
+                db_fd=self.db_fd,
+                intake_check=check_enrollment,
             )
-    return {**result, "unit": unit}
+        return {**result, "unit": self.request["unit"]}
+
+    def archived_job(self):
+        if not lane._has_table(self.conn.cursor(), "native_retired_jobs"):
+            raise lane.LaneRefused("keeper release requires native retirement schema")
+        return self.conn.execute(
+            "SELECT * FROM native_retired_jobs WHERE task_id = ?", (self.args.task,)
+        ).fetchone()
+
+    def require_uninitialized(self):
+        if _INIT in os.listdir(self.job_fd):
+            raise lane.LaneRefused(
+                "cannot release an initialized keeper without retirement"
+            )
+        try:
+            with lane._state_dir(_STATE, at=self.job_fd) as fd:
+                _state_identity(self.args.state, fd)
+                if os.listdir(fd):
+                    raise lane.LaneRefused(
+                        "cannot release keeper with unexplained state"
+                    )
+        except FileNotFoundError:
+            if _STATE in os.listdir(self.job_fd):
+                raise
+
+    def release(self, locations, stack):
+        args, conn = self.args, self.conn
+        unit = self.request["unit"]
+        marker = {"request": self.request, "keeper": self.keeper, "retired": None}
+        with lane._write(conn):
+            if lane.native_owned(conn.cursor(), args.task):
+                raise lane.LaneRefused(
+                    "cannot release the keeper of an active native job"
+                )
+            archive = self.archived_job()
+            incarnation = None
+            if archive is None:
+                self.require_uninitialized()
+            else:
+                job = self.bound_job(archive)
+                incarnation = job["incarnation"]
+                receipt = incarnation, job["broker_number"], job["broker_phase"]
+                if (
+                    not job["drained"]
+                    or job["reason"] == "cancel_pending"
+                    or lane._DRAINED_PHASES.get(receipt[1:]) != job["phase"]
+                ):
+                    raise lane.LaneRefused(
+                        "retired job does not identify a drained native pipeline"
+                    )
+                marker["retired"] = list(receipt)
+                state_fd = stack.enter_context(lane._state_dir(_STATE, at=self.job_fd))
+                init = _read(self.job_fd, _INIT)
+                if init != _state_identity(args.state, state_fd):
+                    raise lane.LaneRefused(
+                        "native intake state directory identity changed"
+                    )
+                lane._verify_job_owner(state_fd, args.db, job, db_fd=self.db_fd)
+
+            started = _read(self.job_fd, _RELEASE)
+            if started is not None and started != marker:
+                raise lane.LaneRefused("native keeper release binding changed")
+
+            self.check_metadata_paths(
+                locations, except_task=args.task if archive else None
+            )
+            with self.registry(
+                locations, initialized=archive is not None, incarnation=incarnation
+            ):
+                if archive:
+                    # An authenticated archival row is only written after finalization.
+                    # Confirm the exact drain/finalization using the broker under our
+                    # checkout and directory fences; do not alter any DB rows.
+                    if self.broker("status", state_fd) != receipt:
+                        raise lane.LaneRefused("retired job broker receipt changed")
+                    if self.broker("finalize", state_fd, receipt[:2]) != receipt:
+                        raise lane.LaneRefused(
+                            "retired job could not authenticate exact finalization"
+                        )
+                    if init != _state_identity(args.state, state_fd):
+                        raise lane.LaneRefused(
+                            "native intake state directory identity changed"
+                        )
+                else:
+                    self.require_uninitialized()
+                self.verify_keeper()
+                if started is None:
+                    _save(self.job_fd, _RELEASE, marker)
+            # The intent fences all future intake, including if termination
+            # succeeds but this process never observes the exact keeper exit.
+            systemd.release(unit, self.keeper)
+        return {"task_id": args.task, "phase": "released", "unit": unit}
 
 
 def _intake(args: argparse.Namespace) -> dict:
+    import fcntl
+
     request = {
-        "version": 1,
+        "version": 2,
         "boot": systemd.boot_id(),
         "task": args.task,
         "db": _location(args.db, stat.S_ISREG),
@@ -324,21 +680,26 @@ def _intake(args: argparse.Namespace) -> dict:
         "check_argv": args.check_argv,
     }
     roots = lane._enrollment_paths(args.db, (args.workspace, args.job_dir))
-    if (
-        lane._overlap(args.workspace, args.job_dir)
-        or request["workspace"][1:] == request["job_dir"][1:]
-    ):
-        raise lane.LaneRefused(
-            "native intake workspace and job directory must be separate"
-        )
     args.state = args.job_dir / _STATE
-    with lane._state_dir(args.job_dir) as job_fd, lane._runner_lock(job_fd) as lock:
-        if lock is None:
-            raise lane.LaneRefused("native intake job directory is already in use")
+    with (
+        _pin_db(args.db) as db_fd,
+        lane._state_dir(args.job_dir) as job_fd,
+        ExitStack() as stack,
+    ):
+        try:
+            fcntl.flock(job_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise lane.LaneRefused(
+                "native intake job directory is already in use"
+            ) from error
         _check_paths(args, request, job_fd)
+        _separate_checkout(args.workspace, args.job_dir, job_fd)
+        if list(lane._pins._identity(os.fstat(db_fd))) != request["db"][1:]:
+            raise lane.LaneRefused("native intake database identity changed")
         with closing(lane._connect(args.db)) as conn:
-            _check_paths(args, request, job_fd)
-            return _intake_locked(conn, args, request, roots, job_fd, lock)
+            operation = _Intake(args, conn, db_fd, job_fd, request, roots)
+            operation.check_paths()
+            return operation.run(stack, release=getattr(args, "release", False))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -353,6 +714,9 @@ def main(argv: list[str] | None = None) -> int:
             help="trusted sandbox argv as JSON; do not include secrets",
         )
     parser.add_argument("--task", required=True)
+    parser.add_argument(
+        "--release", action="store_true", help="stop the exact recorded keeper"
+    )
     args = parser.parse_args(argv)
     if not args.task or "\0" in args.task:
         parser.error("--task requires a nonempty task identifier")

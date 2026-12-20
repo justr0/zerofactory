@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
+import signal
 import subprocess
+import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 
@@ -21,6 +24,7 @@ _INVOCATION = re.compile(r"[0-9a-f]{32}")
 _BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CHILD = "native-task"
 _COMMAND = ["/usr/bin/sleep", "infinity"]
+_RELEASE_TIMEOUT_MS = 5_000
 _ABSENT = {
     "LoadState": "not-found",
     "ActiveState": "inactive",
@@ -33,6 +37,7 @@ _ABSENT = {
     "Type": "",
     "CollectMode": "inactive",
     "Restart": "no",
+    "KillMode": "control-group",
 }
 _ACTIVE = {
     "LoadState": "loaded",
@@ -43,6 +48,7 @@ _ACTIVE = {
     "Type": "exec",
     "CollectMode": "inactive-or-failed",
     "Restart": "no",
+    "KillMode": "process",
 }
 _PROPERTIES = ",".join(("Id", *_ABSENT))
 
@@ -202,9 +208,23 @@ def _cgroup_parts(unit: str, cgroup: str) -> tuple[str, ...]:
     return path.parts[1:]
 
 
-def _verify_process(pid: int, cgroup: str) -> None:
+def _verify_process(pid: int, cgroup: str) -> int:
     with ExitStack() as stack:
         process = _open_dir(stack, _PROC / str(pid))
+        # The command name can include spaces and parentheses; fields 3+
+        # follow its final closing parenthesis.
+        prefix, separator, tail = _read_at(process, "stat").rpartition(b")")
+        fields = tail.split()
+        if (
+            not separator
+            or not prefix.startswith(f"{pid} (".encode("ascii"))
+            or len(fields) < 20
+            or fields[0] in {b"Z", b"X", b"x"}
+            or not fields[19].isdigit()
+        ):
+            raise LaneRefused(
+                "cannot establish native intake keeper process start time"
+            )
         if (
             _read_at(process, "cgroup").splitlines() != [os.fsencode(f"0::{cgroup}")]
             or _read_at(process, "cmdline") != b"/usr/bin/sleep\0infinity\0"
@@ -213,6 +233,16 @@ def _verify_process(pid: int, cgroup: str) -> None:
             )
         ):
             raise LaneRefused("native intake keeper process does not match its unit")
+        return int(fields[19])
+
+
+def _unpopulated(child: int) -> bool:
+    # cgroup v2's populated field covers all descendants, not just this directory.
+    return [
+        line
+        for line in _read_at(child, "cgroup.events").splitlines()
+        if line.startswith(b"populated ")
+    ] == [b"populated 0"]
 
 
 @contextmanager
@@ -225,7 +255,8 @@ def _cgroup_error():
         ) from exc
 
 
-def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool) -> dict:
+@contextmanager
+def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
     pid_text = fields["MainPID"]
     invocation = fields["InvocationID"]
     group = fields["ControlGroup"]
@@ -240,7 +271,6 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool) -> dic
     parts = _cgroup_parts(unit, group)
     _verify_exec(unit)
     with _cgroup_error(), ExitStack() as stack:
-        _verify_process(pid, group)
         parent = _open_dir(stack, _CGROUP_ROOT)
         mount = _root_mount(parent)
         for part in parts:
@@ -256,7 +286,10 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool) -> dic
         children = _subdirs(parent)
         if children - {_CHILD}:
             raise LaneRefused("native intake keeper cgroup is shared")
-        if bind and not children:
+        if bind:
+            if children:
+                raise LaneRefused("new native intake keeper already has a task cgroup")
+            start = _verify_process(pid, group)
             if _show(unit) != fields:
                 raise LaneRefused("native intake keeper changed before cgroup creation")
             os.mkdir(_CHILD, dir_fd=parent)
@@ -266,18 +299,7 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool) -> dic
         if (
             _read_at(child, "cgroup.type").strip() != b"domain"
             or _read_at(child, "cgroup.procs").split()
-            or (
-                bind
-                and (
-                    _subdirs(child)
-                    or [
-                        line
-                        for line in _read_at(child, "cgroup.events").splitlines()
-                        if line.startswith(b"populated ")
-                    ]
-                    != [b"populated 0"]
-                )
-            )
+            or (bind and (_subdirs(child) or not _unpopulated(child)))
         ):
             raise LaneRefused("native intake task cgroup is not empty or dedicated")
         cgroup = path / _CHILD
@@ -291,43 +313,53 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool) -> dic
             )
         ):
             raise LaneRefused("native intake keeper changed while checking its cgroup")
-        return {
-            "boot_id": boot,
-            "unit": unit,
-            "invocation_id": invocation,
-            "main_pid": pid,
-            "unit_inode": _identity(parent),
-            "cgroup_inode": _identity(child),
-            "cgroup": str(cgroup),
-        }
+        process_start = _verify_process(pid, group)
+        if bind and process_start != start:
+            raise LaneRefused("native intake keeper process changed during creation")
+        yield (
+            {
+                "boot_id": boot,
+                "unit": unit,
+                "invocation_id": invocation,
+                "main_pid": pid,
+                "main_pid_start": process_start,
+                "unit_inode": _identity(parent),
+                "cgroup_inode": _identity(child),
+                "cgroup": str(cgroup),
+            },
+            child,
+        )
 
 
-def provision(unit: str, *, start: bool = True) -> dict:
-    """Start only a provably absent unit, or adopt a proven dedicated live one."""
+def provision(unit: str) -> dict:
+    """Start a provably absent unit once; never adopt a preexisting keeper."""
     _validate_unit(unit)
     boot = boot_id()
+    if _show(unit) is not None:
+        raise LaneRefused("native intake keeper unit already exists")
+    _query(
+        [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--collect",
+            f"--unit={unit}",
+            "--job-mode=fail",
+            "--property=Type=exec",
+            "--property=Delegate=yes",
+            "--property=KillMode=process",
+            *_COMMAND,
+        ],
+        "start",
+    )
     fields = _show(unit)
-    if fields is None and start:
-        _query(
-            [
-                "/usr/bin/systemd-run",
-                "--user",
-                "--collect",
-                f"--unit={unit}",
-                "--property=Type=exec",
-                "--property=Delegate=yes",
-                *_COMMAND,
-            ],
-            "start",
-        )
-        fields = _show(unit)
     if fields is None:
-        raise LaneRefused("native intake keeper unit is absent")
-    return _inspect(unit, fields, boot, bind=True)
+        raise LaneRefused("native intake keeper unit is absent after start")
+    with _inspect(unit, fields, boot, bind=True) as (binding, _):
+        return binding
 
 
-def verify(unit: str, expected: dict) -> None:
-    """Verify a durable binding without starting a unit or creating a cgroup."""
+@contextmanager
+def _verified(unit: str, expected: dict):
     _validate_unit(unit)
     boot = boot_id()
     if expected.get("unit") != unit or expected.get("boot_id") != boot:
@@ -335,5 +367,70 @@ def verify(unit: str, expected: dict) -> None:
     fields = _show(unit)
     if fields is None:
         raise LaneRefused("native intake keeper unit is absent")
-    if _inspect(unit, fields, boot, bind=False) != expected:
-        raise LaneRefused("native intake keeper identity changed")
+    with _inspect(unit, fields, boot, bind=False) as (actual, child):
+        if actual != expected:
+            raise LaneRefused("native intake keeper identity changed")
+        yield child
+
+
+def verify(unit: str, expected: dict) -> None:
+    """Verify a durable binding without starting a unit or creating a cgroup."""
+    with _verified(unit, expected):
+        pass
+
+
+def _pidfd_matches(pidfd: int, pid: int) -> bool:
+    # Pid in fdinfo is relative to this procfs, the same procfs used to
+    # verify the keeper above. It becomes -1 when the process is reaped.
+    return [
+        line
+        for line in (_PROC / f"self/fdinfo/{pidfd}").read_bytes().splitlines()
+        if line.startswith(b"Pid:")
+    ] == [f"Pid:\t{pid}".encode("ascii")]
+
+
+def release(unit: str, expected: dict) -> None:
+    """Signal only the exact, quiescent keeper and require proof of its exit."""
+    _validate_unit(unit)
+    pid = expected.get("main_pid")
+    if type(pid) is not int or not 0 < pid < 2**31:
+        raise LaneRefused("native intake keeper binding has no valid PID")
+    if (
+        sys.platform != "linux"
+        or not hasattr(os, "pidfd_open")
+        or not hasattr(signal, "pidfd_send_signal")
+    ):
+        raise LaneRefused("native intake keeper release requires Linux pidfds")
+
+    try:
+        with ExitStack() as stack:
+            pidfd = os.pidfd_open(pid, 0)
+            stack.callback(os.close, pidfd)
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            with _verified(unit, expected) as child:
+                if not _pidfd_matches(pidfd, pid) or poller.poll(0):
+                    raise LaneRefused("native intake keeper pidfd identity changed")
+                if not _unpopulated(child):
+                    raise LaneRefused("native intake task cgroup is not quiescent")
+                if os.readlink(_PROC / f"self/fd/{child}") != expected["cgroup"]:
+                    raise LaneRefused(
+                        "native intake task cgroup changed before release"
+                    )
+                # KillMode=process prevents systemd from signaling a late entrant.
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGTERM, None, 0)
+                except OSError as exc:
+                    raise LaneRefused(
+                        "cannot signal exact native intake keeper"
+                    ) from exc
+            events = poller.poll(_RELEASE_TIMEOUT_MS)
+            if (
+                len(events) != 1
+                or events[0][0] != pidfd
+                or not events[0][1] & select.POLLIN
+                or events[0][1] & (select.POLLERR | select.POLLNVAL)
+            ):
+                raise LaneRefused("cannot confirm native intake keeper exit")
+    except OSError as exc:
+        raise LaneRefused("cannot release exact native intake keeper") from exc
