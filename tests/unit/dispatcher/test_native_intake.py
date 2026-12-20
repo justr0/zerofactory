@@ -668,10 +668,14 @@ def test_competing_job_dir_cannot_replace_ambiguous_task_request(host, monkeypat
     load_request = intake._Intake.load_request
 
     def compete(self, *args, **kwargs):
-        fresh = load_request(self, *args, **kwargs)
-        with pytest.raises(lane.LaneRefused, match="task checkout is already in use"):
-            _run(host, job_dir=second)
-        return fresh
+        try:
+            return load_request(self, *args, **kwargs)
+        except subprocess.CalledProcessError:
+            with pytest.raises(
+                lane.LaneRefused, match="task checkout is already in use"
+            ):
+                _run(host, job_dir=second)
+            raise
 
     monkeypatch.setattr(intake._Intake, "load_request", compete)
     host.fail_keeper = True
