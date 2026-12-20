@@ -72,10 +72,19 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
     )
     monkeypatch.setattr(intake.systemd, "boot_id", lambda: fixture.boot)
 
-    def provision(unit):
+    def provision(unit, job_dir):
         fixture.keeper_calls.append(unit)
         assert fixture.keeper is None
-        fixture.keeper = {"unit": unit, "cgroup": str(cgroup)}
+        assert (job_dir / intake._REQUEST).is_file()
+        with lane._state_dir(job_dir) as fd:
+            intake._save(fd, intake.systemd.LAUNCH_RECEIPT, {"unit": unit})
+        path, *identity = intake._location(job_dir, intake.stat.S_ISDIR)
+        fixture.keeper = {
+            "unit": unit,
+            "cgroup": str(cgroup),
+            "job_dir": path,
+            "job_dir_inode": identity,
+        }
         if fixture.fail_keeper:
             raise subprocess.CalledProcessError(1, "systemd-run")
         return fixture.keeper
@@ -261,6 +270,8 @@ def test_interrupted_keeper_provision_does_not_start_again(host, lost):
     with pytest.raises(subprocess.CalledProcessError):
         _run(host)
     unit = host.keeper["unit"]
+    assert (host.args["job_dir"] / intake.systemd.LAUNCH_RECEIPT).is_file()
+    assert not (host.args["job_dir"] / intake._KEEPER).exists()
     host.fail_keeper = False
     if lost:
         host.keeper = None
@@ -271,6 +282,32 @@ def test_interrupted_keeper_provision_does_not_start_again(host, lost):
     assert host.broker_calls == []
     assert host.release_calls == []
     assert host.keeper_calls == [unit]
+
+
+@pytest.mark.parametrize("field", ("job_dir", "job_dir_inode"))
+def test_keeper_binding_must_match_reserved_job_directory(host, monkeypatch, field):
+    provision = intake.systemd.provision
+
+    def wrong_binding(unit, job_dir):
+        keeper = provision(unit, job_dir)
+        keeper[field] = None
+        return keeper
+
+    monkeypatch.setattr(intake.systemd, "provision", wrong_binding)
+    with pytest.raises(lane.LaneRefused, match="keeper job directory identity changed"):
+        _run(host)
+    assert not (host.args["job_dir"] / intake._KEEPER).exists()
+    assert host.broker_calls == []
+
+
+def test_unbound_launch_receipt_does_not_authorize_new_request(host):
+    launch = host.args["job_dir"] / intake.systemd.LAUNCH_RECEIPT
+    launch.touch(mode=0o600)
+    with pytest.raises(lane.LaneRefused, match="requires an empty job directory"):
+        _run(host)
+    assert list(launch.parent.iterdir()) == [launch]
+    assert host.keeper_calls == []
+    assert host.broker_calls == []
 
 
 @pytest.mark.parametrize(
@@ -315,6 +352,33 @@ def test_unfit_checkout_or_task_refuses_before_provisioning(
         _run(host)
     assert host.keeper_calls == []
     assert host.broker_calls == []
+
+
+@pytest.mark.parametrize("missing", ("native_jobs", "native_retired_jobs"))
+def test_missing_lifecycle_table_refuses_before_reserving(host, missing):
+    host.sql(f"ALTER TABLE {missing} RENAME TO unavailable_{missing}")
+    with pytest.raises(lane.LaneRefused, match="requires migrations 0003 and 0004"):
+        _run(host)
+    db = host.args["db"]
+    assert not db.with_name(f".{db.name}.checkout-locks").exists()
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+    assert host.broker_calls == []
+
+
+def test_readonly_checkout_can_be_corrected_without_an_init_intent(host):
+    workspace = host.args["workspace"]
+    mode = workspace.stat().st_mode & 0o777
+    workspace.chmod(mode & ~0o222)
+    try:
+        with pytest.raises(lane.LaneRefused, match="readable and writable"):
+            _run(host)
+        assert list(host.args["job_dir"].iterdir()) == []
+        assert host.keeper_calls == []
+        assert host.broker_calls == []
+    finally:
+        workspace.chmod(mode)
+    assert _run(host)["phase"] == "queued"
 
 
 def test_clean_checkout_probe_does_not_execute_git_filter(host):
@@ -481,6 +545,59 @@ def test_db_swap_does_not_enroll_or_reserve_for_replacement(
             assert conn.execute("SELECT phase FROM native_jobs").fetchall() == []
 
 
+def test_db_replacement_during_sqlite_connect_refuses_after_path_restored(
+    host, monkeypatch
+):
+    db = host.args["db"]
+    original = db.with_name("original.db")
+    replacement = db.with_name("replacement.db")
+    with (
+        closing(sqlite3.connect(db)) as source,
+        closing(sqlite3.connect(replacement)) as dest,
+    ):
+        source.backup(dest)
+    connect = lane._connect
+
+    def swapped_connect(path):
+        db.rename(original)
+        replacement.rename(db)
+        try:
+            return connect(path)
+        finally:
+            db.rename(replacement)
+            original.rename(db)
+
+    monkeypatch.setattr(lane, "_connect", swapped_connect)
+    with pytest.raises(lane.LaneRefused, match="database identity changed"):
+        _run(host)
+    assert not db.with_name(f".{db.name}.checkout-locks").exists()
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+    assert host.broker_calls == []
+
+
+def test_ambiguous_sqlite_descriptors_refuse_before_reserving(host, monkeypatch):
+    connect = lane._connect
+    extra_fd = None
+
+    def ambiguous_connect(path):
+        nonlocal extra_fd
+        conn = connect(path)
+        extra_fd = os.open(path, os.O_RDONLY)
+        return conn
+
+    monkeypatch.setattr(lane, "_connect", ambiguous_connect)
+    try:
+        with pytest.raises(lane.LaneRefused, match="could not identify.*descriptor"):
+            _run(host)
+    finally:
+        if extra_fd is not None:
+            os.close(extra_fd)
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+    assert host.broker_calls == []
+
+
 def test_db_hardlink_cannot_split_task_checkout_lock(host):
     db = host.args["db"]
     alias = db.with_name("alias.db")
@@ -494,14 +611,15 @@ def test_db_hardlink_cannot_split_task_checkout_lock(host):
 def test_competing_job_dir_cannot_replace_ambiguous_task_request(host, monkeypatch):
     second = host.args["job_dir"].with_name("second")
     second.mkdir(mode=0o700)
-    provision = intake.systemd.provision
+    load_request = intake._Intake.load_request
 
-    def compete(unit):
+    def compete(self, *args, **kwargs):
+        fresh = load_request(self, *args, **kwargs)
         with pytest.raises(lane.LaneRefused, match="task checkout is already in use"):
             _run(host, job_dir=second)
-        return provision(unit)
+        return fresh
 
-    monkeypatch.setattr(intake.systemd, "provision", compete)
+    monkeypatch.setattr(intake._Intake, "load_request", compete)
     host.fail_keeper = True
     with pytest.raises(subprocess.CalledProcessError):
         _run(host)
@@ -511,6 +629,37 @@ def test_competing_job_dir_cannot_replace_ambiguous_task_request(host, monkeypat
         _run(host, job_dir=second)
     assert list(second.iterdir()) == []
     assert host.keeper_calls == [host.keeper["unit"]]
+
+
+@pytest.mark.parametrize("pin_kind", ("interrupted", "directory", "dangling symlink"))
+def test_manual_enroll_refuses_exact_intake_pin(host, pin_kind):
+    db, task = host.args["db"], host.args["task"]
+    workspace = host.args["workspace"]
+    state = workspace.with_name("manual-state")
+    cgroup = workspace.with_name("manual-cgroup")
+    state.mkdir(mode=0o700)
+    cgroup.mkdir()
+    with closing(lane._connect(db)) as conn:
+        lock = _task_checkout_lock_path(conn, db, task)
+        pin = lane._intake_pin_path(lock)
+        if pin_kind == "interrupted":
+            host.fail_keeper = True
+            with pytest.raises(subprocess.CalledProcessError):
+                _run(host)
+            assert pin.is_file()
+        else:
+            pin.parent.mkdir(mode=0o700)
+            if pin_kind == "directory":
+                pin.mkdir()
+            else:
+                pin.symlink_to(pin.with_name("missing"))
+
+        args = Namespace(**(host.args | {"state": state, "cgroup": cgroup}))
+        with pytest.raises(lane.LaneRefused, match="durable native intake reservation"):
+            lane._enroll(conn, db, args)
+    assert list(state.iterdir()) == []
+    assert host.sql("SELECT phase FROM native_jobs") == []
+    assert host.broker_calls == []
 
 
 def test_prior_unreleased_request_schema_fails_closed(host):
@@ -533,7 +682,10 @@ def test_prior_unreleased_request_schema_fails_closed(host):
     assert [p.name for p in path.parent.iterdir()] == [intake._REQUEST]
 
 
-def test_release_preserves_archive_and_review_checkout(host, monkeypatch, capsys):
+@pytest.mark.parametrize("deleted", (False, True))
+def test_release_preserves_archive_and_review_checkout(
+    host, monkeypatch, capsys, deleted
+):
     first = _run(host)
     host.sql("UPDATE native_jobs SET phase = 'packaged', drained = 1")
     host.receipt = (host.receipt[0], 3, "packaged")
@@ -547,6 +699,17 @@ def test_release_preserves_archive_and_review_checkout(host, monkeypatch, capsys
     checkout.mkdir(parents=True)
     monkeypatch.setattr(lane, "_managed_root", lambda: managed)
     host.sql("UPDATE tasks SET workspace_path = ?", str(checkout))
+    if deleted:
+        host.sql("DELETE FROM tasks")
+        checkout.rmdir()
+        checkout.symlink_to(host.args["workspace"], target_is_directory=True)
+        with pytest.raises(
+            lane.LaneRefused, match="overlaps a configured legacy checkout"
+        ):
+            _run(host, release=True)
+        assert host.release_calls == []
+        checkout.unlink()
+        checkout.mkdir()
     archived = host.sql("SELECT * FROM native_retired_jobs")
     tasks = host.sql("SELECT * FROM tasks")
     pins = {p.name: p.read_bytes() for p in host.registry.glob("*.json")}
@@ -565,7 +728,8 @@ def test_release_preserves_archive_and_review_checkout(host, monkeypatch, capsys
     assert host.sql("SELECT * FROM native_retired_jobs") == archived
     assert host.sql("SELECT * FROM tasks") == tasks
     assert {p.name: p.read_bytes() for p in host.registry.glob("*.json")} == pins
-    with pytest.raises(lane.LaneRefused, match="release was requested"):
+    reason = "requires an existing task" if deleted else "release was requested"
+    with pytest.raises(lane.LaneRefused, match=reason):
         _run(host)
     assert host.keeper_calls == [first["unit"]]
 

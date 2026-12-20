@@ -7,10 +7,19 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
+
+from .native_intake_keeper import (
+    _INVOCATION,
+    LAUNCH_RECEIPT,
+    _check_job,
+    _process_start,
+    _receipt,
+)
 
 if __package__ == "dispatcher":
     from native_broker_registry import LaneRefused
@@ -20,10 +29,10 @@ else:
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _PROC = Path("/proc")
 _UNIT = re.compile(r"zerofactory-native-intake-[0-9a-f]{32}\.service")
-_INVOCATION = re.compile(r"[0-9a-f]{32}")
 _BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CHILD = "native-task"
-_COMMAND = ["/usr/bin/sleep", "infinity"]
+_PYTHON = "/usr/bin/python3"
+_HELPER = Path(__file__).resolve().with_name("native_intake_keeper.py")
 _RELEASE_TIMEOUT_MS = 5_000
 _ABSENT = {
     "LoadState": "not-found",
@@ -45,7 +54,7 @@ _ACTIVE = {
     "SubState": "running",
     "Transient": "yes",
     "Delegate": "yes",
-    "Type": "exec",
+    "Type": "notify",
     "CollectMode": "inactive-or-failed",
     "Restart": "no",
     "KillMode": "process",
@@ -112,7 +121,18 @@ def _show(unit: str) -> dict[str, str] | None:
     return fields
 
 
-def _verify_exec(unit: str) -> None:
+def _command(job_dir: Path, job_id: list[int]) -> list[str]:
+    return [
+        _PYTHON,
+        "-I",
+        "-S",
+        str(_HELPER),
+        os.fsencode(job_dir).hex(),
+        *map(str, job_id),
+    ]
+
+
+def _verify_exec(unit: str, command: list[str]) -> None:
     # systemctl's textual ExecStart flattens argv, conflating distinct argument lists.
     label = unit.replace("-", "_2d").replace(".", "_2e")
     output = _query(
@@ -135,7 +155,7 @@ def _verify_exec(unit: str) -> None:
             prop["type"] == "a(sasasttttuii)"
             and isinstance(entry, list)
             and len(entry) == 10
-            and entry[:3] == [_COMMAND[0], _COMMAND, []]
+            and entry[:3] == [command[0], command, ["no-env-expand"]]
         )
     except (KeyError, TypeError, ValueError):
         valid = False
@@ -208,32 +228,69 @@ def _cgroup_parts(unit: str, cgroup: str) -> tuple[str, ...]:
     return path.parts[1:]
 
 
-def _verify_process(pid: int, cgroup: str) -> int:
+def _verify_process(pid: int, cgroup: str, command: list[str]) -> int:
     with ExitStack() as stack:
         process = _open_dir(stack, _PROC / str(pid))
-        # The command name can include spaces and parentheses; fields 3+
-        # follow its final closing parenthesis.
-        prefix, separator, tail = _read_at(process, "stat").rpartition(b")")
-        fields = tail.split()
-        if (
-            not separator
-            or not prefix.startswith(f"{pid} (".encode("ascii"))
-            or len(fields) < 20
-            or fields[0] in {b"Z", b"X", b"x"}
-            or not fields[19].isdigit()
-        ):
-            raise LaneRefused(
-                "cannot establish native intake keeper process start time"
-            )
+        try:
+            start = _process_start(_read_at(process, "stat"), pid)
+        except ValueError as exc:
+            raise LaneRefused(str(exc)) from exc
+        cmdline = b"\0".join(map(os.fsencode, command)) + b"\0"
         if (
             _read_at(process, "cgroup").splitlines() != [os.fsencode(f"0::{cgroup}")]
-            or _read_at(process, "cmdline") != b"/usr/bin/sleep\0infinity\0"
-            or not os.path.samestat(
-                os.stat("exe", dir_fd=process), os.stat(_COMMAND[0])
-            )
+            or _read_at(process, "cmdline") != cmdline
+            or not os.path.samestat(os.stat("exe", dir_fd=process), os.stat(command[0]))
         ):
             raise LaneRefused("native intake keeper process does not match its unit")
-        return int(fields[19])
+        return start
+
+
+def _open_job(stack: ExitStack, path: Path) -> int:
+    fd = _open_dir(stack, path)
+    _check_job_path(path, fd)
+    return fd
+
+
+def _check_job_path(path: Path, fd: int) -> None:
+    try:
+        info = os.fstat(fd)
+        _check_job(info)
+        if path.resolve(strict=True) == path and os.path.samestat(path.lstat(), info):
+            return
+    except (OSError, ValueError) as exc:
+        raise LaneRefused("cannot pin native intake keeper job directory") from exc
+    raise LaneRefused("native intake keeper job directory identity changed")
+
+
+class _Launch:
+    def __init__(self, stack: ExitStack, path: Path, job: int):
+        self.path, self.job = path, job
+        try:
+            self.fd = os.open(
+                LAUNCH_RECEIPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=job
+            )
+        except OSError as exc:
+            raise LaneRefused(
+                "cannot open native intake keeper launch receipt"
+            ) from exc
+        stack.callback(os.close, self.fd)
+
+    def check(self, contents: bytes) -> None:
+        _check_job_path(self.path, self.job)
+        info = os.fstat(self.fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o400
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or not os.path.samestat(
+                info, os.stat(LAUNCH_RECEIPT, dir_fd=self.job, follow_symlinks=False)
+            )
+            or os.pread(self.fd, len(contents) + 1, 0) != contents
+        ):
+            raise LaneRefused(
+                "native intake keeper launch receipt does not match its process"
+            )
 
 
 def _unpopulated(child: int) -> bool:
@@ -256,7 +313,9 @@ def _cgroup_error():
 
 
 @contextmanager
-def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
+def _inspect(
+    unit: str, fields: dict[str, str], boot: str, launch: _Launch, *, bind: bool
+):
     pid_text = fields["MainPID"]
     invocation = fields["InvocationID"]
     group = fields["ControlGroup"]
@@ -269,7 +328,9 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
     pid = int(pid_text)
     processes = [pid_text.encode("ascii")]
     parts = _cgroup_parts(unit, group)
-    _verify_exec(unit)
+    job_id = _identity(launch.job)
+    command = _command(launch.path, job_id)
+    _verify_exec(unit, command)
     with _cgroup_error(), ExitStack() as stack:
         parent = _open_dir(stack, _CGROUP_ROOT)
         mount = _root_mount(parent)
@@ -289,9 +350,10 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
         if bind:
             if children:
                 raise LaneRefused("new native intake keeper already has a task cgroup")
-            start = _verify_process(pid, group)
+            start = _verify_process(pid, group, command)
             if _show(unit) != fields:
                 raise LaneRefused("native intake keeper changed before cgroup creation")
+            launch.check(_receipt(invocation, pid, start))
             os.mkdir(_CHILD, dir_fd=parent)
         child = _open_dir(stack, _CHILD, at=parent)
         if _mount_id(child) != mount:
@@ -313,9 +375,11 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
             )
         ):
             raise LaneRefused("native intake keeper changed while checking its cgroup")
-        process_start = _verify_process(pid, group)
+        process_start = _verify_process(pid, group, command)
         if bind and process_start != start:
             raise LaneRefused("native intake keeper process changed during creation")
+        contents = _receipt(invocation, pid, process_start)
+        launch.check(contents)
         yield (
             {
                 "boot_id": boot,
@@ -323,39 +387,58 @@ def _inspect(unit: str, fields: dict[str, str], boot: str, *, bind: bool):
                 "invocation_id": invocation,
                 "main_pid": pid,
                 "main_pid_start": process_start,
+                "job_dir": str(launch.path),
+                "job_dir_inode": job_id,
+                "launch_inode": _identity(launch.fd),
                 "unit_inode": _identity(parent),
                 "cgroup_inode": _identity(child),
                 "cgroup": str(cgroup),
             },
             child,
+            contents,
         )
 
 
-def provision(unit: str) -> dict:
+def provision(unit: str, job_dir: Path) -> dict:
     """Start a provably absent unit once; never adopt a preexisting keeper."""
     _validate_unit(unit)
     boot = boot_id()
-    if _show(unit) is not None:
-        raise LaneRefused("native intake keeper unit already exists")
-    _query(
-        [
-            "/usr/bin/systemd-run",
-            "--user",
-            "--collect",
-            f"--unit={unit}",
-            "--job-mode=fail",
-            "--property=Type=exec",
-            "--property=Delegate=yes",
-            "--property=KillMode=process",
-            *_COMMAND,
-        ],
-        "start",
-    )
-    fields = _show(unit)
-    if fields is None:
-        raise LaneRefused("native intake keeper unit is absent after start")
-    with _inspect(unit, fields, boot, bind=True) as (binding, _):
-        return binding
+    with _cgroup_error(), ExitStack() as stack:
+        job = _open_job(stack, job_dir)
+        if _show(unit) is not None:
+            raise LaneRefused("native intake keeper unit already exists")
+        try:
+            os.stat(LAUNCH_RECEIPT, dir_fd=job, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise LaneRefused("native intake keeper launch receipt already exists")
+        _query(
+            [
+                "/usr/bin/systemd-run",
+                "--user",
+                "--collect",
+                f"--unit={unit}",
+                "--job-mode=fail",
+                "--property=Type=notify",
+                "--property=NotifyAccess=main",
+                "--property=TimeoutStartSec=8s",
+                "--property=Delegate=yes",
+                "--property=KillMode=process",
+                "--expand-environment=no",
+                "--",
+                *_command(job_dir, _identity(job)),
+            ],
+            "start",
+        )
+        # Type=notify makes start completion conditional on the main process
+        # publishing its no-replace receipt. A later same-name unit is not it.
+        launch = _Launch(stack, job_dir, job)
+        fields = _show(unit)
+        if fields is None:
+            raise LaneRefused("native intake keeper unit is absent after start")
+        with _inspect(unit, fields, boot, launch, bind=True) as (binding, _, _):
+            return binding
 
 
 @contextmanager
@@ -364,13 +447,24 @@ def _verified(unit: str, expected: dict):
     boot = boot_id()
     if expected.get("unit") != unit or expected.get("boot_id") != boot:
         raise LaneRefused("native intake keeper belongs to a different unit or boot")
-    fields = _show(unit)
-    if fields is None:
-        raise LaneRefused("native intake keeper unit is absent")
-    with _inspect(unit, fields, boot, bind=False) as (actual, child):
-        if actual != expected:
-            raise LaneRefused("native intake keeper identity changed")
-        yield child
+    path = expected.get("job_dir")
+    if not isinstance(path, str):
+        raise LaneRefused("native intake keeper binding has no job directory")
+    with _cgroup_error(), ExitStack() as stack:
+        job_dir = Path(path)
+        job = _open_job(stack, job_dir)
+        launch = _Launch(stack, job_dir, job)
+        fields = _show(unit)
+        if fields is None:
+            raise LaneRefused("native intake keeper unit is absent")
+        with _inspect(unit, fields, boot, launch, bind=False) as (
+            actual,
+            child,
+            contents,
+        ):
+            if actual != expected:
+                raise LaneRefused("native intake keeper identity changed")
+            yield child, launch, contents
 
 
 def verify(unit: str, expected: dict) -> None:
@@ -408,7 +502,7 @@ def release(unit: str, expected: dict) -> None:
             stack.callback(os.close, pidfd)
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
-            with _verified(unit, expected) as child:
+            with _verified(unit, expected) as (child, launch, contents):
                 if not _pidfd_matches(pidfd, pid) or poller.poll(0):
                     raise LaneRefused("native intake keeper pidfd identity changed")
                 if not _unpopulated(child):
@@ -417,6 +511,7 @@ def release(unit: str, expected: dict) -> None:
                     raise LaneRefused(
                         "native intake task cgroup changed before release"
                     )
+                launch.check(contents)
                 # KillMode=process prevents systemd from signaling a late entrant.
                 try:
                     signal.pidfd_send_signal(pidfd, signal.SIGTERM, None, 0)

@@ -2,11 +2,13 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from dispatcher import native_intake_keeper as startup
 from dispatcher import native_intake_systemd as keeper
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux procfs")
@@ -19,11 +21,13 @@ _START = [
     "--collect",
     f"--unit={_UNIT}",
     "--job-mode=fail",
-    "--property=Type=exec",
+    "--property=Type=notify",
+    "--property=NotifyAccess=main",
+    "--property=TimeoutStartSec=8s",
     "--property=Delegate=yes",
     "--property=KillMode=process",
-    "/usr/bin/sleep",
-    "infinity",
+    "--expand-environment=no",
+    "--",
 ]
 
 
@@ -45,6 +49,18 @@ def host(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
     (proc / "self/fdinfo").mkdir(parents=True)
     (proc / "self/fd").symlink_to("/proc/self/fd", target_is_directory=True)
+    job = tmp_path / "job directory"
+    job.mkdir(mode=0o700)
+    info = job.stat()
+    job_id = info.st_dev, info.st_ino
+    command = [
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        str(keeper._HELPER),
+        os.fsencode(job).hex(),
+        *map(str, job_id),
+    ]
     state = SimpleNamespace(
         fields={
             "Id": _UNIT,
@@ -56,7 +72,7 @@ def host(tmp_path, monkeypatch):
             "MainPID": "1234",
             "ControlGroup": group,
             "InvocationID": "b" * 32,
-            "Type": "exec",
+            "Type": "notify",
             "CollectMode": "inactive-or-failed",
             "Restart": "no",
             "KillMode": "process",
@@ -64,10 +80,13 @@ def host(tmp_path, monkeypatch):
         active=False,
         launches=[],
         start_error=False,
+        publish=True,
+        after_start=None,
         after_show=None,
-        execstart=[
-            ["/usr/bin/sleep", ["/usr/bin/sleep", "infinity"], [], 0, 0, 0, 0, 0, 0, 0]
-        ],
+        execstart=[[command[0], command, ["no-env-expand"], 0, 0, 0, 0, 0, 0, 0]],
+        expected_start=[*_START, *command],
+        job=job,
+        launch=job / keeper.LAUNCH_RECEIPT,
         service=service,
         child=child,
         boot=_BOOT,
@@ -92,6 +111,18 @@ def host(tmp_path, monkeypatch):
         state.active = True
         if state.start_error:
             raise subprocess.CalledProcessError(1, argv)
+        if state.publish:
+            startup._publish(
+                str(job),
+                *job_id,
+                startup._receipt(
+                    state.fields["InvocationID"],
+                    int(state.fields["MainPID"]),
+                    state.process_start,
+                ),
+            )
+        if state.after_start is not None:
+            state.after_start()
         return SimpleNamespace(stdout="")
 
     mkdir = os.mkdir
@@ -107,7 +138,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(keeper, "_root_mount", lambda fd: b"10")
     monkeypatch.setattr(keeper, "_mount_id", lambda fd: b"10")
     monkeypatch.setattr(
-        keeper, "_verify_process", lambda pid, group: state.process_start
+        keeper, "_verify_process", lambda pid, group, command: state.process_start
     )
     monkeypatch.setattr(keeper, "boot_id", lambda: state.boot)
     monkeypatch.setattr(keeper.subprocess, "run", systemd)
@@ -115,10 +146,111 @@ def host(tmp_path, monkeypatch):
 
 
 def test_provision_starts_only_a_proven_absent_unit(host):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     assert binding["cgroup"] == str(host.child)
     keeper.verify(_UNIT, json.loads(json.dumps(binding)))
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
+
+
+@pytest.mark.parametrize("changed", ["invocation", "pid", "process_start"])
+def test_replacement_before_first_post_start_snapshot_is_not_adopted(host, changed):
+    def replace():
+        # The original finished startup. The replacement can satisfy every
+        # check against a fresh snapshot, but not the original launch receipt.
+        if changed == "invocation":
+            host.fields["InvocationID"] = "c" * 32
+        elif changed == "pid":
+            host.fields["MainPID"] = "2345"
+            _controls(host.service, pid="2345\n", populated=1)
+        else:
+            host.process_start = 5678
+
+    host.after_start = replace
+    with pytest.raises(keeper.LaneRefused, match="launch receipt does not match"):
+        keeper.provision(_UNIT, host.job)
+    assert not host.child.exists()
+    assert json.loads(host.launch.read_bytes()) == {
+        "invocation_id": "b" * 32,
+        "main_pid": 1234,
+        "main_pid_start": 4567,
+    }
+
+
+def test_success_without_launch_receipt_never_creates_child(host):
+    host.publish = False
+    with pytest.raises(keeper.LaneRefused, match="cannot open.*launch receipt"):
+        keeper.provision(_UNIT, host.job)
+    assert not host.child.exists()
+
+
+def test_startup_notifies_only_after_syncing_its_own_launch_receipt(
+    tmp_path, monkeypatch
+):
+    job = tmp_path / "private-job"
+    job.mkdir(mode=0o700)
+    info = job.stat()
+    invocation = "e" * 32
+    monkeypatch.setattr(
+        startup.sys,
+        "argv",
+        ["keeper", os.fsencode(job).hex(), str(info.st_dev), str(info.st_ino)],
+    )
+    monkeypatch.setenv("INVOCATION_ID", invocation)
+    monkeypatch.setenv("NOTIFY_SOCKET", "@test-keeper")
+    fsync = os.fsync
+    trace = []
+
+    def sync(fd):
+        fsync(fd)
+        trace.append(("fsync", os.fstat(fd).st_ino))
+
+    def ready(message, address):
+        trace.append(("notify", message, address))
+
+    @contextmanager
+    def socket(family, kind):
+        yield SimpleNamespace(sendto=ready)
+
+    def idle():
+        raise SystemExit
+
+    monkeypatch.setattr(startup.os, "fsync", sync)
+    monkeypatch.setattr(startup.socket, "socket", socket)
+    monkeypatch.setattr(startup.signal, "pause", idle)
+    with pytest.raises(SystemExit):
+        startup._main()
+
+    launch = job / keeper.LAUNCH_RECEIPT
+    assert trace == [
+        ("fsync", launch.stat().st_ino),
+        ("fsync", info.st_ino),
+        ("notify", b"READY=1", b"\0test-keeper"),
+    ]
+    assert json.loads(launch.read_bytes()) == {
+        "invocation_id": invocation,
+        "main_pid": os.getpid(),
+        "main_pid_start": int(
+            Path("/proc/self/stat").read_bytes().rpartition(b")")[2].split()[19]
+        ),
+    }
+
+
+def test_same_job_cannot_republish_launch_evidence(host):
+    keeper.provision(_UNIT, host.job)
+    contents = host.launch.read_bytes()
+    info = host.job.stat()
+    with pytest.raises(FileExistsError):
+        startup._publish(
+            str(host.job),
+            info.st_dev,
+            info.st_ino,
+            startup._receipt("c" * 32, 2345, 5678),
+        )
+    host.active = False
+    with pytest.raises(keeper.LaneRefused, match="launch receipt already exists"):
+        keeper.provision(_UNIT, host.job)
+    assert host.launch.read_bytes() == contents
+    assert host.launches == [host.expected_start]
 
 
 @pytest.mark.parametrize("has_child", [False, True])
@@ -128,7 +260,7 @@ def test_exact_looking_preexisting_keeper_is_never_adopted(host, has_child):
         host.child.mkdir()
         _controls(host.child)
     with pytest.raises(keeper.LaneRefused, match="unit already exists"):
-        keeper.provision(_UNIT)
+        keeper.provision(_UNIT, host.job)
     assert host.launches == []
     assert host.child.exists() == has_child
 
@@ -136,20 +268,20 @@ def test_exact_looking_preexisting_keeper_is_never_adopted(host, has_child):
 def test_failed_start_cannot_adopt_unit_that_appears_during_start(host):
     host.start_error = True
     with pytest.raises(keeper.LaneRefused, match="cannot start"):
-        keeper.provision(_UNIT)
+        keeper.provision(_UNIT, host.job)
     with pytest.raises(keeper.LaneRefused, match="unit already exists"):
-        keeper.provision(_UNIT)
-    assert host.launches == [_START]
+        keeper.provision(_UNIT, host.job)
+    assert host.launches == [host.expected_start]
     assert not host.child.exists()
 
 
-def test_invalid_unit_cannot_reach_systemd(monkeypatch):
+def test_invalid_unit_cannot_reach_systemd(monkeypatch, tmp_path):
     def unexpected(*args, **kwargs):
         pytest.fail("invalid unit reached systemd")
 
     monkeypatch.setattr(keeper.subprocess, "run", unexpected)
     with pytest.raises(keeper.LaneRefused, match="invalid.*unit name"):
-        keeper.provision(_UNIT.upper())
+        keeper.provision(_UNIT.upper(), tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -165,7 +297,7 @@ def test_wrong_or_ambiguous_unit_is_not_adopted_or_replaced(host, field, value):
     host.active = True
     host.fields[field] = value
     with pytest.raises(keeper.LaneRefused):
-        keeper.provision(_UNIT)
+        keeper.provision(_UNIT, host.job)
     assert host.launches == []
 
 
@@ -177,14 +309,14 @@ def test_unavailable_manager_does_not_mean_absent(host, monkeypatch):
 
     monkeypatch.setattr(keeper.subprocess, "run", unavailable)
     with pytest.raises(keeper.LaneRefused, match="cannot query"):
-        keeper.provision(_UNIT)
+        keeper.provision(_UNIT, host.job)
 
 
 def test_same_flattened_command_does_not_prove_exact_execstart(host):
-    host.execstart[0][1] = ["/usr/bin/sleep infinity"]
+    host.execstart[0][1] = [" ".join(host.execstart[0][1])]
     with pytest.raises(keeper.LaneRefused, match="unexpected ExecStart"):
-        keeper.provision(_UNIT)
-    assert host.launches == [_START]
+        keeper.provision(_UNIT, host.job)
+    assert host.launches == [host.expected_start]
 
 
 @pytest.mark.parametrize("directory", ["native-task", "another-task"])
@@ -193,9 +325,9 @@ def test_provision_refuses_to_reuse_an_existing_cgroup(host, directory):
     existing.mkdir()
     _controls(existing)
     with pytest.raises(keeper.LaneRefused, match="already has a task cgroup|shared"):
-        keeper.provision(_UNIT)
+        keeper.provision(_UNIT, host.job)
     assert existing.is_dir()
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
 
 
 def test_symlink_ancestor_is_not_followed(host):
@@ -203,15 +335,15 @@ def test_symlink_ancestor_is_not_followed(host):
     moved = slice_group.rename(slice_group.with_name("other.slice"))
     slice_group.symlink_to(moved, target_is_directory=True)
     with pytest.raises(keeper.LaneRefused, match="cannot establish"):
-        keeper.provision(_UNIT)
-    assert host.launches == [_START]
+        keeper.provision(_UNIT, host.job)
+    assert host.launches == [host.expected_start]
 
 
 @pytest.mark.parametrize(
     "changed", ["invocation", "boot", "inode", "unit", "child", "process_start"]
 )
 def test_verify_never_recreates_lost_or_changed_keeper(host, changed):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     if changed == "invocation":
         host.fields["InvocationID"] = "c" * 32
     elif changed == "boot":
@@ -229,17 +361,42 @@ def test_verify_never_recreates_lost_or_changed_keeper(host, changed):
 
     with pytest.raises(keeper.LaneRefused):
         keeper.verify(_UNIT, binding)
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
     if changed == "child":
         assert not host.child.exists()
 
 
+def _replace_launch(host):
+    retired = host.launch.rename(host.job / "retired-launch")
+    host.launch.write_bytes(retired.read_bytes())
+    host.launch.chmod(0o400)
+
+
+def test_verify_rejects_a_new_receipt_inode_with_identical_bytes(host):
+    binding = keeper.provision(_UNIT, host.job)
+    _replace_launch(host)
+    with pytest.raises(keeper.LaneRefused, match="keeper identity changed"):
+        keeper.verify(_UNIT, binding)
+
+
+def test_provision_refuses_job_directory_replaced_after_launch(host):
+    def replace():
+        retired = host.job.rename(host.job.with_name("retired-job"))
+        host.job.mkdir(mode=0o700)
+        os.link(retired / host.launch.name, host.launch)
+
+    host.after_start = replace
+    with pytest.raises(keeper.LaneRefused, match="job directory identity changed"):
+        keeper.provision(_UNIT, host.job)
+    assert not host.child.exists()
+
+
 def test_verify_allows_pinned_job_to_have_active_descendants(host):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     (host.child / "existing-writer").mkdir()
     _controls(host.child, populated=1)
     keeper.verify(_UNIT, binding)
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
 
 
 @pytest.fixture
@@ -291,7 +448,7 @@ def kernel(host, monkeypatch):
 
 @pytest.mark.parametrize("descendants", [False, True])
 def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendants):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     if descendants:
         (host.child / "empty-descendant").mkdir()
     keeper.release(_UNIT, binding)
@@ -306,14 +463,14 @@ def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendan
     with pytest.raises(OSError):
         os.fstat(kernel.fd)
     assert host.child.is_dir()
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
 
 
 @pytest.mark.parametrize("changed", ["invocation", "process_start", "child", "unit"])
 def test_release_does_not_signal_a_replaced_or_disappeared_keeper(
     host, kernel, changed
 ):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     if changed == "invocation":
         # Change the invocation after the first manager snapshot, keeping its PID.
         host.after_show = lambda: host.fields.update(InvocationID="f" * 32)
@@ -328,11 +485,19 @@ def test_release_does_not_signal_a_replaced_or_disappeared_keeper(
     with pytest.raises(keeper.LaneRefused):
         keeper.release(_UNIT, binding)
     assert not any(op == "signal" for op, *_ in kernel.trace)
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]
+
+
+def test_release_refuses_receipt_replaced_after_open_identity_checks(host, kernel):
+    binding = keeper.provision(_UNIT, host.job)
+    kernel.before_signal = lambda: _replace_launch(host)
+    with pytest.raises(keeper.LaneRefused, match="launch receipt does not match"):
+        keeper.release(_UNIT, binding)
+    assert not any(op == "signal" for op, *_ in kernel.trace)
 
 
 def test_release_checks_child_path_after_open_identity_checks(host, kernel):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
 
     def replace_child():
         host.child.rename(host.service / "previous-child")
@@ -347,7 +512,7 @@ def test_release_checks_child_path_after_open_identity_checks(host, kernel):
 
 @pytest.mark.parametrize("descriptor", ["wrong-pid", "readable", "missing"])
 def test_release_refuses_an_unproven_pidfd(host, kernel, descriptor):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     if descriptor == "wrong-pid":
         kernel.pidfd_pid = 4321
     elif descriptor == "readable":
@@ -363,7 +528,7 @@ def test_release_refuses_an_unproven_pidfd(host, kernel, descriptor):
     "events", ["populated 1\nfrozen 0\n", "", "populated 0\npopulated 1\n"]
 )
 def test_release_refuses_populated_or_ambiguous_descendants(host, kernel, events):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     descendant = host.child / "existing-writer"
     descendant.mkdir()
     _controls(descendant, pid="5678\n", populated=1)
@@ -375,7 +540,7 @@ def test_release_refuses_populated_or_ambiguous_descendants(host, kernel, events
 
 
 def test_release_refuses_disappearance_at_signal(host, kernel):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     kernel.send_failed = True
     with pytest.raises(keeper.LaneRefused, match="cannot signal exact"):
         keeper.release(_UNIT, binding)
@@ -384,9 +549,9 @@ def test_release_refuses_disappearance_at_signal(host, kernel):
 
 @pytest.mark.parametrize("mask", [None, "POLLNVAL", "POLLERR"])
 def test_release_requires_a_positive_exit_notification(host, kernel, mask):
-    binding = keeper.provision(_UNIT)
+    binding = keeper.provision(_UNIT, host.job)
     kernel.exit_mask = getattr(keeper.select, mask) if mask is not None else 0
     with pytest.raises(keeper.LaneRefused, match="cannot confirm.*exit"):
         keeper.release(_UNIT, binding)
     assert ("signal", kernel.fd, keeper.signal.SIGTERM, None, 0) in kernel.trace
-    assert host.launches == [_START]
+    assert host.launches == [host.expected_start]

@@ -200,6 +200,48 @@ def _pin_db(path: Path):
         os.close(fd)
 
 
+def _regular_fds() -> dict[int, os.stat_result]:
+    regular = {}
+    with os.scandir("/proc/self/fd") as entries:
+        for entry in entries:
+            fd = int(entry.name)
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode):
+                regular[fd] = info
+    return regular
+
+
+@contextmanager
+def _open_intake_db(path: Path, pinned_fd: int):
+    # This is the single-threaded Linux CLI. Between inventories only the
+    # SQLite connection is opened. A recycled or ambiguous fd is not proof.
+    before = _regular_fds()
+    with closing(lane._connect(path)) as conn:
+        after = _regular_fds()
+        new = after.keys() - before.keys()
+        if len(new) != 1 or any(
+            fd not in after or not os.path.samestat(info, after[fd])
+            for fd, info in before.items()
+        ):
+            raise lane.LaneRefused(
+                "could not identify the native intake SQLite descriptor"
+            )
+        (sqlite_fd,) = new
+        # The connection itself keeps this descriptor open; do not duplicate
+        # and close a SQLite fd, which could release its POSIX file locks.
+        lane._verify_intake_db(conn, path, pinned_fd, sqlite_fd)
+        yield conn, sqlite_fd
+
+
+def _check_workspace_access(workspace: Path) -> None:
+    if workspace.lstat().st_uid != os.geteuid():
+        raise lane.LaneRefused("the checkout must be owned by the invoking user")
+    if not os.access(workspace, os.R_OK | os.W_OK | os.X_OK):
+        raise lane.LaneRefused(
+            "the checkout must be readable and writable by the invoking user"
+        )
+
+
 def _separate_checkout(workspace: Path, job: Path, job_fd: int) -> None:
     workspace_id = lane._pins._directory_identity(workspace)
     job_id = lane._pins._identity(os.fstat(job_fd))
@@ -215,26 +257,34 @@ def _separate_checkout(workspace: Path, job: Path, job_fd: int) -> None:
 
 
 class _Intake:
-    def __init__(self, args, conn, db_fd, job_fd, request, roots):
+    def __init__(self, args, conn, db_fd, sqlite_fd, job_fd, request, roots):
         self.args, self.conn = args, conn
-        self.job_fd, self.db_fd = job_fd, db_fd
+        self.job_fd, self.db_fd, self.sqlite_fd = job_fd, db_fd, sqlite_fd
         self.request, self.roots = request, roots
         self.locations = args.workspace, args.job_dir
 
     def check_paths(self):
-        lane._verify_intake_db(self.conn, self.args.db, self.db_fd)
+        lane._verify_intake_db(self.conn, self.args.db, self.db_fd, self.sqlite_fd)
         _check_paths(self.args, self.request, self.job_fd)
         _separate_checkout(*self.locations, self.job_fd)
 
-    def row(self):
+    def row(self, *, required=True):
         row = self.conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (self.args.task,)
         ).fetchone()
-        if row is None:
+        if required and row is None:
             raise lane.LaneRefused("native intake requires an existing task")
         return row
 
+    def require_lifecycle_schema(self):
+        if not all(
+            lane._has_table(self.conn.cursor(), table)
+            for table in ("native_jobs", "native_retired_jobs")
+        ):
+            raise lane.LaneRefused("native intake requires migrations 0003 and 0004")
+
     def preflight(self, locations):
+        self.require_lifecycle_schema()
         if lane.native_owned(self.conn.cursor(), self.args.task):
             raise lane.LaneRefused("task is already enrolled in the native lane")
         self.check_overlaps(locations)
@@ -242,6 +292,7 @@ class _Intake:
         repo = lane._intake_repo(self.conn, task)
         if self.request.get("repo", repo) != repo:
             raise lane.LaneRefused("native intake task repository binding changed")
+        _check_workspace_access(self.args.workspace)
         lane._ordinary_workspace(self.args.workspace)
         lane._legacy_checkouts(
             task, lane._board_repos(self.conn), self.roots, locations
@@ -256,15 +307,21 @@ class _Intake:
         ):
             raise lane.LaneRefused("native intake overlaps an existing native job")
 
-    def check_metadata_paths(self, locations, *, except_task=None):
+    def check_metadata_paths(self, locations, *, except_task=None, archive=None):
         self.check_overlaps(locations, except_task=except_task)
-        lane._legacy_checkouts(
-            self.row(),
-            lane._board_repos(self.conn),
-            self.roots,
-            locations,
-            check_refs=False,
-        )
+        row = self.row(required=archive is None)
+        repos = lane._board_repos(self.conn)
+        if archive is not None:
+            archived_task = {
+                "id": archive["task_id"],
+                "board_slug": archive["board_slug"],
+            }
+            lane._legacy_checkouts(
+                archived_task, repos, self.roots, locations, check_refs=False
+            )
+            if row is None or row["board_slug"] == archive["board_slug"]:
+                return
+        lane._legacy_checkouts(row, repos, self.roots, locations, check_refs=False)
 
     @contextmanager
     def registry(self, locations, *, initialized=False, incarnation=None):
@@ -322,10 +379,10 @@ class _Intake:
                 directory_fds={self.args.job_dir: self.job_fd},
             )
             self.check_paths()
-            yield
+            yield registry
 
     def load_request(self, task_fd, lock_path, *, release):
-        name = lock_path.name + ".native-intake.json"
+        name = lane._intake_pin_path(lock_path).name
         saved = _read(self.job_fd, _REQUEST)
         pin = _read(task_fd, name)
         if saved is None:
@@ -365,7 +422,9 @@ class _Intake:
                     )
                     # The per-task pin is first. Either incomplete half of the
                     # two-directory commit permanently prevents reprovisioning.
+                    self.check_paths()
                     _save(task_fd, name, self.request)
+                    self.check_paths()
                     _save(self.job_fd, _REQUEST, self.request)
             return True
 
@@ -417,6 +476,14 @@ class _Intake:
         return job
 
     def verify_keeper(self):
+        job_dir, *identity = self.request["job_dir"]
+        if (
+            self.keeper.get("job_dir") != job_dir
+            or self.keeper.get("job_dir_inode") != identity
+        ):
+            raise lane.LaneRefused(
+                "native intake keeper job directory identity changed"
+            )
         systemd.verify(self.request["unit"], self.keeper)
         cgroup = Path(self.keeper["cgroup"])
         _location(cgroup, stat.S_ISDIR)
@@ -437,7 +504,9 @@ class _Intake:
         if any(lane._overlap(task_dir, path) for path in self.locations):
             raise lane.LaneRefused("native intake paths overlap the task checkout lock")
         with lane._write(self.conn):
-            self.check_metadata_paths((task_dir,))
+            self.require_lifecycle_schema()
+            archive = self.archived_job() if release else None
+            self.check_metadata_paths((task_dir,), archive=archive)
             with self.registry((task_dir,)):
                 self.checkout_fd = stack.enter_context(_checkout_file_lock(lock_path))
                 if self.checkout_fd is None:
@@ -447,7 +516,14 @@ class _Intake:
         fresh = self.load_request(task_fd, lock_path, release=release)
         unit = self.request["unit"]
         entries = set(os.listdir(self.job_fd))
-        if entries - {_REQUEST, _KEEPER, _INIT, _STATE, _RELEASE}:
+        if entries - {
+            _REQUEST,
+            _KEEPER,
+            systemd.LAUNCH_RECEIPT,
+            _INIT,
+            _STATE,
+            _RELEASE,
+        }:
             raise lane.LaneRefused(
                 "native intake job directory contains unexplained state"
             )
@@ -457,11 +533,14 @@ class _Intake:
         if self.keeper is None:
             if not fresh or release:
                 raise lane.LaneRefused("native intake has no recorded keeper binding")
-            self.keeper = systemd.provision(unit)
-            locations = self.verify_keeper()
             with lane._write(self.conn):
-                self.check_metadata_paths(locations)
-                with self.registry(locations):
+                self.preflight(self.locations)
+                with self.registry(self.locations) as registry:
+                    self.keeper = systemd.provision(unit, args.job_dir)
+                    locations = self.verify_keeper()
+                    self.check_metadata_paths(locations)
+                    lane._pins._check_registry_overlaps(registry, (self.cgroup,))
+                    self.check_paths()
                     _save(self.job_fd, _KEEPER, self.keeper)
         else:
             locations = self.verify_keeper()
@@ -493,6 +572,7 @@ class _Intake:
                             "native intake found nonempty state without an initialization binding"
                         )
                     self.verify_keeper()
+                    _check_workspace_access(args.workspace)
                     _save(self.job_fd, _INIT, state)
         else:
             state_fd = stack.enter_context(lane._state_dir(_STATE, at=self.job_fd))
@@ -569,14 +649,12 @@ class _Intake:
                 runner_fd=runner,
                 expected_incarnation=incarnation,
                 intake_repo=self.request["repo"],
-                db_fd=self.db_fd,
+                db_fds=(self.db_fd, self.sqlite_fd),
                 intake_check=check_enrollment,
             )
         return {**result, "unit": self.request["unit"]}
 
     def archived_job(self):
-        if not lane._has_table(self.conn.cursor(), "native_retired_jobs"):
-            raise lane.LaneRefused("keeper release requires native retirement schema")
         return self.conn.execute(
             "SELECT * FROM native_retired_jobs WHERE task_id = ?", (self.args.task,)
         ).fetchone()
@@ -636,7 +714,7 @@ class _Intake:
                 raise lane.LaneRefused("native keeper release binding changed")
 
             self.check_metadata_paths(
-                locations, except_task=args.task if archive else None
+                locations, except_task=args.task if archive else None, archive=archive
             )
             with self.registry(
                 locations, initialized=archive is not None, incarnation=incarnation
@@ -696,8 +774,8 @@ def _intake(args: argparse.Namespace) -> dict:
         _separate_checkout(args.workspace, args.job_dir, job_fd)
         if list(lane._pins._identity(os.fstat(db_fd))) != request["db"][1:]:
             raise lane.LaneRefused("native intake database identity changed")
-        with closing(lane._connect(args.db)) as conn:
-            operation = _Intake(args, conn, db_fd, job_fd, request, roots)
+        with _open_intake_db(args.db, db_fd) as (conn, sqlite_fd):
+            operation = _Intake(args, conn, db_fd, sqlite_fd, job_fd, request, roots)
             operation.check_paths()
             return operation.run(stack, release=getattr(args, "release", False))
 

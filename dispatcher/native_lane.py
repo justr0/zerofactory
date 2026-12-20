@@ -304,7 +304,9 @@ def _state_dir(path: str | Path, *, at: int | None = None):
         os.close(fd)
 
 
-def _verify_intake_db(conn: sqlite3.Connection, db: Path, fd: int) -> None:
+def _verify_intake_db(
+    conn: sqlite3.Connection, db: Path, fd: int, sqlite_fd: int
+) -> None:
     main = next(
         (
             name
@@ -316,14 +318,18 @@ def _verify_intake_db(conn: sqlite3.Connection, db: Path, fd: int) -> None:
     try:
         info = db.lstat()
         canonical = db.resolve(strict=True)
+        pinned = os.fstat(fd)
+        opened = os.fstat(sqlite_fd)
     except OSError as error:
         raise LaneRefused("native intake database identity changed") from error
     if (
         not main
         or Path(main) != db
         or canonical != db
+        or not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
-        or not os.path.samestat(info, os.fstat(fd))
+        or not os.path.samestat(info, pinned)
+        or not os.path.samestat(opened, pinned)
     ):
         raise LaneRefused("native intake database identity changed")
 
@@ -620,6 +626,10 @@ def _ordinary_workspace(workspace: Path) -> None:
         )
 
 
+def _intake_pin_path(checkout_lock: Path) -> Path:
+    return checkout_lock.with_name(checkout_lock.name + ".native-intake.json")
+
+
 def _verify_checkout_fd(path: Path, fd: int) -> None:
     _pins._private_file(fd)
     if not os.path.samestat(os.fstat(fd), path.lstat()):
@@ -634,7 +644,7 @@ def _enroll(
     intake_lock: int | None = None,
     expected_incarnation: str | None = None,
     intake_repo: dict | None = None,
-    db_fd: int | None = None,
+    db_fds: tuple[int, int] | None = None,
     checkout_fd: int | None = None,
     runner_fd: int | None = None,
     intake_check=None,
@@ -659,17 +669,18 @@ def _enroll(
     else:
         checkout_guard = nullcontext(checkout_fd)
         candidates = (*locations, args.job_dir)
-    with (
-        checkout_guard as legacy_lock,
-        _state_dir(state) as state_fd,
-        ExitStack() as stack,
-    ):
+    with checkout_guard as legacy_lock, ExitStack() as stack:
+        if legacy_lock is None:
+            raise LaneRefused("task checkout or native pipeline is already in use")
+        if checkout_fd is None and _exists(_intake_pin_path(checkout_lock)):
+            raise LaneRefused("task has a durable native intake reservation")
+        state_fd = stack.enter_context(_state_dir(state))
         lock = (
             runner_fd
             if runner_fd is not None
             else stack.enter_context(_runner_lock(state_fd))
         )
-        if legacy_lock is None or lock is None:
+        if lock is None:
             raise LaneRefused("task checkout or native pipeline is already in use")
         _legacy_checkouts(before[0], repos, roots, candidates)
         fds = (
@@ -712,7 +723,7 @@ def _enroll(
                 native_workspace_conflicts(conn.cursor(), path) for path in candidates
             ):
                 raise LaneRefused("native provisioning overlaps another enrolled job")
-            if db_fd is None:
+            if db_fds is None:
                 owner = _owner(db, task, incarnation)
                 _check_registry(owner, locations, reserve=True)
             else:
@@ -721,9 +732,9 @@ def _enroll(
                     _verify_checkout_fd(checkout_lock, checkout_fd)
                     _verify_checkout_fd(state / _LOCK, runner_fd)
                     intake_check(state_fd)
-                    _verify_intake_db(conn, db, db_fd)
+                    _verify_intake_db(conn, db, *db_fds)
 
-                owner = _owner(db, task, incarnation, db_fd=db_fd)
+                owner = _owner(db, task, incarnation, db_fd=db_fds[0])
                 _check_registry(
                     owner,
                     locations,
@@ -731,14 +742,14 @@ def _enroll(
                     job_fd=intake_lock,
                     before_reserve=before_reserve,
                 )
-                _verify_intake_db(conn, db, db_fd)
+                _verify_intake_db(conn, db, *db_fds)
             _pins._check_owner(state_fd, owner, reserve=True)
             if current[0]["branch_name"] is not None:
                 conn.execute(
                     "UPDATE tasks SET branch_name = NULL WHERE id = ?", (task,)
                 )
-            if db_fd is not None:
-                _verify_intake_db(conn, db, db_fd)
+            if db_fds is not None:
+                _verify_intake_db(conn, db, *db_fds)
             conn.execute(
                 "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, incarnation, "
                 "generation, builder_argv, check_argv, phase, created_at) "
@@ -754,8 +765,8 @@ def _enroll(
                     time.time_ns(),
                 ),
             )
-            if db_fd is not None:
-                _verify_intake_db(conn, db, db_fd)
+            if db_fds is not None:
+                _verify_intake_db(conn, db, *db_fds)
     return {"task_id": task, "phase": "queued"}
 
 
