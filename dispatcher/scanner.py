@@ -1687,6 +1687,10 @@ def spawn_board_scanner(
     db_path: str | Path | None = None,
 ) -> int | None:
     """Spawn an improvement scanner agent worker process for a specific board."""
+    from .legacy_checkout_fence import active
+
+    if active():
+        return None
     if not repo_path or not repo_path.is_dir():
         _log.warning(
             "Skipping idle improvement scan for board '%s': repository path is unavailable",

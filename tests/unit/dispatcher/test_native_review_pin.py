@@ -1,6 +1,7 @@
 """The legacy reviewer may adopt only the Git head approved for native publication."""
 
 import json
+import os
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -11,7 +12,9 @@ from unittest.mock import Mock
 import pytest
 
 import dispatcher
-from dispatcher import native_lane, scheduler
+from dispatcher import legacy_checkout_fence, native_lane, scanner, scheduler
+from dispatcher.worker_spawner import WorkerSpawnRejected, spawn_agent_worker
+from dispatcher.worktree_provision import supports_durable_checkout_add
 
 
 _TASK = "native-review"
@@ -52,10 +55,10 @@ class _Publication:
                 repo_alias=_ALIAS,
             )
 
-    def task(self) -> dict:
+    def task(self, task_id=_TASK) -> dict:
         with closing(sqlite3.connect(self.db)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (_TASK,)).fetchone()
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             return dict(row)
 
 
@@ -177,13 +180,15 @@ def _pr_view(publication, **pr_fields):
     }
 
 
-def _stub_exact_pr_view(monkeypatch, view):
+def _stub_exact_pr_view(monkeypatch, view, *, expected_url=_PR):
     run = subprocess.run
 
     def run_with_pr_response(command, **options):
         if Path(command[0]).name == "gh":
-            assert command[:5] == ["gh", "pr", "view", _PR, "--json"]
+            assert command[:5] == ["gh", "pr", "view", expected_url, "--json"]
             assert len(command) == 6
+            if expected_url != _PR:
+                assert options["cwd"] is None  # Observation must not use the checkout.
             fields = command[5].split(",")
             response = {field: view[field] for field in fields if field in view}
             return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
@@ -192,10 +197,12 @@ def _stub_exact_pr_view(monkeypatch, view):
     monkeypatch.setattr(subprocess, "run", run_with_pr_response)
 
 
-def _dispatch(publication, monkeypatch, *, view=None):
+def _dispatch(publication, monkeypatch, *, view=None, expected_url=_PR):
     spawn = Mock(return_value=(None, None))
+    if view is None:
+        view = _pr_view(publication, url=expected_url)
     with monkeypatch.context() as scoped:
-        _stub_exact_pr_view(scoped, view if view is not None else _pr_view(publication))
+        _stub_exact_pr_view(scoped, view, expected_url=expected_url)
         scoped.setattr(dispatcher, "spawn_agent_worker", spawn)
         scoped.setattr(
             scheduler, "_poll_pr_and_route_review", lambda *args, **kwargs: False
@@ -203,6 +210,285 @@ def _dispatch(publication, monkeypatch, *, view=None):
         result = dispatcher.run_dispatch_cycle(publication.db)
     assert result["ok"] and not result.get("skipped"), result
     return spawn
+
+
+def test_fenced_native_review_provisions_once_and_never_adopts(
+    publication, monkeypatch
+):
+    if not supports_durable_checkout_add(publication.repo):
+        pytest.skip("durable checkout provisioning is unavailable")
+    Path(os.environ["HERMES_HOME"]).mkdir(exist_ok=True)
+    marker = legacy_checkout_fence.activate()
+    with closing(sqlite3.connect(publication.db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at) "
+            "VALUES ('legacy-running', ?, 'Legacy writer', 'running', 'zf-builder', 1, 1)",
+            (_BOARD,),
+        )
+    hooks = publication.repo / ".git" / "hooks"
+    hook = hooks / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch '{hooks / 'ran'}'\n", encoding="utf-8")
+    hook.chmod(0o700)
+    _stub_exact_pr_view(monkeypatch, _pr_view(publication))
+    launches = []
+
+    def launch(*args, **kwargs):
+        # Run the production guard and stop before a real provider child is started.
+        assert spawn_agent_worker(*args, **kwargs) == (None, None)
+        launches.append((args, kwargs))
+        return None, None
+
+    monkeypatch.setattr(dispatcher, "spawn_agent_worker", launch)
+    assert dispatcher.run_dispatch_cycle(publication.db)["ok"]
+    assert len(launches) == 1
+    args, kwargs = launches[0]
+    fresh = Path(args[5])
+    assert (
+        fresh.parent == publication.workspace.parent and fresh != publication.workspace
+    )
+    assert _git(fresh, "rev-parse", "HEAD") == publication.head
+    assert _git(fresh, "symbolic-ref", "HEAD") == _REF
+    task = publication.task()
+    assert (task["status"], task["assignee"]) == ("blocked", "human")
+    assert task["workspace_path"] == str(fresh)
+    assert not (hooks / "ran").exists()
+    with closing(sqlite3.connect(publication.db)) as conn:
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = 'legacy-running'"
+        ).fetchone() == ("running",)
+    with pytest.raises(WorkerSpawnRejected, match="cannot be proven revoked"):
+        spawn_agent_worker(*args, **kwargs)
+
+    # Even deleting the local scratch checkout and resetting its row cannot
+    # consume another attempt for the same immutable publication.
+    _git(publication.repo, "worktree", "remove", str(fresh))
+    fresh.parent.rmdir()
+    with closing(sqlite3.connect(publication.db)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', assignee = 'zf-reviewer', "
+            "workspace_path = NULL, worker_pid = NULL, started_at = NULL, "
+            "blocked_reason = NULL, metadata = '{}' WHERE id = ?",
+            (_TASK,),
+        )
+    assert dispatcher.run_dispatch_cycle(publication.db)["ok"]
+    assert len(launches) == 1
+    assert not fresh.parent.exists()
+    (receipt,) = [json.loads(path.read_text()) for path in marker.iterdir()]
+    assert (
+        receipt["task_id"] == _TASK
+        and receipt["publication"]["head"] == publication.head
+    )
+
+
+def test_fenced_native_review_refuses_replaced_git_registration(
+    publication, monkeypatch
+):
+    if not supports_durable_checkout_add(publication.repo):
+        pytest.skip("durable checkout provisioning is unavailable")
+    Path(os.environ["HERMES_HOME"]).mkdir(exist_ok=True)
+    legacy_checkout_fence.activate()
+    _stub_exact_pr_view(monkeypatch, _pr_view(publication))
+    rejected = []
+
+    def replace_registration(*args, **kwargs):
+        gitfile = Path(args[5]) / ".git"
+        replacement = gitfile.with_name("same-gitfile-bytes")
+        replacement.write_bytes(gitfile.read_bytes())
+        replacement.replace(gitfile)
+        try:
+            return spawn_agent_worker(*args, **kwargs)
+        except WorkerSpawnRejected as error:
+            rejected.append(str(error))
+            raise
+
+    monkeypatch.setattr(dispatcher, "spawn_agent_worker", replace_registration)
+    assert dispatcher.run_dispatch_cycle(publication.db)["ok"]
+    assert rejected == [legacy_checkout_fence.REFUSAL]
+    task = publication.task()
+    assert (task["status"], task["assignee"], task["blocked_reason"]) == (
+        "blocked",
+        "human",
+        legacy_checkout_fence.REFUSAL,
+    )
+
+
+def _activate_fence():
+    Path(os.environ["HERMES_HOME"]).mkdir(exist_ok=True)
+    return legacy_checkout_fence.activate()
+
+
+def _refusals(publication):
+    with closing(sqlite3.connect(publication.db)) as conn:
+        return conn.execute(
+            "SELECT task_id, action, details FROM task_activity WHERE action = 'dispatch_refused'"
+        ).fetchall()
+
+
+def _assert_parked(publication, detail):
+    task = publication.task()
+    reason = f"{legacy_checkout_fence.REFUSAL} {detail}"
+    assert (task["status"], task["assignee"], task["blocked_reason"]) == (
+        "blocked",
+        "human",
+        reason,
+    )
+    assert _refusals(publication) == [(_TASK, "dispatch_refused", reason)]
+    return task
+
+
+@pytest.mark.parametrize(
+    ("precondition", "detail"),
+    [
+        ("tracked", "Native review cannot adopt a checkout or intent"),
+        ("checked-out", "Native publication branch is already checked out"),
+        ("root", "Native review checkout root already exists"),
+        ("start", "Native reviewer has already started"),
+        ("head", "local task branch is missing or moved from the approved native head"),
+        ("unknown", "Cannot verify the existing worktree registrations"),
+    ],
+)
+def test_fenced_native_review_parks_failed_freshness_preconditions(
+    publication, monkeypatch, precondition, detail
+):
+    if not supports_durable_checkout_add(publication.repo):
+        pytest.skip("durable checkout provisioning is unavailable")
+    root = publication.workspace.parent
+    sentinel = None
+    if precondition in ("tracked", "checked-out", "root"):
+        if precondition == "root":
+            root.mkdir(parents=True)
+            sentinel = root / "unknown"
+        else:
+            assert publication.setup() == str(publication.workspace)
+            sentinel = publication.workspace / "untracked"
+            if precondition == "checked-out":
+                with closing(sqlite3.connect(publication.db)) as conn, conn:
+                    conn.execute("UPDATE tasks SET workspace_path = NULL")
+        sentinel.write_text("keep", encoding="utf-8")
+    elif precondition == "start":
+        with closing(sqlite3.connect(publication.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, created_at) "
+                "VALUES (?, 'dispatcher', 'start', 1)",
+                (_TASK,),
+            )
+    elif precondition == "head":
+        _change_ref(publication, "moved")
+    else:
+        run = subprocess.run
+
+        def worktree_inventory_unavailable(command, **options):
+            if command == ["git", "worktree", "list", "--porcelain", "-z"]:
+                return subprocess.CompletedProcess(command, 128, "", "unavailable")
+            return run(command, **options)
+
+        monkeypatch.setattr(subprocess, "run", worktree_inventory_unavailable)
+
+    marker = _activate_fence()
+    _dispatch(publication, monkeypatch).assert_not_called()
+
+    path = str(publication.workspace) if precondition == "tracked" else None
+    assert _assert_parked(publication, detail)["workspace_path"] == path
+    assert not list(marker.iterdir())
+    if sentinel is not None:
+        assert sentinel.read_text(encoding="utf-8") == "keep"
+    else:
+        assert not root.exists()
+    assert _git(publication.repo, "rev-parse", _REF) == (
+        publication.base if precondition == "head" else publication.head
+    )
+
+
+@pytest.mark.parametrize("race", [None, "task-rebind", "repository-rebind", "approval"])
+def test_fenced_native_review_never_reuses_a_failed_git_add(
+    publication, monkeypatch, race
+):
+    if not supports_durable_checkout_add(publication.repo):
+        pytest.skip("durable checkout provisioning is unavailable")
+    marker = _activate_fence()
+    with closing(sqlite3.connect(publication.db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at) "
+            "VALUES ('unknown-review', ?, 'Unapproved review', 'todo', 'zf-reviewer', 1, 1)",
+            (_BOARD,),
+        )
+    unknown = publication.task("unknown-review")
+    run = subprocess.run
+    additions = []
+    rebound = None
+
+    def fail_first_add(command, **options):
+        nonlocal rebound
+        if command[3:5] != ["worktree", "add"]:
+            return run(command, **options)
+        additions.append(Path(command[command.index("--") + 1]))
+        if len(additions) != 1:
+            return run(command, **options)
+        assert len(list(marker.iterdir())) == 1
+        # Git may return an error after writing the working tree and its lock.
+        assert run(command, **options).returncode == 0
+        with closing(sqlite3.connect(publication.db)) as conn, conn:
+            if race == "task-rebind":
+                conn.execute(
+                    "UPDATE tasks SET pr_url = ? WHERE id = ?", (_PR + "1", _TASK)
+                )
+            elif race == "repository-rebind":
+                conn.execute(
+                    "UPDATE board_repositories SET git_url = ?", (_ORIGIN[:-4],)
+                )
+            elif race == "approval":
+                # Simulate receipt replacement underneath the handoff, not a
+                # supported mutation of the production publication table.
+                conn.execute("DROP TRIGGER native_publications_no_update")
+                conn.execute(
+                    "UPDATE native_publications SET artifact_sha256 = ? WHERE task_id = ?",
+                    ("b" * 64, _TASK),
+                )
+        rebound = publication.task()
+        raise subprocess.CalledProcessError(1, command, stderr="injected add failure")
+
+    monkeypatch.setattr(subprocess, "run", fail_first_add)
+    expected_url = _PR + "1" if race == "task-rebind" else _PR
+    _dispatch(publication, monkeypatch, expected_url=expected_url).assert_not_called()
+
+    if race == "task-rebind":
+        _dispatch(
+            publication, monkeypatch, expected_url=expected_url
+        ).assert_not_called()
+    if race:
+        assert publication.task() == rebound
+        assert not _refusals(publication)
+    else:
+        detail = "Git could not provision the exact fresh native checkout"
+        task = _assert_parked(publication, detail)
+        assert task["workspace_path"] is None
+        assert "pending_checkout_add" not in json.loads(task["metadata"])
+        _dispatch(publication, monkeypatch).assert_not_called()
+        assert publication.task() == task
+        _assert_parked(publication, detail)
+
+    (checkout,) = additions
+    assert _git(checkout, "rev-parse", "HEAD") == publication.head
+    registration = Path(_git(checkout, "rev-parse", "--absolute-git-dir"))
+    assert (registration / "locked").is_file()
+    assert len(list(marker.iterdir())) == 1
+    assert publication.task("unknown-review") == unknown
+
+
+def test_fenced_scanner_does_not_attempt_a_provider_launch(publication, monkeypatch):
+    _activate_fence()
+    monkeypatch.delenv("ZEROFACTORY_SKIP_WORKER_SPAWN", raising=False)
+    monkeypatch.delenv("ZEROFACTORY_SKIP_SCANNER_SPAWN", raising=False)
+    containment_check = Mock(side_effect=AssertionError("scanner launch was attempted"))
+    monkeypatch.setattr(
+        scanner, "_scanner_containment_platform_supported", containment_check
+    )
+
+    assert (
+        scanner.spawn_board_scanner(_BOARD, publication.repo, db_path=publication.db)
+        is None
+    )
+    containment_check.assert_not_called()
 
 
 def test_dispatch_passes_the_approved_attached_checkout_to_reviewer(
@@ -340,6 +626,72 @@ def _poll_publication(
                 now,
                 terminal_only=terminal_only,
             )
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "expected_status"),
+    [
+        (None, "done"),
+        ("head", "blocked"),
+        ("url", "blocked"),
+        ("rebind", "blocked"),
+        ("unverified", "blocked"),
+        ("hold", "blocked"),
+    ],
+)
+def test_fenced_native_terminal_reconciles_only_reviewed_publication(
+    publication,
+    monkeypatch,
+    mismatch,
+    expected_status,
+):
+    assert publication.setup() == str(publication.workspace)
+    _record_reviewer_verdict(publication, "human-gate", "Manual merge required")
+    with closing(sqlite3.connect(publication.db)) as conn, conn:
+        if mismatch != "unverified":
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'zf-reviewer', 'move', ?, 2)",
+                (
+                    _TASK,
+                    f"Block verdict recorded pending worker teardown; verified GitHub review 78 at {publication.head}",
+                ),
+            )
+        if mismatch == "rebind":
+            conn.execute(
+                "UPDATE tasks SET repo_alias = 'another-alias' WHERE id = ?", (_TASK,)
+            )
+        if mismatch == "hold":
+            conn.execute(
+                "UPDATE tasks SET metadata = json_set(metadata, '$.operator_pr_hold', json('true')) "
+                "WHERE id = ?",
+                (_TASK,),
+            )
+    Path(os.environ["HERMES_HOME"]).mkdir(exist_ok=True)
+    legacy_checkout_fence.activate()
+    sentinel = publication.workspace / "keep-untracked"
+    sentinel.write_text("retain this checkout", encoding="utf-8")
+    inventory = _git(publication.repo, "worktree", "list", "--porcelain")
+    before = publication.task()
+    _poll_publication(
+        publication,
+        monkeypatch,
+        state="MERGED",
+        headRefOid=publication.base if mismatch == "head" else publication.head,
+        url=f"{_PR}1" if mismatch == "url" else _PR,
+    )
+
+    task = publication.task()
+    assert task["status"] == expected_status
+    assert task["workspace_path"] == before["workspace_path"]
+    if expected_status == "done":
+        assert task["blocked_reason"] is None
+        assert json.loads(task["metadata"])["terminal_pr_cleanup"] is False
+    else:
+        assert task == before
+    assert sentinel.read_text(encoding="utf-8") == "retain this checkout"
+    assert _git(publication.repo, "worktree", "list", "--porcelain") == inventory
+    assert _git(publication.repo, "rev-parse", _REF) == publication.head
 
 
 @pytest.mark.parametrize("mismatch", ["head", "base", "url"])
