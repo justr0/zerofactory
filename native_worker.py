@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import selectors
 import sqlite3
 import stat
@@ -308,6 +309,10 @@ def _group_name(generation: Generation) -> str:
     return f"native-{generation.incarnation}-{generation.number}"
 
 
+def _valid_intake_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 class _Broker:
     def __init__(
         self,
@@ -317,7 +322,17 @@ class _Broker:
         mode: str = "standalone",
         validate_init: Callable[[int], None] | None = None,
         registry_lock_fd: int | None = None,
+        intake_id: str | None = None,
     ) -> None:
+        if registry_lock_fd is not None or intake_id is not None:
+            if (
+                mode != "pipeline"
+                or args.operation != "init"
+                or registry_lock_fd is None
+                or registry_lock_fd < 3
+                or not _valid_intake_id(intake_id)
+            ):
+                raise HandoffRefused("invalid inherited native intake reservation")
         self.mode = mode
         self.state = _Directory.open(args.state, stack)
         # Workers can chmod the checkout root. Advance must still be able to
@@ -396,6 +411,8 @@ class _Broker:
             "state": self.state.identity(),
             "cgroup": self.parent.identity(),
         }
+        if intake_id is not None:
+            self.identity["intake_id"] = intake_id
         if args.operation == "init":
             self.generation = self._init(registry_lock_fd)
         else:
@@ -472,6 +489,8 @@ class _Broker:
                     _check_inherited_lock(registry, registry_lock_fd)
                 # Never resume a partial init, even with the same directories.
                 _check_owner(registry, record, reserve=True, fresh=True, name=key)
+                if registry_lock_fd is not None:
+                    _check_owner(registry, record, name=key)
 
     def _binding(self) -> dict[str, object]:
         with _open_fd(_ANCHOR, _DIR_FLAGS, at=self.parent.fd) as anchor:
@@ -495,6 +514,13 @@ class _Broker:
         ) as file:
             _private_file(os.fstat(file.fileno()), _BINDING)
             saved = json.load(file)
+        if isinstance(saved, dict) and "intake_id" in saved:
+            intake_id = saved["intake_id"]
+            if self.mode != "pipeline" or not _valid_intake_id(intake_id):
+                raise HandoffRefused("invalid saved native intake identity")
+            # Use the saved value only to construct the expected registry pin.
+            # The reservation must still match exactly before any operation.
+            self.identity["intake_id"] = intake_id
         if saved != self._binding():
             raise HandoffRefused(
                 "state does not match the pinned mode, checkout, cgroup and boot identity"

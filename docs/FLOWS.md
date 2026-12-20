@@ -257,13 +257,18 @@ concurrent cycles skip safely.
 ### Local native intake
 
 1. The trusted local operator selects one existing, fresh single-repository
-   task in `blocked` status assigned to `human`, with no dependencies, previous
-   worker, checkout, or PR. The operator supplies an independent clean clone
-   outside the managed worktrees. The clone's Git `origin` URL must exactly
-   match the task's repository URL configured on the board. The operator
-   creates an empty, owner-only directory (mode `0700`) on private persistent
-   storage outside the clone. Run as the dispatcher account on Linux with a
-   working user systemd manager, cgroup v2 delegation, and the broker's trusted
+   task from the Dashboard in `blocked` status assigned to `human`, with no
+   dependencies, previous worker, checkout, or PR. The operator supplies a
+   clean, independent ordinary clone outside the managed worktrees, with its
+   own `.git` directory and all Git objects present locally. Partial clones,
+   linked worktrees, and shared Git objects are not supported. The clone's
+   Git `origin` URL must exactly match the task's repository URL configured
+   on the board. Prepare dependencies ahead of time: checkout checks,
+   building, and packaging run offline. Create an empty, owner-only directory
+   (mode `0700`) on private persistent storage outside the clone. Run as the
+   dispatcher account on Linux with a working user systemd manager,
+   `systemd-run` 258 or newer with `--expand-environment=no` and
+   `--job-mode=fail`, cgroup v2 delegation, and the broker's trusted
    `/usr/bin/bwrap` and namespace support.
 2. Invoke the local CLI with absolute paths for the database, workspace, and job
    directory. Pass JSON argv arrays containing only trusted operator-supplied
@@ -276,10 +281,12 @@ concurrent cycles skip safely.
 
 3. Intake saves the request privately, starts one transient delegated
    user-systemd keeper for the job, initializes the broker under `--job-dir`,
-   and calls native lane enrollment for the selected task. Success reports
-   `task_id`, `phase`, and `unit` as JSON. The command neither starts the
-   dispatcher nor claims work. The existing scheduler runs the builder and
-   packages locally only with `ZEROFACTORY_NATIVE_DISPATCH=1`; otherwise the
+   and enrolls the exact existing task selected by `--task`. A task deleted
+   and recreated with the same ID cannot be enrolled by retrying the saved
+   request. Success reports `task_id`, `phase`, and `unit` as JSON. The
+   command neither starts the dispatcher nor claims work. The existing
+   scheduler runs the builder and packages locally only with
+   `ZEROFACTORY_NATIVE_DISPATCH=1`; otherwise the
    task stays parked, with no legacy fallback. Run that dispatcher inside the
    same `user@UID.service` cgroup subtree as the keeper, for example as a
    persistent `systemd --user` service. An ordinary SSH session scope outside
@@ -299,9 +306,10 @@ concurrent cycles skip safely.
    quiescent keeper after the job is archived as retired or finalized and its
    broker is proven drained. The same command can abandon a request with the
    exact recorded keeper if broker initialization is proven never to have
-   started. Release refuses active jobs, lost or replaced keepers, and
-   partial or uncertain initialization. It leaves the board database,
-   tasks, and checkout reservations unchanged.
+   started, even after deletion of the original Dashboard task, provided
+   the request and keeper can still be verified. Release refuses active jobs,
+   lost or replaced keepers, and partial or uncertain initialization. It
+   leaves the board database, tasks, and checkout reservations unchanged.
 
 The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
 still works. Intake does not create tasks, sweep holds, release legacy work,

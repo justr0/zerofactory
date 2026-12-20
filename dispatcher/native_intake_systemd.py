@@ -32,6 +32,10 @@ _UNIT = re.compile(r"zerofactory-native-intake-[0-9a-f]{32}\.service")
 _BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CHILD = "native-task"
 _PYTHON = "/usr/bin/python3"
+_SYSTEMD_RUN = "/usr/bin/systemd-run"
+_LITERAL_ARGS = "--expand-environment=no"
+_FAIL_JOB_MODE = "--job-mode=fail"
+_MIN_SYSTEMD_RUN_VERSION = 258
 _HELPER = Path(__file__).resolve().with_name("native_intake_keeper.py")
 _RELEASE_TIMEOUT_MS = 5_000
 _ABSENT = {
@@ -91,6 +95,29 @@ def _query(argv: list[str], operation: str) -> str:
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise LaneRefused(f"cannot {operation} native intake keeper") from exc
     return result.stdout
+
+
+def require_provision_support() -> None:
+    """Check keeper launch options locally, without contacting the manager."""
+    refusal = (
+        f"native intake requires systemd-run {_MIN_SYSTEMD_RUN_VERSION} or newer "
+        f"with {_LITERAL_ARGS} and {_FAIL_JOB_MODE} support"
+    )
+    try:
+        # Parse the required flags before the early-exit --version option.
+        output = _query(
+            [_SYSTEMD_RUN, _LITERAL_ARGS, _FAIL_JOB_MODE, "--version"],
+            "check support for",
+        )
+    except LaneRefused as exc:
+        raise LaneRefused(refusal) from exc
+    version = re.match(
+        r"systemd ([0-9]{1,9})(?:\.[0-9]+)*(?:[-~][A-Za-z0-9][A-Za-z0-9._+~-]*)?"
+        r"(?=[ \t\r\n]|\Z)",
+        output,
+    )
+    if version is None or int(version[1]) < _MIN_SYSTEMD_RUN_VERSION:
+        raise LaneRefused(refusal)
 
 
 def _show(unit: str) -> dict[str, str] | None:
@@ -416,17 +443,17 @@ def provision(unit: str, job_dir: Path, *, job_fd: int) -> dict:
         info = _check_job_path(job_dir, job_fd)
         _query(
             [
-                "/usr/bin/systemd-run",
+                _SYSTEMD_RUN,
                 "--user",
                 "--collect",
                 f"--unit={unit}",
-                "--job-mode=fail",
+                _FAIL_JOB_MODE,
                 "--property=Type=notify",
                 "--property=NotifyAccess=main",
                 "--property=TimeoutStartSec=8s",
                 "--property=Delegate=yes",
                 "--property=KillMode=process",
-                "--expand-environment=no",
+                _LITERAL_ARGS,
                 "--",
                 *_command(job_dir, [info.st_dev, info.st_ino]),
             ],

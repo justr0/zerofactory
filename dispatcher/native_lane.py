@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -235,6 +236,7 @@ def _ticket(
     checkout_lock=None,
     state_lock=None,
     registry_lock=None,
+    intake_id=None,
 ):
     command = [
         *_spawn_args("native_pipeline"),
@@ -245,10 +247,14 @@ def _ticket(
         "--cgroup",
         str(cgroup),
     ]
+    if (registry_lock is None) != (intake_id is None):
+        raise LaneRefused("native intake identity and registry lock must be paired")
     if registry_lock is not None:
         if action != "init":
             raise LaneRefused("only native pipeline init may borrow the registry lock")
-        command.extend(("--registry-lock-fd", str(registry_lock)))
+        command.extend(
+            ("--registry-lock-fd", str(registry_lock), "--intake-id", intake_id)
+        )
     command.extend((action, *(str(value) for value in ticket)))
     if argv:
         command.extend(("--", *argv))
@@ -368,8 +374,21 @@ def reserved_native_workspace(path: Path) -> bool:
     return False
 
 
-def _verify_broker_pin(registry: int, key: str, locations) -> None:
+def _verify_broker_pin(
+    registry: int, key: str, locations, *, intake_id: str | None = None
+) -> None:
     broker = _pins._read_owner(registry, key)
+    matches_intake = (
+        "intake_id" not in broker
+        if intake_id is None
+        else (
+            isinstance(intake_id, str)
+            and re.fullmatch(r"[0-9a-f]{32}", intake_id) is not None
+            and broker.get("intake_id") == intake_id
+        )
+    )
+    if not matches_intake:
+        raise LaneRefused("native broker pin does not match the intake reservation")
     paths = list(map(str, locations))
     if broker.get("mode") != "pipeline" or broker.get("locations") != paths:
         raise LaneRefused("native broker pin does not match the enrolled pipeline")
@@ -384,7 +403,13 @@ def _verify_broker_pin(registry: int, key: str, locations) -> None:
 
 
 def _check_registry(
-    owner: dict, locations, *, reserve=False, job_fd=None, before_reserve=None
+    owner: dict,
+    locations,
+    *,
+    reserve=False,
+    job_fd=None,
+    before_reserve=None,
+    intake_id: str | None = None,
 ) -> None:
     _pins._check_registry_separation(locations)
     key = _pins._workspace_key(locations[0])
@@ -400,7 +425,7 @@ def _check_registry(
             _pins._clean_registry_temps(registry)
             broker_key = f"broker-{key}"
             # Status authenticated the pipeline; do not exempt a different pin.
-            _verify_broker_pin(registry, broker_key, locations)
+            _verify_broker_pin(registry, broker_key, locations, intake_id=intake_id)
             if job_fd is None:
                 candidates, fds = locations, None
             else:
@@ -552,7 +577,14 @@ def _legacy_checkouts(row, repos, roots, locations, *, check_refs=True) -> None:
 
     # Probe local refs, never remote or repository-configured Git commands.
     # A symbolic ref can exist even if its target is missing.
-    env = dict(_ENV, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+    env = dict(
+        _ENV,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+    )
     for checkout in legacy | {workspace}:
         for ref in (f"refs/heads/task/{task}", f"refs/remotes/origin/task/{task}"):
             for arguments in (
@@ -652,10 +684,21 @@ def _enroll(
     checkout_fd: int | None = None,
     runner_fd: int | None = None,
     intake_check=None,
+    intake_id: str | None = None,
 ) -> dict:
     """Enroll while holding the checkout lock, borrowing it for intake callers."""
     from .worktree import _checkout_file_lock, _task_checkout_lock_path
 
+    intake_context = (
+        intake_lock,
+        expected_incarnation,
+        intake_repo,
+        checkout_fd,
+        runner_fd,
+        intake_check,
+    )
+    if not all((value is None) == (intake_id is None) for value in intake_context):
+        raise LaneRefused("native enrollment requires the complete intake reservation")
     _verify_intake_db(conn, db, *db_fds)
     task = args.task
     before = _enrollment_task(conn, task, intake=intake_repo is not None)
@@ -743,6 +786,7 @@ def _enroll(
                 reserve=True,
                 job_fd=intake_lock,
                 before_reserve=before_reserve,
+                intake_id=intake_id,
             )
             _verify_intake_db(conn, db, *db_fds)
             _pins._check_owner(state_fd, owner, reserve=True)

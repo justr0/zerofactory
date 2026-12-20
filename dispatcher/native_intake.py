@@ -22,7 +22,7 @@ _KEEPER = "keeper.json"
 _INIT = "init-start.json"
 _STATE = "state"
 _RELEASE = "release-start.json"
-_UNIT = re.compile(r"zerofactory-native-intake-[0-9a-f]{32}\.service")
+_UNIT = re.compile(r"zerofactory-native-intake-([0-9a-f]{32})\.service")
 
 
 def _location(path: Path, kind) -> list:
@@ -98,6 +98,9 @@ def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
         GIT_CONFIG_SYSTEM="/dev/null",
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="",
     )
 
     def git(*argv, allowed=(0,)):
@@ -116,6 +119,19 @@ def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
                 f"could not verify native intake checkout with Git {argv[0]}"
             )
         return result
+
+    promisor = git(
+        "config",
+        "--includes",
+        "--get-regexp",
+        r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        allowed=(0, 1),
+    )
+    if promisor.returncode == 0:
+        raise lane.LaneRefused("native intake does not allow promisor checkouts")
+    with suppress(FileNotFoundError), os.scandir(git_dir / "objects" / "pack") as packs:
+        if any(entry.name.endswith(".promisor") for entry in packs):
+            raise lane.LaneRefused("native intake does not allow promisor packs")
 
     # Compare the effective URL after Git's own include and insteadOf rules;
     # no provider-specific parsing and no remote access.
@@ -276,6 +292,25 @@ class _Intake:
             raise lane.LaneRefused("native intake requires an existing task")
         return row
 
+    def task_creation(self, task):
+        events = self.conn.execute(
+            "SELECT id FROM task_activity WHERE task_id = ? AND action = 'create' LIMIT 2",
+            (task["id"],),
+        ).fetchall()
+        if len(events) != 1:
+            raise lane.LaneRefused(
+                "native intake requires a unique task creation event"
+            )
+        if type(task["created_at"]) is not int:
+            raise lane.LaneRefused("invalid native intake task creation timestamp")
+        return {"created_at": task["created_at"], "event_id": events[0]["id"]}
+
+    def check_task_creation(self, task):
+        creation = self.task_creation(task)
+        if self.request["task_creation"] != creation:
+            raise lane.LaneRefused("native intake task creation identity changed")
+        return creation
+
     def require_lifecycle_schema(self):
         if not all(
             lane._has_table(self.conn.cursor(), table)
@@ -289,16 +324,21 @@ class _Intake:
             raise lane.LaneRefused("task is already enrolled in the native lane")
         self.check_overlaps(locations)
         task, _ = lane._enrollment_task(self.conn, self.args.task, intake=True)
+        creation = (
+            self.check_task_creation(task)
+            if "task_creation" in self.request
+            else self.task_creation(task)
+        )
         repo = lane._intake_repo(self.conn, task)
         if self.request.get("repo", repo) != repo:
             raise lane.LaneRefused("native intake task repository binding changed")
         _check_workspace_access(self.args.workspace)
         lane._ordinary_workspace(self.args.workspace)
+        _check_checkout(self.args.workspace, repo["git_url"])
         lane._legacy_checkouts(
             task, lane._board_repos(self.conn), self.roots, locations
         )
-        _check_checkout(self.args.workspace, repo["git_url"])
-        return repo
+        return repo, creation
 
     def check_overlaps(self, locations, *, except_task=None):
         if any(
@@ -307,21 +347,23 @@ class _Intake:
         ):
             raise lane.LaneRefused("native intake overlaps an existing native job")
 
-    def check_metadata_paths(self, locations, *, except_task=None, archive=None):
+    def check_metadata_paths(self, locations, *, except_task=None, release=False):
         self.check_overlaps(locations, except_task=except_task)
-        row = self.row(required=archive is None)
+        row = self.row(required=not release)
+        boards = {row["board_slug"]} if row is not None else set()
+        if release:
+            # Use the original board from the matching durable pins, not just
+            # the current row (which may be missing or have been replaced).
+            boards.add(self.request["repo"]["board_slug"])
         repos = lane._board_repos(self.conn)
-        if archive is not None:
-            archived_task = {
-                "id": archive["task_id"],
-                "board_slug": archive["board_slug"],
-            }
+        for board in boards:
             lane._legacy_checkouts(
-                archived_task, repos, self.roots, locations, check_refs=False
+                {"id": self.args.task, "board_slug": board},
+                repos,
+                self.roots,
+                locations,
+                check_refs=False,
             )
-            if row is None or row["board_slug"] == archive["board_slug"]:
-                return
-        lane._legacy_checkouts(row, repos, self.roots, locations, check_refs=False)
 
     @contextmanager
     def registry(self, locations, *, initialized=False, incarnation=None):
@@ -340,7 +382,9 @@ class _Intake:
                 key = lane._pins._workspace_key(self.args.workspace)
                 broker_key = f"broker-{key}"
                 try:
-                    lane._verify_broker_pin(registry, broker_key, bound)
+                    lane._verify_broker_pin(
+                        registry, broker_key, bound, intake_id=self.request["intake_id"]
+                    )
                 except FileNotFoundError:
                     if incarnation is not None:
                         raise
@@ -380,7 +424,7 @@ class _Intake:
             self.check_paths()
             yield registry, lock
 
-    def load_request(self, task_fd, lock_path, *, release):
+    def load_request(self, task_fd, lock_path):
         name = lane._intake_pin_path(lock_path).name
         saved = _read(self.job_fd, _REQUEST)
         pin = _read(task_fd, name)
@@ -389,16 +433,12 @@ class _Intake:
                 raise lane.LaneRefused(
                     "task already has a different or incomplete intake request"
                 )
-            if release:
-                raise lane.LaneRefused(
-                    "native intake release requires an exact recorded request"
-                )
             if os.listdir(self.job_fd):
                 raise lane.LaneRefused(
                     "native intake requires an empty job directory for a new request"
                 )
             with lane._write(self.conn):
-                repo = self.preflight(self.locations)
+                repo, creation = self.preflight(self.locations)
                 task_dir = lock_path.parent
                 self.check_metadata_paths((task_dir,))
                 with self.registry((*self.locations, task_dir)) as (registry, _):
@@ -415,9 +455,13 @@ class _Intake:
                         os.fsync(parent)
                     finally:
                         os.close(parent)
+                    systemd.require_provision_support()
+                    intake_id = uuid4().hex
                     self.request.update(
-                        unit=f"zerofactory-native-intake-{uuid4().hex}.service",
+                        unit=f"zerofactory-native-intake-{intake_id}.service",
+                        intake_id=intake_id,
                         repo=repo,
+                        task_creation=creation,
                     )
                     # The per-task pin is first. Either incomplete half of the
                     # two-directory commit permanently prevents reprovisioning.
@@ -425,19 +469,37 @@ class _Intake:
                     _save(task_fd, name, self.request)
                     self.check_paths()
                     _save(self.job_fd, _REQUEST, self.request)
-                    return self.load_keeper(release=release, registry=registry)
+                    return self.load_keeper(release=False, registry=registry)
 
+        self.accept_request(saved, pin)
+        return self.load_keeper(release=False)
+
+    def accept_request(self, saved, pin):
+        mismatch = "native intake request, path identities, or boot changed"
+        if (
+            saved is None
+            or pin != saved
+            or saved.get("version") != self.request["version"]
+        ):
+            raise lane.LaneRefused(mismatch)
         unit, repo = saved.get("unit"), saved.get("repo")
-        if not isinstance(unit, str) or not _UNIT.fullmatch(unit):
+        match = _UNIT.fullmatch(unit) if isinstance(unit, str) else None
+        if match is None or saved.get("intake_id") != match[1]:
             raise lane.LaneRefused("invalid native intake unit identity")
         if not isinstance(repo, dict) or not isinstance(repo.get("board_slug"), str):
             raise lane.LaneRefused("invalid native intake task repository binding")
-        self.request.update(unit=unit, repo=repo)
-        if saved != self.request or pin != saved:
-            raise lane.LaneRefused(
-                "native intake request, path identities, or boot changed"
-            )
-        return self.load_keeper(release=release)
+        creation = saved.get("task_creation")
+        if (
+            not isinstance(creation, dict)
+            or creation.keys() != {"created_at", "event_id"}
+            or any(type(value) is not int for value in creation.values())
+        ):
+            raise lane.LaneRefused("invalid native intake task creation identity")
+        self.request.update(
+            unit=unit, intake_id=match[1], repo=repo, task_creation=creation
+        )
+        if saved != self.request:
+            raise lane.LaneRefused(mismatch)
 
     def broker(self, action, state_fd, ticket=(), *, registry_lock=None):
         try:
@@ -451,6 +513,7 @@ class _Intake:
                 checkout_lock=self.checkout_fd,
                 state_lock=state_fd,
                 registry_lock=registry_lock,
+                intake_id=self.request["intake_id"] if action == "init" else None,
             )
         except subprocess.SubprocessError as error:
             message = {
@@ -494,6 +557,35 @@ class _Intake:
         self.cgroup = cgroup
         return (*self.locations, cgroup)
 
+    def lock_recorded_checkout(self, stack, lock_path):
+        import fcntl
+
+        # No new lock entries are needed to release a recorded keeper. Open
+        # only the existing lock so neither an absent row nor an unverified
+        # job-directory request can authorize writes to a checkout path.
+        try:
+            task_fd = stack.enter_context(lane._state_dir(lock_path.parent))
+            fd = os.open(
+                lock_path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=task_fd,
+            )
+        except FileNotFoundError as error:
+            raise lane.LaneRefused(
+                "native intake release requires an exact recorded request"
+            ) from error
+        stack.callback(os.close, fd)
+        lane._verify_checkout_fd(lock_path, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise lane.LaneRefused("task checkout is already in use") from error
+        self.checkout_fd = fd
+        self.accept_request(
+            _read(self.job_fd, _REQUEST),
+            _read(task_fd, lane._intake_pin_path(lock_path).name),
+        )
+
     def run(self, stack, *, release):
         from .worktree import _checkout_file_lock, _task_checkout_lock_path
 
@@ -503,20 +595,20 @@ class _Intake:
         lane._enrollment_paths(args.db, (task_dir,))
         if any(lane._overlap(task_dir, path) for path in self.locations):
             raise lane.LaneRefused("native intake paths overlap the task checkout lock")
+        if release:
+            self.require_lifecycle_schema()
+            self.lock_recorded_checkout(stack, lock_path)
+            return self.release(self.load_keeper(release=True), stack, lock_path)
         with lane._write(self.conn):
             self.require_lifecycle_schema()
-            archive = self.archived_job() if release else None
-            self.check_metadata_paths((task_dir,), archive=archive)
+            self.check_metadata_paths((task_dir,))
             with self.registry((task_dir,)):
                 self.checkout_fd = stack.enter_context(_checkout_file_lock(lock_path))
                 if self.checkout_fd is None:
                     raise lane.LaneRefused("task checkout is already in use")
                 lane._verify_checkout_fd(lock_path, self.checkout_fd)
                 task_fd = stack.enter_context(lane._state_dir(task_dir))
-        locations = self.load_request(task_fd, lock_path, release=release)
-        if release:
-            return self.release(locations, stack)
-        return self.enroll(locations, stack)
+        return self.enroll(self.load_request(task_fd, lock_path), stack)
 
     def load_keeper(self, *, release, registry=None):
         entries = set(os.listdir(self.job_fd))
@@ -589,7 +681,9 @@ class _Intake:
             with lane._write(conn):
                 job = self.bound_job(lane._job(conn, args.task)) if enrolled else None
                 if job is not None:
-                    if lane._intake_repo(conn, self.row()) != self.request["repo"]:
+                    row = self.row()
+                    self.check_task_creation(row)
+                    if lane._intake_repo(conn, row) != self.request["repo"]:
                         raise lane.LaneRefused(
                             "native intake task repository binding changed"
                         )
@@ -615,13 +709,17 @@ class _Intake:
 
         check_state(state_fd)
         if enrolled:
-            current = self.bound_job(lane._job(conn, args.task))
-            if (
-                incarnation != job["incarnation"]
-                or incarnation != current["incarnation"]
-            ):
-                raise lane.LaneRefused("existing native job broker incarnation changed")
-            result = {"task_id": args.task, "phase": current["phase"]}
+            with lane._write(conn):
+                self.check_task_creation(self.row())
+                current = self.bound_job(lane._job(conn, args.task))
+                if (
+                    incarnation != job["incarnation"]
+                    or incarnation != current["incarnation"]
+                ):
+                    raise lane.LaneRefused(
+                        "existing native job broker incarnation changed"
+                    )
+                result = {"task_id": args.task, "phase": current["phase"]}
         else:
             if (generation, phase) != (1, "ready"):
                 raise lane.LaneRefused(
@@ -643,6 +741,7 @@ class _Intake:
                 _check_checkout(
                     args.workspace, self.request["repo"]["git_url"], clean=False
                 )
+                self.check_task_creation(self.row())
 
             result = lane._enroll(
                 conn,
@@ -653,6 +752,7 @@ class _Intake:
                 runner_fd=runner,
                 expected_incarnation=incarnation,
                 intake_repo=self.request["repo"],
+                intake_id=self.request["intake_id"],
                 db_fds=(self.db_fd, self.sqlite_fd),
                 intake_check=check_enrollment,
             )
@@ -679,7 +779,7 @@ class _Intake:
             if _STATE in os.listdir(self.job_fd):
                 raise
 
-    def release(self, locations, stack):
+    def release(self, locations, stack, lock_path):
         args, conn = self.args, self.conn
         unit = self.request["unit"]
         marker = {"request": self.request, "keeper": self.keeper, "retired": None}
@@ -717,11 +817,12 @@ class _Intake:
             if started is not None and started != marker:
                 raise lane.LaneRefused("native keeper release binding changed")
 
+            candidates = (*locations, lock_path.parent)
             self.check_metadata_paths(
-                locations, except_task=args.task if archive else None, archive=archive
+                candidates, except_task=args.task if archive else None, release=True
             )
             with self.registry(
-                locations, initialized=archive is not None, incarnation=incarnation
+                candidates, initialized=archive is not None, incarnation=incarnation
             ):
                 if archive:
                     # An authenticated archival row is only written after finalization.
@@ -740,11 +841,12 @@ class _Intake:
                 else:
                     self.require_uninitialized()
                 self.verify_keeper()
+                lane._verify_checkout_fd(lock_path, self.checkout_fd)
                 if started is None:
                     _save(self.job_fd, _RELEASE, marker)
-            # The intent fences all future intake, including if termination
-            # succeeds but this process never observes the exact keeper exit.
-            systemd.release(unit, self.keeper)
+                # The intent fences future intake even if termination succeeds
+                # but this process never observes the exact keeper exit.
+                systemd.release(unit, self.keeper)
         return {"task_id": args.task, "phase": "released", "unit": unit}
 
 
@@ -752,7 +854,7 @@ def _intake(args: argparse.Namespace) -> dict:
     import fcntl
 
     request = {
-        "version": 2,
+        "version": 3,
         "boot": systemd.boot_id(),
         "task": args.task,
         "db": _location(args.db, stat.S_ISREG),

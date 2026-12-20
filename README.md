@@ -352,18 +352,25 @@ dispatch-to-commit pipeline; the Hermes dashboard can display its progress,
 but Hermes is not required to execute it. The standalone dashboard displays
 the same status.
 
-Select one existing, fresh single-repository task in `blocked` status assigned
-to `human`, with no dependencies, prior worker, checkout, or PR. When creating
-the task separately through the CLI, use `--repo` and omit `--target-repos`,
+Select one existing, fresh single-repository task from the Dashboard in
+`blocked` status assigned to `human`, with no dependencies, prior worker,
+checkout, or PR. Pass that task's exact ID to `--task`. Intake binds the
+request to the original task; deleting it and creating another with the same
+ID does not allow a retry to enroll the replacement. When creating the task
+separately through the CLI, use `--repo` and omit `--target-repos`,
 `--dedup-key`, and `--files`; those options add metadata that native enrollment
-rejects. Use an independent clean clone as described above, outside the
-factory's managed worktrees.
+rejects. Use a clean, independent ordinary clone outside the factory's
+managed worktrees, with its own `.git` directory and all Git objects available
+locally. Do not use a partial clone, a linked worktree, or shared Git objects.
 
 **Automated local intake.** From the trusted scheduler host, run as the
 unprivileged account that runs the dispatcher. This requires Linux with a
-working user systemd manager, cgroup v2 delegation, and the native broker's
-trusted `/usr/bin/bwrap` and namespace support. The workspace's Git `origin`
-URL must exactly match the repository URL configured on the task's board.
+working user systemd manager, `systemd-run` 258 or newer with
+`--expand-environment=no` and `--job-mode=fail`, cgroup v2 delegation, and
+the native broker's trusted `/usr/bin/bwrap` and namespace support.
+The workspace's Git `origin` URL must exactly match the
+repository URL configured on the task's board. Checkout checks, building,
+and packaging run offline; prepare any dependencies before intake.
 Create an empty, owner-only directory (mode `0700`) for `--job-dir` on private
 persistent storage outside the workspace. Use absolute paths for `--db`,
 `--workspace`, and `--job-dir`. Supply only trusted operator-selected commands
@@ -405,11 +412,13 @@ private job directory in place through retirement or finalization. Append
 `--release` to the exact original intake command to stop the verified,
 quiescent keeper only after the job is archived as retired or finalized and
 its broker is proven drained, or to abandon a request with the exact
-recorded keeper and proof that broker initialization never began. Release
-refuses active jobs, lost or replaced keepers, and partial or uncertain
-initialization. It does not change the board database, tasks, or checkout
-reservations. Neither retirement nor finalization shuts down the keeper
-automatically.
+recorded keeper and proof that broker initialization never began. That
+pre-initialization release also works if the original Dashboard task was
+deleted, provided the original request and keeper can still be verified.
+Release refuses active jobs, lost or replaced keepers, and partial or
+uncertain initialization. It does not change the board database, tasks, or
+checkout reservations. Neither retirement nor finalization shuts down the
+keeper automatically.
 
 **Manual enrollment remains available.** Prepare a separate private state
 directory and delegated cgroup as described above, initialize the pipeline

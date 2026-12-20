@@ -45,11 +45,28 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         "VALUES ('test', 'code', 'https://example.invalid/code.git', 1, 1)"
     )
     _git(git_repo, "remote", "add", "origin", "https://example.invalid/code.git")
-    sql(
-        "INSERT INTO tasks (id, title, board_slug, repo_alias, status, assignee, created_at, updated_at) "
-        "VALUES (?, 'Intake', 'test', 'code', 'blocked', 'human', 1, 1)",
-        task,
-    )
+
+    def create_task(task):
+        sql(
+            "INSERT INTO tasks (id, title, board_slug, repo_alias, status, assignee, created_at, updated_at) "
+            "VALUES (?, 'Intake', 'test', 'code', 'blocked', 'human', 1, 1)",
+            task,
+        )
+        sql(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'human', 'create', 'Task created in blocked', 1)",
+            task,
+        )
+
+    def delete_task():
+        sql("DELETE FROM task_activity WHERE task_id = ?", task)
+        sql("DELETE FROM tasks WHERE id = ?", task)
+
+    def recreate_task():
+        delete_task()
+        create_task(task)
+
+    create_task(task)
     fixture = SimpleNamespace(
         args={
             "db": initialized_db,
@@ -60,6 +77,9 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
             "check_argv": ["/bin/true"],
         },
         sql=sql,
+        create_task=create_task,
+        delete_task=delete_task,
+        recreate_task=recreate_task,
         boot="first-boot",
         keeper=None,
         keeper_calls=[],
@@ -72,6 +92,7 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         receipt=("a" * 32, 1, "ready"),
     )
     monkeypatch.setattr(intake.systemd, "boot_id", lambda: fixture.boot)
+    monkeypatch.setattr(intake.systemd, "require_provision_support", lambda: None)
     runner_lock = lane._runner_lock
 
     def provision(unit, job_dir, *, job_fd):
@@ -100,6 +121,9 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
 
     def release(unit, expected):
         verify(unit, expected)
+        with lane._pins._registry(create=False) as registry_fd:
+            with runner_lock(registry_fd) as contender:
+                assert contender is None
         fixture.release_calls.append(unit)
         fixture.keeper = None
 
@@ -116,11 +140,12 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         checkout_lock=None,
         state_lock=None,
         registry_lock=None,
+        intake_id=None,
     ):
         fixture.broker_calls.append(action)
-        assert (registry_lock is not None) == (
-            intake_lock is not None and action == "init"
-        )
+        protected_init = intake_lock is not None and action == "init"
+        assert (registry_lock is not None) == protected_init
+        assert (intake_id is not None) == protected_init
         state = Path(state)
         if intake_lock is not None:
             assert os.path.samestat(os.fstat(intake_lock), state.parent.stat())
@@ -133,6 +158,7 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         if action == "finalize":
             assert ticket == fixture.receipt[:2]
         ready = state / "ready"
+        key = f"broker-{lane._pins._workspace_key(workspace)}"
         if action == "init":
             if fixture.fail_init == "partial":
                 (state / "partial").touch()
@@ -144,6 +170,13 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
                     ("workspace", "state", "cgroup"), (workspace, state, delegated)
                 )
             }
+            binding = {} if intake_id is None else {"intake_id": intake_id}
+            if protected_init:
+                request = json.loads((state.parent / intake._REQUEST).read_text())
+                assert intake_id == request["intake_id"]
+                assert request["unit"] == (
+                    f"zerofactory-native-intake-{intake_id}.service"
+                )
             with lane._pins._registry(create=registry_lock is None) as registry_fd:
                 if registry_lock is None:
                     held = runner_lock(registry_fd)
@@ -166,15 +199,22 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
                             "mode": "pipeline",
                             "locations": [path[0] for path in identity.values()],
                             **identity,
+                            **binding,
                         },
                         reserve=True,
-                        name=f"broker-{lane._pins._workspace_key(workspace)}",
+                        name=key,
                     )
-            ready.touch()
+            ready.write_text(json.dumps(binding), encoding="utf-8")
             if fixture.fail_init == "complete":
                 raise subprocess.CalledProcessError(1, "native_pipeline")
-        elif not ready.is_file():
-            raise subprocess.CalledProcessError(1, "native_pipeline")
+        else:
+            if not ready.is_file():
+                raise subprocess.CalledProcessError(1, "native_pipeline")
+            bound_id = json.loads(ready.read_text()).get("intake_id")
+            with lane._pins._registry(create=False) as registry_fd:
+                lane._verify_broker_pin(
+                    registry_fd, key, (workspace, state, delegated), intake_id=bound_id
+                )
         if lock is not None and fixture.before_enroll_status is not None:
             fixture.before_enroll_status()
         return fixture.receipt
@@ -318,6 +358,51 @@ def test_recover_completed_init_after_receipt_is_lost(host):
     assert host.broker_calls == ["init", "status", "status"]
 
 
+def test_retry_refuses_recreated_task_with_same_timestamps(host):
+    host.fail_init = "complete"
+    with pytest.raises(lane.LaneRefused, match="initialization did not complete"):
+        _run(host)
+    board_rows = host.sql("SELECT * FROM native_jobs")
+    calls = host.broker_calls[:]
+    original_task = host.sql("SELECT * FROM tasks")
+    host.recreate_task()
+    assert host.sql("SELECT * FROM tasks") == original_task
+
+    with pytest.raises(lane.LaneRefused, match="task creation identity changed"):
+        _run(host)
+    assert host.sql("SELECT * FROM native_jobs") == board_rows
+    assert host.broker_calls == calls
+
+
+def test_retry_refuses_changed_timestamp_with_same_creation_event(host):
+    host.fail_init = "complete"
+    with pytest.raises(lane.LaneRefused, match="initialization did not complete"):
+        _run(host)
+    host.sql("UPDATE tasks SET created_at = created_at + 1")
+    with pytest.raises(lane.LaneRefused, match="task creation identity changed"):
+        _run(host)
+
+
+def test_competing_task_cannot_manually_enroll_after_lost_init_response(host, capsys):
+    host.fail_init = "complete"
+    with pytest.raises(lane.LaneRefused, match="initialization did not complete"):
+        _run(host)
+    host.create_task("other")
+    workspace = host.args["workspace"]
+    state = host.args["job_dir"] / intake._STATE
+    cgroup = Path(host.keeper["cgroup"])
+    manual_args = host.args | {"task": "other", "state": state, "cgroup": cgroup}
+    assert _manual_enroll(manual_args) == 1
+    assert "broker pin does not match the intake reservation" in capsys.readouterr().err
+
+    assert host.sql("SELECT * FROM native_jobs") == []
+    assert not (host.registry / lane._pins._workspace_key(workspace)).exists()
+    assert not (state / lane._pins._OWNER).exists()
+    host.fail_init = None
+    assert _run(host)["phase"] == "queued"
+    assert host.sql("SELECT task_id FROM native_jobs") == [(host.args["task"],)]
+
+
 @pytest.mark.parametrize("lost", (False, True))
 def test_interrupted_keeper_provision_does_not_start_again(host, lost):
     host.fail_keeper = True
@@ -420,6 +505,39 @@ def test_missing_lifecycle_table_refuses_before_reserving(host, missing):
     assert host.broker_calls == []
 
 
+@pytest.mark.parametrize("events", (0, 2))
+def test_missing_or_ambiguous_creation_event_refuses_new_request(host, events):
+    if events == 0:
+        host.sql("DELETE FROM task_activity")
+    else:
+        host.sql(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "SELECT task_id, actor, action, details, created_at FROM task_activity"
+        )
+    with pytest.raises(lane.LaneRefused, match="requires a unique task creation event"):
+        _run(host)
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+
+
+def test_unsupported_systemd_does_not_reserve_request(host, monkeypatch):
+    def unsupported():
+        raise lane.LaneRefused("unsupported systemd-run")
+
+    db, task = host.args["db"], host.args["task"]
+    with closing(lane._connect(db)) as conn:
+        pin = lane._intake_pin_path(_task_checkout_lock_path(conn, db, task))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(intake.systemd, "require_provision_support", unsupported)
+        with pytest.raises(lane.LaneRefused, match="unsupported systemd-run"):
+            _run(host)
+    assert not pin.exists()
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+    assert _run(host)["phase"] == "queued"
+
+
 def test_readonly_checkout_can_be_corrected_without_an_init_intent(host):
     workspace = host.args["workspace"]
     mode = workspace.stat().st_mode & 0o777
@@ -452,6 +570,65 @@ def test_clean_checkout_probe_does_not_execute_git_filter(host):
     with pytest.raises(lane.LaneRefused, match="executable Git filters"):
         _run(host)
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("declaration", ("included", "extension", "pack"))
+def test_promisor_checkout_refuses_without_running_transport(host, declaration):
+    workspace = host.args["workspace"]
+    marker = workspace.parent / "transport-ran"
+    transport = workspace.parent / "transport"
+    transport.write_text(
+        f"#!/bin/sh\n: > {shlex.quote(str(marker))}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    transport.chmod(0o700)
+    url = f"ext::{transport}"
+    host.sql("UPDATE board_repositories SET git_url = ?", url)
+    _git(workspace, "remote", "set-url", "origin", url)
+    _git(workspace, "config", "protocol.ext.allow", "always")
+    objects = workspace / ".git" / "objects"
+    head = _git(workspace, "rev-parse", "HEAD")
+    if declaration == "included":
+        git_config = workspace.parent / "included-config"
+        git_config.write_text(
+            '[remote "origin"]\n\tpromisor = true\n', encoding="utf-8"
+        )
+        _git(workspace, "config", "include.path", str(git_config))
+    elif declaration == "extension":
+        _git(workspace, "config", "core.repositoryformatversion", "1")
+        _git(workspace, "config", "extensions.partialClone", "origin")
+    else:
+        (objects / "pack" / "pack-abandoned.promisor").touch()
+
+    (objects / head[:2] / head[2:]).unlink()
+
+    with pytest.raises(lane.LaneRefused, match="does not allow promisor"):
+        _run(host)
+    assert not marker.exists()
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == []
+
+
+def test_checkout_accepts_ordinary_clone(host):
+    original = host.args["workspace"]
+    workspace = original.with_name("ordinary-clone")
+    origin = _git(original, "remote", "get-url", "origin")
+    _git(original.parent, "clone", "--quiet", str(original), str(workspace))
+    _git(workspace, "remote", "set-url", "origin", origin)
+    assert _run(host, workspace=workspace)["phase"] == "queued"
+
+
+def test_enrollment_refuses_task_recreated_after_broker_status(host):
+    # Every tasks column is copied; only the creation event can detect the swap.
+    host.before_enroll_status = host.recreate_task
+    with pytest.raises(lane.LaneRefused, match="task creation identity changed"):
+        _run(host)
+    assert host.broker_calls == ["init", "status"]
+    assert host.sql("SELECT phase FROM native_jobs") == []
+    board_pin = host.registry / lane._pins._workspace_key(host.args["workspace"])
+    assert not board_pin.exists()
+    assert not (host.args["job_dir"] / intake._STATE / lane._pins._OWNER).exists()
 
 
 @pytest.mark.parametrize(
@@ -833,8 +1010,10 @@ def test_release_preserves_archive_and_review_checkout(
     assert host.keeper_calls == [first["unit"]]
 
 
-@pytest.mark.parametrize("unexplained", (False, True))
-def test_release_recorded_keeper_before_any_init(host, monkeypatch, unexplained):
+@pytest.mark.parametrize(
+    "case", ("live task", "deleted task", "rebound task", "unexplained")
+)
+def test_release_recorded_keeper_before_any_init(host, monkeypatch, case):
     save = intake._save
 
     def interrupted(directory, name, record):
@@ -846,7 +1025,35 @@ def test_release_recorded_keeper_before_any_init(host, monkeypatch, unexplained)
     with pytest.raises(OSError, match="interrupted before initialization"):
         _run(host)
     unit = host.keeper["unit"]
-    if unexplained:
+    if case == "deleted task":
+        host.delete_task()
+        with (
+            lane._pins._registry(create=False) as registry_fd,
+            lane._runner_lock(registry_fd) as contender,
+        ):
+            assert contender is not None
+            with pytest.raises(lane.LaneRefused, match="another native reservation"):
+                _run(host, release=True)
+        assert host.release_calls == []
+        assert not (host.args["job_dir"] / intake._RELEASE).exists()
+    elif case == "rebound task":
+        managed = host.args["job_dir"].with_name("managed")
+        checkout = managed / "replacement" / "worktrees" / host.args["task"]
+        checkout.parent.mkdir(parents=True)
+        checkout.symlink_to(host.args["workspace"], target_is_directory=True)
+        monkeypatch.setattr(lane, "_managed_root", lambda: managed)
+        host.sql(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES ('replacement', 1, 1)"
+        )
+        host.sql("UPDATE tasks SET board_slug = 'replacement'")
+        with pytest.raises(
+            lane.LaneRefused, match="overlaps a configured legacy checkout"
+        ):
+            _run(host, release=True)
+        assert host.release_calls == []
+        assert not (host.args["job_dir"] / intake._RELEASE).exists()
+        checkout.unlink()
+    if case == "unexplained":
         (host.args["job_dir"] / intake._STATE / "partial").touch()
         with pytest.raises(lane.LaneRefused, match="unexplained state"):
             _run(host, release=True)
@@ -859,12 +1066,27 @@ def test_release_recorded_keeper_before_any_init(host, monkeypatch, unexplained)
             "unit": unit,
         }
         assert host.release_calls == [unit]
-        with pytest.raises(lane.LaneRefused, match="release was requested"):
+        error = (
+            "requires an existing task"
+            if case == "deleted task"
+            else "release was requested"
+        )
+        with pytest.raises(lane.LaneRefused, match=error):
             _run(host)
     assert host.keeper_calls == [unit]
     assert host.broker_calls == []
     assert host.sql("SELECT * FROM native_jobs") == []
     assert host.sql("SELECT * FROM native_retired_jobs") == []
+
+
+def test_release_missing_task_and_request_creates_no_lock(host):
+    host.delete_task()
+    with pytest.raises(lane.LaneRefused, match="requires an exact recorded request"):
+        _run(host, release=True)
+    db = host.args["db"]
+    assert not db.with_name(f".{db.name}.checkout-locks").exists()
+    assert not host.registry.exists()
+    assert host.release_calls == []
 
 
 def test_failed_keeper_stop_leaves_release_intent_and_never_reenrolls(

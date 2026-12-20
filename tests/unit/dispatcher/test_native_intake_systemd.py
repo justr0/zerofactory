@@ -31,6 +31,66 @@ _START = [
 ]
 
 
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "systemd 258 (258.1-1)\n+PAM +AUDIT\n",
+        "systemd 259.3 (259.3-2~deb12u1)\n",
+        "systemd 260~rc1 (v260-rc1)\n",
+    ],
+)
+def test_provision_support_checks_literal_argv_without_starting_a_unit(
+    monkeypatch, stdout
+):
+    def systemd(argv, *, check, **kwargs):
+        assert argv == [
+            "/usr/bin/systemd-run",
+            "--expand-environment=no",
+            "--job-mode=fail",
+            "--version",
+        ]
+        assert check
+        return SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    keeper.require_provision_support()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "systemd 253.99 (253.99-1)\n",
+        "systemd 254 (254.1-1)\n",
+        "systemd 257.99 (257.99-1)\n",
+        "",
+        "warning\nsystemd 258\n",
+        "systemd 258oops\n",
+        "systemd 258.not-a-version\n",
+        pytest.param("systemd " + "9" * 5_000, id="overlong-version"),
+        FileNotFoundError(),
+        subprocess.CalledProcessError(1, "/usr/bin/systemd-run"),
+        subprocess.TimeoutExpired("/usr/bin/systemd-run", 10),
+    ],
+)
+def test_provision_support_refuses_without_positive_capability_evidence(
+    monkeypatch, result
+):
+    def systemd(argv, **kwargs):
+        assert argv == [
+            "/usr/bin/systemd-run",
+            "--expand-environment=no",
+            "--job-mode=fail",
+            "--version",
+        ]
+        if isinstance(result, Exception):
+            raise result
+        return SimpleNamespace(stdout=result)
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    with pytest.raises(keeper.LaneRefused, match="requires systemd-run 258 or newer"):
+        keeper.require_provision_support()
+
+
 def _controls(path: Path, *, pid: str = "", populated: int = 0) -> None:
     (path / "cgroup.type").write_text("domain\n")
     (path / "cgroup.procs").write_text(pid)
