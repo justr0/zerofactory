@@ -572,7 +572,7 @@ def test_clean_checkout_probe_does_not_execute_git_filter(host):
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("declaration", ("included", "extension", "pack"))
+@pytest.mark.parametrize("declaration", ("included", "extension", "pack", "filter"))
 def test_promisor_checkout_refuses_without_running_transport(host, declaration):
     workspace = host.args["workspace"]
     marker = workspace.parent / "transport-ran"
@@ -598,10 +598,13 @@ def test_promisor_checkout_refuses_without_running_transport(host, declaration):
     elif declaration == "extension":
         _git(workspace, "config", "core.repositoryformatversion", "1")
         _git(workspace, "config", "extensions.partialClone", "origin")
+    elif declaration == "filter":
+        _git(workspace, "config", "remote.origin.partialclonefilter", "blob:none")
     else:
         (objects / "pack" / "pack-abandoned.promisor").touch()
 
-    (objects / head[:2] / head[2:]).unlink()
+    if declaration != "filter":
+        (objects / head[:2] / head[2:]).unlink()
 
     with pytest.raises(lane.LaneRefused, match="does not allow promisor"):
         _run(host)
@@ -614,7 +617,9 @@ def test_checkout_accepts_ordinary_clone(host):
     original = host.args["workspace"]
     workspace = original.with_name("ordinary-clone")
     origin = _git(original, "remote", "get-url", "origin")
-    _git(original.parent, "clone", "--quiet", str(original), str(workspace))
+    _git(
+        original.parent, "clone", "--quiet", "--no-local", str(original), str(workspace)
+    )
     _git(workspace, "remote", "set-url", "origin", origin)
     assert _run(host, workspace=workspace)["phase"] == "queued"
 

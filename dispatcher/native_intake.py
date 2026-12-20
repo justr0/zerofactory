@@ -124,7 +124,7 @@ def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
         "config",
         "--includes",
         "--get-regexp",
-        r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
         allowed=(0, 1),
     )
     if promisor.returncode == 0:
