@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from argparse import Namespace
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +23,7 @@ from tests.unit.test_native_pipeline import _git
 def host(tmp_path, initialized_db, git_repo, monkeypatch):
     if sys.platform != "linux" or os.geteuid() == 0:
         pytest.skip("native intake requires unprivileged Linux")
+    import fcntl
 
     task = "native-intake"
     job_dir = tmp_path / "job"
@@ -71,12 +72,16 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         receipt=("a" * 32, 1, "ready"),
     )
     monkeypatch.setattr(intake.systemd, "boot_id", lambda: fixture.boot)
+    runner_lock = lane._runner_lock
 
     def provision(unit, job_dir, *, job_fd):
         fixture.keeper_calls.append(unit)
         assert fixture.keeper is None
         assert (job_dir / intake._REQUEST).is_file()
         assert os.path.samestat(os.fstat(job_fd), job_dir.stat())
+        with lane._pins._registry(create=False) as registry_fd:
+            with runner_lock(registry_fd) as contender:
+                assert contender is None
         intake._save(job_fd, intake.systemd.LAUNCH_RECEIPT, {"unit": unit})
         path, *identity = intake._location(job_dir, intake.stat.S_ISDIR)
         fixture.keeper = {
@@ -110,8 +115,12 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
         intake_lock=None,
         checkout_lock=None,
         state_lock=None,
+        registry_lock=None,
     ):
         fixture.broker_calls.append(action)
+        assert (registry_lock is not None) == (
+            intake_lock is not None and action == "init"
+        )
         state = Path(state)
         if intake_lock is not None:
             assert os.path.samestat(os.fstat(intake_lock), state.parent.stat())
@@ -135,21 +144,32 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
                     ("workspace", "state", "cgroup"), (workspace, state, delegated)
                 )
             }
-            with (
-                lane._pins._registry(create=True) as registry_fd,
-                lane._runner_lock(registry_fd) as registry_lock,
-            ):
-                assert registry_lock is not None
-                lane._pins._check_owner(
-                    registry_fd,
-                    {
-                        "mode": "pipeline",
-                        "locations": [path[0] for path in identity.values()],
-                        **identity,
-                    },
-                    reserve=True,
-                    name=f"broker-{lane._pins._workspace_key(workspace)}",
-                )
+            with lane._pins._registry(create=registry_lock is None) as registry_fd:
+                if registry_lock is None:
+                    held = runner_lock(registry_fd)
+                else:
+                    assert os.path.samestat(
+                        os.fstat(registry_lock),
+                        os.stat(lane._LOCK, dir_fd=registry_fd, follow_symlinks=False),
+                    )
+                    with runner_lock(registry_fd) as contender:
+                        assert contender is None
+                    # The broker can use the same open file description even
+                    # though a separate open of the registry lock is busy.
+                    fcntl.flock(registry_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = nullcontext(registry_lock)
+                with held as registry_lock:
+                    assert registry_lock is not None
+                    lane._pins._check_owner(
+                        registry_fd,
+                        {
+                            "mode": "pipeline",
+                            "locations": [path[0] for path in identity.values()],
+                            **identity,
+                        },
+                        reserve=True,
+                        name=f"broker-{lane._pins._workspace_key(workspace)}",
+                    )
             ready.touch()
             if fixture.fail_init == "complete":
                 raise subprocess.CalledProcessError(1, "native_pipeline")
@@ -251,6 +271,40 @@ def test_ambiguous_init_is_never_run_again(host, interruption):
         ["init"] if interruption == "replaced" else ["init", "status"]
     )
     assert host.sql("SELECT phase FROM native_jobs") == []
+
+
+def test_registry_contention_after_request_can_retry_before_init(host, monkeypatch):
+    job = host.args["job_dir"]
+    runner_lock = lane._runner_lock
+
+    @contextmanager
+    def contend_after_first_request_unlock(directory):
+        with runner_lock(directory) as lock:
+            yield lock
+        if (
+            lock is not None
+            and os.path.samestat(os.fstat(directory), host.registry.stat())
+            and (job / intake._REQUEST).is_file()
+        ):
+            competing_lock = contender.enter_context(runner_lock(directory))
+            assert competing_lock is not None
+
+    with ExitStack() as contender, monkeypatch.context() as patch:
+        patch.setattr(lane, "_runner_lock", contend_after_first_request_unlock)
+        with pytest.raises(lane.LaneRefused, match="another native reservation"):
+            _run(host)
+
+        keeper = (job / intake._KEEPER).read_bytes()
+        unit = host.keeper["unit"]
+        assert not (job / intake._INIT).exists()
+        assert not (job / intake._STATE).exists()
+        assert host.broker_calls == []
+        assert host.sql("SELECT phase FROM native_jobs") == []
+
+    assert _run(host) == {"task_id": host.args["task"], "phase": "queued", "unit": unit}
+    assert host.keeper_calls == [unit]
+    assert (job / intake._KEEPER).read_bytes() == keeper
+    assert host.broker_calls == ["init", "status"]
 
 
 def test_recover_completed_init_after_receipt_is_lost(host):

@@ -326,8 +326,7 @@ class _Intake:
     @contextmanager
     def registry(self, locations, *, initialized=False, incarnation=None):
         # Same order as enrollment: database writer, then account registry.
-        # Init reserves at the broker and must run outside this lock. Status
-        # and finalize authenticate via read-only access to the registry.
+        # Init borrows this lock; status and finalize authenticate read-only.
         lane._pins._check_registry_separation(locations)
         with (
             lane._pins._registry(create=True) as registry,
@@ -379,7 +378,7 @@ class _Intake:
                 directory_fds={self.args.job_dir: self.job_fd},
             )
             self.check_paths()
-            yield registry
+            yield registry, lock
 
     def load_request(self, task_fd, lock_path, *, release):
         name = lane._intake_pin_path(lock_path).name
@@ -402,7 +401,7 @@ class _Intake:
                 repo = self.preflight(self.locations)
                 task_dir = lock_path.parent
                 self.check_metadata_paths((task_dir,))
-                with self.registry((*self.locations, task_dir)):
+                with self.registry((*self.locations, task_dir)) as (registry, _):
                     lane._verify_checkout_fd(lock_path, self.checkout_fd)
                     if not os.path.samestat(os.fstat(task_fd), task_dir.lstat()):
                         raise lane.LaneRefused(
@@ -426,7 +425,7 @@ class _Intake:
                     _save(task_fd, name, self.request)
                     self.check_paths()
                     _save(self.job_fd, _REQUEST, self.request)
-            return True
+                    return self.load_keeper(release=release, registry=registry)
 
         unit, repo = saved.get("unit"), saved.get("repo")
         if not isinstance(unit, str) or not _UNIT.fullmatch(unit):
@@ -438,9 +437,9 @@ class _Intake:
             raise lane.LaneRefused(
                 "native intake request, path identities, or boot changed"
             )
-        return False
+        return self.load_keeper(release=release)
 
-    def broker(self, action, state_fd, ticket=()):
+    def broker(self, action, state_fd, ticket=(), *, registry_lock=None):
         try:
             return lane._ticket(
                 self.args.workspace,
@@ -451,6 +450,7 @@ class _Intake:
                 intake_lock=self.job_fd,
                 checkout_lock=self.checkout_fd,
                 state_lock=state_fd,
+                registry_lock=registry_lock,
             )
         except subprocess.SubprocessError as error:
             message = {
@@ -513,8 +513,12 @@ class _Intake:
                     raise lane.LaneRefused("task checkout is already in use")
                 lane._verify_checkout_fd(lock_path, self.checkout_fd)
                 task_fd = stack.enter_context(lane._state_dir(task_dir))
-        fresh = self.load_request(task_fd, lock_path, release=release)
-        unit = self.request["unit"]
+        locations = self.load_request(task_fd, lock_path, release=release)
+        if release:
+            return self.release(locations, stack)
+        return self.enroll(locations, stack)
+
+    def load_keeper(self, *, release, registry=None):
         entries = set(os.listdir(self.job_fd))
         if entries - {
             _REQUEST,
@@ -530,26 +534,24 @@ class _Intake:
         if not release and _RELEASE in entries:
             raise lane.LaneRefused("native intake keeper release was requested")
         self.keeper = _read(self.job_fd, _KEEPER)
-        if self.keeper is None:
-            if not fresh or release:
-                raise lane.LaneRefused("native intake has no recorded keeper binding")
-            with lane._write(self.conn):
-                self.preflight(self.locations)
-                with self.registry(self.locations) as registry:
-                    self.keeper = systemd.provision(
-                        unit, args.job_dir, job_fd=self.job_fd
-                    )
-                    locations = self.verify_keeper()
-                    self.check_metadata_paths(locations)
-                    lane._pins._check_registry_overlaps(registry, (self.cgroup,))
-                    self.check_paths()
-                    _save(self.job_fd, _KEEPER, self.keeper)
-        else:
-            locations = self.verify_keeper()
+        if self.keeper is not None:
+            return self.verify_keeper()
+        if registry is None:
+            raise lane.LaneRefused("native intake has no recorded keeper binding")
 
-        if release:
-            return self.release(locations, stack)
-        return self.enroll(locations, stack)
+        # The caller still holds the writer and registry locks that authorized
+        # the fresh request. A busy registry cannot strand its recorded pin.
+        self.preflight(self.locations)
+        self.check_paths()
+        self.keeper = systemd.provision(
+            self.request["unit"], self.args.job_dir, job_fd=self.job_fd
+        )
+        locations = self.verify_keeper()
+        self.check_metadata_paths(locations)
+        lane._pins._check_registry_overlaps(registry, (self.cgroup,))
+        self.check_paths()
+        _save(self.job_fd, _KEEPER, self.keeper)
+        return locations
 
     def enroll(self, locations, stack):
         args, conn = self.args, self.conn
@@ -562,7 +564,7 @@ class _Intake:
                 )
             with lane._write(conn):
                 self.preflight(locations)
-                with self.registry(locations):
+                with self.registry(locations) as (_, lock):
                     with suppress(FileExistsError):
                         os.mkdir(_STATE, mode=0o700, dir_fd=self.job_fd)
                     state_fd = stack.enter_context(
@@ -576,14 +578,14 @@ class _Intake:
                     self.verify_keeper()
                     _check_workspace_access(args.workspace)
                     _save(self.job_fd, _INIT, state)
+                    incarnation, generation, phase = self.broker(
+                        "init", state_fd, registry_lock=lock
+                    )
         else:
             state_fd = stack.enter_context(lane._state_dir(_STATE, at=self.job_fd))
             state = _state_identity(args.state, state_fd)
             if init != state:
                 raise lane.LaneRefused("native intake state directory identity changed")
-        if init is None:
-            incarnation, generation, phase = self.broker("init", state_fd)
-        else:
             with lane._write(conn):
                 job = self.bound_job(lane._job(conn, args.task)) if enrolled else None
                 if job is not None:

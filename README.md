@@ -388,13 +388,17 @@ scheduler runs the builder and packages locally only with the explicit
 does not work, even for the same account. Without the opt-in, enrolled tasks
 stay parked rather than falling back to a legacy worker.
 
-Retry only the exact original request on the same boot, when the original
-live keeper and broker binding can still be verified. A saved request
-without a durable original keeper binding refuses retry even if a unit
-with the same name exists. If setup is partial and the binding cannot be
-proven, the keeper is lost or replaced, or the host rebooted, leave the task
-on human hold. Do not kill or recreate the keeper, reclaim its cgroup, or
-recreate broker state to force recovery.
+If intake explicitly reports `another native reservation is in progress`,
+it is safe to rerun the exact original command on the same boot. If intake
+already has a verified keeper for the request, it reuses that keeper rather
+than starting a second one.
+
+Do not treat an uncertain keeper launch or broker initialization as a busy
+refusal. A saved request without a durable original keeper binding refuses
+retry even if a unit with the same name exists. If launch or initialization
+is uncertain, the keeper is lost or replaced, or the host rebooted, leave
+the task on human hold. Do not kill or recreate the keeper, reclaim its
+cgroup, or recreate broker state to force recovery.
 
 **Keeper release is explicit.** Keep the original keeper, checkout, and
 private job directory in place through retirement or finalization. Append

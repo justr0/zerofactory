@@ -284,13 +284,15 @@ concurrent cycles skip safely.
    same `user@UID.service` cgroup subtree as the keeper, for example as a
    persistent `systemd --user` service. An ordinary SSH session scope outside
    that subtree does not work, even for the same account.
-4. An exact retry may reuse the original binding only on the same boot and
-   only if the live keeper and broker binding can be proven. A saved request
-   without a durable original keeper binding refuses retry even if a unit
-   with the same name exists. If setup is partial and the binding cannot be
-   proven, the keeper is lost or replaced, or the host rebooted, leave the
-   task on human hold. Do not kill or recreate the keeper, reclaim its
-   cgroup, or recreate broker state to force recovery.
+4. If intake explicitly reports `another native reservation is in progress`,
+   it is safe to rerun the exact original command on the same boot. Intake
+   reuses a verified keeper for the request rather than starting a second
+   one. An uncertain keeper launch or broker initialization is not a busy
+   refusal. A saved request without a durable original keeper binding
+   refuses retry even if a unit with the same name exists. If launch or
+   initialization is uncertain, the keeper is lost or replaced, or the host
+   rebooted, leave the task on human hold. Do not kill or recreate the
+   keeper, reclaim its cgroup, or recreate broker state to force recovery.
 5. The keeper is not shut down automatically. Keep the original keeper, job
    directory, and checkout in place through retirement or finalization.
    Append `--release` to the exact original command to stop the verified,

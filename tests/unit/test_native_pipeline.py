@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import native_broker_registry
 import native_pipeline
 from tests.unit.test_native_worker import _assert_unprovisioned, _populated
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
@@ -28,9 +30,13 @@ until test -f .git/detached-ready; do /usr/bin/sleep 0.02; done
 """
 
 
-def _call(cli, *args):
+def _call(cli, *args, pass_fds=()):
     return subprocess.run(
-        [*cli, *args], capture_output=True, text=True, timeout=_TIMEOUT
+        [*cli, *args],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT,
+        pass_fds=pass_fds,
     )
 
 
@@ -218,6 +224,101 @@ def test_dispatch_then_package_commits_only_after_the_predecessor_is_fenced(
         assert _call(cli, "package", *ticket, *_PROBE).returncode != 0
     assert not (workspace / ".git/unexpected-check").exists()
     assert _git(workspace, "rev-parse", "HEAD^") == baseline
+
+
+def test_init_reuses_the_inherited_registry_lock(checkout, native_broker_pins):
+    workspace, state, cgroup = checkout
+    native_broker_pins(workspace, state, cgroup, mode="pipeline")
+    cli = _cli(workspace, state, cgroup, mode="pipeline")
+
+    with (
+        native_broker_registry._registry(create=True) as registry,
+        native_broker_registry._runner_lock(registry) as lock,
+    ):
+        assert lock is not None
+        refused = _call(cli, "init")
+        _assert_refused(refused)
+        assert "another native reservation is in progress" in refused.stderr
+        _assert_unprovisioned(state, cgroup)
+
+        refused = _call(
+            cli, "--registry-lock-fd", str(lock), "status", pass_fds=(lock,)
+        )
+        assert refused.returncode == 2
+        assert "--registry-lock-fd is only accepted for init" in refused.stderr
+        raw = _cli(workspace, state, cgroup, mode="standalone")
+        refused = _call(raw, "init", "--registry-lock-fd", str(lock), pass_fds=(lock,))
+        assert refused.returncode == 2
+        assert "unrecognized arguments: --registry-lock-fd" in refused.stderr
+
+        initialized = _call(
+            cli, "--registry-lock-fd", str(lock), "init", pass_fds=(lock,)
+        )
+        _success(initialized)
+        with native_broker_registry._runner_lock(registry) as contender:
+            assert contender is None, "the broker released the caller's lock"
+
+    assert json.loads(initialized.stdout) == _state(cli)
+
+
+@pytest.mark.parametrize(
+    ("independent", "diagnostic"),
+    [
+        (False, "inherited native registry lock does not match the registry"),
+        (True, "another native reservation is in progress"),
+    ],
+    ids=["wrong-file", "independent-open"],
+)
+def test_init_refuses_invalid_inherited_registry_lock(
+    checkout, native_broker_pins, tmp_path, independent, diagnostic
+):
+    workspace, state, cgroup = checkout
+    native_broker_pins(workspace, state, cgroup, mode="pipeline")
+    cli = _cli(workspace, state, cgroup, mode="pipeline")
+    if independent:
+        target = native_broker_registry._LOCK
+    else:
+        target = tmp_path / "not-the-registry-lock"
+        target.touch(mode=0o600)
+    key = native_broker_registry._workspace_key(workspace, broker=True)
+
+    with (
+        native_broker_registry._registry(create=True) as registry,
+        native_broker_registry._runner_lock(registry) as lock,
+    ):
+        assert lock is not None
+        fd = os.open(target, os.O_RDWR, dir_fd=registry)
+        try:
+            refused = _call(cli, "--registry-lock-fd", str(fd), "init", pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        _assert_refused(refused)
+        assert diagnostic in refused.stderr
+        assert key not in os.listdir(registry)
+        _assert_unprovisioned(state, cgroup)
+
+
+def test_init_with_inherited_registry_lock_does_not_wait_for_broker_state(
+    checkout, native_broker_pins
+):
+    workspace, state, cgroup = checkout
+    native_broker_pins(workspace, state, cgroup, mode="pipeline")
+    cli = _cli(workspace, state, cgroup, mode="pipeline")
+    key = native_broker_registry._workspace_key(workspace, broker=True)
+
+    with (
+        native_broker_registry._registry(create=True) as registry,
+        native_broker_registry._runner_lock(registry) as lock,
+        (state / "broker.lock").open("xb") as broker_lock,
+    ):
+        assert lock is not None
+        os.fchmod(broker_lock.fileno(), 0o600)
+        fcntl.flock(broker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = _call(cli, "--registry-lock-fd", str(lock), "init", pass_fds=(lock,))
+        _assert_refused(refused)
+        assert "another native broker holds the state lock" in refused.stderr
+        assert key not in os.listdir(registry)
+        _assert_unprovisioned(state, cgroup)
 
 
 @pytest.mark.parametrize("owner_mode", ["standalone", "pipeline"])

@@ -234,6 +234,7 @@ def _ticket(
     intake_lock=None,
     checkout_lock=None,
     state_lock=None,
+    registry_lock=None,
 ):
     command = [
         *_spawn_args("native_pipeline"),
@@ -243,9 +244,12 @@ def _ticket(
         str(state),
         "--cgroup",
         str(cgroup),
-        action,
-        *(str(value) for value in ticket),
     ]
+    if registry_lock is not None:
+        if action != "init":
+            raise LaneRefused("only native pipeline init may borrow the registry lock")
+        command.extend(("--registry-lock-fd", str(registry_lock)))
+    command.extend((action, *(str(value) for value in ticket)))
     if argv:
         command.extend(("--", *argv))
     result = subprocess.run(
@@ -259,7 +263,7 @@ def _ticket(
         timeout=None if action in ("dispatch", "package") else 15,
         pass_fds=tuple(
             fd
-            for fd in (lock, intake_lock, checkout_lock, state_lock)
+            for fd in (lock, intake_lock, checkout_lock, state_lock, registry_lock)
             if fd is not None
         ),
     )
