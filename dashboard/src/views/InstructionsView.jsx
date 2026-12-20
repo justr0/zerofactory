@@ -1170,6 +1170,21 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
               )
             )
           )
+        ),
+        React.createElement(
+          "div",
+          { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-5 space-y-3.5 shadow-md" },
+          React.createElement("h3", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300 m-0" }, "Local Native Intake"),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "On the trusted scheduler host, run as the dispatcher account. You need Linux with a working user systemd manager, cgroup v2 delegation, and the native broker’s trusted /usr/bin/bwrap and namespace support. Select an existing, fresh single-repository blocked/human task with no dependencies, prior worker, checkout, or PR. Supply an independent clean clone outside the managed worktrees and an empty, owner-only job directory (mode 0700) on private persistent storage outside the clone."),
+          React.createElement("div", { className: "text-xs font-mono text-emerald-300 bg-slate-950 p-3.5 rounded-xl border border-slate-800 break-words select-all" },
+            "python3 -m dispatcher.native_intake --db ABS --task EXISTING_FRESH_HELD_TASK --workspace ABS --job-dir PRIVATE_ABS --builder-argv JSON --check-argv JSON"),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "Use absolute paths and JSON argv arrays containing only trusted operator-supplied commands, never secrets or untrusted input. Intake starts one transient delegated user-systemd keeper for the job, initializes the broker under the job directory, enrolls the selected task, and reports task_id, phase, and unit as JSON. The existing scheduler executes and packages locally only with ZEROFACTORY_NATIVE_DISPATCH=1. Without that opt-in, the task stays parked."),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "Retry only the exact request on the same boot with the original live keeper and broker binding verified. If setup is partial and the binding cannot be proven, the keeper is lost or replaced, or the host rebooted, leave the task on human hold. Keep the original keeper, job directory, and checkout until successful retirement or normal closure of the reviewed task. Never kill or recreate the keeper, reclaim its cgroup, or recreate broker state to force recovery."),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "Manual broker initialization and dispatcher.native_lane enroll remain available. Intake does not start the scheduler, create tasks, sweep holds, release legacy work, publish packages, or merge PRs. Publication still requires explicit approval of the exact artifact and does not authorize a merge.")
         )
       );
     };

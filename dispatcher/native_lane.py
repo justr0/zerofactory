@@ -213,7 +213,9 @@ def _archived(conn: sqlite3.Connection, task: str) -> bool:
     )
 
 
-def _ticket(workspace, state, cgroup, action, ticket=(), argv=(), *, lock=None):
+def _ticket(
+    workspace, state, cgroup, action, ticket=(), argv=(), *, lock=None, intake_lock=None
+):
     command = [
         *_spawn_args("native_pipeline"),
         "--workspace",
@@ -233,10 +235,10 @@ def _ticket(workspace, state, cgroup, action, ticket=(), argv=(), *, lock=None):
         env=_ENV,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=None if intake_lock is not None else subprocess.DEVNULL,
         check=True,
         timeout=None if action in ("dispatch", "package") else 15,
-        pass_fds=() if lock is None else (lock,),
+        pass_fds=tuple(fd for fd in (lock, intake_lock) if fd is not None),
     )
     receipt = json.loads(result.stdout)
     if not (
@@ -498,25 +500,39 @@ def _legacy_checkouts(row, repos, roots, locations) -> None:
                     )
 
 
-def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dict:
-    from .worktree import _checkout_file_lock, _task_checkout_lock_path
-
-    task = args.task
+def _enrollment_task(conn: sqlite3.Connection, task: str, *, intake=False):
     if _archived(conn, task):
         raise LaneRefused("task has already retired from the native lane")
-    before = _snapshot(conn, task)
-    board = before[0]["board_slug"]
-    repos = _board_repos(conn)
-    _pristine(conn, before[0])
-    locations = workspace, state, cgroup = tuple(
-        path.resolve(strict=True) for path in (args.workspace, args.state, args.cgroup)
-    )
+    snapshot = _snapshot(conn, task)
+    if intake and snapshot[1]["automerge"] != 0:
+        raise LaneRefused("board auto-merge must be off for native intake")
+    _pristine(conn, snapshot[0])
+    return snapshot
+
+
+def _intake_repo(conn: sqlite3.Connection, task: sqlite3.Row) -> dict:
+    link = conn.execute(
+        "SELECT * FROM board_repositories WHERE board_slug = ? AND repo_alias = ?",
+        (task["board_slug"], task["repo_alias"]),
+    ).fetchone()
+    if not task["repo_alias"] or link is None:
+        raise LaneRefused(
+            "native intake requires an explicit repository linked to the task board"
+        )
+    return dict(link)
+
+
+def _enrollment_paths(db: Path, locations: tuple[Path, ...]) -> set[Path]:
     roots = {_managed_root(), (Path.home() / ".zerofactory" / "workspaces").resolve()}
     _pins._check_registry_separation(locations)
     if any(_overlap(path, root) for path in locations for root in (*roots, db, _ROOT)):
         raise LaneRefused(
             "native paths must be separate from managed workspaces, the database, and the runtime"
         )
+    return roots
+
+
+def _ordinary_workspace(workspace: Path) -> None:
     git = workspace / ".git"
     objects = git / "objects"
     if (
@@ -538,6 +554,30 @@ def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dic
         raise LaneRefused(
             "native enrollment requires an independent ordinary Git clone"
         )
+
+
+def _enroll(
+    conn: sqlite3.Connection,
+    db: Path,
+    args: argparse.Namespace,
+    *,
+    intake_lock: int | None = None,
+    expected_incarnation: str | None = None,
+    intake_repo: dict | None = None,
+) -> dict:
+    from .worktree import _checkout_file_lock, _task_checkout_lock_path
+
+    task = args.task
+    before = _enrollment_task(conn, task, intake=intake_repo is not None)
+    if intake_repo is not None and _intake_repo(conn, before[0]) != intake_repo:
+        raise LaneRefused("task repository link changed before native enrollment")
+    board = before[0]["board_slug"]
+    repos = _board_repos(conn)
+    locations = workspace, state, cgroup = tuple(
+        path.resolve(strict=True) for path in (args.workspace, args.state, args.cgroup)
+    )
+    roots = _enrollment_paths(db, locations)
+    _ordinary_workspace(workspace)
     checkout_lock = _task_checkout_lock_path(conn, db, task)
     with (
         _checkout_file_lock(checkout_lock) as legacy_lock,
@@ -548,8 +588,10 @@ def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dic
             raise LaneRefused("task checkout or native pipeline is already in use")
         _legacy_checkouts(before[0], repos, roots, locations)
         incarnation, number, phase = _ticket(
-            workspace, state, cgroup, "status", lock=lock
+            workspace, state, cgroup, "status", lock=lock, intake_lock=intake_lock
         )
+        if expected_incarnation is not None and incarnation != expected_incarnation:
+            raise LaneRefused("native pipeline incarnation changed before enrollment")
         if (number, phase) != (1, "ready"):
             raise LaneRefused(
                 "native enrollment requires an exact ready generation-1 pipeline"
@@ -560,6 +602,13 @@ def _enroll(conn: sqlite3.Connection, db: Path, args: argparse.Namespace) -> dic
             current = _snapshot(conn, task)
             if current != before or _board_repos(conn) != repos:
                 raise LaneRefused("task or board changed during native enrollment")
+            if (
+                intake_repo is not None
+                and _intake_repo(conn, current[0]) != intake_repo
+            ):
+                raise LaneRefused(
+                    "task repository link changed during native enrollment"
+                )
             _pristine(conn, current[0])
             if native_owned(conn.cursor(), task):
                 raise LaneRefused("task is already enrolled in the native lane")

@@ -254,6 +254,44 @@ Runs every `DISPATCH_INTERVAL_SECONDS = 30` in the gateway background thread
 (`_dispatcher_loop`) and on demand (API `move`, watchdog cron). A cross-process file lock makes
 concurrent cycles skip safely.
 
+### Local native intake
+
+1. The trusted local operator selects one existing, fresh single-repository
+   task in `blocked` status assigned to `human`, with no dependencies, previous
+   worker, checkout, or PR. The operator supplies an independent clean clone
+   outside the managed worktrees and creates an empty, owner-only directory
+   (mode `0700`) on private persistent storage outside the clone. Run as the
+   dispatcher account on Linux with a working user systemd manager, cgroup v2
+   delegation, and the broker's trusted `/usr/bin/bwrap` and namespace support.
+2. Invoke the local CLI with absolute paths for the database, workspace, and job
+   directory. Pass JSON argv arrays containing only trusted operator-supplied
+   commands, not secrets or untrusted input:
+
+   ```text
+   python3 -m dispatcher.native_intake --db ABS --task EXISTING_FRESH_HELD_TASK \
+     --workspace ABS --job-dir PRIVATE_ABS --builder-argv JSON --check-argv JSON
+   ```
+
+3. Intake saves the request privately, starts one transient delegated
+   user-systemd keeper for the job, initializes the broker under `--job-dir`,
+   and calls native lane enrollment for the selected task. Success reports
+   `task_id`, `phase`, and `unit` as JSON. The command neither starts the
+   dispatcher nor claims work. The existing scheduler runs the builder and
+   packages locally only with `ZEROFACTORY_NATIVE_DISPATCH=1`; otherwise the
+   task stays parked, with no legacy fallback.
+4. An exact retry may reuse the original binding only on the same boot and
+   only if the live keeper and broker binding can be proven. If setup is
+   partial and the binding cannot be proven, the keeper is lost or replaced,
+   or the host rebooted, leave the task on human hold. Keep the original
+   keeper, job directory, and checkout until successful retirement or normal
+   closure of the reviewed task. Do not kill or recreate the keeper, reclaim
+   its cgroup, or recreate broker state to force recovery.
+
+The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
+still works. Intake does not create tasks, sweep holds, release legacy work,
+publish packages, or merge PRs. The existing exact-artifact publication
+approval and separate merge decision still apply.
+
 ### Legacy checkout safety
 
 Activation is a separate, owner-approved, one-way installation change after
