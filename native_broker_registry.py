@@ -26,8 +26,7 @@ def _overlap(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _private_file(fd: int) -> None:
-    info = os.fstat(fd)
+def _check_private_file(info: os.stat_result) -> None:
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
@@ -37,28 +36,54 @@ def _private_file(fd: int) -> None:
         raise LaneRefused("invalid private native lane file")
 
 
+def _private_file(fd: int) -> None:
+    _check_private_file(os.fstat(fd))
+
+
+def _check_inherited_lock(registry: int, fd: int) -> None:
+    try:
+        supplied = os.fstat(fd)
+        current = os.stat(_LOCK, dir_fd=registry, follow_symlinks=False)
+    except (OSError, OverflowError) as error:
+        raise LaneRefused("invalid inherited native registry lock") from error
+    _check_private_file(supplied)
+    _check_private_file(current)
+    if _identity(supplied) != _identity(current):
+        raise LaneRefused("inherited native registry lock does not match the registry")
+
+
 @contextmanager
-def _runner_lock(state: int):
+def _runner_lock(state: int, *, inherited_fd: int | None = None):
     import fcntl
 
-    fd = os.open(
-        _LOCK,
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-        0o600,
-        dir_fd=state,
-    )
+    if inherited_fd is None:
+        fd = os.open(
+            _LOCK,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=state,
+        )
+    else:
+        fd = inherited_fd
     try:
-        _private_file(fd)
+        if inherited_fd is None:
+            _private_file(fd)
+        else:
+            _check_inherited_lock(state, fd)
         try:
+            # An independent open of the same inode contends with the caller.
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             yield None
         else:
-            # Close instead of LOCK_UN so an in-flight broker subprocess also
-            # fences recovery if its supervisor exits unexpectedly.
+            if inherited_fd is not None:
+                _check_inherited_lock(state, fd)
             yield fd
     finally:
-        os.close(fd)
+        if inherited_fd is None:
+            # Close instead of LOCK_UN so an in-flight broker subprocess also
+            # fences recovery if its supervisor exits unexpectedly.
+            os.close(fd)
 
 
 def _read_owner(directory: int, name: str) -> dict:

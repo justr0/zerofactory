@@ -12,7 +12,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from checkout_handoff import CheckoutHandoff, Generation, HandoffRefused
-from native_worker import _WRITER, _Broker, _open_stream, _private_file, _relay
+from native_worker import (
+    _WRITER,
+    _Broker,
+    _open_stream,
+    _private_file,
+    _relay,
+    _valid_intake_id,
+)
 
 
 _RECEIPT = "pipeline.json"
@@ -272,6 +279,8 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--registry-lock-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--intake-id", help=argparse.SUPPRESS)
     operations = parser.add_subparsers(dest="action", required=True)
     operations.add_parser("init", help="bind an ordinary isolated checkout and cgroup")
     operations.add_parser("status", help="print the current pipeline ticket and phase")
@@ -287,6 +296,19 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     separator = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:separator])
     command = argv[separator + 1 :]
+    if args.registry_lock_fd is not None or args.intake_id is not None:
+        if args.action != "init":
+            parser.error(
+                "--registry-lock-fd and --intake-id are only accepted for init"
+            )
+        if args.registry_lock_fd is None or args.intake_id is None:
+            parser.error("--registry-lock-fd and --intake-id must be paired")
+        if args.registry_lock_fd < 3:
+            parser.error("--registry-lock-fd must be an open descriptor above stderr")
+        if not _valid_intake_id(args.intake_id):
+            parser.error(
+                "--intake-id must contain exactly 32 lowercase hexadecimal characters"
+            )
     if args.action in ("dispatch", "package"):
         if not command or not command[0]:
             parser.error(f"{args.action} requires -- COMMAND [ARG ...]")
@@ -347,7 +369,12 @@ def _operate(args: argparse.Namespace, command: list[str]) -> tuple[Generation, 
     )
     with ExitStack() as authority:
         broker = _Broker(
-            args, authority, mode="pipeline", validate_init=_ordinary_checkout
+            args,
+            authority,
+            mode="pipeline",
+            validate_init=_ordinary_checkout,
+            registry_lock_fd=args.registry_lock_fd,
+            intake_id=args.intake_id,
         )
         pipeline = _Pipeline(broker)
         if args.action == "cancel":

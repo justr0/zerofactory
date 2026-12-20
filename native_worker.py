@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import selectors
 import sqlite3
 import stat
@@ -308,6 +309,10 @@ def _group_name(generation: Generation) -> str:
     return f"native-{generation.incarnation}-{generation.number}"
 
 
+def _valid_intake_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 class _Broker:
     def __init__(
         self,
@@ -316,7 +321,18 @@ class _Broker:
         *,
         mode: str = "standalone",
         validate_init: Callable[[int], None] | None = None,
+        registry_lock_fd: int | None = None,
+        intake_id: str | None = None,
     ) -> None:
+        if registry_lock_fd is not None or intake_id is not None:
+            if (
+                mode != "pipeline"
+                or args.operation != "init"
+                or registry_lock_fd is None
+                or registry_lock_fd < 3
+                or not _valid_intake_id(intake_id)
+            ):
+                raise HandoffRefused("invalid inherited native intake reservation")
         self.mode = mode
         self.state = _Directory.open(args.state, stack)
         # Workers can chmod the checkout root. Advance must still be able to
@@ -363,7 +379,17 @@ class _Broker:
         )
         _private_file(os.fstat(self.lock), _LOCK)
         # Close only; LOCK_UN would release it for a still-enrolling child too.
-        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        # Intake already holds the registry lock. Do not wait for state while
+        # an ordinary broker may be holding state and checking the registry.
+        flags = fcntl.LOCK_EX
+        if registry_lock_fd is not None:
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(self.lock, flags)
+        except BlockingIOError as error:
+            raise HandoffRefused(
+                "another native broker holds the state lock"
+            ) from error
 
         mounts = _mounts()
         _check_cgroup(self.parent, mounts)
@@ -385,8 +411,10 @@ class _Broker:
             "state": self.state.identity(),
             "cgroup": self.parent.identity(),
         }
+        if intake_id is not None:
+            self.identity["intake_id"] = intake_id
         if args.operation == "init":
-            self.generation = self._init()
+            self.generation = self._init(registry_lock_fd)
         else:
             self._check_binding()
             self._check_reservation()
@@ -413,8 +441,11 @@ class _Broker:
             self.ledger_path, {_BACKEND: lambda seal: seal == self.drained}
         )
 
-    def _check_reservation(self, *, reserve=False) -> None:
+    def _check_reservation(
+        self, *, reserve=False, registry_lock_fd: int | None = None
+    ) -> None:
         from native_broker_registry import (
+            _check_inherited_lock,
             _check_owner,
             _check_registry_overlaps,
             _check_registry_separation,
@@ -430,11 +461,11 @@ class _Broker:
         board_key = _workspace_key(self.workspace.path, fd=self.workspace.fd)
         key = f"broker-{board_key}"
         record = {**self.identity, "locations": locations}
-        with _registry(create=reserve) as registry:
+        with _registry(create=reserve and registry_lock_fd is None) as registry:
             if not reserve:
                 _check_owner(registry, record, name=key)
                 return
-            with _runner_lock(registry) as lock:
+            with _runner_lock(registry, inherited_fd=registry_lock_fd) as lock:
                 if lock is None:
                     raise HandoffRefused("another native reservation is in progress")
                 _clean_registry_temps(registry)
@@ -454,8 +485,12 @@ class _Broker:
                         directory.path: directory.fd for directory in directories
                     },
                 )
+                if registry_lock_fd is not None:
+                    _check_inherited_lock(registry, registry_lock_fd)
                 # Never resume a partial init, even with the same directories.
                 _check_owner(registry, record, reserve=True, fresh=True, name=key)
+                if registry_lock_fd is not None:
+                    _check_owner(registry, record, name=key)
 
     def _binding(self) -> dict[str, object]:
         with _open_fd(_ANCHOR, _DIR_FLAGS, at=self.parent.fd) as anchor:
@@ -479,12 +514,19 @@ class _Broker:
         ) as file:
             _private_file(os.fstat(file.fileno()), _BINDING)
             saved = json.load(file)
+        if isinstance(saved, dict) and "intake_id" in saved:
+            intake_id = saved["intake_id"]
+            if self.mode != "pipeline" or not _valid_intake_id(intake_id):
+                raise HandoffRefused("invalid saved native intake identity")
+            # Use the saved value only to construct the expected registry pin.
+            # The reservation must still match exactly before any operation.
+            self.identity["intake_id"] = intake_id
         if saved != self._binding():
             raise HandoffRefused(
                 "state does not match the pinned mode, checkout, cgroup and boot identity"
             )
 
-    def _init(self) -> Generation:
+    def _init(self, registry_lock_fd: int | None) -> Generation:
         if set(os.listdir(_directory_path(self.state.fd))) != {_LOCK}:
             raise HandoffRefused("init requires a fresh private state directory")
         children = _children(self.parent.fd)
@@ -494,7 +536,7 @@ class _Broker:
             )
         if not os.access(self.parent.path, os.W_OK | os.X_OK):
             raise HandoffRefused("init requires a writable delegated cgroup")
-        self._check_reservation(reserve=True)
+        self._check_reservation(reserve=True, registry_lock_fd=registry_lock_fd)
         os.mkdir(_ANCHOR, dir_fd=self.parent.fd)
         with _open_fd(_ANCHOR, _DIR_FLAGS, at=self.parent.fd) as anchor:
             # Check delegation and cgroup.kill support before provisioning.

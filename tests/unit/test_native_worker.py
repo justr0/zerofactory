@@ -54,7 +54,7 @@ def _populated(cgroup):
 def native_broker_pins():
     pins = {}
 
-    def track(workspace, state, cgroup, *, mode):
+    def track(workspace, state, cgroup, *, mode, intake_id=None):
         def identity(path):
             path = Path(path).resolve(strict=True)
             info = path.stat()
@@ -62,17 +62,18 @@ def native_broker_pins():
 
         workspace_id, state_id, cgroup_id = map(identity, (workspace, state, cgroup))
         key = f"broker-workspace-{workspace_id[1]}-{workspace_id[2]}.json"
-        pins.setdefault(key, []).append(
-            {
-                "version": 1,
-                "mode": mode,
-                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "locations": [workspace_id[0], state_id[0], cgroup_id[0]],
-                "workspace": workspace_id,
-                "state": state_id,
-                "cgroup": cgroup_id,
-            }
-        )
+        owner = {
+            "version": 1,
+            "mode": mode,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "locations": [workspace_id[0], state_id[0], cgroup_id[0]],
+            "workspace": workspace_id,
+            "state": state_id,
+            "cgroup": cgroup_id,
+        }
+        if intake_id is not None:
+            owner["intake_id"] = intake_id
+        pins.setdefault(key, []).append(owner)
 
     yield track
     if not pins:
@@ -94,10 +95,10 @@ def native_broker_pins():
             for key, owners in pins.items():
                 with suppress(FileNotFoundError):
                     actual = native_broker_registry._read_owner(registry, key)
-                    if actual in owners:
-                        assert not Path(actual["locations"][2]).exists()
-                        os.unlink(key, dir_fd=registry)
-                        removed = True
+                    assert actual in owners, f"unexpected broker reservation: {key}"
+                    assert not Path(actual["locations"][2]).exists()
+                    os.unlink(key, dir_fd=registry)
+                    removed = True
             if removed:
                 os.fsync(registry)
 

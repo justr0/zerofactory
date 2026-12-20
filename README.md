@@ -352,27 +352,87 @@ dispatch-to-commit pipeline; the Hermes dashboard can display its progress,
 but Hermes is not required to execute it. The standalone dashboard displays
 the same status.
 
-1. Prepare a separate ordinary Git checkout, private state directory, and
-   delegated cgroup as described above. Keep the checkout outside the
-   factory's managed worktrees. Initialize the pipeline, but do not dispatch
-   from its standalone CLI.
-2. Create a new, human-held board task with no dependencies, previous worker,
-   checkout, or PR. When using the CLI, omit `--dedup-key` and `--files`;
-   those options add metadata that native enrollment rejects. Check for
-   an existing task with the same title before creating a new hold.
-   Enroll it from the trusted scheduler host:
+Select one existing, fresh single-repository task from the Dashboard in
+`blocked` status assigned to `human`, with no dependencies, prior worker,
+checkout, or PR. Pass that task's exact ID to `--task`. Intake binds the
+request to the original task; deleting it and creating another with the same
+ID does not allow a retry to enroll the replacement. When creating the task
+separately through the CLI, use `--repo` and omit `--target-repos`,
+`--dedup-key`, and `--files`; those options add metadata that native enrollment
+rejects. Use a clean, independent ordinary clone outside the factory's
+managed worktrees, with its own `.git` directory and all Git objects available
+locally. Do not use a partial clone, a linked worktree, or shared Git objects.
 
-   ```bash
-   python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
-     --workspace "$checkout" --state "$state" --cgroup "$cgroup" \
-     --builder-argv '["/usr/bin/sh","-ec","printf ready > result.txt"]' \
-     --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
-   ```
+**Automated local intake.** From the trusted scheduler host, run as the
+unprivileged account that runs the dispatcher. This requires Linux with a
+working user systemd manager, `systemd-run` 258 or newer with
+`--expand-environment=no` and `--job-mode=fail`, cgroup v2 delegation, and
+the native broker's trusted `/usr/bin/bwrap` and namespace support.
+The workspace's Git `origin` URL must exactly match the
+repository URL configured on the task's board. Checkout checks, building,
+and packaging run offline; prepare any dependencies before intake.
+Create an empty, owner-only directory (mode `0700`) for `--job-dir` on private
+persistent storage outside the workspace. Use absolute paths for `--db`,
+`--workspace`, and `--job-dir`. Supply only trusted operator-selected commands
+as JSON argument arrays; never include secrets or pass input from untrusted
+users, issues, or task text.
 
-3. Run the dispatcher with `ZEROFACTORY_NATIVE_DISPATCH=1` as the unprivileged
-   user that owns the binding and has access to its cgroup delegation.
-   Without this opt-in, native tasks stay parked rather than falling back
-   to a legacy worker.
+```bash
+python3 -m dispatcher.native_intake --db "$db" --task "$task_id" \
+  --workspace "$checkout" --job-dir "$job_dir" \
+  --builder-argv '["/usr/bin/sh","-ec","printf ready > result.txt"]' \
+  --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
+```
+
+Intake starts one transient delegated user-systemd service per job (the
+keeper), initializes broker state under `--job-dir`, and enrolls only the
+named task. Success reports `task_id`, `phase`, and `unit` as JSON. The
+command does not run the builder or start the dispatcher. The existing
+scheduler runs the builder and packages locally only with the explicit
+`ZEROFACTORY_NATIVE_DISPATCH=1` opt-in. Run that dispatcher inside the same
+`user@UID.service` cgroup subtree as the keeper, for example as a persistent
+`systemd --user` service. An ordinary SSH session scope outside that subtree
+does not work, even for the same account. Without the opt-in, enrolled tasks
+stay parked rather than falling back to a legacy worker.
+
+If intake explicitly reports `another native reservation is in progress`,
+it is safe to rerun the exact original command on the same boot. If intake
+already has a verified keeper for the request, it reuses that keeper rather
+than starting a second one.
+
+Do not treat an uncertain keeper launch or broker initialization as a busy
+refusal. A saved request without a durable original keeper binding refuses
+retry even if a unit with the same name exists. If launch or initialization
+is uncertain, the keeper is lost or replaced, or the host rebooted, leave
+the task on human hold. Do not kill or recreate the keeper, reclaim its
+cgroup, or recreate broker state to force recovery.
+
+**Keeper release is explicit.** Keep the original keeper, checkout, and
+private job directory in place through retirement or finalization. Append
+`--release` to the exact original intake command to stop the verified,
+quiescent keeper only after the job is archived as retired or finalized and
+its broker is proven drained, or to abandon a request with the exact
+recorded keeper and proof that broker initialization never began. That
+pre-initialization release also works if the original Dashboard task was
+deleted, provided the original request and keeper can still be verified.
+Release refuses active jobs, lost or replaced keepers, and partial or
+uncertain initialization. It does not change the board database, tasks, or
+checkout reservations. Neither retirement nor finalization shuts down the
+keeper automatically.
+
+**Manual enrollment remains available.** Prepare a separate private state
+directory and delegated cgroup as described above, initialize the pipeline
+without dispatching from its standalone CLI, then run:
+
+```bash
+python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
+  --workspace "$checkout" --state "$state" --cgroup "$cgroup" \
+  --builder-argv '["/usr/bin/sh","-ec","printf ready > result.txt"]' \
+  --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
+```
+
+The same scheduler opt-in applies. Neither intake nor enrollment creates
+tasks, scans for holds, releases legacy work, publishes packages, or merges PRs.
 
 Inspect or stop a task using `python3 -m dispatcher.native_lane status` or
 `cancel` with `--db "$db" --task "$task_id"`. Cancellation is complete only
