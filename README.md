@@ -441,10 +441,12 @@ python3 -m dispatcher.native_intake_monitor --db "$db" --queue "$queue" \
   --profiles "$profiles" --attempts "$attempts" --state "$monitor_state"
 ```
 
-The monitor prints one JSON line when an alert opens or resolves and is quiet
-otherwise. It checks the public target head, the timer, the consumer and the
-dispatcher. Held requests alert immediately with the recorded reason; valid
-queued requests, ambiguous attempts, and stalled enrollment or startup alert
+The monitor prints one JSON line when an alert opens, resolves, or leaves
+the monitored inputs (`unwatched`). A handoff is not a recovery: before
+switching inputs, record who will follow up on open alerts and preserve the
+old queue and attempts. The monitor checks the public target head, timer,
+consumer, and dispatcher. Held requests alert immediately with the recorded
+reason; queued requests, ambiguous attempts, and stalled enrollment or startup alert
 after `--grace-seconds` (default: 600). A stale base alerts immediately; two
 consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
 (default: 300) above the timer's normal interval. Only monitor state is
@@ -453,9 +455,9 @@ written. Nothing is retried, released, enrolled, published, or merged.
 **Desktop alert delivery.** Run the separate
 `python3 -m dispatcher.native_intake_delivery --state "$delivery_state"`
 periodically as the same user, with an existing private directory (mode
-`0700`) distinct from monitor state. It forwards alerts and recoveries from
-`zerofactory-intake-monitor.service` to the local desktop notification
-service. Keep the delivery state across runs so failed sends can be retried
+`0700`) distinct from monitor state. It forwards alerts, recoveries, and
+handoffs from `zerofactory-intake-monitor.service` to the local desktop.
+Keep the delivery state across runs so failed sends can be retried
 from the journal. The delivery job also warns if the monitor stops
 completing. This is a same-host check, not an external heartbeat: it cannot
 notify during host or user-manager outages, and desktop delivery requires

@@ -93,11 +93,31 @@ def test_replacement_request_does_not_inherit_the_same_phase_age(replacement):
 
     new_request = _request("queued", **replacement)
     state, events = _tick(state, 1_601, request=new_request)
-    assert _lifecycle(events) == [("resolved", "queued", _TASK)]
+    assert _lifecycle(events) == [("unwatched", "queued", _TASK)]
     state, events = _tick(state, 2_200, request=new_request)
     assert events == []
     _, events = _tick(state, 2_201, request=new_request)
     assert _lifecycle(events) == [("alert", "queued", _TASK)]
+
+
+@pytest.mark.parametrize(
+    "report_row",
+    [
+        None,
+        _request("running", profile="other"),
+        _request("packaged", base=_NEXT_BASE),
+        _request("rejected"),
+        _request("rejected", profile=None, base=None),
+    ],
+)
+def test_unproven_request_binding_is_unwatched_not_resolved(report_row):
+    state, _ = _tick({}, 1_000, request=_request("held", reason="operator review"))
+    state, events = _tick(state, 1_001, request=report_row)
+    assert _lifecycle(events) == [("unwatched", "held", _TASK)]
+    assert events[0]["reason"].startswith("no longer watched")
+    assert "operator review" in events[0]["reason"]
+    _, events = _tick(state, 1_002, request=report_row)
+    assert events == []
 
 
 def test_held_is_immediate_keeps_reason_and_does_not_realert_on_repeat():
@@ -161,10 +181,28 @@ def test_stale_stays_active_across_unknown_until_known_current(binding_readable)
     ]
 
 
-def test_confirmed_replacement_profile_resolves_old_stale_alarm():
+@pytest.mark.parametrize(
+    ("replacement", "new_events"),
+    [
+        (_profile("unknown", base=_NEXT_BASE), []),
+        (_profile("current", branch="release"), []),
+        (_profile("stale", branch="release"), [("alert", "stale", _PROFILE)]),
+    ],
+)
+def test_replacement_profile_unwatches_old_stale_alarm(replacement, new_events):
     state, _ = _tick({}, 1_000, profile=_profile("stale"))
-    _, events = _tick(state, 1_001, profile=_profile("unknown", base=_NEXT_BASE))
-    assert _lifecycle(events) == [("resolved", "stale", _PROFILE)]
+    _, events = _tick(state, 1_001, profile=replacement)
+    assert _lifecycle(events) == [("unwatched", "stale", _PROFILE), *new_events]
+
+
+def test_unchecked_profile_cannot_clear_active_unknown_alarm():
+    state, _ = _tick({}, 1_000, profile=_profile("unknown"))
+    state, events = _tick(state, 1_001, profile=_profile("unknown"))
+    assert _lifecycle(events) == [("alert", "unknown", _PROFILE)]
+    state, events = _tick(state, 1_002, profile=_profile("unchecked"))
+    assert events == []
+    _, events = _tick(state, 1_003, profile=_profile("current"))
+    assert _lifecycle(events) == [("resolved", "unknown", _PROFILE)]
 
 
 @pytest.mark.parametrize("known", ["current", "stale"])
@@ -200,8 +238,8 @@ def test_status_failure_retains_item_alerts_until_a_successful_observation():
     assert _lifecycle(events) == [("resolved", "status", "status")]
     _, events = _tick(state, 1_004)
     assert _lifecycle(events) == [
-        ("resolved", "held", _TASK),
-        ("resolved", "stale", _PROFILE),
+        ("unwatched", "held", _TASK),
+        ("unwatched", "stale", _PROFILE),
     ]
 
 

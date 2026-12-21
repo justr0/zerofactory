@@ -128,35 +128,54 @@ def test_journal_transitions_resume_without_replay_and_escape_markup(relay):
         _event("alert", subject="task<&>", reason="bad <img src='x'> & café\n--help"),
     )
     relay.add("s=1;i=2", "plain status message")
-    relay.add("s=1;i=3", _event("resolved", reason="condition cleared"))
+    relay.add(
+        "s=1;i=3",
+        _event(
+            "unwatched",
+            subject="task<&>",
+            reason="no longer watched; prior alarm not known fixed\n<x>",
+        ),
+    )
+    relay.add("s=1;i=4", _event("resolved", reason="condition cleared"))
     delivered = relay.run()
     assert relay.notifications == [
         (
             "Native intake alert",
             "held / task&lt;&amp;&gt;: bad &lt;img src=&#x27;x&#x27;&gt; &amp; café --help",
         ),
+        (
+            "Native intake handoff",
+            "held / task&lt;&amp;&gt;: no longer watched; prior alarm not known fixed &lt;x&gt;",
+        ),
         ("Native intake resolved", "held / task-123: condition cleared"),
     ]
     assert delivered.out.splitlines() == [
         "native_intake_delivery: delivered alert journal id=42",
+        "native_intake_delivery: delivered unwatched journal id=42",
         "native_intake_delivery: delivered resolved journal id=42",
     ]
     assert not delivered.err
-    assert relay.saved() == {"source_unit": _UNIT, "cursor": "s=1;i=3", "outage": False}
+    assert relay.saved() == {"source_unit": _UNIT, "cursor": "s=1;i=4", "outage": False}
     assert relay.checkpoint.stat().st_mode & 0o777 == 0o600
     assert relay.run().out == ""
-    assert relay.journal_cursors == [None, "s=1;i=3"]
-    assert len(relay.notifications) == 2
+    assert relay.journal_cursors == [None, "s=1;i=4"]
+    assert len(relay.notifications) == 3
 
 
 @pytest.mark.parametrize(
     "failure", ["empty", "zero", "oversized", "mixed", "exit", "timeout"]
 )
-def test_unacknowledged_notification_never_advances_cursor(relay, failure):
+@pytest.mark.parametrize(
+    ("transition", "title"),
+    [("resolved", "Native intake resolved"), ("unwatched", "Native intake handoff")],
+)
+def test_unacknowledged_notification_never_advances_cursor(
+    relay, failure, transition, title
+):
     relay.add("s=1;i=1", _event("alert"))
     relay.run()
     before = relay.checkpoint.read_bytes()
-    relay.add("s=1;i=2", _event("resolved", reason=_SECRET))
+    relay.add("s=1;i=2", _event(transition, reason=_SECRET))
     relay.add("s=1;i=3", _event("alert", reason="new condition"))
     if failure == "exit":
         relay.failure = lambda args: subprocess.CalledProcessError(
@@ -177,9 +196,13 @@ def test_unacknowledged_notification_never_advances_cursor(relay, failure):
     assert len(relay.notifications) == 2
     relay.ack = b"4294967295\n"
     relay.failure = None
-    relay.run()
-    assert relay.notifications[-2:] == [
-        ("Native intake resolved", f"held / task-123: {_SECRET}"),
+    assert relay.run().out.splitlines() == [
+        f"native_intake_delivery: delivered {transition} journal id=4294967295",
+        "native_intake_delivery: delivered alert journal id=4294967295",
+    ]
+    assert relay.notifications[-3:] == [
+        (title, f"held / task-123: {_SECRET}"),
+        (title, f"held / task-123: {_SECRET}"),
         ("Native intake alert", "held / task-123: new condition"),
     ]
     assert relay.saved()["cursor"] == "s=1;i=3"

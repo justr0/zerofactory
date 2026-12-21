@@ -24,7 +24,7 @@ _STATE = "delivery.json"
 _LOCK = "delivery.lock"
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CURSOR = re.compile(r"[!-~]{1,1024}")
-_TRANSITIONS = ("alert", "resolved")
+_TRANSITIONS = ("alert", "resolved", "unwatched")
 _BATCH_SIZE = 16
 
 
@@ -156,7 +156,7 @@ def _notify(transition: str, body: str) -> int:
             "--app-name=ZeroFactory",
             "--print-id",
             "--",
-            f"Native intake {transition}",
+            f"Native intake {'handoff' if transition == 'unwatched' else transition}",
             body,
         ],
         check=True,

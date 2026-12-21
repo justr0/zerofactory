@@ -236,7 +236,12 @@ def _observe(args: argparse.Namespace) -> None:
         if status_error:
             health["status"] = status_error
         state, events = evaluate(
-            previous, report, health, time.time(), args.grace_seconds
+            previous,
+            report,
+            health,
+            time.time(),
+            args.grace_seconds,
+            scope=tuple(map(str, inputs)),
         )
         _check_private_file(directory, _LOCK, lock)
         if not os.path.samestat(os.fstat(directory), args.state.lstat()):

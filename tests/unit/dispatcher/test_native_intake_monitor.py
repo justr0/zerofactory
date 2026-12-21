@@ -211,8 +211,124 @@ def test_unavailable_status_preserves_existing_base_alert_without_leaking(observ
     observe.report["profiles"] = []
     assert set(_events(observe.run())) == {
         ("resolved", "status"),
-        ("resolved", "stale"),
+        ("unwatched", "stale"),
     }
+
+
+def test_legacy_checkpoint_learns_scope_only_after_successful_report(observe):
+    observe.report["requests"] = [
+        {"task_id": "legacy", "profile": "test", "base_sha": "a" * 40, "status": "held"}
+    ]
+    assert set(_events(observe.run())) == {("alert", "held")}
+    legacy = json.loads(observe.saved.read_text())
+    del legacy["scope"]
+    observe.saved.write_text(json.dumps(legacy))
+
+    observe.status_failure = True
+    assert set(_events(observe.run())) == {("alert", "status")}
+    assert "scope" not in json.loads(observe.saved.read_text())
+
+    observe.status_failure = False
+    assert set(_events(observe.run())) == {("resolved", "status")}
+    assert json.loads(observe.saved.read_text())["scope"] == [
+        str(observe.db),
+        str(observe.queue),
+        str(observe.profiles),
+        str(observe.attempts),
+    ]
+    assert observe.run() == []
+
+
+def test_scope_cutover_hands_off_item_alarms_but_can_resolve_timer(
+    observe, tmp_path, monkeypatch, capsys
+):
+    lane_a = observe
+    request = {
+        "task_id": "shared-task",
+        "profile": "shared-profile",
+        "base_sha": "a" * 40,
+        "status": "attempted",
+    }
+    stale = {
+        "profile": "shared-profile",
+        "target_branch": "main",
+        "base_sha": "a" * 40,
+        "target_sha": "b" * 40,
+        "base_status": "stale",
+    }
+    unknown = {**stale, "target_sha": None, "base_status": "unknown"}
+    lane_a.report = {"requests": [request], "profiles": [stale]}
+    lane_a.trigger = "15min"
+    assert set(_events(lane_a.run())) == {("alert", "stale"), ("alert", "timer")}
+    lane_a.report["profiles"] = [unknown]
+    lane_a.now += 1
+    assert lane_a.run() == []
+    lane_a.now += 600
+    raised = _events(lane_a.run())
+    assert set(raised) == {("alert", "attempted"), ("alert", "unknown")}
+    assert lane_a.run() == []
+    checkpoint_a = json.loads(lane_a.saved.read_text())
+
+    root_b = tmp_path / "lane-b"
+    root_b.mkdir()
+    lane_b = MonitorRun(root_b, monkeypatch, capsys)
+    lane_b.state = lane_a.state
+    lane_b.now = lane_a.now + 1
+    lane_b.trigger = lane_a.trigger
+    lane_b.status_failure = True
+    assert set(_events(lane_b.run())) == {("alert", "status")}
+    failed = json.loads(lane_b.saved.read_text())
+    assert failed["scope"] == checkpoint_a["scope"]
+    assert failed["requests"] == checkpoint_a["requests"]
+    assert failed["profiles"] == checkpoint_a["profiles"]
+
+    lane_b.status_failure = False
+    lane_b.trigger = "24min 59s"
+    lane_b.report = {
+        "requests": [request, {**request, "task_id": "new-task", "status": "held"}],
+        "profiles": [unknown],
+    }
+    handoff = _events(lane_b.run())
+    assert set(handoff) == {
+        ("unwatched", "attempted"),
+        ("unwatched", "stale"),
+        ("unwatched", "unknown"),
+        ("resolved", "timer"),
+        ("resolved", "status"),
+        ("alert", "held"),
+    }
+    for kind in ("attempted", "stale", "unknown"):
+        reason = handoff["unwatched", kind]
+        assert reason.startswith("no longer watched")
+        assert "not confirmed clear" in reason
+    assert json.loads(lane_b.saved.read_text())["scope"] == [
+        str(lane_b.db),
+        str(lane_b.queue),
+        str(lane_b.profiles),
+        str(lane_b.attempts),
+    ]
+
+    lane_b.now += 1
+    assert set(_events(lane_b.run())) == {("alert", "unknown")}
+    assert lane_b.run() == []
+    lane_b.now += 598
+    assert lane_b.run() == []
+    lane_b.now += 1
+    assert set(_events(lane_b.run())) == {("alert", "attempted")}
+
+    lane_b.report = {
+        "requests": [
+            {**request, "status": "enrolled"},
+            {**request, "task_id": "new-task", "status": "running"},
+        ],
+        "profiles": [{**stale, "target_sha": "a" * 40, "base_status": "current"}],
+    }
+    assert set(_events(lane_b.run())) == {
+        ("resolved", "attempted"),
+        ("resolved", "held"),
+        ("resolved", "unknown"),
+    }
+    assert lane_b.run() == []
 
 
 @pytest.mark.parametrize("malformed", ["report", "systemctl"])

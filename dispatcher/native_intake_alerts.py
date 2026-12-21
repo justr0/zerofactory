@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from os.path import isabs
 
 _HEALTH = {"timer", "consumer", "dispatcher", "status"}
 _TIMEOUTS = {
@@ -13,8 +14,9 @@ _TIMEOUTS = {
 }
 _REQUEST_BINDING = ("profile", "base_sha")
 _BASE_BINDING = ("target_branch", "base_sha")
-_IDLE_REQUESTS = {"running", "packaged", "cancelled", "retired", "rejected"}
+_IDLE_REQUESTS = {"running", "packaged", "cancelled", "retired"}
 _BASE_STATUSES = {"current", "unchecked", "stale", "unknown"}
+_STATE_FIELDS = {"health", "requests", "profiles"}
 
 
 def _text(value):
@@ -69,11 +71,23 @@ def _valid_profile(entry):
     )
 
 
+def _valid_scope(scope):
+    return (
+        isinstance(scope, (list, tuple))
+        and len(scope) == 4
+        and all(_text(path) and isabs(path) for path in scope)
+    )
+
+
 def validate_state(state):
     """Reject a malformed persisted checkpoint rather than silently resetting it."""
     if not (
         isinstance(state, dict)
-        and state.keys() == {"health", "requests", "profiles"}
+        and _STATE_FIELDS <= state.keys() <= _STATE_FIELDS | {"scope"}
+        and (
+            "scope" not in state
+            or (isinstance(state["scope"], list) and _valid_scope(state["scope"]))
+        )
         and _health_valid(state["health"])
         and _valid_entries(
             state["requests"],
@@ -111,33 +125,42 @@ def _rows(report, section, subject_key, status_key, statuses, binding, *, unboun
 
 
 def _observe_requests(previous, report, now, grace_seconds):
-    requests = {}
+    requests, matched = {}, set()
     for subject, kind, row in _rows(
         report,
         "requests",
         "task_id",
         "status",
-        {*_TIMEOUTS, "held", *_IDLE_REQUESTS},
+        {*_TIMEOUTS, "held", "rejected", *_IDLE_REQUESTS},
         _REQUEST_BINDING,
         unbound="rejected",
     ):
+        if kind == "rejected":
+            continue  # Readable request fields do not prove a rejected binding.
+        old = previous.get(subject)
+        same = old is not None and all(old[key] == row[key] for key in _REQUEST_BINDING)
+        if same:
+            matched.add(subject)
         if kind in _IDLE_REQUESTS:
             continue
-        entry = {"kind": kind, **{key: row[key] for key in _REQUEST_BINDING}}
-        old = previous.get(subject)
-        same = old is not None and all(old[key] == val for key, val in entry.items())
-        since = old["since"] if same else now
-        reason = old["reason"] if same else None
+        same_phase = same and old["kind"] == kind
+        since = old["since"] if same_phase else now
+        reason = old["reason"] if same_phase else None
         if kind == "held":
             reason = (row.get("reason") or "").strip() or reason or "enrollment is held"
         elif reason is None and now - since >= grace_seconds:
             reason = _TIMEOUTS[kind]
-        requests[subject] = dict(entry, since=since, reason=reason)
-    return requests
+        requests[subject] = {
+            "kind": kind,
+            "since": since,
+            "reason": reason,
+            **{key: row[key] for key in _REQUEST_BINDING},
+        }
+    return requests, matched
 
 
 def _observe_profiles(previous, report):
-    profiles = {}
+    profiles, matched = {}, set()
     for subject, kind, row in _rows(
         report,
         "profiles",
@@ -147,8 +170,6 @@ def _observe_profiles(previous, report):
         _BASE_BINDING,
         unbound="unknown",
     ):
-        if kind == "current":
-            continue
         entry = {key: row[key] for key in _BASE_BINDING}
         old = previous.get(subject)
         if (
@@ -160,6 +181,10 @@ def _observe_profiles(previous, report):
             # A profile that cannot be loaded does not establish a new binding.
             entry = {key: old[key] for key in _BASE_BINDING}
         same = old is not None and all(old[key] == val for key, val in entry.items())
+        if same:
+            matched.add(subject)
+        if kind == "current":
+            continue
         prior_alarms = old["alarms"] if same else {}
         alarms = {}
         if kind == "stale":
@@ -175,68 +200,91 @@ def _observe_profiles(previous, report):
                     or (row.get("reason") or "").strip()
                     or "public target head is unknown"
                 )
+        elif kind == "unchecked" and "unknown" in prior_alarms:
+            alarms["unknown"] = prior_alarms["unknown"]
         if alarms:
             profiles[subject] = dict(entry, alarms=alarms)
-    return profiles
+    return profiles, matched
 
 
 def _alarms(state):
-    alarms = {
-        (kind, kind): ((), reason) for kind, reason in state.get("health", {}).items()
-    }
+    alarms = {(kind, kind): reason for kind, reason in state.get("health", {}).items()}
     for subject, entry in state.get("requests", {}).items():
         if entry["reason"] is not None:
-            alarms[entry["kind"], subject] = (
-                tuple(entry[key] for key in _REQUEST_BINDING),
-                entry["reason"],
-            )
+            alarms[entry["kind"], subject] = entry["reason"]
     for subject, entry in state.get("profiles", {}).items():
-        binding = tuple(entry[key] for key in _BASE_BINDING)
         for kind, reason in entry["alarms"].items():
             if reason is not None:
-                alarms[kind, subject] = (binding, reason)
+                alarms[kind, subject] = reason
     return alarms
 
 
-def evaluate(previous, report, health, now, grace_seconds):
+def evaluate(previous, report, health, now, grace_seconds, *, scope=None):
     """Return a JSON-compatible checkpoint and lifecycle events for one observation.
 
     An empty previous dict starts a new watch. A missing report is not a healthy
     empty report: request and profile observations remain unchanged when the
     status probe fails. Grace measures time since first observing this phase
     and binding, not the age of a task or the time since a monitor invocation.
+    Scope identifies the DB, queue, profiles and attempts paths, in that order.
+    A legacy checkpoint learns its scope from the first successful report.
     """
     if previous != {}:
         validate_state(previous)
-    if not (_health_valid(health) and _timestamp(now) and _timestamp(grace_seconds)):
+    if not (
+        _health_valid(health)
+        and _timestamp(now)
+        and _timestamp(grace_seconds)
+        and (scope is None or _valid_scope(scope))
+    ):
         raise ValueError("invalid native intake observation")
     requests = previous.get("requests", {})
     profiles = previous.get("profiles", {})
+    saved_scope = previous.get("scope")
     if report is not None:
-        requests = _observe_requests(requests, report, now, grace_seconds)
-        profiles = _observe_profiles(profiles, report)
+        if scope is not None:
+            scope = list(scope)
+            if saved_scope is not None and saved_scope != scope:
+                requests, profiles = {}, {}
+            saved_scope = scope
+        requests, matched_requests = _observe_requests(
+            requests, report, now, grace_seconds
+        )
+        profiles, matched_profiles = _observe_profiles(profiles, report)
+
+    def still_watched(kind, subject):
+        if kind in _HEALTH or report is None:
+            return True
+        matches = matched_profiles if kind in {"stale", "unknown"} else matched_requests
+        return subject in matches
+
     state = {"health": dict(health), "requests": requests, "profiles": profiles}
+    if saved_scope is not None:
+        state["scope"] = saved_scope
     before, after = _alarms(previous), _alarms(state)
     events = []
-    for (kind, subject), (binding, _) in sorted(before.items()):
-        active = after.get((kind, subject))
-        if active is None or binding != active[0]:
+    for (kind, subject), reason in sorted(before.items()):
+        watched = still_watched(kind, subject)
+        if not watched or (kind, subject) not in after:
             events.append(
                 {
-                    "event": "resolved",
+                    "event": "resolved" if watched else "unwatched",
                     "kind": kind,
                     "subject": subject,
-                    "reason": "condition cleared"
-                    if active is None
-                    else "observation binding changed",
+                    "reason": (
+                        "condition cleared"
+                        if watched
+                        else "no longer watched; previous condition not confirmed clear: "
+                        f"{reason}"
+                    ),
                 }
             )
-    for (kind, subject), (binding, reason) in sorted(after.items()):
+    for (kind, subject), reason in sorted(after.items()):
         active = before.get((kind, subject))
         if (
             active is None
-            or binding != active[0]
-            or (kind == "held" and reason != active[1])
+            or not still_watched(kind, subject)
+            or (kind == "held" and reason != active)
         ):
             events.append(
                 {"event": "alert", "kind": kind, "subject": subject, "reason": reason}

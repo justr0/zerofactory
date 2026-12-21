@@ -313,9 +313,16 @@ new base and update the fixed timer digest before accepting new work.
 **Alert-only intake monitoring.** Run `dispatcher.native_intake_monitor`
 with the status command's `--db`, `--queue`, `--profiles`, and `--attempts`
 paths and a separate private `--state` directory (mode `0700`). It prints
-one JSON line per new or resolved alert; send that output to the operator's
+one JSON line per new alert, recovery, or handoff; send it to the operator's
 existing log or alert destination. Keep the state directory between runs
-to preserve grace periods and avoid duplicate alerts.
+to preserve grace periods and avoid duplicate alerts. Run the updated monitor
+against the current binding before rotating so it can record that binding.
+
+Before switching the consumer, monitor, and status command together, record
+and hand off any open old-queue alerts. An `unwatched` event means the old
+condition is no longer observed, not that it cleared. Preserve the old
+queue and attempts for inspection. A condition that clears while still
+observed, such as the timer returning to health, is `resolved`.
 
 Investigate timer, consumer, dispatcher, and status-read failures separately.
 A held request is an immediate alert with a reason; for an ambiguous
@@ -331,9 +338,11 @@ any gate.
 `dispatcher.native_intake_delivery` as a separate job with
 `--state ABS` pointing to its own private directory (mode `0700`).
 It reads the monitor's journal, sends local desktop notifications for new
-alerts and recoveries, and advances its journal position after accepted
-delivery. If notifications are unavailable, fix the desktop session and
-leave the cursor in place for retry, subject to journal retention. A crash
+alerts, recoveries, and handoffs, and advances its journal position after
+accepted delivery. When upgrading an existing installation, update the
+delivery job before the monitor so it recognizes handoff events. If
+notifications are unavailable, fix the desktop session and leave the cursor
+in place for retry, subject to journal retention. A crash
 before saving the cursor can replay a notification. The delivery job also
 checks for missed monitor completions; it cannot detect a stopped host or
 user service manager while either is down. Use an external heartbeat if
