@@ -427,6 +427,76 @@ def _read_task_pipeline_status(conn, db_path):
 
 
 @pytest.mark.parametrize(
+    "reason,drained,explanation",
+    [
+        (
+            "native_previous_boot",
+            0,
+            "This execution was bound to a previous host boot. The reboot does not confirm that it drained.",
+        ),
+        (
+            "native_packaged_binding_lost",
+            1,
+            "The package is preserved, but its original execution cgroup is missing or was replaced.",
+        ),
+        ("private broker diagnostic", 0, None),
+    ],
+)
+def test_native_held_dashboard_status(
+    initialized_db, api_client, default_board, reason, drained, explanation
+):
+    metadata = json.dumps({"blocked_reason_type": "human-gate"})
+    with closing(sqlite3.connect(initialized_db)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO tasks (id, board_slug, title, status, assignee, metadata, "
+            "created_at, updated_at) VALUES (?, ?, 'Held', 'blocked', 'human', ?, 1, 1)",
+            [(task_id, default_board, metadata) for task_id in ("native", "legacy")],
+        )
+        conn.execute(
+            "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, "
+            "incarnation, generation, builder_argv, check_argv, phase, drained, reason, created_at) "
+            "VALUES ('native', ?, '/private/workspace', '/private/state', '/private/cgroup', "
+            "'private-incarnation', 1, '[]', '[]', 'held', ?, ?, 1)",
+            (default_board, drained, reason),
+        )
+
+    url = "/api/plugins/zerofactory/tasks"
+    board_tasks = {
+        task["id"]: task
+        for task in api_client.get(url).raise_for_status().json()["tasks"]
+    }
+    detail = api_client.get(f"{url}/native").raise_for_status().json()["task"]
+    expected = {
+        "key": "native_held",
+        "label": "Native execution held",
+        "reason": explanation,
+        "next_action": (
+            "Review the preserved evidence. Do not resume or retry this job."
+            if explanation
+            else None
+        ),
+        "activity": None,
+        "active_session_id": None,
+        "valid_until": None,
+    }
+    assert board_tasks["legacy"]["pipeline_status"]["key"] == "human_gate"
+    for task in (board_tasks["native"], detail):
+        assert task["pipeline_status"] == expected
+        assert not {
+            "native_reason",
+            "native_phase",
+            "_native_phase",
+            "drained",
+            "runner_start_lock",
+        }.intersection(task)
+        serialized = json.dumps(task)
+        assert all(
+            private not in serialized
+            for private in (reason, "private-incarnation", "/private/")
+        )
+
+
+@pytest.mark.parametrize(
     "status,assignee,metadata,pending_key,pending_label",
     [
         pytest.param(

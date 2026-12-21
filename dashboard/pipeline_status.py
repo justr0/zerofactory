@@ -10,7 +10,7 @@ from time import time
 # Use the embedded plugin's dispatcher and registry when loaded as a package.
 if "." in __package__:
     from ..dispatcher import process_manager as pm
-    from ..dispatcher.native_lane import native_phases
+    from ..dispatcher.native_lane import native_facts
     from ..dispatcher.pipeline_observation import (
         _attempt_dir,
         _private_dir,
@@ -24,7 +24,7 @@ if "." in __package__:
     from ..paths import _PENDING_PRECOMMIT_FAILURE
 else:
     from dispatcher import process_manager as pm
-    from dispatcher.native_lane import native_phases
+    from dispatcher.native_lane import native_facts
     from dispatcher.pipeline_observation import (
         _attempt_dir,
         _private_dir,
@@ -53,7 +53,10 @@ _NATIVE_LABELS = {
     "held": "Native execution held",
     "cancelled": "Native execution cancelled",
 }
-_NATIVE_PHASE = "_native_phase"
+_NATIVE_HOLD_REASONS = {
+    "native_previous_boot": "This execution was bound to a previous host boot. The reboot does not confirm that it drained.",
+    "native_packaged_binding_lost": "The package is preserved, but its original execution cgroup is missing or was replaced.",
+}
 RUNTIME_TTL = 15
 PR_OBSERVATION_TTL = 90
 STOP_FLAGS = (
@@ -95,7 +98,7 @@ def project(
     packaging=False,
     packaging_retry=False,
     pr_details: str | None = None,
-    native_phase: str | None = None,
+    native: tuple[str, str | None] | None = None,
 ) -> dict:
     """Classify current facts, never an assignee, session heuristic or PR link alone."""
 
@@ -112,13 +115,17 @@ def project(
             valid_until=expires,
         )
 
-    if native_phase is not None:
-        reason = (
-            "Local package only; no PR was published."
-            if native_phase == "packaged"
-            else None
-        )
-        return result(f"native_{native_phase}", _NATIVE_LABELS[native_phase], reason)
+    if native is not None:
+        phase, hold_reason = native
+        reason = next_action = None
+        if phase == "packaged":
+            reason = "Local package only; no PR was published."
+        elif phase == "held" and hold_reason in _NATIVE_HOLD_REASONS:
+            reason = _NATIVE_HOLD_REASONS[hold_reason]
+            next_action = (
+                "Review the preserved evidence. Do not resume or retry this job."
+            )
+        return result(f"native_{phase}", _NATIVE_LABELS[phase], reason, next_action)
 
     stage, status = task.get("stage"), task.get("status")
     stage = stage if isinstance(stage, str) else ""
@@ -466,18 +473,21 @@ def _matches_windows_quarantine(
 
 def read_facts(
     cursor: sqlite3.Cursor, tasks: list[dict], db_path: Path
-) -> tuple[set[str], set[str], set[tuple[str, str | None]], dict[str, str]]:
+) -> tuple[
+    set[str],
+    set[str],
+    set[tuple[str, str | None]],
+    dict[str, str],
+    dict[str, tuple[str, str | None]],
+]:
     """Read batched native, dependency, packaging, quarantine, and PR facts."""
     if not tasks:
-        return set(), set(), set(), {}
+        return set(), set(), set(), {}, {}
     ids = {task["id"]: task for task in tasks}
     task_ids = tuple(ids)
-    phases = native_phases(cursor, task_ids)
+    native_jobs = native_facts(cursor, task_ids)
     placeholders = ",".join("?" for _ in task_ids)
     for task in tasks:
-        task.pop(_NATIVE_PHASE, None)
-        if (phase := phases.get(task["id"])) is not None:
-            task[_NATIVE_PHASE] = phase
         task["blocking_parent_count"] = 0
     for row in cursor.execute(
         f"""
@@ -491,7 +501,7 @@ def read_facts(
     packaging_ids = [
         task_id
         for task_id, task in ids.items()
-        if task_id not in phases
+        if task_id not in native_jobs
         and task["stage"] == "packaging"
         and task["status"] == "running"
     ]
@@ -528,7 +538,7 @@ def read_facts(
             task_ids,
         ):
             task_id, stopped_execution = row[0], row[1]
-            if task_id in phases:
+            if task_id in native_jobs:
                 continue
             stopped.add((task_id, stopped_execution))
             if pm.IS_WINDOWS:
@@ -548,7 +558,7 @@ def read_facts(
     parked_ids = tuple(
         task_id
         for task_id, task in ids.items()
-        if task_id not in phases
+        if task_id not in native_jobs
         and task["stage"] in ("blocked", "awaiting_merge")
         and approved_park(task)
     )
@@ -607,17 +617,17 @@ def read_facts(
             for task_id, (after, details) in pr_candidates.items()
             if floor <= after <= ceiling
         }
-    return active_packaging, queued_retries, stopped, pr_details
+    return active_packaging, queued_retries, stopped, pr_details, native_jobs
 
 
 def apply_status(tasks: list[dict], facts: tuple, db_path: Path) -> None:
-    active_packaging, queued_retries, stopped, pr_details = facts
+    active_packaging, queued_retries, stopped, pr_details, native_jobs = facts
     now = time()
     for task in tasks:
-        if (native_phase := task.pop(_NATIVE_PHASE, None)) is not None:
-            task["pipeline_status"] = project(task, now, native_phase=native_phase)
-            continue
         task_id = task["id"]
+        if (native := native_jobs.get(task_id)) is not None:
+            task["pipeline_status"] = project(task, now, native=native)
+            continue
         execution = execution_id(task)
         status = project(
             task,
