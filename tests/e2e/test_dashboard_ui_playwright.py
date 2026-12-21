@@ -1017,6 +1017,21 @@ def test_enrolled_native_task_in_webapp(
         dialog.get_by_text("Local package only; no PR was published.")
     ).to_be_visible()
 
+    different_boot = "81d50b0c-49ee-4763-b88a-3b3b7fb91294"
+    assert native_lane.native_intake_systemd.boot_id() != different_boot
+    monkeypatch.setattr(
+        native_lane.native_intake_systemd, "boot_id", lambda: different_boot
+    )
+    reconciled = run_dispatch_cycle(initialized_db)
+    assert reconciled["ok"] and not reconciled.get("native_claimed")
+    status = dialog.locator("[data-pipeline-status]")
+    expect(status).to_contain_text("Native execution held", timeout=15_000)
+    expect(status.get_by_text("bound to a previous host boot")).to_be_visible()
+    expect(status.get_by_text("Do not resume or retry this job.")).to_be_visible()
+    expect(dialog.get_by_role("button", name="Stop current task worker")).to_have_count(
+        0
+    )
+
 
 def test_pipeline_status_on_cards_and_details(
     api_client,

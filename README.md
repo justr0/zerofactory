@@ -412,9 +412,17 @@ packaging that it still has authority for the exact job and its original keeper.
 If only the dispatcher restarts on the same boot and both the admitted runner
 and its original keeper survive, the same build or packaging attempt continues.
 The restarted dispatcher checks that attempt without launching another. If the
-runner or keeper is interrupted, or the boot changes, the dispatcher does not
-retry the job. An unconfirmed build or packaging outcome stays on human hold;
-host reboot recovery is not supported.
+runner or keeper is interrupted, the dispatcher does not retry the job.
+An unconfirmed build or packaging outcome stays on human hold.
+
+After a host reboot, the dispatcher puts native jobs it can bind to an earlier
+boot on human hold (`native_previous_boot`). It preserves the original attempt,
+receipts, workspace, and any local bundle. It neither claims that the broker
+drained nor restarts the attempt. A confirmed earlier-boot hold does not stop
+unrelated, already enrolled work. If the dispatcher cannot verify the old
+boot, the job does not get this exception. A drained local package whose
+original cgroup is proven missing or replaced is held separately
+(`native_packaged_binding_lost`); it is not published or retired automatically.
 
 If the dispatcher cannot resolve a pending or queued native task's managed
 workspace path, it places that task on human hold

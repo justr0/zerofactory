@@ -327,10 +327,19 @@ prove again that it still has authority for the exact job and its original keepe
 When only the dispatcher restarts on the same boot, the same build or packaging
 attempt continues if the admitted runner and original keeper both survive.
 The restarted dispatcher checks the existing attempt without launching
-another. It does not retry after runner or keeper interruption or a boot
-change. An unconfirmed build or packaging outcome stays on human hold; host
-reboot recovery is not supported. Cancellation still requires an explicit
-broker drain, and retirement still requires proof of a drained terminal result.
+another. It does not retry after runner or keeper interruption. An unconfirmed
+build or packaging outcome stays on human hold.
+
+After a host reboot, the dispatcher holds jobs bound to an earlier boot
+(`native_previous_boot`). It preserves the original attempt, receipts,
+workspace, and any local bundle. Those holds do not prevent unrelated,
+already enrolled native work from running. This exception requires a verified
+earlier boot; missing or unverifiable evidence does not clear a safety hold.
+A drained local package whose original cgroup is proven missing or replaced
+is separately held (`native_packaged_binding_lost`). Neither hold resumes an
+attempt, establishes broker drain, releases its checkout, or permits publication.
+Cancellation still requires an explicit broker drain, and retirement still
+requires proof of a drained terminal result.
 
 If the dispatcher cannot resolve a pending or queued native task's managed
 workspace path, that task goes on human hold
