@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import copy_context
+from functools import partial
 from importlib import import_module
 
 if os.name == "nt":
@@ -78,7 +79,11 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
-from .native_db_identity import native_dispatch_enabled, open_bound_db
+from .native_db_identity import (
+    NativeDatabaseWatchUnavailable,
+    native_dispatch_enabled,
+    open_bound_db,
+)
 from .native_lane import native_owned, tick_native_lane
 from . import pipeline_observation as _pipeline
 from .process_manager import (
@@ -2833,14 +2838,22 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
             with ExitStack() as stack:
                 pin = None
                 if lock_fd is not None and native_dispatch_enabled():
-                    conn, pin = stack.enter_context(
-                        open_bound_db(
-                            db_path,
-                            lambda: sqlite3.connect(
-                                f"{db_path.as_uri()}?mode=rw", uri=True, timeout=15.0
-                            ),
-                        )
+                    connect_existing = partial(
+                        sqlite3.connect,
+                        f"{db_path.as_uri()}?mode=rw",
+                        uri=True,
+                        timeout=15.0,
                     )
+                    bound_db = open_bound_db(db_path, connect_existing)
+                    try:
+                        conn, pin = stack.enter_context(bound_db)
+                    except NativeDatabaseWatchUnavailable as error:
+                        _log.warning(
+                            "Skipping native dispatch this cycle; continuing fenced "
+                            "dispatch without database watches: %s",
+                            error,
+                        )
+                        conn = stack.enter_context(closing(connect_existing()))
                 else:
                     conn = sqlite3.connect(str(db_path), timeout=15.0)
                 conn = stack.enter_context(conn)

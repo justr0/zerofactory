@@ -1,5 +1,7 @@
 """Exercise native board ownership through the scheduler, broker and mounted API."""
 
+import ctypes
+import errno
 import json
 import os
 import sqlite3
@@ -1580,6 +1582,136 @@ def test_bound_db_refuses_actual_sqlite_file_replacement(tmp_path, restore_path)
         assert marker_in(conn) == "original"
     with closing(sqlite3.connect(displaced)) as conn:
         assert marker_in(conn) == "replacement"
+
+
+@pytest.fixture
+def watch_failure_board(restart_job, monkeypatch):
+    db, task, _, _, enroll = restart_job
+    enroll("queued", supervised=False)
+    monkeypatch.setenv("ZEROFACTORY_SCAN_ON_IDLE", "0")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
+    monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
+    monkeypatch.setattr(lane, "_spawn_runner", _no_boot_execution)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE tasks SET assignee = 'zf-builder' WHERE id = 'legacy'")
+        conn.execute(
+            "INSERT INTO tasks (id, title, board_slug, status, created_at, updated_at) "
+            "VALUES ('parent', 'parent', 'test', 'done', 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
+            "VALUES ('parent', 'legacy', 'blocks', 1)"
+        )
+    return db, task
+
+
+def _fail_inotify(monkeypatch, db, operation, error, *, before_failure=None):
+    load_library = ctypes.CDLL
+    libc = load_library(None, use_errno=True)
+    real_add_watch = libc.inotify_add_watch
+    failures = []
+
+    def fail():
+        if before_failure is not None:
+            before_failure()
+        failures.append(error)
+        ctypes.set_errno(error)
+        return -1
+
+    def add_watch(fd, path, mask):
+        if os.readlink(path) == os.fsencode(db):
+            # All ancestor watches are already installed; the leaf is last.
+            return fail()
+        return real_add_watch(fd, path, mask)
+
+    if operation == "init":
+        libc.inotify_init1 = lambda _flags: fail()
+    else:
+        libc.inotify_add_watch = add_watch
+
+    def load(name, *args, **kwargs):
+        if name is None and kwargs.get("use_errno"):
+            return libc
+        return load_library(name, *args, **kwargs)
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    return failures
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [("init", errno.EMFILE), ("add", errno.ENOSPC), ("add", errno.EACCES)],
+    ids=["init-quota", "watch-quota", "watch-permission"],
+)
+def test_scheduler_unblocks_legacy_without_advancing_native_on_watch_unavailability(
+    watch_failure_board, monkeypatch, operation, error
+):
+    db, task = watch_failure_board
+    job = _boot_row(db, task)
+    with closing(sqlite3.connect(db)) as conn:
+        board_task = conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (task,)
+        ).fetchone()
+
+    failures = _fail_inotify(monkeypatch, db, operation, error)
+    result = _cycle(db)
+
+    assert failures == [error]
+    assert result["unblocked"] == 1
+    assert result.get("native_claimed", 0) == 0
+    assert _boot_row(db, task) == job
+    with closing(sqlite3.connect(db)) as conn:
+        assert (
+            conn.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
+            == board_task
+        )
+        (legacy_status,) = conn.execute(
+            "SELECT status FROM tasks WHERE id = 'legacy'"
+        ).fetchone()
+        assert legacy_status in ("todo", "running")
+
+
+@pytest.mark.parametrize("restore_path", [False, True], ids=["path-swap", "aba"])
+def test_scheduler_aborts_on_db_replacement_during_unavailable_watch(
+    watch_failure_board, monkeypatch, restore_path
+):
+    db, _ = watch_failure_board
+    original = db.with_name("original.db")
+    replacement = db.with_name("replacement.db")
+    with (
+        closing(sqlite3.connect(db)) as source,
+        closing(sqlite3.connect(replacement)) as target,
+        target,
+    ):
+        source.backup(target)
+        target.execute("UPDATE tasks SET title = 'replacement' WHERE id = 'legacy'")
+
+    def snapshot(path):
+        with closing(sqlite3.connect(path)) as conn:
+            return tuple(conn.iterdump())
+
+    original_rows = snapshot(db)
+    replacement_rows = snapshot(replacement)
+
+    def swap_path():
+        db.rename(original)
+        replacement.rename(db)
+        if restore_path:
+            db.rename(replacement)
+            original.rename(db)
+
+    failures = _fail_inotify(
+        monkeypatch, db, "add", errno.ENOSPC, before_failure=swap_path
+    )
+    result = run_dispatch_cycle(db)
+
+    assert failures == [errno.ENOSPC]
+    assert result["ok"] is False, result
+    original_path, replacement_path = (
+        (db, replacement) if restore_path else (original, db)
+    )
+    assert snapshot(original_path) == original_rows
+    assert snapshot(replacement_path) == replacement_rows
 
 
 @pytest.mark.parametrize("restart_job", ["live", "56ca20c"], indirect=True)

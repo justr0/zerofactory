@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import sqlite3
 import stat
@@ -26,10 +27,23 @@ _ENTRY_CHANGES = (
 _SELF_CHANGES = 0x00000400 | 0x00000800  # IN_DELETE_SELF | IN_MOVE_SELF
 _WATCH_LOSS = 0x00002000 | 0x00004000 | 0x00008000  # unmount, overflow, ignored
 _EVENT = struct.Struct("=iIII")  # wd, mask, cookie, len
+_WATCH_UNAVAILABLE = {
+    errno.EACCES,
+    errno.EMFILE,
+    errno.ENFILE,
+    errno.ENOMEM,
+    errno.ENOSPC,
+    errno.ENOSYS,
+    errno.EPERM,
+}
 
 
 class NativeDatabaseRefused(LaneRefused):
     """The scheduler could not prove its SQLite database binding."""
+
+
+class NativeDatabaseWatchUnavailable(NativeDatabaseRefused):
+    """Watch setup was unavailable without evidence of a database path change."""
 
 
 def native_dispatch_enabled() -> bool:
@@ -40,11 +54,11 @@ def native_dispatch_enabled() -> bool:
     )
 
 
-def _check_path(db: Path, fd: int) -> os.stat_result:
+def _check_path(db: Path, fd: int | None = None) -> os.stat_result:
     try:
         canonical = db.resolve(strict=True)
         current = db.lstat()
-        pinned = os.fstat(fd)
+        pinned = current if fd is None else os.fstat(fd)
     except (OSError, RuntimeError) as error:
         raise NativeDatabaseRefused(
             "scheduled native database identity changed"
@@ -83,33 +97,33 @@ class NativeDatabasePin:
         # or is interrupted before every queued change has been examined.
         self._revoked = True
         pinned = _check_path(db, self._pinned_fd)
-        self._check_events()
+        _check_events(self._watch_fd, self._children)
         self._revoked = False
         return pinned
 
-    def _check_events(self) -> None:
-        while True:
-            try:
-                events = os.read(self._watch_fd, 4096)
-            except BlockingIOError:
-                return  # All queued changes have been checked.
-            except OSError as error:
+
+def _check_events(watch_fd: int, children: dict[int, bytes]) -> None:
+    while True:
+        try:
+            events = os.read(watch_fd, 4096)
+        except BlockingIOError:
+            return  # All queued changes have been checked.
+        except OSError as error:
+            raise NativeDatabaseRefused(
+                "could not check scheduled native database watches"
+            ) from error
+        offset = 0
+        while offset < len(events):
+            wd, mask, _, size = _EVENT.unpack_from(events, offset)
+            offset += _EVENT.size
+            if mask & (_SELF_CHANGES | _WATCH_LOSS) or (
+                mask & _ENTRY_CHANGES
+                and events[offset : offset + size].rstrip(b"\0") == children.get(wd)
+            ):
                 raise NativeDatabaseRefused(
-                    "could not check scheduled native database watches"
-                ) from error
-            offset = 0
-            while offset < len(events):
-                wd, mask, _, size = _EVENT.unpack_from(events, offset)
-                offset += _EVENT.size
-                if mask & (_SELF_CHANGES | _WATCH_LOSS) or (
-                    mask & _ENTRY_CHANGES
-                    and events[offset : offset + size].rstrip(b"\0")
-                    == self._children.get(wd)
-                ):
-                    raise NativeDatabaseRefused(
-                        "scheduled native database identity changed"
-                    )
-                offset += size
+                    "scheduled native database identity changed"
+                )
+            offset += size
 
 
 def _inotify_error() -> OSError:
@@ -117,18 +131,50 @@ def _inotify_error() -> OSError:
     return OSError(code, os.strerror(code))
 
 
+def _watch_refusal(error: OSError, message: str) -> NativeDatabaseRefused:
+    if error.errno in _WATCH_UNAVAILABLE:
+        return NativeDatabaseWatchUnavailable(message)
+    return NativeDatabaseRefused(message)
+
+
+def _init_watches() -> tuple[int, Callable[[int, bytes, int], int]]:
+    message = "could not initialize scheduled native database watches"
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        init = libc.inotify_init1
+        init.argtypes = (ctypes.c_int,)
+        init.restype = ctypes.c_int
+        add_watch = libc.inotify_add_watch
+        add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        add_watch.restype = ctypes.c_int
+    except AttributeError as error:
+        raise NativeDatabaseWatchUnavailable(message) from error
+    except OSError as error:
+        raise NativeDatabaseRefused(message) from error
+    try:
+        watch_fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+        if watch_fd < 0:
+            raise _inotify_error()
+    except OSError as error:
+        raise _watch_refusal(error, message) from error
+    return watch_fd, add_watch
+
+
 def _watch_path(
     db: Path, watch_fd: int, add_watch: Callable[[int, bytes, int], int]
 ) -> tuple[int, dict[int, bytes]]:
     def watch(fd: int, *, directory: bool) -> int:
         # Follow this procfs link to the pinned inode, never the mutable path.
-        wd = add_watch(
-            watch_fd,
-            os.fsencode(f"/proc/self/fd/{fd}"),
-            _SELF_CHANGES | (_ENTRY_CHANGES if directory else 0),
-        )
-        if wd < 0:
-            raise _inotify_error()
+        path = os.fsencode(f"/proc/self/fd/{fd}")
+        mask = _SELF_CHANGES | (_ENTRY_CHANGES if directory else 0)
+        try:
+            wd = add_watch(watch_fd, path, mask)
+            if wd < 0:
+                raise _inotify_error()
+        except OSError as error:
+            raise _watch_refusal(
+                error, "could not watch the scheduled native database path"
+            ) from error
         return wd
 
     parts = db.parts[1:]
@@ -152,12 +198,18 @@ def _watch_path(
                     raise NativeDatabaseRefused(
                         "scheduled native database must be a regular file"
                     )
-                wd = watch(child, directory=directory)
-                # Confirm the edge only after both ends are watched. Parent
-                # entry events also catch unlink before the last inode fd closes.
-                if wd in children or not os.path.samestat(
-                    pinned, os.stat(part, dir_fd=fd, follow_symlinks=False)
-                ):
+                try:
+                    wd = watch(child, directory=directory)
+                finally:
+                    # Check the pinned edge even if its own watch could not
+                    # be installed. The parent also records transient changes.
+                    if not os.path.samestat(
+                        pinned, os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    ):
+                        raise NativeDatabaseRefused(
+                            "scheduled native database identity changed"
+                        )
+                if wd in children:
                     raise NativeDatabaseRefused(
                         "scheduled native database identity changed"
                     )
@@ -165,8 +217,15 @@ def _watch_path(
             finally:
                 os.close(child)
         return fd, children
-    except BaseException:
-        os.close(fd)
+    except BaseException as error:
+        try:
+            if isinstance(error, NativeDatabaseWatchUnavailable):
+                # Do not degrade if the path is invalid or any installed watch
+                # has already observed a change or lost continuity.
+                _check_path(db)
+                _check_events(watch_fd, children)
+        finally:
+            os.close(fd)
         raise
 
 
@@ -178,20 +237,10 @@ def open_bound_db(
     if sys.platform != "linux":
         raise NativeDatabaseRefused("scheduled native database binding requires Linux")
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        init = libc.inotify_init1
-        init.argtypes = (ctypes.c_int,)
-        init.restype = ctypes.c_int
-        add_watch = libc.inotify_add_watch
-        add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
-        add_watch.restype = ctypes.c_int
-        watch_fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
-        if watch_fd < 0:
-            raise _inotify_error()
-    except (AttributeError, OSError) as error:
-        raise NativeDatabaseRefused(
-            "could not initialize scheduled native database watches"
-        ) from error
+        watch_fd, add_watch = _init_watches()
+    except NativeDatabaseWatchUnavailable:
+        _check_path(db)
+        raise
     try:
         try:
             fd, children = _watch_path(db, watch_fd, add_watch)
