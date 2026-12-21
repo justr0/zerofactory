@@ -37,7 +37,8 @@ _SYSTEMD_RUN = "/usr/bin/systemd-run"
 _LITERAL_ARGS = "--expand-environment=no"
 _FAIL_JOB_MODE = "--job-mode=fail"
 _MIN_SYSTEMD_RUN_VERSION = 258
-_HELPER = Path(__file__).resolve().with_name("native_intake_keeper.py")
+_HELPER_NAME = "native_intake_keeper.py"
+_HELPER = Path(__file__).resolve().with_name(_HELPER_NAME)
 _RELEASE_TIMEOUT_MS = 5_000
 _ABSENT = {
     "LoadState": "not-found",
@@ -71,16 +72,15 @@ class RunnerLaunchUnconfirmed(LaneRefused):
     """The manager may already have accepted the start request."""
 
 
-def _runner_manager_env() -> dict[str, str]:
-    # The dispatcher environment, not the separately supplied runner environment,
-    # identifies the manager. systemd uses the session bus only without XDG_RUNTIME_DIR.
-    env = {"LANG": "C"}
-    for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
-        if value := os.environ.get(name):
-            env[name] = value
-    if "XDG_RUNTIME_DIR" not in env and "DBUS_SESSION_BUS_ADDRESS" not in env:
-        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.geteuid()}"
-    return env
+def _manager_env() -> dict[str, str]:
+    # Use the local manager's private socket and its canonical user bus, not
+    # the dispatcher or runner session's potentially different endpoints.
+    runtime = f"/run/user/{os.geteuid()}"
+    return {
+        "LANG": "C",
+        "XDG_RUNTIME_DIR": runtime,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+    }
 
 
 def launch_runner(
@@ -142,7 +142,7 @@ def launch_runner(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
-            env=_runner_manager_env(),
+            env=_manager_env(),
         )
     except (FileNotFoundError, PermissionError):
         raise LaneRefused("cannot execute systemd-run for native runner") from None
@@ -178,7 +178,7 @@ def _query(argv: list[str], operation: str) -> str:
             capture_output=True,
             encoding="utf-8",
             timeout=10,
-            env={"LANG": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"},
+            env=_manager_env(),
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise LaneRefused(f"cannot {operation} native intake keeper") from exc
@@ -236,18 +236,13 @@ def _show(unit: str) -> dict[str, str] | None:
     return fields
 
 
-def _command(job_dir: Path, job_id: list[int]) -> list[str]:
-    return [
-        _PYTHON,
-        "-I",
-        "-S",
-        str(_HELPER),
-        os.fsencode(job_dir).hex(),
-        *map(str, job_id),
-    ]
+def _command(helper: str, job_dir: Path, job_id: list[int]) -> list[str]:
+    return [_PYTHON, "-I", "-S", helper, os.fsencode(job_dir).hex(), *map(str, job_id)]
 
 
-def _verify_exec(unit: str, command: list[str]) -> None:
+def _verify_exec(
+    unit: str, job_dir: Path, job_id: list[int], helper: str | None
+) -> list[str]:
     # systemctl's textual ExecStart flattens argv, conflating distinct argument lists.
     label = unit.replace("-", "_2d").replace(".", "_2e")
     output = _query(
@@ -266,16 +261,31 @@ def _verify_exec(unit: str, command: list[str]) -> None:
     try:
         prop = json.loads(output)
         (entry,) = prop["data"]
-        valid = (
+        if (
             prop["type"] == "a(sasasttttuii)"
             and isinstance(entry, list)
             and len(entry) == 10
-            and entry[:3] == [command[0], command, ["no-env-expand"]]
-        )
-    except (KeyError, TypeError, ValueError):
-        valid = False
-    if not valid:
-        raise LaneRefused("native intake keeper has unexpected ExecStart")
+        ):
+            argv = entry[1]
+            # Legacy bindings have no command provenance. Only the helper path
+            # can come from ExecStart; the rest must match the known command.
+            # The caller still has to prove the exact durable keeper identity.
+            candidate = argv[3] if helper is None and isinstance(argv, list) else helper
+            if isinstance(candidate, str):
+                path = PurePosixPath(candidate)
+                if (
+                    path.root == "/"
+                    and path.name == _HELPER_NAME
+                    and str(path) == candidate
+                    and ".." not in path.parts
+                    and "\0" not in candidate
+                ):
+                    command = _command(candidate, job_dir, job_id)
+                    if entry[:3] == [_PYTHON, command, ["no-env-expand"]]:
+                        return command
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    raise LaneRefused("native intake keeper has unexpected ExecStart")
 
 
 def _read_at(directory: int, name: str) -> bytes:
@@ -429,7 +439,13 @@ def _cgroup_error():
 
 @contextmanager
 def _inspect(
-    unit: str, fields: dict[str, str], boot: str, launch: _Launch, *, bind: bool
+    unit: str,
+    fields: dict[str, str],
+    boot: str,
+    launch: _Launch,
+    *,
+    bind: bool,
+    helper: str | None,
 ):
     pid_text = fields["MainPID"]
     invocation = fields["InvocationID"]
@@ -444,8 +460,7 @@ def _inspect(
     processes = [pid_text.encode("ascii")]
     parts = _cgroup_parts(unit, group)
     job_id = _identity(launch.job)
-    command = _command(launch.path, job_id)
-    _verify_exec(unit, command)
+    command = _verify_exec(unit, launch.path, job_id, helper)
     with _cgroup_error(), ExitStack() as stack:
         parent = _open_dir(stack, _CGROUP_ROOT)
         mount = _root_mount(parent)
@@ -508,6 +523,7 @@ def _inspect(
                 "unit_inode": _identity(parent),
                 "cgroup_inode": _identity(child),
                 "cgroup": str(cgroup),
+                "command": {"interpreter": command[0], "helper": command[3]},
             },
             child,
             contents,
@@ -529,6 +545,7 @@ def provision(unit: str, job_dir: Path, *, job_fd: int) -> dict:
         else:
             raise LaneRefused("native intake keeper launch receipt already exists")
         info = _check_job_path(job_dir, job_fd)
+        helper = str(_HELPER)
         _query(
             [
                 _SYSTEMD_RUN,
@@ -543,7 +560,7 @@ def provision(unit: str, job_dir: Path, *, job_fd: int) -> dict:
                 "--property=KillMode=process",
                 _LITERAL_ARGS,
                 "--",
-                *_command(job_dir, [info.st_dev, info.st_ino]),
+                *_command(helper, job_dir, [info.st_dev, info.st_ino]),
             ],
             "start",
         )
@@ -553,7 +570,11 @@ def provision(unit: str, job_dir: Path, *, job_fd: int) -> dict:
         fields = _show(unit)
         if fields is None:
             raise LaneRefused("native intake keeper unit is absent after start")
-        with _inspect(unit, fields, boot, launch, bind=True) as (binding, _, _):
+        with _inspect(unit, fields, boot, launch, bind=True, helper=helper) as (
+            binding,
+            _,
+            _,
+        ):
             return binding
 
 
@@ -566,6 +587,17 @@ def _verified(unit: str, expected: dict):
     path = expected.get("job_dir")
     if not isinstance(path, str):
         raise LaneRefused("native intake keeper binding has no job directory")
+    helper = None
+    if "command" in expected:
+        provenance = expected["command"]
+        if (
+            not isinstance(provenance, dict)
+            or provenance.keys() != {"interpreter", "helper"}
+            or provenance["interpreter"] != _PYTHON
+            or not isinstance(provenance["helper"], str)
+        ):
+            raise LaneRefused("invalid native intake keeper command provenance")
+        helper = provenance["helper"]
     with _cgroup_error(), ExitStack() as stack:
         job_dir = Path(path)
         job = _open_job(stack, job_dir)
@@ -573,11 +605,13 @@ def _verified(unit: str, expected: dict):
         fields = _show(unit)
         if fields is None:
             raise LaneRefused("native intake keeper unit is absent")
-        with _inspect(unit, fields, boot, launch, bind=False) as (
+        with _inspect(unit, fields, boot, launch, bind=False, helper=helper) as (
             actual,
             child,
             contents,
         ):
+            if helper is None:
+                del actual["command"]
             if actual != expected:
                 raise LaneRefused("native intake keeper identity changed")
             yield child, launch, contents

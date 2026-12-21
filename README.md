@@ -395,14 +395,21 @@ scheduler runs the builder and packages locally only with the explicit
 does not work, even for the same account. Without the opt-in, enrolled tasks
 stay parked rather than falling back to a legacy worker.
 
-For jobs enrolled by automated local intake, the dispatcher starts a per-job
-runner in a transient user systemd service separate from the dispatcher unit.
-If only the dispatcher restarts on the same boot and both the runner and its
-original keeper survive, the same build or packaging attempt continues. The
-restarted dispatcher checks the existing attempt without launching another.
-If the runner or keeper is interrupted, or the boot changes, the dispatcher
-does not retry the job. An unconfirmed outcome stays on human hold; host
-reboot recovery is not supported.
+For each job enrolled by automated local intake, the dispatcher records one
+launch attempt before asking user systemd to start a runner in a transient
+service separate from the dispatcher unit. If the start is interrupted or
+ambiguous and the original runner does not acknowledge admission within the
+bounded window, the dispatcher places the task on human hold
+(`runner_start_unconfirmed`). It does not launch another runner. Only the
+admitted original runner may build, and it must prove again before packaging
+that it still has authority for the exact job and its original keeper.
+
+If only the dispatcher restarts on the same boot and both the admitted runner
+and its original keeper survive, the same build or packaging attempt continues.
+The restarted dispatcher checks that attempt without launching another. If the
+runner or keeper is interrupted, or the boot changes, the dispatcher does not
+retry the job. An unconfirmed outcome stays on human hold; host reboot recovery
+is not supported.
 
 If intake explicitly reports `another native reservation is in progress`,
 it is safe to rerun the exact original command on the same boot. If intake

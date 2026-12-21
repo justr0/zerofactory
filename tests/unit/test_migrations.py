@@ -1,7 +1,10 @@
 """Unit tests for the migration runner."""
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from migrations.runner import (
     get_applied_migrations,
@@ -159,6 +162,106 @@ def test_migration_0001_initial_schema(tmp_path: Path):
         assert "link_type" in link_cols
     finally:
         conn.close()
+
+
+def test_native_runner_start_intent_upgrades_existing_jobs(tmp_path):
+    migration = "0006_native_runner_start_intent"
+    source = Path(__file__).parents[2] / "migrations"
+    older = tmp_path / "migrations"
+    older.mkdir()
+    for path in source.glob("*.sql"):
+        if path.stem < migration:
+            (older / path.name).write_bytes(path.read_bytes())
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        run_migrations(conn, migrations_dir=older)
+        conn.execute(
+            "INSERT INTO boards (slug, created_at, updated_at) VALUES ('test', 1, 1)"
+        )
+        phases = ("queued", "starting", "running")
+        conn.executemany(
+            "INSERT INTO tasks (id, title, board_slug, status, assignee, "
+            "created_at, updated_at) VALUES (?, ?, 'test', 'blocked', 'human', 1, 1)",
+            ((phase, phase) for phase in phases),
+        )
+        conn.executemany(
+            "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, "
+            "incarnation, generation, builder_argv, check_argv, phase, created_at) "
+            "VALUES (?, 'test', ?, ?, ?, ?, 1, '[]', '[]', ?, 1)",
+            (
+                (phase, f"/ws/{phase}", f"/state/{phase}", f"/cg/{phase}", phase, phase)
+                for phase in phases
+            ),
+        )
+        conn.commit()
+        assert run_migrations(conn) == [migration]
+        assert run_migrations(conn) == []
+
+        assert conn.execute(
+            "SELECT task_id, phase, reason, drained FROM native_jobs ORDER BY task_id"
+        ).fetchall() == [
+            ("queued", "queued", None, 0),
+            ("running", "running", None, 0),
+            ("starting", "held", "runner_start_unconfirmed", 0),
+        ]
+        assert conn.execute(
+            "SELECT status, assignee FROM tasks WHERE id = 'starting'"
+        ).fetchone() == ("blocked", "human")
+
+        read = (
+            "SELECT phase, runner_start_deadline_ns, runner_start_lock FROM native_jobs "
+            "WHERE task_id = 'queued'"
+        )
+        record = '["boot", 1, 2]'
+        issue = (
+            "UPDATE native_jobs SET runner_start_deadline_ns = 10, "
+            "runner_start_lock = ? WHERE task_id = 'queued'"
+        )
+        assert conn.execute(read).fetchone() == ("queued", None, None)
+        with pytest.raises(
+            sqlite3.IntegrityError, match="start intent cannot be changed"
+        ):
+            conn.execute(issue, (record,))
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'starting' WHERE task_id = 'queued'"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE native_jobs SET runner_start_deadline_ns = 10 "
+                "WHERE task_id = 'queued'"
+            )
+        conn.execute(issue, (record,))
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'running' WHERE task_id = 'queued'"
+        )
+        for update in (
+            "runner_start_deadline_ns = 11",
+            "runner_start_lock = 'other'",
+            "runner_start_deadline_ns = NULL, runner_start_lock = NULL",
+        ):
+            with pytest.raises(
+                sqlite3.IntegrityError, match="start intent cannot be changed"
+            ):
+                conn.execute(
+                    f"UPDATE native_jobs SET {update} WHERE task_id = 'queued'"
+                )
+        assert conn.execute(read).fetchone() == ("running", 10, record)
+
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'cancelled', drained = 1 "
+            "WHERE task_id = 'queued'"
+        )
+        archive = (
+            "INSERT INTO native_retired_jobs (task_id, board_slug, workspace, state, "
+            "cgroup, incarnation, generation, builder_argv, check_argv, phase, "
+            "cancel_requested, drained, reason, created_at, broker_number, broker_phase, "
+            "retired_at) SELECT task_id, board_slug, workspace, state, cgroup, "
+            "incarnation, generation, builder_argv, check_argv, phase, cancel_requested, "
+            "drained, reason, created_at, 2, 'cancelled', 2 FROM native_jobs "
+            "WHERE task_id = 'queued'"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="exact runner start intent"):
+            conn.execute(archive)
 
 
 def test_init_db_applies_pending_migration_to_existing_database(

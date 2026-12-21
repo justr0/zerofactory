@@ -311,10 +311,17 @@ concurrent cycles skip safely.
    lost or replaced keepers, and partial or uncertain initialization. It
    leaves the board database, tasks, and checkout reservations unchanged.
 
-For jobs enrolled through automated intake, the dispatcher starts a per-job
-runner in a transient user systemd service separate from the dispatcher unit.
-When only the dispatcher restarts on the same boot, the same build or
-packaging attempt continues if the runner and original keeper both survive.
+For each job enrolled through automated intake, the dispatcher records one
+launch attempt before asking user systemd to start a runner in a transient
+service separate from the dispatcher unit. If an interrupted or ambiguous
+start leaves admission unconfirmed at the end of the bounded acknowledgement
+window, the dispatcher places the task on human hold
+(`runner_start_unconfirmed`) without launching another runner. Only the
+admitted original runner can build. Before packaging, that runner must prove
+again that it still has authority for the exact job and its original keeper.
+
+When only the dispatcher restarts on the same boot, the same build or packaging
+attempt continues if the admitted runner and original keeper both survive.
 The restarted dispatcher checks the existing attempt without launching
 another. It does not retry after runner or keeper interruption or a boot
 change. An unconfirmed outcome stays on human hold; host reboot recovery is
