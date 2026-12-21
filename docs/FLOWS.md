@@ -310,6 +310,23 @@ unsupported). Do not treat `unknown` as `current`. Staleness is advisory.
 After `main` advances, rotate the pinned seed and profile to the reviewed
 new base and update the fixed timer digest before accepting new work.
 
+**Alert-only intake monitoring.** Run `dispatcher.native_intake_monitor`
+with the status command's `--db`, `--queue`, `--profiles`, and `--attempts`
+paths and a separate private `--state` directory (mode `0700`). It prints
+one JSON line per new or resolved alert; send that output to the operator's
+existing log or alert destination. Keep the state directory between runs
+to preserve grace periods and avoid duplicate alerts.
+
+Investigate timer, consumer, dispatcher, and status-read failures separately.
+A held request is an immediate alert with a reason; for an ambiguous
+attempt, preserve the original checkout and keeper if present. A stalled
+enrollment or startup calls for checking dispatcher and keeper health,
+not launching a second attempt. Treat a stale base as a prompt to review
+seed/profile rotation and two consecutive unknown checks as a lookup
+failure. An unknown result does not clear a stale alert for the same
+pinned base. The monitor never performs these operator actions or changes
+any gate.
+
 **Single-profile scheduled intake (operator opt-in).**
 
 1. The authorized operator configures one named profile for one board

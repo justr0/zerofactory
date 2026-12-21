@@ -5,11 +5,17 @@ import json
 import sqlite3
 import sys
 from contextlib import closing
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
-from dispatcher import native_intake_queue, native_intake_status, native_intake_target
+from dispatcher import (
+    native_intake_monitor,
+    native_intake_queue,
+    native_intake_status,
+    native_intake_target,
+)
 
 _PROFILE = "local-check"
 _BASE = "a" * 40
@@ -169,6 +175,59 @@ class IntakeStatus:
 @pytest.fixture
 def intake_status(tmp_path, initialized_db, capsys):
     return IntakeStatus(tmp_path, initialized_db, capsys)
+
+
+def test_monitor_recovery_drill_observes_attempt_then_hold_then_drain(
+    intake_status, tmp_path, monkeypatch
+):
+    status = intake_status
+    task = "ambiguous-attempt"
+    status.save(task)
+    attempt = status.reserve(task)
+    state = tmp_path / "monitor"
+    state.mkdir(mode=0o700)
+    now = 1_000
+    monkeypatch.setattr(native_intake_status, "target_head", lambda *_: _BASE)
+    monkeypatch.setattr(native_intake_monitor, "_health", lambda _: {})
+    monkeypatch.setattr(
+        native_intake_monitor, "time", SimpleNamespace(time=lambda: now)
+    )
+
+    def observe():
+        before = status.snapshot()
+        result = native_intake_monitor.main(
+            [
+                *status.queue_args(),
+                "--attempts",
+                str(status.attempts),
+                "--state",
+                str(state),
+            ]
+        )
+        output = status.capsys.readouterr()
+        assert result == 0 and output.err == ""
+        assert status.snapshot() == before
+        assert not status.recipe_marker.exists()
+        events = [json.loads(line) for line in output.out.splitlines()]
+        assert all(event["subject"] == task for event in events)
+        return {(event["event"], event["kind"]): event["reason"] for event in events}
+
+    assert observe() == {}
+    now += 601
+    assert set(observe()) == {("alert", "attempted")}
+
+    status.insert_native(task, attempt, "held", reason="runner_start_unconfirmed")
+    held = observe()
+    assert set(held) == {("resolved", "attempted"), ("alert", "held")}
+    assert held["alert", "held"] == "runner_start_unconfirmed"
+    assert observe() == {}
+
+    status.sql(
+        "UPDATE native_jobs SET phase = 'packaged', drained = 1, reason = NULL WHERE task_id = ?",
+        task,
+    )
+    assert set(observe()) == {("resolved", "held")}
+    assert observe() == {}
 
 
 def _request(task, status, **fields):

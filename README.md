@@ -432,6 +432,24 @@ changes no submission, enrollment, publication, or merge gate. After `main`
 advances, rotate the pinned seed and profile to the reviewed new base and
 update the timer's fixed profile digest before accepting new work.
 
+**Alert-only intake monitoring.** On the trusted operator host, create a
+separate private directory (mode `0700`) for monitor state. Run periodically
+as the intake account with absolute paths:
+
+```bash
+python3 -m dispatcher.native_intake_monitor --db "$db" --queue "$queue" \
+  --profiles "$profiles" --attempts "$attempts" --state "$monitor_state"
+```
+
+The monitor prints one JSON line when an alert opens or resolves and is quiet
+otherwise. It checks the public target head, the timer, the consumer and the
+dispatcher. Held requests alert immediately with the recorded reason; valid
+queued requests, ambiguous attempts, and stalled enrollment or startup alert
+after `--grace-seconds` (default: 600). A stale base alerts immediately; two
+consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
+(default: 300) above the timer's normal interval. Only monitor state is
+written. Nothing is retried, released, enrolled, published, or merged.
+
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer
 from a user timer on the trusted scheduler host, under the dispatcher account
