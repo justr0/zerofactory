@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from dispatcher import native_intake as intake
+from dispatcher import native_intake_queue as queue
 from dispatcher import native_lane as lane
 from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
 from tests.unit.test_native_pipeline import _git
@@ -228,6 +229,45 @@ def host(tmp_path, initialized_db, git_repo, monkeypatch):
 
 def _run(host, **changes):
     return intake._intake(Namespace(**(host.args | changes)))
+
+
+@pytest.fixture
+def queued(host):
+    args = Namespace(**host.args)
+    base = _git(args.workspace, "rev-parse", "HEAD")
+    with closing(lane._connect(args.db)) as conn:
+        task, _ = lane._enrollment_task(conn, args.task, intake=True)
+        repo = lane._intake_repo(conn, task)
+        creation = intake._task_creation(conn, task)
+    profile = {
+        **{field: repo[field] for field in queue._REPO_FIELDS},
+        "builder_argv": args.builder_argv,
+        "check_argv": args.check_argv,
+        "base_sha": base,
+    }
+    profiles = {"canary": profile}
+    _, digest = queue._profile(profiles, "canary")
+    request = {
+        "version": 1,
+        "task_id": args.task,
+        "profile": "canary",
+        "base_sha": base,
+        "db": intake._location(args.db, intake.stat.S_ISREG),
+        "task_creation": creation,
+        "profile_digest": digest,
+    }
+
+    def guard(conn, db_identity):
+        assert conn.in_transaction
+        queue._preflight(conn, db_identity, profiles, args.task, request)
+
+    return SimpleNamespace(args=args, guard=guard, base=base, profile=profile)
+
+
+def _run_queued(queued):
+    return intake._intake(
+        queued.args, queue_guard=queued.guard, expected_base=queued.base
+    )
 
 
 def _cli(args):
@@ -622,6 +662,103 @@ def test_checkout_accepts_ordinary_clone(host):
     )
     _git(workspace, "remote", "set-url", "origin", origin)
     assert _run(host, workspace=workspace)["phase"] == "queued"
+
+
+@pytest.mark.parametrize("stale", ("creation", "automerge"))
+def test_queued_intake_stale_before_first_write(host, queued, stale):
+    if stale == "creation":
+        host.recreate_task()
+        error = "task creation identity changed"
+    else:
+        host.sql("UPDATE boards SET automerge = 1")
+        error = "auto-merge must be off"
+    with pytest.raises(lane.LaneRefused, match=error):
+        _run_queued(queued)
+
+    db = host.args["db"]
+    assert not db.with_name(f".{db.name}.checkout-locks").exists()
+    assert not host.registry.exists()
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.keeper_calls == host.broker_calls == []
+    assert host.sql("SELECT phase FROM native_jobs") == []
+
+
+def test_queued_intake_rechecks_profile_before_broker_init(host, queued, monkeypatch):
+    load_request = intake._Intake.load_request
+
+    def change_profile(operation, *args):
+        locations = load_request(operation, *args)
+        queued.profile["check_argv"] = ["/bin/false"]
+        return locations
+
+    monkeypatch.setattr(intake._Intake, "load_request", change_profile)
+    with pytest.raises(lane.LaneRefused, match="saved request profile binding changed"):
+        _run_queued(queued)
+
+    assert len(host.keeper_calls) == 1
+    assert host.broker_calls == []
+    assert not (host.args["job_dir"] / intake._INIT).exists()
+    assert host.sql("SELECT phase FROM native_jobs") == []
+
+
+def test_queued_intake_refuses_existing_saved_request(host, queued):
+    host.fail_init = "complete"
+    with pytest.raises(lane.LaneRefused, match="initialization did not complete"):
+        _run(host)
+    host.fail_init = None
+
+    with pytest.raises(lane.LaneRefused, match="cannot resume an existing request"):
+        _run_queued(queued)
+
+    assert host.broker_calls == ["init"]
+    assert host.sql("SELECT phase FROM native_jobs") == []
+
+
+def test_queued_intake_refuses_wrong_head_before_provisioning(host, queued):
+    _git(queued.args.workspace, "commit", "--allow-empty", "-m", "Different base")
+    with pytest.raises(
+        lane.LaneRefused, match="HEAD does not match the requested base"
+    ):
+        _run_queued(queued)
+
+    assert host.keeper_calls == host.broker_calls == []
+    assert list(host.args["job_dir"].iterdir()) == []
+    assert host.sql("SELECT phase FROM native_jobs") == []
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    (
+        ("creation", "task creation identity changed"),
+        ("profile", "saved request profile binding changed"),
+        ("head", "HEAD does not match the requested base"),
+        ("dirty", "requires a clean Git checkout"),
+    ),
+)
+def test_queued_intake_rechecks_authority_after_broker_status(
+    host, queued, change, error
+):
+    def mutate():
+        if change == "creation":
+            host.recreate_task()
+        elif change == "profile":
+            queued.profile["check_argv"] = ["/bin/false"]
+        elif change == "head":
+            _git(
+                queued.args.workspace, "commit", "--allow-empty", "-m", "Different base"
+            )
+        else:
+            (queued.args.workspace / "unexpected").touch()
+
+    host.before_enroll_status = mutate
+    with pytest.raises(lane.LaneRefused, match=error):
+        _run_queued(queued)
+
+    assert host.broker_calls == ["init", "status"]
+    assert host.sql("SELECT phase FROM native_jobs") == []
+    board_pin = host.registry / lane._pins._workspace_key(host.args["workspace"])
+    assert not board_pin.exists()
+    assert not (host.args["job_dir"] / intake._STATE / lane._pins._OWNER).exists()
 
 
 def test_enrollment_refuses_task_recreated_after_broker_status(host):

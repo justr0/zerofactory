@@ -256,6 +256,71 @@ concurrent cycles skip safely.
 
 ### Local native intake
 
+**Report-only preflight.** A trusted operator can use
+`dispatcher.native_intake_queue submit` to save an immutable private request
+for one explicit existing task ID and one named operator profile, even if the
+identifiable task will later be rejected. The operator supplies an existing
+database, a private queue directory (mode `0700`), and an operator-owned
+profile JSON file (mode `0600`), all by absolute path. The profile fixes
+the board, repository alias and Git URL, target branch, full base commit ID,
+and builder and check recipes. The request binds the database, the task
+creation event and timestamp, and the exact profile without recording its
+command arguments. Identical submissions are idempotent; changed bindings
+cannot replace a saved request.
+
+`dispatcher.native_intake_queue report` evaluates only saved requests against
+one existing read-only SQLite snapshot. It returns a JSON array with one
+entry per saved task: `task_id`, `profile`, `base_sha`, `status` (`eligible`
+or `rejected`), and `reason` for a rejection. Replaced tasks, changed bindings,
+repository or policy drift, auto-merge, prior enrollment or retirement, and
+non-pristine task metadata or activity can all cause rejections. The report
+neither scans board holds nor derives mappings from task text.
+
+An eligible result is point-in-time board/task/policy preflight only, not a
+reservation or permission to enroll. It does not validate the workspace,
+keeper, or Git refs. Neither command changes board metadata or activity,
+provisions anything, starts a service, runs the recipes, enrolls or releases
+work, publishes, or merges. They do not change any human gate.
+
+**Single-profile scheduled intake (operator opt-in).**
+
+1. The authorized operator configures one named profile for one board
+   repository, a trusted private ordinary Git seed already loaded with the
+   profile's exact base, a fresh empty private queue, and a separate persistent
+   private attempts directory (mode `0700`). The empty queue keeps previously
+   reported requests out of the activation. New work enters only through an
+   explicit `submit` for that queue. The seed and its objects must be usable
+   locally without fetching or GitHub credentials.
+2. Pin the lowercase SHA-256 hex digest of the selected recipe object, computed
+   over `json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode("ascii")`.
+   Pin the reviewed value in the timer invocation; do not derive it again on
+   each pass. Run the separate one-shot command as the dispatcher account on
+   the trusted scheduler host, with the local intake prerequisites below and
+   with absolute paths:
+
+   ```text
+   python3 -m dispatcher.native_intake_consumer --db ABS --queue ABS \
+     --profiles ABS --profile NAME --profile-digest HEX --seed ABS --attempts ABS
+   ```
+
+3. The consumer rechecks saved requests for that profile and provisions at
+   most one eligible explicit task per pass. It reserves a durable per-task
+   attempt directory before cloning from the pinned seed using only local Git
+   file transport. No board comments or activity are added before enrollment;
+   enrollment authority remains with `dispatcher.native_intake`. The consumer
+   does not use the network, write to any remote, or sweep or release existing
+   holds. It cannot publish a package or merge a PR.
+4. Leave the attempt directory in place if a pass fails or is interrupted.
+   The timer does not blindly retry an ambiguous attempt; inspect the original
+   attempt and preserve its checkout and keeper if present. Pausing the timer
+   stops future passes, not a running pass or enrolled work. Retirement and
+   keeper release remain separate explicit operator actions on the existing
+   paths below. Submit and report still only save requests and report
+   preflight, and the dashboard provides instructions, not intake controls.
+
+**Actual local intake.** The separate `dispatcher.native_intake` command
+owns enrollment and can also be invoked directly when independently authorized:
+
 1. The trusted local operator selects one existing, fresh single-repository
    task from the Dashboard in `blocked` status assigned to `human`, with no
    dependencies, previous worker, checkout, or PR. The operator supplies a
@@ -291,8 +356,9 @@ concurrent cycles skip safely.
    same `user@UID.service` cgroup subtree as the keeper, for example as a
    persistent `systemd --user` service. An ordinary SSH session scope outside
    that subtree does not work, even for the same account.
-4. If intake explicitly reports `another native reservation is in progress`,
-   it is safe to rerun the exact original command on the same boot. Intake
+4. For direct local intake, if it explicitly reports `another native reservation
+   is in progress`, it is safe to rerun the exact original command on the same
+   boot. The scheduled consumer does not retry a reserved attempt. Local intake
    reuses a verified keeper for the request rather than starting a second
    one. An uncertain keeper launch or broker initialization is not a busy
    refusal. A saved request without a durable original keeper binding

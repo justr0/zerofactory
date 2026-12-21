@@ -353,6 +353,111 @@ dispatch-to-commit pipeline; the Hermes dashboard can display its progress,
 but Hermes is not required to execute it. The standalone dashboard displays
 the same status.
 
+**Report-only intake queue.** On the trusted operator host, create a private
+queue directory (mode `0700`) and an operator-owned profile JSON file (mode
+`0600`). Use absolute paths for `--db`, `--queue`, and `--profiles`; `--db`
+must point to an existing board database. Profiles are named objects with
+exactly the fields below. Set the board slug, repository alias, Git URL, and
+target branch to the configured values, and use the full lowercase 40-hex
+base commit ID. Both argv arrays must be nonempty and contain valid
+arguments. Use only trusted operator recipes, not secrets or task text.
+
+```json
+{
+  "example": {
+    "board_slug": "example",
+    "repo_alias": "app",
+    "git_url": "https://github.com/example/app.git",
+    "target_branch": "main",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "builder_argv": ["/usr/bin/make"],
+    "check_argv": ["/usr/bin/make", "check"]
+  }
+}
+```
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit --task "$task_id" --profile example
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" report
+```
+
+`submit` saves one immutable private request for the explicitly selected
+task and profile. Both must be identifiable, but the task need not be
+eligible to save the request. The request pins the existing database, the
+task's creation event and timestamp, and the exact named profile, including
+its repository, base, and recipe. Identical submissions are idempotent;
+changed bindings cannot overwrite the request. The queue does not store,
+print, or run the profile's command arguments.
+
+`report` reads only saved requests, not all board holds, and uses one
+read-only SQLite snapshot. It prints a JSON array with one entry per saved
+task: `task_id`, `profile`, `base_sha`, and `status` (`eligible` or
+`rejected`), with `reason` on rejection. It rejects a replaced task, a
+changed database or profile binding, repository or board policy drift
+(including auto-merge being on), a task already enrolled or retired, or a
+task that fails enrollment's pristine metadata or activity checks.
+
+`eligible` means board, task, and policy preflight passed at that point in
+time. It is not authorization to enroll, a reservation, or proof about a
+workspace, keeper, or Git ref. Neither command changes board metadata or
+activity, provisions a checkout or service, starts work, enrolls or releases
+a task or hold, publishes a package, or merges a PR. Actual local intake,
+publication approval, and merge approval remain separate.
+
+**Opt in to scheduled intake for one profile.** Submit and report remain
+report-only. An authorized operator can run a separate one-shot consumer
+from a user timer on the trusted scheduler host, under the dispatcher account
+and with the local intake prerequisites below. This is not a dashboard
+control or a change to the dispatcher configuration.
+
+1. Select one named profile for one board repository. Review its exact base
+   and recipe. Prepare a trusted private ordinary Git seed with the complete
+   pinned base available locally, and a private persistent attempts directory
+   (mode `0700`). Use a fresh empty private request queue for activation, not
+   a queue with a report-only backlog. Submit only explicitly intended tasks
+   to this activated queue.
+2. Pin the SHA-256 digest of the selected recipe object, not the whole
+   profiles file. The digest uses sorted keys and compact JSON (comma and
+   colon separators, no whitespace or trailing newline). For the reviewed
+   profile, compute it once and save it as a fixed timer argument:
+
+   ```bash
+   profile_digest=$(python3 -c '
+   import hashlib, json, sys
+   with open(sys.argv[1], encoding="utf-8") as f:
+       recipe = json.load(f)[sys.argv[2]]
+   data = json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode("ascii")
+   print(hashlib.sha256(data).hexdigest())
+   ' "$profiles" "$profile")
+   ```
+
+   Do not recalculate the pin on every run. Review and explicitly update it
+   before scheduling a different recipe or base.
+3. Use this command for each pass, with absolute paths:
+
+   ```bash
+   python3 -m dispatcher.native_intake_consumer --db "$db" --queue "$queue" \
+     --profiles "$profiles" --profile "$profile" --profile-digest "$profile_digest" \
+     --seed "$seed" --attempts "$attempts"
+   ```
+
+Each pass rechecks saved requests for the selected profile and provisions at
+most one eligible explicit request. It reserves a persistent per-task attempt
+directory before cloning from the seed, using only local Git file transport:
+no network, GitHub credentials, or remote writes. The existing local intake
+command owns enrollment; the consumer adds no board comments or activity
+before enrollment. It never sweeps holds, releases work, publishes, or merges.
+
+Preserve attempt directories and inspect an interrupted or ambiguous attempt;
+the next pass will not retry it. Do not delete a reservation to force a retry.
+Pausing the timer prevents future passes but does not cancel one in flight
+or any enrolled work. Retirement and keeper release still use the explicit
+existing paths below.
+
+**Actual native intake.**
+
 Select one existing, fresh single-repository task from the Dashboard in
 `blocked` status assigned to `human`, with no dependencies, prior worker,
 checkout, or PR. Pass that task's exact ID to `--task`. Intake binds the
@@ -439,8 +544,9 @@ executables to continue native work on the migrated board. Do not roll back
 native writers, reverse the migration in place, or retry unconfirmed attempts;
 leave them on human hold.
 
-If intake explicitly reports `another native reservation is in progress`,
-it is safe to rerun the exact original command on the same boot. If intake
+For direct local intake, if it explicitly reports `another native reservation
+is in progress`, it is safe to rerun the exact original command on the same
+boot. The scheduled consumer does not retry a reserved attempt. If local intake
 already has a verified keeper for the request, it reuses that keeper rather
 than starting a second one.
 
