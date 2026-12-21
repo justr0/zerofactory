@@ -633,6 +633,70 @@ def test_expiry_will_not_fence_under_a_replacement_lock(
     assert _job_outcome(db, task) == ("held", "runner_start_unconfirmed", 0, 0)
 
 
+@pytest.mark.parametrize("content", ["missing", "different"])
+def test_recycled_lock_inode_cannot_admit_or_expire_start_intent(
+    restart_job, monkeypatch, content
+):
+    db, task, _, state, enroll = restart_job
+    enroll("queued")
+    clock = 100
+    launches = []
+    monkeypatch.setattr(lane.time, "monotonic_ns", lambda: clock)
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    monkeypatch.setattr(
+        lane, "_ticket", lambda *a, **k: pytest.fail("replacement lock called broker")
+    )
+    assert _tick_native(db) == 1
+    (command,) = launches
+
+    lock_path = state / lane._LOCK
+    marker = lock_path.read_bytes()
+    assert marker
+    with closing(lane._connect(db)) as conn:
+        issued = lane._job(conn, task)
+    for _ in range(2):
+        with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
+            assert lock is not None
+        assert _tick_native(db) == 0
+    assert lock_path.read_bytes() == marker
+
+    original = lock_path.rename(state / "original-lock")
+    lock_path.touch(mode=0o600)
+    if content == "different":
+        first = b"1" if marker.startswith(b"0") else b"0"
+        lock_path.write_bytes(first + marker[1:])
+
+    identity = lane._pins._identity
+    original_identity = identity(original.stat())
+    replacement_identity = identity(lock_path.stat())
+    assert replacement_identity != original_identity
+
+    def recycled_identity(info):
+        observed = identity(info)
+        return original_identity if observed == replacement_identity else observed
+
+    # Both the opened descriptor and pathname still refer to the actual
+    # replacement; only its observed identity for the durable intent matches.
+    with monkeypatch.context() as recycled:
+        recycled.setattr(lane._pins, "_identity", recycled_identity)
+        assert lane.main(command[command.index("_run") :]) == 1
+        with closing(lane._connect(db)) as conn:
+            assert lane._job(conn, task) == issued
+        clock = issued["runner_start_deadline_ns"]
+        assert _tick_native(db) == 0
+        with closing(lane._connect(db)) as conn:
+            assert lane._job(conn, task) == issued
+        assert launches == [command]
+
+    original.replace(lock_path)
+    assert _tick_native(db) == 0
+    assert _job_outcome(db, task) == ("held", "runner_start_unconfirmed", 0, 0)
+    assert launches == [command]
+
+
 def test_pending_start_intent_migration_leaves_queue_untouched(
     restart_job, monkeypatch, caplog
 ):
@@ -698,7 +762,7 @@ def test_managed_overlap_is_held_without_a_starting_reservation(
 
 
 @pytest.mark.parametrize("expired", [False, True], ids=["unexpired", "expired"])
-def test_pending_start_overlap_fences_only_under_original_lock(
+def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
     restart_job, monkeypatch, expired
 ):
     db, task, _, state, enroll = restart_job
@@ -711,24 +775,46 @@ def test_pending_start_overlap_fences_only_under_original_lock(
         native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
     )
     assert _tick_native(db) == 1
-    deadline = _launch_deadline(db, task)
-
-    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(state.parent))
-    if expired:
-        clock = deadline
-    with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
-        assert lock is not None
-        assert _tick_native(db) == 0
-        assert _job_outcome(db, task) == ("starting", None, 0, 0)
-
-    assert _tick_native(db) == 0
-    assert _job_outcome(db, task) == ("held", "managed_workspace_overlap", 0, 0)
-    assert _launch_deadline(db, task) == deadline
     (command,) = launches
+    with closing(lane._connect(db)) as conn:
+        issued = lane._job(conn, task)
+        legacy_tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+    held = ("held", "managed_workspace_overlap", 0, 0)
+
+    def verify(unit, keeper):
+        nonlocal clock
+        assert _job_outcome(db, task) == ("starting", None, 0, 0)
+        # The runner is verifying its keeper, with its original flock held
+        # and before opening the admission transaction.
+        with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
+            assert lock is None
+        monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(state.parent))
+        if expired:
+            clock = issued["runner_start_deadline_ns"]
+        assert _tick_native(db) == 0
+        # Read the scheduler's committed write while the original runner
+        # still holds the lock, not after the runner unwinds.
+        assert _job_outcome(db, task) == held
+
+    monkeypatch.setattr(native_intake_systemd, "verify", verify)
     monkeypatch.setattr(
-        lane, "_ticket", lambda *a, **k: pytest.fail("held runner called broker")
+        lane, "_ticket", lambda *a, **k: pytest.fail("overlapping runner called broker")
     )
     _run_scheduled_native(command)
+    assert _tick_native(db) == 0
+    _run_scheduled_native(command)
+    assert launches == [command]
+    assert _job_outcome(db, task) == held
+    with closing(lane._connect(db)) as conn:
+        parked = lane._job(conn, task)
+        assert {
+            key: parked[key] for key in parked.keys() if key not in ("phase", "reason")
+        } == {
+            key: issued[key] for key in issued.keys() if key not in ("phase", "reason")
+        }
+        assert (
+            conn.execute("SELECT * FROM tasks ORDER BY id").fetchall() == legacy_tasks
+        )
 
 
 @pytest.mark.parametrize("supervised", [False, True], ids=["manual", "intake"])
@@ -873,6 +959,48 @@ def test_keeper_probe_cannot_authorize_a_runner_after_ownership_changes(
     assert _job_outcome(db, task) == ("starting", None, 0, 0)
 
 
+def test_runner_refuses_dispatch_if_board_reservation_is_lost_after_admission_commit(
+    restart_job, monkeypatch
+):
+    db, task, _, _, enroll = restart_job
+    enroll("queued")
+    launches = []
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    assert _tick_native(db) == 1
+    (command,) = launches
+    with closing(lane._connect(db)) as conn:
+        key = _workspace_key(lane._job(conn, task)["workspace"])
+
+    real_write = lane._write
+    removed = False
+
+    @contextmanager
+    def lose_board_reservation_after_commit(conn):
+        nonlocal removed
+        with real_write(conn):
+            yield
+        # A separate connection sees the committed admission, not its
+        # uncommitted UPDATE or the later error handling transaction.
+        if not removed and _job_outcome(db, task) == ("running", None, 0, 0):
+            with lane._pins._registry(create=False) as fd:
+                os.unlink(key, dir_fd=fd)
+            removed = True
+
+    monkeypatch.setattr(lane, "_write", lose_board_reservation_after_commit)
+    monkeypatch.setattr(
+        lane, "_ticket", lambda *a, **k: pytest.fail("unreserved runner called broker")
+    )
+
+    assert lane.main(command[command.index("_run") :]) == 1
+    assert removed
+    assert _job_outcome(db, task) == ("held", "runner_binding_unavailable", 0, 0)
+    assert _tick_native(db) == 0
+    assert launches == [command]
+
+
 def test_overdue_admission_cannot_start_even_when_verified_in_time(
     restart_job, monkeypatch
 ):
@@ -951,14 +1079,13 @@ def test_packager_requires_the_admitted_runner_binding(
     enroll("queued")
     commands, actions = [], []
     receipt = state.parent / native_intake._KEEPER
-    verify_count = 0
 
     def verify(unit, binding):
-        nonlocal verify_count
-        verify_count += 1
-        if verify_count == 3 and lost_authority == "keeper":
+        if not actions:
+            return
+        if lost_authority == "keeper":
             raise lane.LaneRefused("keeper exited")
-        if verify_count == 3 and lost_authority == "row":
+        if lost_authority == "row":
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(
                     "UPDATE native_jobs SET phase = 'held', cancel_requested = 1, "

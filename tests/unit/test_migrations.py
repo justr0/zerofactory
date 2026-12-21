@@ -212,7 +212,7 @@ def test_native_runner_start_intent_upgrades_existing_jobs(tmp_path):
             "SELECT phase, runner_start_deadline_ns, runner_start_lock FROM native_jobs "
             "WHERE task_id = 'queued'"
         )
-        record = '["boot", 1, 2]'
+        record = '["boot", 1, 2, "0123456789abcdef0123456789abcdef"]'
         issue = (
             "UPDATE native_jobs SET runner_start_deadline_ns = 10, "
             "runner_start_lock = ? WHERE task_id = 'queued'"

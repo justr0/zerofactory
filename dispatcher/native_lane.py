@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -33,6 +34,9 @@ _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
 _LOG = logging.getLogger(__name__)
 _RUNNER_START_GRACE_NS = 30_000_000_000
 _RUNNER_START_MIGRATION = "0006_native_runner_start_intent"
+_RUNNER_LOCK_TOKEN_BYTES = 16
+_RUNNER_LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
+_RunnerLockIdentity = tuple[int, int, bytes | None]
 _DRAINED_PHASES = {
     (3, "packaged"): "packaged",
     (2, "cancelled"): "cancelled",
@@ -160,8 +164,8 @@ def _managed_workspace_overlap(job: sqlite3.Row, managed: Path) -> bool:
     return False
 
 
-def _current_start(conn, db, db_info, job, state, lock) -> bool:
-    _check_runner_lock(job["state"], state, lock)
+def _current_start(conn, db, db_info, job, state, lock, expected=None) -> bool:
+    _check_runner_lock(job["state"], state, lock, expected)
     if not os.path.samestat(db.lstat(), db_info):
         raise LaneRefused("scheduled native database identity changed")
     return (
@@ -183,20 +187,17 @@ def _hold_starting(conn, job, reason) -> None:
     )
 
 
-def _park_starting_launch(conn, db, db_info, job, state, lock, reason) -> None:
+def _park_starting_launch(conn, db, db_info, job, state, lock, expected=None) -> None:
     with _write(conn):
-        if _current_start(conn, db, db_info, job, state, lock):
-            _hold_starting(conn, job, reason)
+        if _current_start(conn, db, db_info, job, state, lock, expected):
+            _hold_starting(conn, job, "scheduler_launch_failed")
 
 
-def _pending_start_reason(job, managed, launch_boot, deadline) -> str | None:
-    if launch_boot != native_intake_systemd.boot_id():
-        return "runner_start_unconfirmed"
-    if _managed_workspace_overlap(job, managed):
-        return "managed_workspace_overlap"
-    if time.monotonic_ns() >= deadline:
-        return "runner_start_unconfirmed"
-    return None
+def _pending_start_expired(launch_boot: str, deadline: int) -> bool:
+    return (
+        launch_boot != native_intake_systemd.boot_id()
+        or time.monotonic_ns() >= deadline
+    )
 
 
 def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
@@ -205,31 +206,23 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
     launch_boot, lock_identity = (
         _runner_start_lock(job) if deadline is not None else (None, None)
     )
-    if (
-        deadline is not None
-        and _pending_start_reason(job, managed, launch_boot, deadline) is None
-    ):
+    if deadline is not None and not _pending_start_expired(launch_boot, deadline):
         # Ordinary observation must not contend with the one outstanding runner.
         return
     with _state_dir(job["state"]) as state:
         with _existing_runner_lock(state, expected=lock_identity) as lock:
-            if lock is None or not _current_start(conn, db, db_info, job, state, lock):
+            if lock is None:
                 return
             if deadline is not None:
                 with _write(conn):
-                    if _current_start(conn, db, db_info, job, state, lock) and (
-                        reason := _pending_start_reason(
-                            job, managed, launch_boot, deadline
-                        )
-                    ):
-                        _hold_starting(conn, job, reason)
+                    if _current_start(
+                        conn, db, db_info, job, state, lock, lock_identity
+                    ) and _pending_start_expired(launch_boot, deadline):
+                        _hold_starting(conn, job, "runner_start_unconfirmed")
                 return
-            if _managed_workspace_overlap(job, managed):
-                _park_starting_launch(
-                    conn, db, db_info, job, state, lock, "managed_workspace_overlap"
-                )
+            if not _current_start(conn, db, db_info, job, state, lock):
                 return
-            lock_identity = _pins._identity(os.fstat(lock))
+            lock_identity = (*_pins._identity(os.fstat(lock)), None)
             try:
                 broker = _runner_binding(state, db, job)
                 automated = "intake_id" in broker
@@ -237,6 +230,11 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
                     with _runner_keeper(state, broker), _write(conn):
                         if not _current_start(conn, db, db_info, job, state, lock):
                             return
+                        if _managed_workspace_overlap(job, managed):
+                            _hold_starting(conn, job, "managed_workspace_overlap")
+                            return
+                        lock_identity = _prepare_runner_lock(job["state"], state, lock)
+                        device, inode, token = lock_identity
                         deadline = time.monotonic_ns() + _RUNNER_START_GRACE_NS
                         if not conn.execute(
                             "UPDATE native_jobs SET runner_start_deadline_ns = ?, "
@@ -245,7 +243,14 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
                             "AND cancel_requested = 0 AND runner_start_deadline_ns IS NULL",
                             (
                                 deadline,
-                                json.dumps((broker["boot_id"], *lock_identity)),
+                                json.dumps(
+                                    (
+                                        broker["boot_id"],
+                                        device,
+                                        inode,
+                                        token.decode("ascii"),
+                                    )
+                                ),
                                 task,
                                 incarnation,
                             ),
@@ -254,7 +259,7 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
                         job = _job(conn, task)
             except _BROKER_ERRORS:
                 _park_starting_launch(
-                    conn, db, db_info, job, state, lock, "scheduler_launch_failed"
+                    conn, db, db_info, job, state, lock, lock_identity
                 )
                 return
 
@@ -276,13 +281,30 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
             with _existing_runner_lock(state, expected=lock_identity) as lock:
                 if lock is not None:
                     _park_starting_launch(
-                        conn, db, db_info, job, state, lock, "scheduler_launch_failed"
+                        conn, db, db_info, job, state, lock, lock_identity
                     )
 
 
-def _runner_start_lock(job: sqlite3.Row) -> tuple[str, tuple[int, int]]:
-    boot, device, inode = json.loads(job["runner_start_lock"])
-    return boot, (device, inode)
+def _runner_start_lock(job: sqlite3.Row) -> tuple[str, _RunnerLockIdentity]:
+    payload = job["runner_start_lock"]
+    fields = json.loads(payload) if isinstance(payload, str) else None
+    if not isinstance(fields, list) or len(fields) != 4:
+        raise LaneRefused("invalid native runner start lock identity")
+    boot, device, inode, token = fields
+    if not (
+        isinstance(boot, str)
+        and native_intake_systemd._BOOT.fullmatch(boot)
+        and boot.strip("0-")
+        and type(device) is int
+        and device >= 0
+        and type(inode) is int
+        and inode >= 0
+        and isinstance(token, str)
+        and token.isascii()
+        and _RUNNER_LOCK_TOKEN.fullmatch(token_bytes := token.encode("ascii"))
+    ):
+        raise LaneRefused("invalid native runner start lock identity")
+    return boot, (device, inode, token_bytes)
 
 
 def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
@@ -323,7 +345,12 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
                 "scheduler connection does not identify the supplied native lane database"
             )
         db_info = db.lstat()
-        managed = _managed_root() if phase == "queued" else None
+        managed = _managed_root() if phase != "running" else None
+        if phase == "starting" and _managed_workspace_overlap(job, managed):
+            # Revoke admission under the same writer lock used to admit the
+            # runner, independently of flock. This proves no drain.
+            _hold_starting(conn, job, "managed_workspace_overlap")
+            return 0
         if phase == "queued":
             overlap = _managed_workspace_overlap(job, managed)
             next_phase, reason = (
@@ -355,8 +382,6 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
             pass
         return 0
 
-    if managed is None:
-        managed = _managed_root()
     command.append(f"--managed-root={managed}")
     try:
         _launch_starting_runner(conn, db, db_info, job, command, managed)
@@ -699,23 +724,69 @@ def _runner_keeper(state: int, broker: dict, *, expected=None):
             yield binding
 
 
-def _check_runner_lock(path: str, state: int, lock: int) -> None:
+def _read_runner_lock_token(fd: int) -> bytes:
+    return os.pread(fd, 2 * _RUNNER_LOCK_TOKEN_BYTES + 1, 0)
+
+
+def _verify_runner_lock_identity(fd: int, expected: _RunnerLockIdentity) -> None:
+    device, inode, token = expected
+    if _pins._identity(os.fstat(fd)) != (device, inode) or (
+        token is not None and _read_runner_lock_token(fd) != token
+    ):
+        raise LaneRefused("native runner start no longer has its original lock")
+
+
+def _check_runner_lock(
+    path: str, state: int, lock: int, expected: _RunnerLockIdentity | None = None
+) -> None:
     if not os.path.samestat(os.fstat(state), os.stat(path, follow_symlinks=False)):
         raise LaneRefused("native runner state directory identity changed")
     _pins._check_inherited_lock(state, lock)
+    if expected is not None:
+        _verify_runner_lock_identity(lock, expected)
+
+
+def _prepare_runner_lock(path: str, state: int, lock: int) -> tuple[int, int, bytes]:
+    # Only issuance needs a writable fd, and never creates a new lock. The
+    # read-only descriptor continues to hold the original flock.
+    writable = os.open(_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+    try:
+        _pins._check_inherited_lock(state, writable)
+        original = os.fstat(lock)
+        if not os.path.samestat(original, os.fstat(writable)):
+            raise LaneRefused("native runner start no longer has its original lock")
+        token = _read_runner_lock_token(lock)
+        if not token:
+            token = secrets.token_hex(_RUNNER_LOCK_TOKEN_BYTES).encode("ascii")
+            if os.pwrite(writable, token, 0) != len(token):
+                raise LaneRefused(
+                    "native runner start lock identity write was incomplete"
+                )
+        elif not _RUNNER_LOCK_TOKEN.fullmatch(token):
+            raise LaneRefused("invalid native runner start lock identity")
+        # Re-establish durability even if a prior issuer initialized the file
+        # and crashed before committing its launch intent.
+        os.fsync(writable)
+        expected = (*_pins._identity(original), token)
+        _check_runner_lock(path, state, lock, expected)
+        return expected
+    finally:
+        os.close(writable)
 
 
 @contextmanager
 def _existing_runner_lock(
-    state: int, *, expected: tuple[int, int] | None = None, retry_delay=None
+    state: int, *, expected: _RunnerLockIdentity | None = None, retry_delay=None
 ):
     fd = os.open(_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
     try:
-        if expected is not None and _pins._identity(os.fstat(fd)) != expected:
+        if expected is not None and _pins._identity(os.fstat(fd)) != expected[:2]:
             raise LaneRefused("native runner start no longer has its original lock")
         while True:
             with _runner_lock(state, inherited_fd=fd) as lock:
                 if lock is not None:
+                    if expected is not None:
+                        _verify_runner_lock_identity(lock, expected)
                     yield lock
                     return
             if retry_delay is None or not (delay := retry_delay()):
@@ -1142,13 +1213,13 @@ def _settle_packaged(conn: sqlite3.Connection, job: sqlite3.Row) -> None:
 
 
 def _reconcile(
-    conn: sqlite3.Connection, job: sqlite3.Row, lock: int, reason: str, check_db
+    conn: sqlite3.Connection, job: sqlite3.Row, lock: int, reason: str, check_receipt
 ) -> None:
     try:
         _, number, phase = _pipeline(job, "status", lock=lock)
     except _BROKER_ERRORS:
         number, phase = 0, "unknown"
-    check_db()
+    check_receipt()
     if (number, phase) == (3, "packaged"):
         _settle_packaged(conn, job)
         return
@@ -1233,9 +1304,17 @@ def _run(
             if lock is None or not current_attempt():
                 return
             broker = _runner_binding(state, db, job, db_fd=db_fd)
+
+            def check_binding():
+                if _runner_binding(state, db, job, db_fd=db_fd) != broker:
+                    raise LaneRefused("native runner intake binding changed")
+                _check_runner_lock(job["state"], state, lock, lock_identity)
+                check_db()
+
+            check_receipt = check_binding if lock_identity is not None else check_db
             if reconcile_only:
                 if current_job() == job:
-                    _reconcile(conn, job, lock, "interrupted", check_db)
+                    _reconcile(conn, job, lock, "interrupted", check_receipt)
                 return
 
             automated = "intake_id" in broker
@@ -1248,16 +1327,13 @@ def _run(
                 keeper = stack.enter_context(_runner_keeper(state, broker))
             managed = managed_root if managed_root is not None else _managed_root()
             with _write(conn):
-                _check_runner_lock(job["state"], state, lock)
+                _check_runner_lock(job["state"], state, lock, lock_identity)
                 if not current_attempt():
                     return
                 if _managed_workspace_overlap(job, managed):
                     _hold_starting(conn, job, "managed_workspace_overlap")
                     return
-                if _runner_binding(state, db, job, db_fd=db_fd) != broker:
-                    raise LaneRefused("native runner intake binding changed")
-                _check_runner_lock(job["state"], state, lock)
-                check_db()
+                check_binding()
                 if pending_start and not start_remaining():
                     return
                 if not conn.execute(
@@ -1271,6 +1347,13 @@ def _run(
                 job = current_job()
             if job is None or current_job() != job:
                 return
+            if automated:
+                with _runner_keeper(state, broker, expected=keeper):
+                    check_binding()
+            else:
+                check_binding()
+            if current_job() != job:
+                return
             ticket = incarnation, job["generation"]
             try:
                 _, number, phase = _pipeline(
@@ -1279,19 +1362,14 @@ def _run(
                 if (number, phase) != (1, "built"):
                     raise LaneRefused("missing exact builder result")
             except _BROKER_ERRORS:
-                check_db()
-                _reconcile(conn, job, lock, "builder_failed", check_db)
+                check_receipt()
+                _reconcile(conn, job, lock, "builder_failed", check_receipt)
                 return
             if automated:
                 if current_job() != job:
                     return
-                # Do not infer a drain from a different keeper, stale registry,
-                # or replaced lock. Reconciliation remains valid after a broker
-                # call that was admitted using the original authority.
                 with _runner_keeper(state, broker, expected=keeper):
-                    if _runner_binding(state, db, job, db_fd=db_fd) != broker:
-                        raise LaneRefused("native runner intake binding changed")
-                    _check_runner_lock(job["state"], state, lock)
+                    check_binding()
             if current_job() != job:
                 return
             reason = "package_receipt_unconfirmed"
@@ -1301,8 +1379,8 @@ def _run(
                 )
             except _BROKER_ERRORS:
                 reason = "packager_failed"
-            check_db()
-            _reconcile(conn, job, lock, reason, check_db)
+            check_receipt()
+            _reconcile(conn, job, lock, reason, check_receipt)
         except _BROKER_ERRORS:
             # An outstanding launch belongs to expiry; an admitted runner
             # with an unavailable lock cannot be assumed to have exited.
