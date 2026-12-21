@@ -327,6 +327,18 @@ failure. An unknown result does not clear a stale alert for the same
 pinned base. The monitor never performs these operator actions or changes
 any gate.
 
+**Desktop alert delivery.** On hosts with a user desktop, schedule
+`dispatcher.native_intake_delivery` as a separate job with
+`--state ABS` pointing to its own private directory (mode `0700`).
+It reads the monitor's journal, sends local desktop notifications for new
+alerts and recoveries, and advances its journal position after accepted
+delivery. If notifications are unavailable, fix the desktop session and
+leave the cursor in place for retry, subject to journal retention. A crash
+before saving the cursor can replay a notification. The delivery job also
+checks for missed monitor completions; it cannot detect a stopped host or
+user service manager while either is down. Use an external heartbeat if
+that coverage is required.
+
 **Single-profile scheduled intake (operator opt-in).**
 
 1. The authorized operator configures one named profile for one board

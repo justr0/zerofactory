@@ -450,6 +450,17 @@ consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
 (default: 300) above the timer's normal interval. Only monitor state is
 written. Nothing is retried, released, enrolled, published, or merged.
 
+**Desktop alert delivery.** Run the separate
+`python3 -m dispatcher.native_intake_delivery --state "$delivery_state"`
+periodically as the same user, with an existing private directory (mode
+`0700`) distinct from monitor state. It forwards alerts and recoveries from
+`zerofactory-intake-monitor.service` to the local desktop notification
+service. Keep the delivery state across runs so failed sends can be retried
+from the journal. The delivery job also warns if the monitor stops
+completing. This is a same-host check, not an external heartbeat: it cannot
+notify during host or user-manager outages, and desktop delivery requires
+a running notification daemon.
+
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer
 from a user timer on the trusted scheduler host, under the dispatcher account
