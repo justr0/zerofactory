@@ -15,6 +15,7 @@ def test_repeated_pytest_sessions_leave_fallback_database_untouched(tmp_path):
         env.setdefault("PYTHONUSERBASE", site.USER_BASE)
     for key in ("HERMES_HOME", "HERMES_PROFILE", "ZEROFACTORY_DB"):
         env.pop(key, None)
+    env.pop("PYTEST_ADDOPTS", None)
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     result = subprocess.run(
         [
