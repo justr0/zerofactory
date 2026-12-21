@@ -490,7 +490,19 @@ control or a change to the dispatcher configuration.
 
    Do not recalculate the pin on every run. Review and explicitly update it
    before scheduling a different recipe or base.
-3. Use this command for each pass, with absolute paths:
+3. Before enabling a new or rotated configuration, run the standalone seed
+   preflight with the exact seed, profile, and digest intended for the timer:
+
+   ```bash
+   python3 -m dispatcher.native_intake_seed_check \
+     --profiles "$profiles" --profile "$profile" \
+     --profile-digest "$profile_digest" --seed "$seed"
+   ```
+
+   `verified` means an offline temporary clone could check out the pinned
+   commit. The seed is not changed. This is a point-in-time operator check,
+   not a timer step or an enrollment, publication, or merge gate.
+4. Use this command for each pass, with absolute paths:
 
    ```bash
    python3 -m dispatcher.native_intake_consumer --db "$db" --queue "$queue" \

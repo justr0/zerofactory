@@ -351,7 +351,18 @@ that coverage is required.
 2. Pin the lowercase SHA-256 hex digest of the selected recipe object, computed
    over `json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode("ascii")`.
    Pin the reviewed value in the timer invocation; do not derive it again on
-   each pass. Run the separate one-shot command as the dispatcher account on
+   each pass. Before activating a new seed or base, run:
+
+   ```text
+   python3 -m dispatcher.native_intake_seed_check --profiles ABS \
+     --profile NAME --profile-digest HEX --seed ABS
+   ```
+
+   The command checks the digest and verifies the exact commit using a
+   temporary offline clone that it removes. A commit present only in the
+   seed but unavailable to an ordinary clone does not pass. The command
+   reads no board or queue state and changes no gate.
+3. Run the separate one-shot consumer as the dispatcher account on
    the trusted scheduler host, with the local intake prerequisites below and
    with absolute paths:
 
@@ -360,14 +371,14 @@ that coverage is required.
      --profiles ABS --profile NAME --profile-digest HEX --seed ABS --attempts ABS
    ```
 
-3. The consumer rechecks saved requests for that profile and provisions at
+4. The consumer rechecks saved requests for that profile and provisions at
    most one eligible explicit task per pass. It reserves a durable per-task
    attempt directory before cloning from the pinned seed using only local Git
    file transport. No board comments or activity are added before enrollment;
    enrollment authority remains with `dispatcher.native_intake`. The consumer
    does not use the network, write to any remote, or sweep or release existing
    holds. It cannot publish a package or merge a PR.
-4. Leave the attempt directory in place if a pass fails or is interrupted.
+5. Leave the attempt directory in place if a pass fails or is interrupted.
    The timer does not blindly retry an ambiguous attempt; inspect the original
    attempt and preserve its checkout and keeper if present. Pausing the timer
    stops future passes, not a running pass or enrolled work. Retirement and
