@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux 
 
 _UNIT = "zerofactory-native-intake-0123456789abcdef0123456789abcdef.service"
 _BOOT = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+_INCARNATION = "0123456789abcdef0123456789abcdef"
 _START = [
     "/usr/bin/systemd-run",
     "--user",
@@ -29,6 +30,170 @@ _START = [
     "--expand-environment=no",
     "--",
 ]
+
+
+def test_runner_launch_preserves_literal_arguments_and_isolates_environment(
+    tmp_path, monkeypatch
+):
+    cwd = tmp_path / 'working %n %% %Q="${HOME}"\\\n '
+    cwd.mkdir()
+    args = ["", "two words", "${HOME}", "%n", "%%", "%Q", ";", '"\n\\', "--"]
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        "import json, os, sys; "
+        "print(json.dumps([os.getcwd(), sys.argv[1:], dict(os.environ)]))",
+        *args,
+    ]
+    environment = {
+        "HOME": "/nonexistent",
+        "LC_ALL": "C",
+        "VALUE": 'prefix=$HOME %Q %%\n"\\',
+        "XDG_RUNTIME_DIR": "/runner-only",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/runner-only/bus",
+    }
+    real_run = subprocess.run
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/dispatcher/runtime")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dispatcher/bus")
+    monkeypatch.setenv("LD_PRELOAD", "/do-not-forward.so")
+    monkeypatch.setenv("SYSTEMD_BUS_ADDRESS", "unix:path=/do-not-forward")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
+    launches = []
+
+    def systemd(argv, **kwargs):
+        options = argv[: argv.index("--")]
+        assert options == [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--quiet",
+            "--no-ask-password",
+            "--collect",
+            f"--unit=zerofactory-native-runner-{_INCARNATION}.service",
+            "--description=ZeroFactory native runner",
+            "--job-mode=fail",
+            "--property=Type=exec",
+            "--property=Restart=no",
+            "--property=KillMode=control-group",
+            "--property=TimeoutStartSec=8s",
+            "--property=UMask=0077",
+            "--property=StandardOutput=null",
+            "--property=StandardError=null",
+            "--expand-environment=no",
+        ]
+        assert kwargs["env"] == _local_manager_environment()
+        program = argv[len(options) + 1 :]
+        assert program[0] == "/usr/bin/env"
+        result = real_run(
+            program,
+            env={"SERVICE_MANAGER_VALUE": "do-not-forward"},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        )
+        assert json.loads(result.stdout) == [str(cwd.resolve()), args, environment]
+        launches.append(options)
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    keeper.launch_runner(_INCARNATION, command, cwd=cwd, environment=environment)
+    assert len(launches) == 1
+
+
+def _local_manager_environment():
+    runtime = f"/run/user/{os.geteuid()}"
+    return {
+        "LANG": "C",
+        "XDG_RUNTIME_DIR": runtime,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+    }
+
+
+def test_runner_launch_uses_local_manager_without_a_session(tmp_path, monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+
+    def systemd(argv, *, env, **kwargs):
+        assert env == _local_manager_environment()
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    keeper.launch_runner(_INCARNATION, ["/usr/bin/true"], cwd=tmp_path, environment={})
+
+
+@pytest.mark.parametrize(
+    ("incarnation", "command", "cwd", "environment"),
+    [
+        (_INCARNATION.upper(), ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION + "\n", ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION + ".service", ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION, ["--help"], Path("/safe"), {}),
+        (_INCARNATION, ["/dir=other/run"], Path("/safe"), {}),
+        (_INCARNATION, ["/usr/bin/true"], Path("relative"), {}),
+        (_INCARNATION, ["/usr/bin/true", "nul\0byte"], Path("/safe"), {}),
+        (_INCARNATION, ["/usr/bin/true"], Path("/safe"), {"NAME=BAD": "1"}),
+    ],
+)
+def test_invalid_runner_launch_never_contacts_manager(
+    monkeypatch, incarnation, command, cwd, environment
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid launch reached the user systemd manager")
+
+    monkeypatch.setattr(keeper.subprocess, "run", unexpected)
+    with pytest.raises(keeper.LaneRefused, match="invalid"):
+        keeper.launch_runner(incarnation, command, cwd=cwd, environment=environment)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error", "message"),
+    [
+        pytest.param(
+            FileNotFoundError(),
+            keeper.LaneRefused,
+            "cannot execute systemd-run",
+            id="client-missing",
+        ),
+        pytest.param(
+            subprocess.CalledProcessError(1, "/usr/bin/systemd-run"),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="manager-unavailable",
+        ),
+        pytest.param(
+            subprocess.CalledProcessError(
+                1, "/usr/bin/systemd-run", stderr=b"Unit already exists"
+            ),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="foreign-unit",
+        ),
+        pytest.param(
+            subprocess.TimeoutExpired("/usr/bin/systemd-run", 10),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="unconfirmed-acceptance",
+        ),
+    ],
+)
+def test_runner_launch_does_not_retry_or_mutate_a_unit_after_failure(
+    tmp_path, monkeypatch, failure, error, message
+):
+    launches = []
+
+    def systemd(argv, *, check, stdin, stdout, stderr, timeout, **kwargs):
+        assert check and 0 < timeout <= 10
+        assert stdin == stdout == stderr == subprocess.DEVNULL
+        launches.append(argv[0])
+        raise failure
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    with pytest.raises(error, match=message) as refused:
+        keeper.launch_runner(
+            _INCARNATION, ["/usr/bin/true"], cwd=tmp_path, environment={}
+        )
+    assert type(refused.value) is error
+    assert launches == ["/usr/bin/systemd-run"]
 
 
 @pytest.mark.parametrize(
@@ -109,6 +274,14 @@ def host(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
     (proc / "self/fdinfo").mkdir(parents=True)
     (proc / "self/fd").symlink_to("/proc/self/fd", target_is_directory=True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/elsewhere/user")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/elsewhere/bus")
+    monkeypatch.setenv("SYSTEMD_BUS_ADDRESS", "unix:path=/elsewhere/systemd")
+    monkeypatch.setattr(
+        keeper,
+        "_HELPER",
+        tmp_path / "original release/dispatcher/native_intake_keeper.py",
+    )
     job = tmp_path / "job directory"
     job.mkdir(mode=0o700)
     info = job.stat()
@@ -154,7 +327,25 @@ def host(tmp_path, monkeypatch):
         fdinfo=proc / "self/fdinfo",
     )
 
-    def systemd(argv, **kwargs):
+    def process(start, *, pid="1234"):
+        state.fields["MainPID"] = pid
+        state.process_start = start
+        state.process = directory = proc / pid
+        if not directory.exists():
+            directory.mkdir()
+            (directory / "exe").symlink_to("/usr/bin/python3")
+            (directory / "cgroup").write_text(f"0::{group}\n")
+            _write_cmdline(directory, command)
+        (directory / "stat").write_text(
+            f"{pid} (python3) S" + " 0" * 18 + f" {start}\n"
+        )
+        _controls(service, pid=f"{pid}\n", populated=1)
+
+    state.replace_process = process
+    process(state.process_start)
+
+    def systemd(argv, *, env, **kwargs):
+        assert env == _local_manager_environment()
         if argv[0] == "/usr/bin/systemctl":
             assert argv[1:3] == ["--user", "show"]
             fields = state.fields if state.active else {"Id": _UNIT, **keeper._ABSENT}
@@ -199,9 +390,6 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(keeper, "_PROC", proc)
     monkeypatch.setattr(keeper, "_root_mount", lambda fd: b"10")
     monkeypatch.setattr(keeper, "_mount_id", lambda fd: b"10")
-    monkeypatch.setattr(
-        keeper, "_verify_process", lambda pid, group, command: state.process_start
-    )
     monkeypatch.setattr(keeper, "boot_id", lambda: state.boot)
     monkeypatch.setattr(keeper.subprocess, "run", systemd)
     state.job_fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -209,6 +397,10 @@ def host(tmp_path, monkeypatch):
         yield state
     finally:
         os.close(state.job_fd)
+
+
+def _write_cmdline(process, command):
+    (process / "cmdline").write_bytes(b"\0".join(map(os.fsencode, command)) + b"\0")
 
 
 def test_provision_starts_only_a_proven_absent_unit(host):
@@ -226,10 +418,9 @@ def test_replacement_before_first_post_start_snapshot_is_not_adopted(host, chang
         if changed == "invocation":
             host.fields["InvocationID"] = "c" * 32
         elif changed == "pid":
-            host.fields["MainPID"] = "2345"
-            _controls(host.service, pid="2345\n", populated=1)
+            host.replace_process(host.process_start, pid="2345")
         else:
-            host.process_start = 5678
+            host.replace_process(5678)
 
     host.after_start = replace
     with pytest.raises(keeper.LaneRefused, match="launch receipt does not match"):
@@ -368,14 +559,17 @@ def test_wrong_or_ambiguous_unit_is_not_adopted_or_replaced(host, field, value):
 
 
 def test_unavailable_manager_does_not_mean_absent(host, monkeypatch):
-    def unavailable(argv, **kwargs):
-        if argv[0] == "/usr/bin/systemd-run":
-            pytest.fail("attempted start without proving absence")
+    queries = []
+
+    def unavailable(argv, *, env, **kwargs):
+        queries.append(argv[0])
+        assert env == _local_manager_environment()
         raise subprocess.TimeoutExpired(argv, 10)
 
     monkeypatch.setattr(keeper.subprocess, "run", unavailable)
     with pytest.raises(keeper.LaneRefused, match="cannot query"):
         keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    assert queries == ["/usr/bin/systemctl"]
 
 
 def test_same_flattened_command_does_not_prove_exact_execstart(host):
@@ -421,7 +615,7 @@ def test_verify_never_recreates_lost_or_changed_keeper(host, changed):
     elif changed == "unit":
         host.active = False
     elif changed == "process_start":
-        host.process_start += 1
+        host.replace_process(host.process_start + 1)
     else:
         host.child.rename(host.service.parent / "previous-child")
 
@@ -438,8 +632,11 @@ def _replace_launch(host):
     host.launch.chmod(0o400)
 
 
-def test_verify_rejects_a_new_receipt_inode_with_identical_bytes(host):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_rejects_a_new_receipt_inode_with_identical_bytes(host, legacy):
     binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    if legacy:
+        del binding["command"]
     _replace_launch(host)
     with pytest.raises(keeper.LaneRefused, match="keeper identity changed"):
         keeper.verify(_UNIT, binding)
@@ -532,6 +729,79 @@ def kernel(host, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_and_release_follow_original_keeper_across_roots(
+    host, kernel, tmp_path, monkeypatch, legacy
+):
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    assert binding["command"] == {
+        "interpreter": "/usr/bin/python3",
+        "helper": str(keeper._HELPER),
+    }
+    if legacy:
+        del binding["command"]
+    monkeypatch.setattr(
+        keeper, "_HELPER", tmp_path / "new release/dispatcher/native_intake_keeper.py"
+    )
+    keeper.verify(_UNIT, json.loads(json.dumps(binding)))
+    keeper.release(_UNIT, binding)
+    assert ("signal", kernel.fd, keeper.signal.SIGTERM, None, 0) in kernel.trace
+    assert host.launches == [host.expected_start]
+
+
+def test_recorded_helper_must_match_even_if_unit_and_process_agree(host):
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    argv = host.execstart[0][1]
+    argv[3] = "/new-root/dispatcher/native_intake_keeper.py"
+    _write_cmdline(host.process, argv)
+    with pytest.raises(keeper.LaneRefused, match="unexpected ExecStart"):
+        keeper.verify(_UNIT, binding)
+
+
+def test_invalid_provenance_does_not_fall_back_to_legacy(host):
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    binding["command"] = None
+    with pytest.raises(keeper.LaneRefused, match="invalid .* command provenance"):
+        keeper.verify(_UNIT, binding)
+
+
+@pytest.mark.parametrize(
+    ("index", "value"),
+    [
+        (0, "/usr/local/bin/python3"),
+        (1, "-E"),
+        (3, "relative/dispatcher/native_intake_keeper.py"),
+        (3, "/elsewhere/../dispatcher/native_intake_keeper.py"),
+        (3, "/elsewhere/dispatcher/another_helper.py"),
+        (4, "00"),
+        (5, "0"),
+        (6, "0"),
+    ],
+)
+def test_legacy_binding_only_recovers_helper_from_exact_command(host, index, value):
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    del binding["command"]
+    argv = host.execstart[0][1]
+    argv[index] = value
+    host.execstart[0][0] = argv[0]
+    _write_cmdline(host.process, argv)
+    with pytest.raises(keeper.LaneRefused, match="unexpected ExecStart"):
+        keeper.verify(_UNIT, binding)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_release_refuses_execstart_that_disagrees_with_process(host, kernel, legacy):
+    binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    if legacy:
+        del binding["command"]
+    argv = host.execstart[0][1].copy()
+    argv[3] = "/elsewhere/dispatcher/native_intake_keeper.py"
+    _write_cmdline(host.process, argv)
+    with pytest.raises(keeper.LaneRefused, match="process does not match its unit"):
+        keeper.release(_UNIT, binding)
+    assert not any(op == "signal" for op, *_ in kernel.trace)
+
+
 @pytest.mark.parametrize("descendants", [False, True])
 def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendants):
     binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
@@ -552,16 +822,19 @@ def test_release_uses_exact_pidfd_and_waits_for_its_exit(host, kernel, descendan
     assert host.launches == [host.expected_start]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("changed", ["invocation", "process_start", "child", "unit"])
 def test_release_does_not_signal_a_replaced_or_disappeared_keeper(
-    host, kernel, changed
+    host, kernel, changed, legacy
 ):
     binding = keeper.provision(_UNIT, host.job, job_fd=host.job_fd)
+    if legacy:
+        del binding["command"]
     if changed == "invocation":
         # Change the invocation after the first manager snapshot, keeping its PID.
         host.after_show = lambda: host.fields.update(InvocationID="f" * 32)
     elif changed == "process_start":
-        host.process_start += 1
+        host.replace_process(host.process_start + 1)
     elif changed == "child":
         host.child.rename(host.service.parent / "previous-child")
         host.child.mkdir()

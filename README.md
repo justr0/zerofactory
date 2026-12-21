@@ -190,6 +190,7 @@ packages through its own broker, which seals and drains the builder before
 admitting the packager. Publication still requires explicit approval of the
 exact artifact. The published PR's designated reviewer gets one launch
 attempt in a separately provisioned fresh checkout, never a retry in place.
+Older review workers can safely defer under the legacy checkout guard.
 
 ### Standalone dashboard and external worker adapter
 
@@ -395,6 +396,41 @@ scheduler runs the builder and packages locally only with the explicit
 does not work, even for the same account. Without the opt-in, enrolled tasks
 stay parked rather than falling back to a legacy worker.
 
+For each job enrolled by automated local intake, the dispatcher records one
+launch attempt before asking user systemd to start a runner in a transient
+service separate from the dispatcher unit. If the start is interrupted or
+ambiguous and the original runner does not acknowledge admission within the
+bounded window, the dispatcher places the task on human hold
+(`runner_start_unconfirmed`) only if it can verify the exact original runner
+lock and confirm that the same start attempt is still in the `starting` phase.
+If the original lock cannot be verified, the start stays unresolved, further
+native admission is blocked, and operator intervention is required. Do not
+re-create or reclaim the lock. The dispatcher does not launch another runner.
+Only the admitted original runner may build, and it must prove again before
+packaging that it still has authority for the exact job and its original keeper.
+
+If only the dispatcher restarts on the same boot and both the admitted runner
+and its original keeper survive, the same build or packaging attempt continues.
+The restarted dispatcher checks that attempt without launching another. If the
+runner or keeper is interrupted, or the boot changes, the dispatcher does not
+retry the job. An unconfirmed build or packaging outcome stays on human hold;
+host reboot recovery is not supported.
+
+If the dispatcher cannot resolve a pending or queued native task's managed
+workspace path, it places that task on human hold
+(`managed_workspace_resolution_failed`), preserves any recorded intent, and
+continues processing unrelated work.
+
+**Migration 0006 is a one-way cutover for native writers.** Stop all
+prior-version dispatchers, native runners, and `prepare` and `publish`
+invocations and make sure they are quiescent before applying the migration.
+It atomically prevents old runners from entering `running` and blocks the old
+publisher before remote operations. The current publisher can still use
+publication receipts committed before migration. Use only the current
+executables to continue native work on the migrated board. Do not roll back
+native writers, reverse the migration in place, or retry unconfirmed attempts;
+leave them on human hold.
+
 If intake explicitly reports `another native reservation is in progress`,
 it is safe to rerun the exact original command on the same boot. If intake
 already has a verified keeper for the request, it reuses that keeper rather
@@ -431,8 +467,10 @@ python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
   --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
 ```
 
-The same scheduler opt-in applies. Neither intake nor enrollment creates
-tasks, scans for holds, releases legacy work, publishes packages, or merges PRs.
+The same scheduler opt-in applies. Manually enrolled jobs still use a detached
+runner without the separate systemd service. Neither intake nor enrollment
+creates tasks, scans for holds, releases legacy work, publishes packages, or
+merges PRs.
 
 Inspect or stop a task using `python3 -m dispatcher.native_lane status` or
 `cancel` with `--db "$db" --task "$task_id"`. Cancellation is complete only

@@ -311,10 +311,46 @@ concurrent cycles skip safely.
    lost or replaced keepers, and partial or uncertain initialization. It
    leaves the board database, tasks, and checkout reservations unchanged.
 
+For each job enrolled through automated intake, the dispatcher records one
+launch attempt before asking user systemd to start a runner in a transient
+service separate from the dispatcher unit. If an interrupted or ambiguous
+start leaves admission unconfirmed at the end of the bounded acknowledgement
+window, the dispatcher places the task on human hold
+(`runner_start_unconfirmed`) only if it can verify the exact original runner
+lock and confirm that the same start attempt is still in the `starting` phase.
+If the original lock cannot be verified, the start stays unresolved, further
+native admission is blocked, and operator intervention is required. Do not
+re-create or reclaim the lock. The dispatcher does not launch another runner.
+Only the admitted original runner can build. Before packaging, that runner must
+prove again that it still has authority for the exact job and its original keeper.
+
+When only the dispatcher restarts on the same boot, the same build or packaging
+attempt continues if the admitted runner and original keeper both survive.
+The restarted dispatcher checks the existing attempt without launching
+another. It does not retry after runner or keeper interruption or a boot
+change. An unconfirmed build or packaging outcome stays on human hold; host
+reboot recovery is not supported. Cancellation still requires an explicit
+broker drain, and retirement still requires proof of a drained terminal result.
+
+If the dispatcher cannot resolve a pending or queued native task's managed
+workspace path, that task goes on human hold
+(`managed_workspace_resolution_failed`). Any recorded intent is preserved;
+unrelated work continues.
+
+Before applying migration 0006, stop and quiesce all prior-version
+dispatchers, native runners, and `prepare` and `publish` invocations.
+The migration atomically fences the old runner's `starting` → `running`
+transition and the old publisher before it can perform remote operations.
+Publication receipts committed before migration remain available to the current
+publisher. Continue native work only with current executables. Do not roll
+back native writers against the migrated board or reverse the migration in
+place. Leave unconfirmed attempts on human hold rather than retrying them.
+
 The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
-still works. Intake does not create tasks, sweep holds, release legacy work,
-publish packages, or merge PRs. The existing exact-artifact publication
-approval and separate merge decision still apply.
+still uses a detached runner without the separate systemd service. Intake
+does not create tasks, sweep holds, release legacy work, publish packages,
+or merge PRs. Publication still requires explicit approval of the exact
+artifact and board auto-merge off. Merging remains a separate decision.
 
 ### Legacy checkout safety
 
@@ -342,6 +378,7 @@ Publication still requires exact-artifact approval. For the designated review
 of a published native package, dispatch records its single launch attempt
 before provisioning a separate fresh checkout in that same dispatch. A failed
 or interrupted attempt is not resumed, and the checkout is never reused.
+Older review workers can safely defer under the legacy checkout guard.
 
 ```mermaid
 flowchart TD

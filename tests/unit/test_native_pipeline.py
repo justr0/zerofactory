@@ -1,4 +1,3 @@
-import fcntl
 import json
 import os
 import subprocess
@@ -390,6 +389,8 @@ def test_init_refuses_invalid_inherited_registry_lock(
 def test_init_with_inherited_registry_lock_does_not_wait_for_broker_state(
     checkout, native_broker_pins
 ):
+    import fcntl
+
     workspace, state, cgroup = checkout
     native_broker_pins(workspace, state, cgroup, mode="pipeline", intake_id=_INTAKE_ID)
     cli = _cli(workspace, state, cgroup, mode="pipeline")

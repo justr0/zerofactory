@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -13,6 +15,8 @@ import sys
 import time
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+
+from . import native_intake_systemd
 
 if __package__ == "dispatcher":
     import native_broker_registry as _pins
@@ -27,6 +31,13 @@ _runner_lock = _pins._runner_lock
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
+_LOG = logging.getLogger(__name__)
+_RUNNER_START_GRACE_NS = 30_000_000_000
+_RUNNER_START_MIGRATION = "0006_native_runner_start_intent"
+_RUNNER_LOCK_TOKEN_BYTES = 16
+_RUNNER_LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
+_MANAGED_WORKSPACE_RESOLUTION_FAILED = "managed_workspace_resolution_failed"
+_RunnerLockIdentity = tuple[int, int, bytes | None]
 _DRAINED_PHASES = {
     (3, "packaged"): "packaged",
     (2, "cancelled"): "cancelled",
@@ -41,6 +52,19 @@ def _has_table(cursor: sqlite3.Cursor, name: str) -> bool:
         cursor.execute(
             "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
             (name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _runner_admission_ready(conn: sqlite3.Connection) -> bool:
+    # A migration interrupted between DDL statements may have added columns
+    # without the immutability triggers. Require the migration receipt.
+    return (
+        _has_table(conn.cursor(), "schema_migrations")
+        and conn.execute(
+            "SELECT 1 FROM main.schema_migrations WHERE version = ?",
+            (_RUNNER_START_MIGRATION,),
         ).fetchone()
         is not None
     )
@@ -119,8 +143,184 @@ def _managed_root() -> Path:
     return get_workspaces_root().resolve()
 
 
+def _spawn_runner(command: list[str]) -> None:
+    subprocess.Popen(
+        command,
+        cwd=_ROOT,
+        env=_ENV,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        umask=0o077,
+    )
+
+
+def _managed_workspace_overlap(job: sqlite3.Row, managed: Path) -> bool:
+    resolved_managed = managed.resolve()
+    for key in ("workspace", "state", "cgroup"):
+        path = Path(job[key])
+        if _overlap(path, managed) or _overlap(path.resolve(), resolved_managed):
+            return True
+    return False
+
+
+def _managed_workspace_refusal(job: sqlite3.Row, managed: Path | None) -> str | None:
+    try:
+        if managed is None:
+            managed = _managed_root()
+        if _managed_workspace_overlap(job, managed):
+            return "managed_workspace_overlap"
+    except (OSError, RuntimeError):
+        return _MANAGED_WORKSPACE_RESOLUTION_FAILED
+    return None
+
+
+def _current_start(conn, db, db_info, job, state, lock, expected=None) -> bool:
+    _check_runner_lock(job["state"], state, lock, expected)
+    if not os.path.samestat(db.lstat(), db_info):
+        raise LaneRefused("scheduled native database identity changed")
+    return (
+        conn.execute(
+            "SELECT * FROM native_jobs WHERE task_id = ? AND incarnation = ? "
+            "AND phase = 'starting' AND cancel_requested = 0",
+            (job["task_id"], job["incarnation"]),
+        ).fetchone()
+        == job
+    )
+
+
+def _hold_starting(conn, job, reason) -> None:
+    conn.execute(
+        "UPDATE native_jobs SET phase = 'held', reason = ? WHERE task_id = ? "
+        "AND incarnation = ? AND phase = 'starting' AND cancel_requested = 0 "
+        "AND runner_start_deadline_ns IS ?",
+        (reason, job["task_id"], job["incarnation"], job["runner_start_deadline_ns"]),
+    )
+
+
+def _park_starting_launch(conn, db, db_info, job, state, lock, expected=None) -> None:
+    with _write(conn):
+        if _current_start(conn, db, db_info, job, state, lock, expected):
+            _hold_starting(conn, job, "scheduler_launch_failed")
+
+
+def _pending_start_expired(launch_boot: str, deadline: int) -> bool:
+    return (
+        launch_boot != native_intake_systemd.boot_id()
+        or time.monotonic_ns() >= deadline
+    )
+
+
+def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
+    task, incarnation = job["task_id"], job["incarnation"]
+    deadline = job["runner_start_deadline_ns"]
+    launch_boot, lock_identity = (
+        _runner_start_lock(job) if deadline is not None else (None, None)
+    )
+    if deadline is not None and not _pending_start_expired(launch_boot, deadline):
+        # Ordinary observation must not contend with the one outstanding runner.
+        return
+    with _state_dir(job["state"]) as state:
+        with _existing_runner_lock(state, expected=lock_identity) as lock:
+            if lock is None:
+                return
+            if deadline is not None:
+                with _write(conn):
+                    if _current_start(
+                        conn, db, db_info, job, state, lock, lock_identity
+                    ) and _pending_start_expired(launch_boot, deadline):
+                        _hold_starting(conn, job, "runner_start_unconfirmed")
+                return
+            if not _current_start(conn, db, db_info, job, state, lock):
+                return
+            lock_identity = (*_pins._identity(os.fstat(lock)), None)
+            try:
+                broker = _runner_binding(state, db, job)
+                automated = "intake_id" in broker
+                if automated:
+                    with _runner_keeper(state, broker), _write(conn):
+                        if not _current_start(conn, db, db_info, job, state, lock):
+                            return
+                        if reason := _managed_workspace_refusal(job, managed):
+                            _hold_starting(conn, job, reason)
+                            return
+                        lock_identity = _prepare_runner_lock(job["state"], state, lock)
+                        device, inode, token = lock_identity
+                        deadline = time.monotonic_ns() + _RUNNER_START_GRACE_NS
+                        if not conn.execute(
+                            "UPDATE native_jobs SET runner_start_deadline_ns = ?, "
+                            "runner_start_lock = ? WHERE task_id = ? AND incarnation = ? "
+                            "AND phase = 'starting' "
+                            "AND cancel_requested = 0 AND runner_start_deadline_ns IS NULL",
+                            (
+                                deadline,
+                                json.dumps(
+                                    (
+                                        broker["boot_id"],
+                                        device,
+                                        inode,
+                                        token.decode("ascii"),
+                                    )
+                                ),
+                                task,
+                                incarnation,
+                            ),
+                        ).rowcount:
+                            return
+                        job = _job(conn, task)
+            except _BROKER_ERRORS:
+                _park_starting_launch(
+                    conn, db, db_info, job, state, lock, lock_identity
+                )
+                return
+
+        # The original runner must be able to take the lock as soon as it
+        # starts. Neither a lost response nor a crash here allows a resend.
+        try:
+            if automated:
+                native_intake_systemd.launch_runner(
+                    incarnation,
+                    [*command, f"--start-deadline-ns={deadline}"],
+                    cwd=_ROOT,
+                    environment=_ENV,
+                )
+            else:
+                _spawn_runner(command)
+        except native_intake_systemd.RunnerLaunchUnconfirmed:
+            return
+        except _BROKER_ERRORS:
+            with _existing_runner_lock(state, expected=lock_identity) as lock:
+                if lock is not None:
+                    _park_starting_launch(
+                        conn, db, db_info, job, state, lock, lock_identity
+                    )
+
+
+def _runner_start_lock(job: sqlite3.Row) -> tuple[str, _RunnerLockIdentity]:
+    payload = job["runner_start_lock"]
+    fields = json.loads(payload) if isinstance(payload, str) else None
+    if not isinstance(fields, list) or len(fields) != 4:
+        raise LaneRefused("invalid native runner start lock identity")
+    boot, device, inode, token = fields
+    if not (
+        isinstance(boot, str)
+        and native_intake_systemd._BOOT.fullmatch(boot)
+        and boot.strip("0-")
+        and type(device) is int
+        and device >= 0
+        and type(inode) is int
+        and inode >= 0
+        and isinstance(token, str)
+        and token.isascii()
+        and _RUNNER_LOCK_TOKEN.fullmatch(token_bytes := token.encode("ascii"))
+    ):
+        raise LaneRefused("invalid native runner start lock identity")
+    return boot, (device, inode, token_bytes)
+
+
 def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
-    """Reserve one job, then start a detached runner outside the DB transaction."""
+    """Reserve one native job or poll its receipt without admitting a builder."""
     if (
         os.environ.get("ZEROFACTORY_NATIVE_DISPATCH") != "1"
         or sys.platform != "linux"
@@ -129,21 +329,23 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
         return 0
     if not _has_table(conn.cursor(), "native_jobs"):
         return 0
+    claimed = 0
     with _write(conn):
         job = conn.execute(
-            "SELECT task_id, phase, workspace, state, cgroup FROM native_jobs "
-            "WHERE phase IN ('starting', 'running') LIMIT 1"
+            "SELECT * FROM native_jobs WHERE phase IN ('starting', 'running') LIMIT 1"
         ).fetchone()
         if job is None:
             job = conn.execute(
-                "SELECT task_id, phase, workspace, state, cgroup FROM native_jobs "
-                "WHERE phase = 'queued' AND NOT EXISTS ("
+                "SELECT * FROM native_jobs WHERE phase = 'queued' AND NOT EXISTS ("
                 "SELECT 1 FROM native_jobs WHERE phase = 'held' AND drained = 0) "
                 "ORDER BY created_at, task_id LIMIT 1"
             ).fetchone()
         if job is None:
             return 0
-        task, phase, *locations = job
+        task, phase, incarnation = job["task_id"], job["phase"], job["incarnation"]
+        if phase != "running" and not _runner_admission_ready(conn):
+            _LOG.warning("Native runner admission requires database migration 0006")
+            return 0
         db = db_path.resolve(strict=True)
         main_file = next(
             name
@@ -154,48 +356,64 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
             raise LaneRefused(
                 "scheduler connection does not identify the supplied native lane database"
             )
-        managed = _managed_root()
-        if phase != "running" and any(
-            _overlap(Path(path), managed) for path in locations
-        ):
-            conn.execute(
-                "UPDATE native_jobs SET phase = 'held', reason = 'managed_workspace_overlap' "
-                "WHERE task_id = ? AND phase = ?",
-                (task, phase),
-            )
-            return 0
-        if phase == "queued":
-            conn.execute(
-                "UPDATE native_jobs SET phase = 'starting' WHERE task_id = ? AND phase = 'queued'",
-                (task,),
-            )
-    try:
-        subprocess.Popen(
-            [
-                *_spawn_args("dispatcher.native_lane"),
-                "_run",
-                "--db",
-                str(db),
-                f"--task={task}",
-            ],
-            cwd=_ROOT,
-            env=_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            umask=0o077,
-        )
-    except OSError:
+        db_info = db.lstat()
         if phase != "running":
-            with conn:
-                conn.execute(
-                    "UPDATE native_jobs SET phase = 'held', reason = 'scheduler_launch_failed' "
-                    "WHERE task_id = ? AND phase = 'starting'",
-                    (task,),
-                )
+            try:
+                managed = _managed_root()
+            except (OSError, RuntimeError):
+                reason = _MANAGED_WORKSPACE_RESOLUTION_FAILED
+            else:
+                reason = _managed_workspace_refusal(job, managed)
+            if phase == "starting" and reason is not None:
+                # Revoke admission under the same writer lock used to admit the
+                # runner, independently of flock. This proves no drain.
+                _hold_starting(conn, job, reason)
+                return 0
+        if phase == "queued":
+            next_phase = "held" if reason is not None else "starting"
+            updated = conn.execute(
+                "UPDATE native_jobs SET phase = ?, reason = ? WHERE task_id = ? "
+                "AND incarnation = ? AND phase = 'queued' AND cancel_requested = 0",
+                (next_phase, reason, task, incarnation),
+            )
+            if reason is not None or not updated.rowcount:
+                return 0
+            claimed = 1
+            job = _job(conn, task)
+    command = [
+        *_spawn_args("dispatcher.native_lane"),
+        "_run",
+        "--db",
+        str(db),
+        f"--db-device={db_info.st_dev}",
+        f"--db-inode={db_info.st_ino}",
+        f"--task={task}",
+        f"--incarnation={incarnation}",
+    ]
+    if phase == "running":
+        try:
+            _spawn_runner([*command, "--reconcile-only"])
+        except OSError:
+            pass
         return 0
-    return int(phase == "queued")
+
+    command.append(f"--managed-root={managed}")
+    try:
+        _launch_starting_runner(conn, db, db_info, job, command, managed)
+    except _BROKER_ERRORS as error:
+        _LOG.warning("Cannot check native runner start for %s: %s", task, error)
+        # A missing initial state/lock must not strand an unissued reservation.
+        # Never treat an unavailable lock as evidence against a recorded launch.
+        if job["runner_start_deadline_ns"] is None:
+            with _write(conn):
+                if db.exists() and os.path.samestat(db.lstat(), db_info):
+                    conn.execute(
+                        "UPDATE native_jobs SET phase = 'held', reason = 'scheduler_launch_failed' "
+                        "WHERE task_id = ? AND incarnation = ? AND phase = 'starting' "
+                        "AND cancel_requested = 0 AND runner_start_deadline_ns IS NULL",
+                        (task, incarnation),
+                    )
+    return claimed
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -375,9 +593,16 @@ def reserved_native_workspace(path: Path) -> bool:
 
 
 def _verify_broker_pin(
-    registry: int, key: str, locations, *, intake_id: str | None = None
-) -> None:
+    registry: int,
+    key: str,
+    locations,
+    *,
+    intake_id: str | None = None,
+    discover_intake: bool = False,
+) -> dict:
     broker = _pins._read_owner(registry, key)
+    if discover_intake:
+        intake_id = broker.get("intake_id")
     matches_intake = (
         "intake_id" not in broker
         if intake_id is None
@@ -394,12 +619,21 @@ def _verify_broker_pin(
         raise LaneRefused("native broker pin does not match the enrolled pipeline")
     for label, path in zip(("workspace", "state", "cgroup"), paths):
         info = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISDIR(info.st_mode) or broker.get(label) != [
-            path,
-            info.st_dev,
-            info.st_ino,
-        ]:
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or Path(path).resolve(strict=True) != Path(path)
+            or broker.get(label) != [path, info.st_dev, info.st_ino]
+        ):
             raise LaneRefused("native broker pin does not match the enrolled pipeline")
+    return broker
+
+
+def _registry_record(owner: dict, locations) -> tuple[str, dict]:
+    _pins._check_registry_separation(locations)
+    return _pins._workspace_key(locations[0]), {
+        **owner,
+        "locations": list(map(str, locations)),
+    }
 
 
 def _check_registry(
@@ -411,10 +645,7 @@ def _check_registry(
     before_reserve=None,
     intake_id: str | None = None,
 ) -> None:
-    _pins._check_registry_separation(locations)
-    key = _pins._workspace_key(locations[0])
-    paths = list(map(str, locations))
-    record = {**owner, "locations": paths}
+    key, record = _registry_record(owner, locations)
     with _pins._registry(create=reserve) as registry:
         if not reserve:
             _pins._check_owner(registry, record, name=key)
@@ -437,6 +668,150 @@ def _check_registry(
             if before_reserve is not None:
                 before_reserve()
             _pins._check_owner(registry, record, reserve=True, name=key)
+
+
+def _runner_binding(
+    state: int, db: Path, job: sqlite3.Row, *, db_fd: int | None = None
+) -> dict:
+    locations = job["workspace"], job["state"], job["cgroup"]
+    owner = _owner(db, job["task_id"], job["incarnation"], db_fd=db_fd)
+    _pins._check_owner(state, owner)
+    key, record = _registry_record(owner, locations)
+    with _pins._registry(create=False) as registry:
+        _pins._check_owner(registry, record, name=key)
+        broker = _verify_broker_pin(
+            registry, f"broker-{key}", locations, discover_intake=True
+        )
+    if broker["state"][1:] != list(_pins._identity(os.fstat(state))):
+        raise LaneRefused("native runner state directory identity changed")
+    return broker
+
+
+@contextmanager
+def _runner_keeper(state: int, broker: dict, *, expected=None):
+    from . import native_intake as intake
+
+    state_path = Path(broker["state"][0])
+    parent = state_path.parent
+    unit = f"zerofactory-native-intake-{broker['intake_id']}.service"
+    with _state_dir(parent) as directory:
+        fd = os.open(
+            intake._KEEPER,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        # Keep this fd pinned across the build so a replaced receipt cannot
+        # reuse its inode and be mistaken for the admitted keeper.
+        with os.fdopen(fd, "rb") as receipt:
+            info = os.fstat(fd)
+            _pins._check_private_file(info)
+            keeper = json.load(receipt)
+            binding = keeper, _pins._identity(info)
+            if (
+                not isinstance(keeper, dict)
+                or (expected is not None and binding != expected)
+                or state_path.name != intake._STATE
+                or keeper.get("unit") != unit
+                or keeper.get("boot_id") != broker.get("boot_id")
+                or keeper.get("boot_id") != native_intake_systemd.boot_id()
+                or keeper.get("job_dir") != str(parent)
+                or keeper.get("job_dir_inode")
+                != list(_pins._identity(os.fstat(directory)))
+                or keeper.get("cgroup") != broker["cgroup"][0]
+                or keeper.get("cgroup_inode") != broker["cgroup"][1:]
+                or not os.path.samestat(
+                    os.fstat(state),
+                    os.stat(intake._STATE, dir_fd=directory, follow_symlinks=False),
+                )
+            ):
+                raise LaneRefused(
+                    "native runner keeper does not match the enrolled intake"
+                )
+            native_intake_systemd.verify(unit, keeper)
+            current = os.fstat(fd)
+            _pins._check_private_file(current)
+            if (
+                current.st_ctime_ns != info.st_ctime_ns
+                or current.st_mtime_ns != info.st_mtime_ns
+                or not os.path.samestat(current, (parent / intake._KEEPER).lstat())
+            ):
+                raise LaneRefused("native runner keeper receipt identity changed")
+            yield binding
+
+
+def _read_runner_lock_token(fd: int) -> bytes:
+    return os.pread(fd, 2 * _RUNNER_LOCK_TOKEN_BYTES + 1, 0)
+
+
+def _verify_runner_lock_identity(fd: int, expected: _RunnerLockIdentity) -> None:
+    device, inode, token = expected
+    if _pins._identity(os.fstat(fd)) != (device, inode) or (
+        token is not None and _read_runner_lock_token(fd) != token
+    ):
+        raise LaneRefused("native runner start no longer has its original lock")
+
+
+def _check_runner_lock(
+    path: str, state: int, lock: int, expected: _RunnerLockIdentity | None = None
+) -> None:
+    if not os.path.samestat(os.fstat(state), os.stat(path, follow_symlinks=False)):
+        raise LaneRefused("native runner state directory identity changed")
+    _pins._check_inherited_lock(state, lock)
+    if expected is not None:
+        _verify_runner_lock_identity(lock, expected)
+
+
+def _prepare_runner_lock(path: str, state: int, lock: int) -> tuple[int, int, bytes]:
+    # Only issuance needs a writable fd, and never creates a new lock. The
+    # read-only descriptor continues to hold the original flock.
+    writable = os.open(_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+    try:
+        _pins._check_inherited_lock(state, writable)
+        original = os.fstat(lock)
+        if not os.path.samestat(original, os.fstat(writable)):
+            raise LaneRefused("native runner start no longer has its original lock")
+        token = _read_runner_lock_token(lock)
+        if not token:
+            token = secrets.token_hex(_RUNNER_LOCK_TOKEN_BYTES).encode("ascii")
+            if os.pwrite(writable, token, 0) != len(token):
+                raise LaneRefused(
+                    "native runner start lock identity write was incomplete"
+                )
+        elif not _RUNNER_LOCK_TOKEN.fullmatch(token):
+            raise LaneRefused("invalid native runner start lock identity")
+        # Re-establish durability even if a prior issuer initialized the file
+        # and crashed before committing its launch intent.
+        os.fsync(writable)
+        expected = (*_pins._identity(original), token)
+        _check_runner_lock(path, state, lock, expected)
+        return expected
+    finally:
+        os.close(writable)
+
+
+@contextmanager
+def _existing_runner_lock(
+    state: int, *, expected: _RunnerLockIdentity | None = None, retry_delay=None
+):
+    fd = os.open(_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+    try:
+        if expected is not None and _pins._identity(os.fstat(fd)) != expected[:2]:
+            raise LaneRefused("native runner start no longer has its original lock")
+        while True:
+            with _runner_lock(state, inherited_fd=fd) as lock:
+                if lock is not None:
+                    if expected is not None:
+                        _verify_runner_lock_identity(lock, expected)
+                    yield lock
+                    return
+            if retry_delay is None or not (delay := retry_delay()):
+                break
+            time.sleep(delay)
+            if not retry_delay():
+                break
+        yield None
+    finally:
+        os.close(fd)
 
 
 def _verify_job_owner(
@@ -816,7 +1191,7 @@ def _enroll(
 
 def _finish(
     conn: sqlite3.Connection,
-    task: str,
+    job: sqlite3.Row,
     phase: str,
     reason=None,
     *,
@@ -826,101 +1201,215 @@ def _finish(
     with conn:
         conn.execute(
             "UPDATE native_jobs SET phase = ?, reason = ?, drained = ? "
-            "WHERE task_id = ? AND cancel_requested = ? AND phase = ?",
+            "WHERE task_id = ? AND incarnation = ? AND cancel_requested = ? AND phase = ?",
             (
                 phase,
                 reason,
                 int(drained),
-                task,
+                job["task_id"],
+                job["incarnation"],
                 int(cancelling),
                 "held" if cancelling else "running",
             ),
         )
 
 
-def _settle_packaged(conn: sqlite3.Connection, task: str) -> None:
+def _settle_packaged(conn: sqlite3.Connection, job: sqlite3.Row) -> None:
     # An exact package receipt defeats a cancellation that lost at the broker.
     # Publishability and removal of its pending cancellation are one DB write.
     with conn:
         conn.execute(
             "UPDATE native_jobs SET phase = 'packaged', reason = NULL, drained = 1, "
-            "cancel_requested = 0 WHERE task_id = ? AND ("
+            "cancel_requested = 0 WHERE task_id = ? AND incarnation = ? AND ("
             "(phase = 'running' AND cancel_requested = 0) OR "
             "(phase = 'held' AND cancel_requested = 1 AND reason = 'cancel_pending'))",
-            (task,),
+            (job["task_id"], job["incarnation"]),
         )
 
 
-def _reconcile(conn: sqlite3.Connection, job: sqlite3.Row, lock: int, reason: str):
+def _reconcile(
+    conn: sqlite3.Connection, job: sqlite3.Row, lock: int, reason: str, check_receipt
+) -> None:
     try:
         _, number, phase = _pipeline(job, "status", lock=lock)
     except _BROKER_ERRORS:
         number, phase = 0, "unknown"
+    check_receipt()
     if (number, phase) == (3, "packaged"):
-        _settle_packaged(conn, job["task_id"])
+        _settle_packaged(conn, job)
         return
     lane_phase = _DRAINED_PHASES.get((number, phase))
     _finish(
         conn,
-        job["task_id"],
+        job,
         lane_phase or "held",
         reason if lane_phase in (None, "held") else None,
         drained=lane_phase is not None,
     )
 
 
-def _run(conn: sqlite3.Connection, db: Path, task: str) -> None:
-    job = _job(conn, task)
-    if job["phase"] not in ("starting", "running"):
+def _run(
+    conn: sqlite3.Connection,
+    db: Path,
+    task: str,
+    *,
+    incarnation: str,
+    reconcile_only: bool = False,
+    db_fds: tuple[int, int] | None = None,
+    managed_root: Path | None = None,
+    start_deadline_ns: int | None = None,
+) -> None:
+    lane_phase = "running" if reconcile_only else "starting"
+
+    def check_db():
+        if db_fds is not None:
+            _verify_intake_db(conn, db, *db_fds)
+
+    def current_job():
+        check_db()
+        return conn.execute(
+            "SELECT * FROM native_jobs WHERE task_id = ? AND incarnation = ? "
+            "AND phase = ? AND cancel_requested = 0",
+            (task, incarnation, lane_phase),
+        ).fetchone()
+
+    job = current_job()
+    if job is None:
         return
-    try:
-        with _state_dir(job["state"]) as state, _runner_lock(state) as lock:
-            if lock is None:
+    if not reconcile_only and not _runner_admission_ready(conn):
+        raise LaneRefused("native runner admission requires database migration 0006")
+    deadline = (
+        job["runner_start_deadline_ns"] if "runner_start_lock" in job.keys() else None
+    )
+    if not reconcile_only and start_deadline_ns != deadline:
+        return
+    launch_boot, lock_identity = (
+        _runner_start_lock(job) if deadline is not None else (None, None)
+    )
+
+    pending_start = not reconcile_only and deadline is not None
+
+    def start_remaining() -> int:
+        if deadline is None or launch_boot != native_intake_systemd.boot_id():
+            return 0
+        return max(0, deadline - time.monotonic_ns())
+
+    def retry_delay() -> float:
+        if current_job() != job:
+            return 0
+        return min(0.02, start_remaining() / 1_000_000_000)
+
+    def current_attempt() -> bool:
+        return current_job() == job and (not pending_start or start_remaining() > 0)
+
+    # Only a command matching the committed automated intent can wait for the
+    # lock. Manual runners and receipt reconciliation stay nonblocking.
+    retry = retry_delay if pending_start else None
+    if pending_start and not start_remaining():
+        return
+
+    db_fd = db_fds[0] if db_fds is not None else None
+    lock = None
+    with ExitStack() as stack:
+        try:
+            state = stack.enter_context(_state_dir(job["state"]))
+            lock = stack.enter_context(
+                _existing_runner_lock(state, expected=lock_identity, retry_delay=retry)
+            )
+            if lock is None or not current_attempt():
                 return
+            broker = _runner_binding(state, db, job, db_fd=db_fd)
+
+            def check_binding():
+                if _runner_binding(state, db, job, db_fd=db_fd) != broker:
+                    raise LaneRefused("native runner intake binding changed")
+                _check_runner_lock(job["state"], state, lock, lock_identity)
+                check_db()
+
+            check_receipt = check_binding if lock_identity is not None else check_db
+            if reconcile_only:
+                if current_job() == job:
+                    _reconcile(conn, job, lock, "interrupted", check_receipt)
+                return
+
+            automated = "intake_id" in broker
+            if automated != (deadline is not None):
+                return
+            keeper = None
+            if automated:
+                if launch_boot != broker.get("boot_id"):
+                    return
+                keeper = stack.enter_context(_runner_keeper(state, broker))
             with _write(conn):
-                won = (
-                    conn.execute(
-                        "UPDATE native_jobs SET phase = 'running' WHERE task_id = ? "
-                        "AND phase = 'starting' AND cancel_requested = 0",
-                        (task,),
-                    ).rowcount
-                    == 1
-                )
-                job = _job(conn, task)
-            if job["phase"] != "running":
+                _check_runner_lock(job["state"], state, lock, lock_identity)
+                if not current_attempt():
+                    return
+                if reason := _managed_workspace_refusal(job, managed_root):
+                    _hold_starting(conn, job, reason)
+                    return
+                check_binding()
+                if pending_start and not start_remaining():
+                    return
+                if not conn.execute(
+                    "UPDATE native_jobs SET phase = 'running', runner_admission_version = 1 "
+                    "WHERE task_id = ? AND incarnation = ? AND phase = 'starting' "
+                    "AND cancel_requested = 0 AND runner_admission_version = 0 "
+                    "AND runner_start_deadline_ns IS ?",
+                    (task, incarnation, deadline),
+                ).rowcount:
+                    return
+                lane_phase = "running"
+                job = current_job()
+            if job is None or current_job() != job:
                 return
-            _verify_job_owner(state, db, job)
-            if not won:
-                _reconcile(conn, job, lock, "interrupted")
+            if automated:
+                with _runner_keeper(state, broker, expected=keeper):
+                    check_binding()
+            else:
+                check_binding()
+            if current_job() != job:
                 return
-            if _job(conn, task)["phase"] != "running":
-                return
-            ticket = job["incarnation"], job["generation"]
-            stage = "builder_failed"
+            ticket = incarnation, job["generation"]
             try:
                 _, number, phase = _pipeline(
                     job, "dispatch", ticket, json.loads(job["builder_argv"]), lock=lock
                 )
                 if (number, phase) != (1, "built"):
                     raise LaneRefused("missing exact builder result")
-                stage = "packager_failed"
-                if _job(conn, task)["phase"] != "running":
+            except _BROKER_ERRORS:
+                check_receipt()
+                _reconcile(conn, job, lock, "builder_failed", check_receipt)
+                return
+            if automated:
+                if current_job() != job:
                     return
+                with _runner_keeper(state, broker, expected=keeper):
+                    check_binding()
+            if current_job() != job:
+                return
+            reason = "package_receipt_unconfirmed"
+            try:
                 _pipeline(
                     job, "package", ticket, json.loads(job["check_argv"]), lock=lock
                 )
             except _BROKER_ERRORS:
-                _reconcile(conn, job, lock, stage)
-            else:
-                _reconcile(conn, job, lock, "package_receipt_unconfirmed")
-    except (OSError, ValueError):
-        with conn:
-            conn.execute(
-                "UPDATE native_jobs SET phase = 'held', reason = 'runner_binding_unavailable' "
-                "WHERE task_id = ? AND phase IN ('starting', 'running') AND cancel_requested = 0",
-                (task,),
-            )
-        raise
+                reason = "packager_failed"
+            check_receipt()
+            _reconcile(conn, job, lock, reason, check_receipt)
+        except _BROKER_ERRORS:
+            # An outstanding launch belongs to expiry; an admitted runner
+            # with an unavailable lock cannot be assumed to have exited.
+            if deadline is None or (lane_phase == "running" and lock is not None):
+                check_db()
+                with _write(conn):
+                    if current_job() == job:
+                        conn.execute(
+                            "UPDATE native_jobs SET phase = 'held', "
+                            "reason = 'runner_binding_unavailable' WHERE task_id = ? "
+                            "AND incarnation = ? AND phase = ? AND cancel_requested = 0",
+                            (task, incarnation, lane_phase),
+                        )
+            raise
 
 
 def _cancel(conn: sqlite3.Connection, db: Path, task: str) -> dict:
@@ -943,12 +1432,12 @@ def _cancel(conn: sqlite3.Connection, db: Path, task: str) -> dict:
         while receipt[1:] not in ((2, "cancelled"), (3, "cancelled")):
             incarnation, number, phase = receipt
             if (number, phase) == (3, "packaged"):
-                _settle_packaged(conn, task)
+                _settle_packaged(conn, job)
                 raise LaneRefused("job already has a durable local package")
             if (number, phase) == (3, "incomplete"):
                 _finish(
                     conn,
-                    task,
+                    job,
                     "held",
                     "already_drained_without_package",
                     drained=True,
@@ -967,7 +1456,7 @@ def _cancel(conn: sqlite3.Connection, db: Path, task: str) -> dict:
                         # this cancellation advances it. Do not latch pending.
                         _finish(
                             conn,
-                            task,
+                            job,
                             "held",
                             "already_drained_without_package",
                             drained=True,
@@ -985,7 +1474,7 @@ def _cancel(conn: sqlite3.Connection, db: Path, task: str) -> dict:
                     raise LaneRefused(
                         "broker could not prove cancellation; job remains held"
                     )
-    _finish(conn, task, "cancelled", drained=True, cancelling=True)
+    _finish(conn, job, "cancelled", drained=True, cancelling=True)
     return {"task_id": task, "phase": "cancelled"}
 
 
@@ -993,14 +1482,18 @@ def _archive_native_job(
     conn: sqlite3.Connection, job: sqlite3.Row, broker_number: int, broker_phase: str
 ) -> None:
     """Archive and release a revalidated job in the caller's locked write transaction."""
+    if not _runner_admission_ready(conn):
+        raise LaneRefused("native retirement requires database migration 0006")
     conn.execute(
         "INSERT INTO native_retired_jobs (task_id, board_slug, workspace, "
         "state, cgroup, incarnation, generation, builder_argv, check_argv, "
         "phase, cancel_requested, drained, reason, created_at, "
+        "runner_start_deadline_ns, runner_start_lock, runner_admission_version, "
         "broker_number, broker_phase, retired_at) "
         "VALUES (:task_id, :board_slug, :workspace, :state, :cgroup, :incarnation, "
         ":generation, :builder_argv, :check_argv, :phase, :cancel_requested, "
-        ":drained, :reason, :created_at, :broker_number, :broker_phase, :retired_at)",
+        ":drained, :reason, :created_at, :runner_start_deadline_ns, :runner_start_lock, "
+        ":runner_admission_version, :broker_number, :broker_phase, :retired_at)",
         {
             **dict(job),
             "broker_number": broker_number,
@@ -1019,6 +1512,8 @@ def _retire(conn: sqlite3.Connection, db: Path, task: str) -> dict:
     result = {"task_id": task, "phase": "retired"}
     if not native_owned(conn.cursor(), task) and _archived(conn, task):
         return result
+    if not _runner_admission_ready(conn):
+        raise LaneRefused("native retirement requires database migration 0006")
 
     checkout_lock = _task_checkout_lock_path(conn, db, task)
     with _checkout_file_lock(checkout_lock) as legacy_lock:
@@ -1110,23 +1605,50 @@ def main(argv: list[str] | None = None) -> int:
                     type=_argv,
                     help="trusted sandbox argv as JSON; do not include secrets",
                 )
+        elif action == "_run":
+            sub.add_argument("--incarnation", required=True)
+            sub.add_argument("--reconcile-only", action="store_true")
+            sub.add_argument("--db-device", type=int)
+            sub.add_argument("--db-inode", type=int)
+            sub.add_argument("--managed-root", type=Path)
+            sub.add_argument("--start-deadline-ns", type=int)
     args = parser.parse_args(argv)
     if not args.task or "\0" in args.task:
         parser.error("--task requires a nonempty task identifier")
+    if args.action == "_run":
+        if re.fullmatch(r"[0-9a-f]{32}", args.incarnation) is None:
+            parser.error("--incarnation must identify an exact native pipeline")
+        if (args.db_device is None) != (args.db_inode is None):
+            parser.error("--db-device and --db-inode must be paired")
+        if args.managed_root is not None and not args.managed_root.is_absolute():
+            parser.error("--managed-root must be an absolute path")
     try:
         if args.action != "status" and (sys.platform != "linux" or os.geteuid() == 0):
             raise LaneRefused("native lane requires an unprivileged Linux user")
         db = args.db.resolve(strict=True)
-        if args.action == "enroll":
+        if args.action in ("enroll", "_run"):
             from .native_intake import _open_intake_db, _pin_db
 
             with _pin_db(db) as db_fd, _open_intake_db(db, db_fd) as (conn, sqlite_fd):
+                if args.action == "_run":
+                    if args.db_device is not None and _pins._identity(
+                        os.fstat(db_fd)
+                    ) != (args.db_device, args.db_inode):
+                        raise LaneRefused("scheduled native database identity changed")
+                    _run(
+                        conn,
+                        db,
+                        args.task,
+                        incarnation=args.incarnation,
+                        reconcile_only=args.reconcile_only,
+                        db_fds=(db_fd, sqlite_fd),
+                        managed_root=args.managed_root,
+                        start_deadline_ns=args.start_deadline_ns,
+                    )
+                    return 0
                 result = _enroll(conn, db, args, db_fds=(db_fd, sqlite_fd))
         else:
             with closing(_connect(db)) as conn:
-                if args.action == "_run":
-                    _run(conn, db, args.task)
-                    return 0
                 if args.action == "cancel":
                     result = _cancel(conn, db, args.task)
                 elif args.action == "retire":

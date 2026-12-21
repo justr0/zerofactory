@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from dispatcher import native_lane, native_publication
+from migrations.runner import run_migrations
 from native_pipeline import PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.test_native_lane import (
     _PAYLOAD,
@@ -74,7 +75,16 @@ def packaged(initialized_db, provisioned, tmp_path, monkeypatch):
         conn.execute(
             "UPDATE native_jobs SET phase = 'starting' WHERE task_id = ?", (_TASK,)
         )
-    assert native_lane.main(["_run", "--db", str(db), "--task", _TASK]) == 0
+    runner = [
+        "_run",
+        "--db",
+        str(db),
+        "--task",
+        _TASK,
+        "--incarnation",
+        _state(pipeline)["incarnation"],
+    ]
+    assert native_lane.main(runner) == 0
     receipt = _state(pipeline)
     assert (receipt["number"], receipt["phase"]) == (3, "packaged")
     assert _phases(db, _TASK) == {_TASK: "packaged"}
@@ -102,18 +112,18 @@ def _assert_still_held(package):
     assert (package.trusted / "result").read_text() == "baseline\n"
 
 
-def _command(action, package):
-    return [action, "--db", str(package.db), "--task", _TASK, "--repo-alias", "native"]
+def _command(action, db):
+    return [action, "--db", str(db), "--task", _TASK, "--repo-alias", "native"]
 
 
 def _prepare(package, capsys):
-    status = native_publication.main(_command("prepare", package))
+    status = native_publication.main(_command("prepare", package.db))
     output = capsys.readouterr()
     assert status == 0, output.err
     return json.loads(output.out)
 
 
-def _approval(package, prepared, **overrides):
+def _approval(db, prepared, **overrides):
     fields = {
         "artifact-sha256": prepared["artifact_sha256"],
         "head": prepared["head"],
@@ -122,9 +132,138 @@ def _approval(package, prepared, **overrides):
         "base-branch": prepared["target_branch"],
     }
     fields.update(overrides)
-    return _command("publish", package) + [
+    return _command("publish", db) + [
         arg for name, value in fields.items() for arg in (f"--{name}", value)
     ]
+
+
+@pytest.fixture
+def legacy_packaged(tmp_path, monkeypatch):
+    source = Path(__file__).resolve().parents[3] / "migrations"
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    for path in source.glob("000[1-5]_*.sql"):
+        (migrations / path.name).write_bytes(path.read_bytes())
+
+    db = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(db)) as conn:
+        applied = run_migrations(conn, migrations_dir=migrations)
+        assert applied[-1] == "0005_native_publications"
+        with conn:
+            _insert_holds(conn, _TASK)
+            conn.execute(
+                "INSERT INTO board_repositories "
+                "(board_slug, repo_alias, git_url, target_branch, created_at, updated_at) "
+                "VALUES ('test', 'native', ?, 'main', 1, 1)",
+                (_REMOTE,),
+            )
+            conn.execute(
+                "INSERT INTO native_jobs "
+                "(task_id, board_slug, workspace, state, cgroup, incarnation, generation, "
+                "builder_argv, check_argv, phase, drained, created_at) "
+                "VALUES (?, 'test', ?, ?, ?, ?, 1, '[]', '[]', 'packaged', 1, 1)",
+                (
+                    _TASK,
+                    str(tmp_path / "ws"),
+                    str(tmp_path / "state"),
+                    str(tmp_path / "cgroup"),
+                    "a" * 32,
+                ),
+            )
+
+    def unexpected_operation(*args, **kwargs):
+        pytest.fail("publication reached a broker or Git operation with 0006 pending")
+
+    monkeypatch.setattr(native_lane, "_pipeline", unexpected_operation)
+    for name in ("_git", "_github", "_remote_head", "_push"):
+        monkeypatch.setattr(native_publication, name, unexpected_operation)
+    return db, {
+        "repo": _REPOSITORY,
+        "target_branch": "main",
+        "base": "1" * 40,
+        "head": "2" * 40,
+        "artifact_sha256": "3" * 64,
+    }
+
+
+@pytest.mark.parametrize("action", ["prepare", "publish"])
+def test_fresh_publication_requires_0006_before_side_effects(
+    legacy_packaged, capsys, action
+):
+    db, approved = legacy_packaged
+    command = _command(action, db) if action == "prepare" else _approval(db, approved)
+
+    assert native_publication.main(command) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "requires database migration 0006" in output.err
+    assert _phases(db, _TASK) == {_TASK: "packaged"}
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT status, assignee, pr_url FROM tasks WHERE id = ?", (_TASK,)
+        ).fetchone() == ("blocked", "human", None)
+        assert conn.execute("SELECT 1 FROM native_retired_jobs").fetchone() is None
+        assert conn.execute("SELECT 1 FROM native_publications").fetchone() is None
+
+
+def test_migration_disables_deployed_publish_preflight(legacy_packaged):
+    db, _ = legacy_packaged
+    with closing(native_lane._connect(db)) as conn:
+        # The previous publisher requires this exact table before any broker
+        # or remote operation. The compatibility view must not satisfy it.
+        assert native_lane._has_table(conn.cursor(), "native_publications")
+        run_migrations(conn)
+        assert not native_lane._has_table(conn.cursor(), "native_publications")
+        task = conn.execute(
+            "SELECT status, assignee, pr_url FROM tasks WHERE id = ?", (_TASK,)
+        ).fetchone()
+        assert tuple(task) == ("blocked", "human", None)
+        assert conn.execute("SELECT 1 FROM native_retired_jobs").fetchone() is None
+        assert conn.execute("SELECT 1 FROM native_publications").fetchone() is None
+    assert _phases(db, _TASK) == {_TASK: "packaged"}
+
+
+def test_committed_publication_replays_before_and_after_0006(legacy_packaged, capsys):
+    db, approved = legacy_packaged
+    branch = f"task/{_TASK}"
+    pr_url = f"https://github.com/{_REPOSITORY}/pull/7"
+    with closing(native_lane._connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO native_retired_jobs "
+            "SELECT native_jobs.*, 3, 'packaged', 1 FROM native_jobs WHERE task_id = ?",
+            (_TASK,),
+        )
+        conn.execute("DELETE FROM native_jobs WHERE task_id = ?", (_TASK,))
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', assignee = 'zf-reviewer', "
+            "repo_alias = 'native', branch_name = ?, pr_url = ? WHERE id = ?",
+            (branch, pr_url, _TASK),
+        )
+        conn.execute(
+            "INSERT INTO native_publications (task_id, board_slug, repo_alias, repository, "
+            "target_branch, task_branch, base_sha, head_sha, artifact_sha256, pr_url) "
+            "VALUES (?, 'test', 'native', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _TASK,
+                approved["repo"],
+                approved["target_branch"],
+                branch,
+                approved["base"],
+                approved["head"],
+                approved["artifact_sha256"],
+                pr_url,
+            ),
+        )
+
+    assert native_publication.main(_approval(db, approved)) == 0
+    assert json.loads(capsys.readouterr().out) == {**approved, "pr_url": pr_url}
+
+    with closing(sqlite3.connect(db)) as conn:
+        run_migrations(conn)
+    assert native_publication.main(_approval(db, approved)) == 0
+    assert json.loads(capsys.readouterr().out) == {**approved, "pr_url": pr_url}
+    assert native_publication.main(_approval(db, approved, head="4" * 40)) == 1
+    assert "task already published with a different approval" in capsys.readouterr().err
 
 
 def _objects(repo):
@@ -189,7 +328,7 @@ def test_prepare_rejects_a_valid_package_with_the_wrong_parent(packaged, capsys)
     _git(packaged.trusted, "update-ref", _TARGET_REF, other_base)
     refs = _git(packaged.trusted, "show-ref")
 
-    assert native_publication.main(_command("prepare", packaged)) == 1
+    assert native_publication.main(_command("prepare", packaged.db)) == 1
     assert _git(packaged.trusted, "show-ref") == refs
     _assert_still_held(packaged)
 
@@ -209,7 +348,7 @@ def test_prepare_rejects_invalid_artifact_sources(packaged, capsys, replacement)
         else:
             git.symlink_to(saved, target_is_directory=True)
 
-    assert native_publication.main(_command("prepare", packaged)) == 1
+    assert native_publication.main(_command("prepare", packaged.db)) == 1
     assert _git(packaged.trusted, "show-ref") == refs
     _assert_still_held(packaged)
 
@@ -234,7 +373,7 @@ def test_publish_rejects_digest_drift_and_unapproved_values(
         {"artifact-sha256": "0" * 64},
     ):
         assert (
-            native_publication.main(_approval(packaged, prepared, **override)) == 1
+            native_publication.main(_approval(packaged.db, prepared, **override)) == 1
         ), (
             override,
             capsys.readouterr(),
@@ -254,7 +393,7 @@ def test_publish_rejects_digest_drift_and_unapproved_values(
     assert (current["head"], current["base"]) == (prepared["head"], prepared["base"])
     assert current["artifact_sha256"] != prepared["artifact_sha256"]
 
-    assert native_publication.main(_approval(packaged, prepared)) == 1
+    assert native_publication.main(_approval(packaged.db, prepared)) == 1
     assert _git(packaged.trusted, "show-ref") == refs
     _assert_still_held(packaged)
 
@@ -269,7 +408,7 @@ def test_publish_refuses_an_advanced_remote_target(packaged, capsys, monkeypatch
         return prepared["head"] if branch == "main" else None
 
     monkeypatch.setattr(native_publication, "_remote_head", advanced_target)
-    assert native_publication.main(_approval(packaged, prepared)) == 1
+    assert native_publication.main(_approval(packaged.db, prepared)) == 1
     assert _git(packaged.trusted, "show-ref") == refs
     _assert_still_held(packaged)
 
@@ -363,7 +502,7 @@ def test_publish_routes_only_after_proving_exact_pr_is_not_in_merge_queue(
         del remote.merge_state["mergeQueueEntry"]
     refs = _git(packaged.trusted, "show-ref")
 
-    assert native_publication.main(_approval(packaged, prepared)) == 1
+    assert native_publication.main(_approval(packaged.db, prepared)) == 1
     assert remote.guard_reads > 0
     assert not remote.writes
     assert _git(packaged.trusted, "show-ref") == refs
@@ -385,7 +524,7 @@ def test_publish_rechecks_remote_base_after_the_final_pr_guard(
         return result
 
     monkeypatch.setattr(native_publication, "_github", advance_base_at_final_guard)
-    assert native_publication.main(_approval(packaged, prepared)) == 1
+    assert native_publication.main(_approval(packaged.db, prepared)) == 1
     assert remote.refs["main"] != packaged.base
     assert not remote.writes
     _assert_board_held(packaged)
@@ -396,7 +535,7 @@ def test_approved_publication_routes_the_exact_pr_and_replays_committed_receipt(
 ):
     prepared = _prepare(packaged, capsys)
     remote = _OfflineRemote(monkeypatch, prepared)
-    approval = _approval(packaged, prepared)
+    approval = _approval(packaged.db, prepared)
     status = native_publication.main(approval)
     output = capsys.readouterr()
     assert status == 0, output.err
@@ -417,7 +556,7 @@ def test_approved_publication_routes_the_exact_pr_and_replays_committed_receipt(
     assert json.loads(output.out) == result
     assert (
         native_publication.main(
-            _approval(packaged, prepared, **{"artifact-sha256": "0" * 64})
+            _approval(packaged.db, prepared, **{"artifact-sha256": "0" * 64})
         )
         == 1
     )
@@ -432,6 +571,10 @@ def test_approved_publication_routes_the_exact_pr_and_replays_committed_receipt(
             "SELECT broker_number, broker_phase FROM native_retired_jobs WHERE task_id = ?",
             (_TASK,),
         ).fetchone() == (3, "packaged")
+        assert conn.execute(
+            "SELECT head_sha, pr_url FROM native_publication_receipts WHERE task_id = ?",
+            (_TASK,),
+        ).fetchone() == (head, remote.url)
         assert conn.execute(
             "SELECT count(*) FROM task_activity WHERE task_id = ? AND action = 'native_publication'",
             (_TASK,),
