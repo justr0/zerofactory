@@ -237,6 +237,26 @@ def restart_job(initialized_db, tmp_path, monkeypatch, request):
             with closing(sqlite3.connect(db)) as conn:
                 conn.executescript(migration.read_text(encoding="utf-8"))
 
+    database_targets = (str(db), f"{db} (deleted)")
+
+    def database_fds():
+        # In-process runner tests share pytest's descriptors. Inventory only
+        # this fixture's database so unrelated threads closing fds cannot
+        # invalidate the CLI's binding of the real pin and SQLite descriptors.
+        fds = {}
+        with os.scandir("/proc/self/fd") as entries:
+            for entry in entries:
+                try:
+                    target = os.readlink(entry.path)
+                except FileNotFoundError:
+                    continue
+                if target in database_targets:
+                    fd = int(entry.name)
+                    fds[fd] = os.fstat(fd)
+        return fds
+
+    monkeypatch.setattr(native_intake, "_regular_fds", database_fds)
+
     job_dir = tmp_path / "job"
     job_dir.mkdir(mode=0o700)
     workspace, state, cgroup = locations = (
@@ -888,7 +908,7 @@ def test_scheduler_rechecks_path_resolution_before_committing_launch_intent(
 def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
     restart_job, monkeypatch, expired
 ):
-    db, task, _, state, enroll = restart_job
+    db, task, incarnation, state, enroll = restart_job
     enroll("queued")
     clock = 100
     launches = []
@@ -903,6 +923,22 @@ def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
         issued = lane._job(conn, task)
         legacy_tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
     held = ("held", "managed_workspace_overlap", 0, 0)
+    deadline = issued["runner_start_deadline_ns"]
+    managed_root = Path(os.environ["ZEROFACTORY_WORKSPACES_DIR"])
+    assert f"--start-deadline-ns={deadline}" in command
+    assert f"--managed-root={managed_root}" in command
+    assert f"--incarnation={incarnation}" in command
+
+    def run_issued():
+        with closing(lane._connect(db)) as conn:
+            lane._run(
+                conn,
+                db,
+                task,
+                incarnation=incarnation,
+                managed_root=managed_root,
+                start_deadline_ns=deadline,
+            )
 
     def verify(unit, keeper):
         nonlocal clock
@@ -913,7 +949,7 @@ def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
             assert lock is None
         monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(state.parent))
         if expired:
-            clock = issued["runner_start_deadline_ns"]
+            clock = deadline
         assert _tick_native(db) == 0
         # Read the scheduler's committed write while the original runner
         # still holds the lock, not after the runner unwinds.
@@ -923,9 +959,9 @@ def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
     monkeypatch.setattr(
         lane, "_ticket", lambda *a, **k: pytest.fail("overlapping runner called broker")
     )
-    _run_scheduled_native(command)
+    run_issued()
     assert _tick_native(db) == 0
-    _run_scheduled_native(command)
+    run_issued()
     assert launches == [command]
     assert _job_outcome(db, task) == held
     with closing(lane._connect(db)) as conn:

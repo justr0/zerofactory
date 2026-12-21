@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from dashboard.db import get_db_conn
+from tests.conftest import fake_home_env
 
 
 @pytest.fixture
@@ -136,10 +137,13 @@ def test_approved_spec_keeps_egm_membership(api_client, spec_gate):
 
 
 @contextmanager
-def _worker_execution(monkeypatch):
+def _worker_execution(monkeypatch, tmp_path):
     from dispatcher.worker_handoff import EXECUTION_ID_ENV
 
     with monkeypatch.context() as worker:
+        # Keep the default ~/.hermes lookup isolated without selecting a profile.
+        for key, value in fake_home_env(tmp_path).items():
+            worker.setenv(key, value)
         worker.delenv("HERMES_PROFILE", raising=False)
         worker.delenv("HERMES_HOME", raising=False)
         worker.setenv(EXECUTION_ID_ENV, "b" * 32)
@@ -147,10 +151,10 @@ def _worker_execution(monkeypatch):
 
 
 def test_execution_context_preserves_ordinary_approval_attribution(
-    api_client, create_task, monkeypatch
+    api_client, create_task, monkeypatch, tmp_path
 ):
     task_id, url = create_task("Ordinary triage", status="triage", assignee="human")
-    with _worker_execution(monkeypatch):
+    with _worker_execution(monkeypatch, tmp_path):
         _post(api_client, f"{url}/approve", actor="user")
     approved = _persisted_task(task_id)
     assert (approved["status"], approved["assignee"]) == ("todo", "zf-builder")
@@ -2120,14 +2124,14 @@ def test_task_grill_with_docs_triage_and_interview_reply(api_client, create_task
 
 @pytest.mark.parametrize("egm", [False, True], ids=["grill", "egm"])
 def test_execution_context_cannot_answer_egm_interview(
-    api_client, create_task, monkeypatch, egm
+    api_client, create_task, monkeypatch, tmp_path, egm
 ):
     task_id, url = create_task("Pending interview", status="triage", assignee="human")
     reply_url = f"{url}/interview-reply"
     _set_block_reason(task_id, None, {"egm": egm, "awaiting_interview": True})
     before = _task_snapshot(api_client, task_id, url)
     payload = {"selection": "Use stable keys", "advance": False}
-    with _worker_execution(monkeypatch):
+    with _worker_execution(monkeypatch, tmp_path):
         result = api_client.post(reply_url, json=payload)
         if egm:
             assert result.status_code == 403
