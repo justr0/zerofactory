@@ -332,6 +332,20 @@ change. An unconfirmed build or packaging outcome stays on human hold; host
 reboot recovery is not supported. Cancellation still requires an explicit
 broker drain, and retirement still requires proof of a drained terminal result.
 
+If the dispatcher cannot resolve a pending or queued native task's managed
+workspace path, that task goes on human hold
+(`managed_workspace_resolution_failed`). Any recorded intent is preserved;
+unrelated work continues.
+
+Before applying migration 0006, stop and quiesce all prior-version
+dispatchers, native runners, and `prepare` and `publish` invocations.
+The migration atomically fences the old runner's `starting` → `running`
+transition and the old publisher before it can perform remote operations.
+Publication receipts committed before migration remain available to the current
+publisher. Continue native work only with current executables. Do not roll
+back native writers against the migrated board or reverse the migration in
+place. Leave unconfirmed attempts on human hold rather than retrying them.
+
 The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
 still uses a detached runner without the separate systemd service. Intake
 does not create tasks, sweep holds, release legacy work, publish packages,
@@ -364,6 +378,7 @@ Publication still requires exact-artifact approval. For the designated review
 of a published native package, dispatch records its single launch attempt
 before provisioning a separate fresh checkout in that same dispatch. A failed
 or interrupted attempt is not resumed, and the checkout is never reused.
+Older review workers can safely defer under the legacy checkout guard.
 
 ```mermaid
 flowchart TD

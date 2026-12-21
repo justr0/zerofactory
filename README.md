@@ -190,6 +190,7 @@ packages through its own broker, which seals and drains the builder before
 admitting the packager. Publication still requires explicit approval of the
 exact artifact. The published PR's designated reviewer gets one launch
 attempt in a separately provisioned fresh checkout, never a retry in place.
+Older review workers can safely defer under the legacy checkout guard.
 
 ### Standalone dashboard and external worker adapter
 
@@ -414,6 +415,21 @@ The restarted dispatcher checks that attempt without launching another. If the
 runner or keeper is interrupted, or the boot changes, the dispatcher does not
 retry the job. An unconfirmed build or packaging outcome stays on human hold;
 host reboot recovery is not supported.
+
+If the dispatcher cannot resolve a pending or queued native task's managed
+workspace path, it places that task on human hold
+(`managed_workspace_resolution_failed`), preserves any recorded intent, and
+continues processing unrelated work.
+
+**Migration 0006 is a one-way cutover for native writers.** Stop all
+prior-version dispatchers, native runners, and `prepare` and `publish`
+invocations and make sure they are quiescent before applying the migration.
+It atomically prevents old runners from entering `running` and blocks the old
+publisher before remote operations. The current publisher can still use
+publication receipts committed before migration. Use only the current
+executables to continue native work on the migrated board. Do not roll back
+native writers, reverse the migration in place, or retry unconfirmed attempts;
+leave them on human hold.
 
 If intake explicitly reports `another native reservation is in progress`,
 it is safe to rerun the exact original command on the same boot. If intake

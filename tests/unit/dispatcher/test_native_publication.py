@@ -3,9 +3,11 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -24,6 +26,7 @@ from tests.unit.test_native_pipeline import _git, _state
 from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
 
 
+_DEPLOYED_RELEASE = "94d7fca250cacf831552aa4f20cfd9c0a6f05c82"
 _TASK = "native"
 _REPOSITORY = "example/native-publication"
 _REMOTE = f"https://github.com/{_REPOSITORY}.git"
@@ -206,7 +209,70 @@ def test_fresh_publication_requires_0006_before_side_effects(
         assert conn.execute("SELECT 1 FROM native_publications").fetchone() is None
 
 
-def test_committed_publication_replays_with_0006_pending(legacy_packaged, capsys):
+def _load_deployed_module(name):
+    root = Path(__file__).resolve().parents[3]
+    path = f"dispatcher/{name}.py"
+    # Read the exact deployed code from local objects, without checkout or fetch.
+    source = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "--no-replace-objects",
+            "-c",
+            "protocol.allow=never",
+            "show",
+            f"{_DEPLOYED_RELEASE}:{path}",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=10,
+    ).stdout
+    module = ModuleType(f"dispatcher._deployed_{name}")
+    module.__package__ = "dispatcher"
+    module.__file__ = str(root / path)
+    exec(compile(source, f"{_DEPLOYED_RELEASE}:{path}", "exec"), module.__dict__)
+    return module
+
+
+def test_deployed_publish_refuses_migrated_db_before_side_effects(
+    legacy_packaged, monkeypatch
+):
+    db, approved = legacy_packaged
+    deployed = _load_deployed_module("native_publication")
+    deployed.lane = _load_deployed_module("native_lane")
+
+    def unexpected_operation(*args, **kwargs):
+        pytest.fail("deployed publisher advanced past its database preflight")
+
+    for name in ("_snapshot", "_git", "_github", "_remote_head", "_push"):
+        monkeypatch.setattr(deployed, name, unexpected_operation)
+    monkeypatch.setattr(deployed.lane, "_pipeline", unexpected_operation)
+    args = SimpleNamespace(
+        action="publish",
+        repo_alias="native",
+        task=_TASK,
+        base=approved["base"],
+        head=approved["head"],
+        artifact_sha256=approved["artifact_sha256"],
+        destination=approved["repo"],
+        base_branch=approved["target_branch"],
+    )
+
+    with closing(deployed.lane._connect(db)) as conn:
+        run_migrations(conn)
+        with pytest.raises(deployed.lane.LaneRefused, match="requires migration 0005"):
+            deployed._run(conn, db, args)
+        task = conn.execute(
+            "SELECT status, assignee, pr_url FROM tasks WHERE id = ?", (_TASK,)
+        ).fetchone()
+        assert tuple(task) == ("blocked", "human", None)
+        assert conn.execute("SELECT 1 FROM native_retired_jobs").fetchone() is None
+        assert conn.execute("SELECT 1 FROM native_publications").fetchone() is None
+    assert _phases(db, _TASK) == {_TASK: "packaged"}
+
+
+def test_committed_publication_replays_before_and_after_0006(legacy_packaged, capsys):
     db, approved = legacy_packaged
     branch = f"task/{_TASK}"
     pr_url = f"https://github.com/{_REPOSITORY}/pull/7"
@@ -238,6 +304,11 @@ def test_committed_publication_replays_with_0006_pending(legacy_packaged, capsys
             ),
         )
 
+    assert native_publication.main(_approval(db, approved)) == 0
+    assert json.loads(capsys.readouterr().out) == {**approved, "pr_url": pr_url}
+
+    with closing(sqlite3.connect(db)) as conn:
+        run_migrations(conn)
     assert native_publication.main(_approval(db, approved)) == 0
     assert json.loads(capsys.readouterr().out) == {**approved, "pr_url": pr_url}
     assert native_publication.main(_approval(db, approved, head="4" * 40)) == 1
@@ -549,6 +620,10 @@ def test_approved_publication_routes_the_exact_pr_and_replays_committed_receipt(
             "SELECT broker_number, broker_phase FROM native_retired_jobs WHERE task_id = ?",
             (_TASK,),
         ).fetchone() == (3, "packaged")
+        assert conn.execute(
+            "SELECT head_sha, pr_url FROM native_publication_receipts WHERE task_id = ?",
+            (_TASK,),
+        ).fetchone() == (head, remote.url)
         assert conn.execute(
             "SELECT count(*) FROM task_activity WHERE task_id = ? AND action = 'native_publication'",
             (_TASK,),

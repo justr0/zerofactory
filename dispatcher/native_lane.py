@@ -36,6 +36,7 @@ _RUNNER_START_GRACE_NS = 30_000_000_000
 _RUNNER_START_MIGRATION = "0006_native_runner_start_intent"
 _RUNNER_LOCK_TOKEN_BYTES = 16
 _RUNNER_LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
+_MANAGED_WORKSPACE_RESOLUTION_FAILED = "managed_workspace_resolution_failed"
 _RunnerLockIdentity = tuple[int, int, bytes | None]
 _DRAINED_PHASES = {
     (3, "packaged"): "packaged",
@@ -164,6 +165,17 @@ def _managed_workspace_overlap(job: sqlite3.Row, managed: Path) -> bool:
     return False
 
 
+def _managed_workspace_refusal(job: sqlite3.Row, managed: Path | None) -> str | None:
+    try:
+        if managed is None:
+            managed = _managed_root()
+        if _managed_workspace_overlap(job, managed):
+            return "managed_workspace_overlap"
+    except (OSError, RuntimeError):
+        return _MANAGED_WORKSPACE_RESOLUTION_FAILED
+    return None
+
+
 def _current_start(conn, db, db_info, job, state, lock, expected=None) -> bool:
     _check_runner_lock(job["state"], state, lock, expected)
     if not os.path.samestat(db.lstat(), db_info):
@@ -230,8 +242,8 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed) -> None:
                     with _runner_keeper(state, broker), _write(conn):
                         if not _current_start(conn, db, db_info, job, state, lock):
                             return
-                        if _managed_workspace_overlap(job, managed):
-                            _hold_starting(conn, job, "managed_workspace_overlap")
+                        if reason := _managed_workspace_refusal(job, managed):
+                            _hold_starting(conn, job, reason)
                             return
                         lock_identity = _prepare_runner_lock(job["state"], state, lock)
                         device, inode, token = lock_identity
@@ -345,23 +357,26 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
                 "scheduler connection does not identify the supplied native lane database"
             )
         db_info = db.lstat()
-        managed = _managed_root() if phase != "running" else None
-        if phase == "starting" and _managed_workspace_overlap(job, managed):
-            # Revoke admission under the same writer lock used to admit the
-            # runner, independently of flock. This proves no drain.
-            _hold_starting(conn, job, "managed_workspace_overlap")
-            return 0
+        if phase != "running":
+            try:
+                managed = _managed_root()
+            except (OSError, RuntimeError):
+                reason = _MANAGED_WORKSPACE_RESOLUTION_FAILED
+            else:
+                reason = _managed_workspace_refusal(job, managed)
+            if phase == "starting" and reason is not None:
+                # Revoke admission under the same writer lock used to admit the
+                # runner, independently of flock. This proves no drain.
+                _hold_starting(conn, job, reason)
+                return 0
         if phase == "queued":
-            overlap = _managed_workspace_overlap(job, managed)
-            next_phase, reason = (
-                ("held", "managed_workspace_overlap") if overlap else ("starting", None)
-            )
+            next_phase = "held" if reason is not None else "starting"
             updated = conn.execute(
                 "UPDATE native_jobs SET phase = ?, reason = ? WHERE task_id = ? "
                 "AND incarnation = ? AND phase = 'queued' AND cancel_requested = 0",
                 (next_phase, reason, task, incarnation),
             )
-            if overlap or not updated.rowcount:
+            if reason is not None or not updated.rowcount:
                 return 0
             claimed = 1
             job = _job(conn, task)
@@ -1325,20 +1340,20 @@ def _run(
                 if launch_boot != broker.get("boot_id"):
                     return
                 keeper = stack.enter_context(_runner_keeper(state, broker))
-            managed = managed_root if managed_root is not None else _managed_root()
             with _write(conn):
                 _check_runner_lock(job["state"], state, lock, lock_identity)
                 if not current_attempt():
                     return
-                if _managed_workspace_overlap(job, managed):
-                    _hold_starting(conn, job, "managed_workspace_overlap")
+                if reason := _managed_workspace_refusal(job, managed_root):
+                    _hold_starting(conn, job, reason)
                     return
                 check_binding()
                 if pending_start and not start_remaining():
                     return
                 if not conn.execute(
-                    "UPDATE native_jobs SET phase = 'running' WHERE task_id = ? "
-                    "AND incarnation = ? AND phase = 'starting' AND cancel_requested = 0 "
+                    "UPDATE native_jobs SET phase = 'running', runner_admission_version = 1 "
+                    "WHERE task_id = ? AND incarnation = ? AND phase = 'starting' "
+                    "AND cancel_requested = 0 AND runner_admission_version = 0 "
                     "AND runner_start_deadline_ns IS ?",
                     (task, incarnation, deadline),
                 ).rowcount:
@@ -1473,11 +1488,12 @@ def _archive_native_job(
         "INSERT INTO native_retired_jobs (task_id, board_slug, workspace, "
         "state, cgroup, incarnation, generation, builder_argv, check_argv, "
         "phase, cancel_requested, drained, reason, created_at, "
-        "runner_start_deadline_ns, runner_start_lock, broker_number, broker_phase, retired_at) "
+        "runner_start_deadline_ns, runner_start_lock, runner_admission_version, "
+        "broker_number, broker_phase, retired_at) "
         "VALUES (:task_id, :board_slug, :workspace, :state, :cgroup, :incarnation, "
         ":generation, :builder_argv, :check_argv, :phase, :cancel_requested, "
         ":drained, :reason, :created_at, :runner_start_deadline_ns, :runner_start_lock, "
-        ":broker_number, :broker_phase, :retired_at)",
+        ":runner_admission_version, :broker_number, :broker_phase, :retired_at)",
         {
             **dict(job),
             "broker_number": broker_number,

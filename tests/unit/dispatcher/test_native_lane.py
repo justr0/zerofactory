@@ -331,6 +331,20 @@ def _launch_deadline(db, task):
         return lane._job(conn, task)["runner_start_deadline_ns"]
 
 
+def _fail_managed_resolve(monkeypatch, path, error):
+    resolve = Path.resolve
+    failures = []
+
+    def resolve_or_fail(candidate, *, strict=False):
+        if candidate == path and not strict:
+            failures.append(candidate)
+            raise error("managed path cannot be resolved")
+        return resolve(candidate, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_or_fail)
+    return failures
+
+
 @pytest.mark.parametrize("supervised", [True, False], ids=["intake", "manual"])
 def test_starting_runner_uses_the_authenticated_pin_and_rejects_stale_incarnation(
     restart_job, monkeypatch, supervised
@@ -345,6 +359,9 @@ def test_starting_runner_uses_the_authenticated_pin_and_rejects_stale_incarnatio
         nonlocal clock
         actions.append(action)
         if action == "dispatch":
+            with closing(lane._connect(db)) as conn:
+                job = lane._job(conn, task)
+                assert (job["phase"], job["runner_admission_version"]) == ("running", 1)
             # The start deadline must not revoke an admitted runner's package.
             clock += lane._RUNNER_START_GRACE_NS
         number, phase = {
@@ -489,7 +506,8 @@ def test_starting_launch_outcome_preserves_possible_admission(
             # The original runner can win before this caller sees a failure.
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(
-                    "UPDATE native_jobs SET phase = 'running' WHERE task_id = ?",
+                    "UPDATE native_jobs SET phase = 'running', runner_admission_version = 1 "
+                    "WHERE task_id = ?",
                     (task,),
                 )
         if uncertain:
@@ -766,6 +784,106 @@ def test_managed_overlap_is_held_without_a_starting_reservation(
     assert _launch_deadline(db, task) is None
 
 
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+@pytest.mark.parametrize("pending", [False, True], ids=["queued", "pending"])
+@pytest.mark.parametrize("source", ["bound-path", "managed-root"])
+def test_scheduler_holds_unresolvable_native_job_without_aborting_cycles(
+    restart_job, monkeypatch, error, pending, source
+):
+    db, task, incarnation, state, enroll = restart_job
+    enroll("queued")
+    launches = []
+    monkeypatch.setattr(lane.time, "monotonic_ns", lambda: 100)
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    if pending:
+        assert _tick_native(db) == 1
+    with closing(lane._connect(db)) as conn:
+        selected = dict(lane._job(conn, task))
+        legacy_tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+    assert (selected["runner_start_deadline_ns"] is not None) == pending
+    assert (selected["runner_start_lock"] is not None) == pending
+
+    if source == "bound-path":
+        # Fail the overlap check, not the strict runner pin validation.
+        failed_path = Path(selected["workspace"])
+    else:
+        # The scheduler path snapshot has already resolved its configured root.
+        # Fail native-lane root acquisition inside that cycle.
+        failed_path = state.parent / "unresolvable-root"
+    failures = _fail_managed_resolve(monkeypatch, failed_path, error)
+    if source == "managed-root":
+        monkeypatch.setattr(lane, "_managed_root", failed_path.resolve)
+
+    with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
+        assert lock is not None
+        # The refusal must happen even while the outstanding runner owns flock.
+        assert _cycle(db).get("native_claimed", 0) == 0
+
+    expected = {
+        **selected,
+        "phase": "held",
+        "reason": "managed_workspace_resolution_failed",
+    }
+    with closing(lane._connect(db)) as conn:
+        assert dict(lane._job(conn, task)) == expected
+        assert (
+            conn.execute("SELECT * FROM tasks ORDER BY id").fetchall() == legacy_tasks
+        )
+        if pending:
+            monkeypatch.setattr(
+                lane,
+                "_ticket",
+                lambda *a, **k: pytest.fail("refused runner called broker"),
+            )
+            lane._run(
+                conn,
+                db,
+                task,
+                incarnation=incarnation,
+                start_deadline_ns=selected["runner_start_deadline_ns"],
+            )
+    assert _cycle(db).get("native_claimed", 0) == 0
+    assert failures == [failed_path]
+    assert len(launches) == int(pending)
+    with closing(lane._connect(db)) as conn:
+        assert dict(lane._job(conn, task)) == expected
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+def test_scheduler_rechecks_path_resolution_before_committing_launch_intent(
+    restart_job, monkeypatch, error
+):
+    db, task, _, _, enroll = restart_job
+    enroll("queued")
+    managed = Path(os.environ["ZEROFACTORY_WORKSPACES_DIR"])
+
+    def verify(unit, keeper):
+        _fail_managed_resolve(monkeypatch, managed, error)
+
+    monkeypatch.setattr(native_intake_systemd, "verify", verify)
+    monkeypatch.setattr(
+        native_intake_systemd,
+        "launch_runner",
+        lambda *a, **k: pytest.fail("unsafe send"),
+    )
+
+    assert _tick_native(db) == 1
+    assert _job_outcome(db, task) == (
+        "held",
+        "managed_workspace_resolution_failed",
+        0,
+        0,
+    )
+    with closing(lane._connect(db)) as conn:
+        job = lane._job(conn, task)
+        assert job["runner_start_deadline_ns"] is None
+        assert job["runner_start_lock"] is None
+    assert _tick_native(db) == 0
+
+
 @pytest.mark.parametrize("expired", [False, True], ids=["unexpired", "expired"])
 def test_scheduler_parks_overlapping_pending_runner_while_it_holds_the_lock(
     restart_job, monkeypatch, expired
@@ -847,6 +965,46 @@ def test_starting_runner_rechecks_the_scheduler_managed_root(
     )
     _run_scheduled_native(command)
     assert _job_outcome(db, task) == ("held", "managed_workspace_overlap", 0, 0)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+@pytest.mark.parametrize("supervised", [False, True], ids=["manual", "intake"])
+def test_runner_holds_exact_start_when_managed_root_cannot_resolve(
+    restart_job, monkeypatch, error, supervised
+):
+    db, task, _, _, enroll = restart_job
+    enroll("queued", supervised=supervised)
+    launches = []
+    monkeypatch.setattr(lane.time, "monotonic_ns", lambda: 100)
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    monkeypatch.setattr(lane, "_spawn_runner", launches.append)
+    assert _tick_native(db) == 1
+    (command,) = launches
+    if not supervised:
+        # Exercise the manual runner's fallback to resolving the configured root.
+        command = [arg for arg in command if not arg.startswith("--managed-root=")]
+    with closing(lane._connect(db)) as conn:
+        selected = dict(lane._job(conn, task))
+    managed = Path(os.environ["ZEROFACTORY_WORKSPACES_DIR"])
+    failures = _fail_managed_resolve(monkeypatch, managed, error)
+    monkeypatch.setattr(
+        lane,
+        "_ticket",
+        lambda *a, **k: pytest.fail("unresolvable runner called broker"),
+    )
+
+    _run_scheduled_native(command)
+    _run_scheduled_native(command)
+    assert failures == [managed]
+    with closing(lane._connect(db)) as conn:
+        assert dict(lane._job(conn, task)) == {
+            **selected,
+            "phase": "held",
+            "reason": "managed_workspace_resolution_failed",
+        }
 
 
 @pytest.mark.parametrize("outcome", ["admitted", "expired", "cancelled"])
@@ -1289,7 +1447,11 @@ def test_cancel_loses_to_an_exact_durable_package(initialized_db, provisioned):
         # Model a runner that has claimed the board job but not recorded its
         # terminal result. Let the real broker build and package the checkout.
         conn.execute(
-            "UPDATE native_jobs SET phase = 'running' WHERE task_id = 'native'"
+            "UPDATE native_jobs SET phase = 'starting' WHERE task_id = 'native'"
+        )
+        conn.execute(
+            "UPDATE native_jobs SET phase = 'running', runner_admission_version = 1 "
+            "WHERE task_id = 'native'"
         )
     (workspace / ".git/release-builder").touch()
     ticket = _ticket(_state(pipeline))

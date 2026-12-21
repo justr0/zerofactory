@@ -201,7 +201,7 @@ def test_fenced_native_reviewer_running_probe(
         ).fetchone()
         native_lane._archive_native_job(conn, job, 3, "packaged")
         conn.execute(
-            "INSERT INTO native_publications (task_id, board_slug, repo_alias, "
+            "INSERT INTO native_publication_receipts (task_id, board_slug, repo_alias, "
             "repository, target_branch, task_branch, base_sha, head_sha, artifact_sha256, pr_url) "
             "VALUES (?, ?, 'review', ?, 'main', ?, ?, ?, ?, ?)",
             (

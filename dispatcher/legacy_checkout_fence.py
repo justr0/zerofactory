@@ -100,13 +100,18 @@ def activate() -> Path:
     return marker
 
 
-def native_review_tasks(cursor: sqlite3.Cursor) -> frozenset[str]:
-    if (
+def _has_publication_reader(cursor: sqlite3.Cursor) -> bool:
+    return (
         cursor.execute(
-            "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'native_publications'"
+            "SELECT 1 FROM main.sqlite_schema WHERE name = 'native_publications' "
+            "AND type IN ('table', 'view')"
         ).fetchone()
-        is None
-    ):
+        is not None
+    )
+
+
+def native_review_tasks(cursor: sqlite3.Cursor) -> frozenset[str]:
+    if not _has_publication_reader(cursor):
         return frozenset()
     return frozenset(
         task_id

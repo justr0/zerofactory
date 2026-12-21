@@ -23,6 +23,7 @@ from native_pipeline import PACKAGE_BUNDLE_NAME
 from native_worker import _BINDING
 
 from . import native_lane as lane
+from .legacy_checkout_fence import _has_publication_reader
 from .scheduler import _review_checkout_fence, _review_poll_snapshot
 from .worktree import _get_board_repos_dir, _validate_worktree_component
 
@@ -633,7 +634,7 @@ def _route(conn, row, job, alias, branch, result, fields, *, current):
             (url, alias, branch, *fields, now, row["id"]),
         )
         conn.execute(
-            "INSERT INTO native_publications (task_id, board_slug, repo_alias, repository, "
+            "INSERT INTO main.native_publication_receipts (task_id, board_slug, repo_alias, repository, "
             "target_branch, task_branch, base_sha, head_sha, artifact_sha256, pr_url) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -661,7 +662,7 @@ def _published(conn, task, alias, args):
         "SELECT publication.*, task.repo_alias AS current_alias, task.branch_name AS current_branch, "
         "task.pr_url AS current_pr, task.board_slug AS current_board, repo.git_url, "
         "repo.target_branch AS current_target, board.automerge "
-        "FROM native_publications AS publication "
+        "FROM main.native_publications AS publication "
         "LEFT JOIN tasks AS task ON task.id = publication.task_id "
         "LEFT JOIN boards AS board ON board.slug = task.board_slug "
         "LEFT JOIN board_repositories AS repo ON repo.board_slug = task.board_slug "
@@ -731,14 +732,18 @@ def _run(conn, db, args):
             "invalid publication approval SHA",
         )
         _require(
-            lane._has_table(conn.cursor(), "native_publications"),
+            _has_publication_reader(conn.cursor()),
             "publication requires migration 0005",
         )
         if (receipt := _published(conn, task, alias, args)) is not None:
             return receipt
     # Both actions finalize the broker. Only a committed receipt is read-only.
     _require(
-        lane._runner_admission_ready(conn),
+        lane._runner_admission_ready(conn)
+        and (
+            not publishing
+            or lane._has_table(conn.cursor(), "native_publication_receipts")
+        ),
         "native publication requires database migration 0006",
     )
     snapshot = _snapshot(conn, task, alias)

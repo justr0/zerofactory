@@ -121,7 +121,7 @@ def publication(initialized_db, git_repo, tmp_path, monkeypatch):
             (_ALIAS, _BRANCH, _PR, _TASK),
         )
         conn.execute(
-            "INSERT INTO native_publications (task_id, board_slug, repo_alias, "
+            "INSERT INTO native_publication_receipts (task_id, board_slug, repo_alias, "
             "repository, target_branch, task_branch, base_sha, head_sha, artifact_sha256, pr_url) "
             "VALUES (?, ?, ?, ?, 'main', ?, ?, ?, ?, ?)",
             (_TASK, _BOARD, _ALIAS, _REPOSITORY, _BRANCH, base, head, "a" * 64, _PR),
@@ -441,7 +441,7 @@ def test_fenced_native_review_never_reuses_a_failed_git_add(
                 # supported mutation of the production publication table.
                 conn.execute("DROP TRIGGER native_publications_no_update")
                 conn.execute(
-                    "UPDATE native_publications SET artifact_sha256 = ? WHERE task_id = ?",
+                    "UPDATE native_publication_receipts SET artifact_sha256 = ? WHERE task_id = ?",
                     ("b" * 64, _TASK),
                 )
         rebound = publication.task()
