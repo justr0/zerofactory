@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux 
 
 _UNIT = "zerofactory-native-intake-0123456789abcdef0123456789abcdef.service"
 _BOOT = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+_INCARNATION = "0123456789abcdef0123456789abcdef"
 _START = [
     "/usr/bin/systemd-run",
     "--user",
@@ -29,6 +30,173 @@ _START = [
     "--expand-environment=no",
     "--",
 ]
+
+
+def test_runner_launch_preserves_literal_arguments_and_isolates_environment(
+    tmp_path, monkeypatch
+):
+    cwd = tmp_path / 'working %n %% %Q="${HOME}"\\\n '
+    cwd.mkdir()
+    args = ["", "two words", "${HOME}", "%n", "%%", "%Q", ";", '"\n\\', "--"]
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        "import json, os, sys; "
+        "print(json.dumps([os.getcwd(), sys.argv[1:], dict(os.environ)]))",
+        *args,
+    ]
+    environment = {
+        "HOME": "/nonexistent",
+        "LC_ALL": "C",
+        "VALUE": 'prefix=$HOME %Q %%\n"\\',
+        "XDG_RUNTIME_DIR": "/runner-only",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/runner-only/bus",
+    }
+    real_run = subprocess.run
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/dispatcher/runtime")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dispatcher/bus")
+    monkeypatch.setenv("LD_PRELOAD", "/do-not-forward.so")
+    monkeypatch.setenv("SYSTEMD_BUS_ADDRESS", "unix:path=/do-not-forward")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
+    launches = []
+
+    def systemd(argv, **kwargs):
+        options = argv[: argv.index("--")]
+        assert options == [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--quiet",
+            "--no-ask-password",
+            "--collect",
+            f"--unit=zerofactory-native-runner-{_INCARNATION}.service",
+            "--description=ZeroFactory native runner",
+            "--job-mode=fail",
+            "--property=Type=exec",
+            "--property=Restart=no",
+            "--property=KillMode=control-group",
+            "--property=TimeoutStartSec=8s",
+            "--property=UMask=0077",
+            "--property=StandardOutput=null",
+            "--property=StandardError=null",
+            "--expand-environment=no",
+        ]
+        assert kwargs["env"] == {
+            "LANG": "C",
+            "XDG_RUNTIME_DIR": "/dispatcher/runtime",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dispatcher/bus",
+        }
+        program = argv[len(options) + 1 :]
+        assert program[0] == "/usr/bin/env"
+        result = real_run(
+            program,
+            env={"SERVICE_MANAGER_VALUE": "do-not-forward"},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        )
+        assert json.loads(result.stdout) == [str(cwd.resolve()), args, environment]
+        launches.append(options)
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    keeper.launch_runner(_INCARNATION, command, cwd=cwd, environment=environment)
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize("session_bus", [None, "unix:path=/dispatcher/bus"])
+def test_runner_launch_finds_user_manager_without_runtime_directory(
+    tmp_path, monkeypatch, session_bus
+):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    if session_bus is None:
+        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+        expected = {"LANG": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"}
+    else:
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", session_bus)
+        expected = {"LANG": "C", "DBUS_SESSION_BUS_ADDRESS": session_bus}
+
+    def systemd(argv, *, env, **kwargs):
+        assert env == expected
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    keeper.launch_runner(_INCARNATION, ["/usr/bin/true"], cwd=tmp_path, environment={})
+
+
+@pytest.mark.parametrize(
+    ("incarnation", "command", "cwd", "environment"),
+    [
+        (_INCARNATION.upper(), ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION + "\n", ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION + ".service", ["/usr/bin/true"], Path("/safe"), {}),
+        (_INCARNATION, ["--help"], Path("/safe"), {}),
+        (_INCARNATION, ["/dir=other/run"], Path("/safe"), {}),
+        (_INCARNATION, ["/usr/bin/true"], Path("relative"), {}),
+        (_INCARNATION, ["/usr/bin/true", "nul\0byte"], Path("/safe"), {}),
+        (_INCARNATION, ["/usr/bin/true"], Path("/safe"), {"NAME=BAD": "1"}),
+    ],
+)
+def test_invalid_runner_launch_never_contacts_manager(
+    monkeypatch, incarnation, command, cwd, environment
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid launch reached the user systemd manager")
+
+    monkeypatch.setattr(keeper.subprocess, "run", unexpected)
+    with pytest.raises(keeper.LaneRefused, match="invalid"):
+        keeper.launch_runner(incarnation, command, cwd=cwd, environment=environment)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error", "message"),
+    [
+        pytest.param(
+            FileNotFoundError(),
+            keeper.LaneRefused,
+            "cannot execute systemd-run",
+            id="client-missing",
+        ),
+        pytest.param(
+            subprocess.CalledProcessError(1, "/usr/bin/systemd-run"),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="manager-unavailable",
+        ),
+        pytest.param(
+            subprocess.CalledProcessError(
+                1, "/usr/bin/systemd-run", stderr=b"Unit already exists"
+            ),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="foreign-unit",
+        ),
+        pytest.param(
+            subprocess.TimeoutExpired("/usr/bin/systemd-run", 10),
+            keeper.RunnerLaunchUnconfirmed,
+            "cannot confirm native runner start",
+            id="unconfirmed-acceptance",
+        ),
+    ],
+)
+def test_runner_launch_does_not_retry_or_mutate_a_unit_after_failure(
+    tmp_path, monkeypatch, failure, error, message
+):
+    launches = []
+
+    def systemd(argv, *, check, stdin, stdout, stderr, timeout, **kwargs):
+        assert check and 0 < timeout <= 10
+        assert stdin == stdout == stderr == subprocess.DEVNULL
+        launches.append(argv[0])
+        raise failure
+
+    monkeypatch.setattr(keeper.subprocess, "run", systemd)
+    with pytest.raises(error, match=message) as refused:
+        keeper.launch_runner(
+            _INCARNATION, ["/usr/bin/true"], cwd=tmp_path, environment={}
+        )
+    assert type(refused.value) is error
+    assert launches == ["/usr/bin/systemd-run"]
 
 
 @pytest.mark.parametrize(

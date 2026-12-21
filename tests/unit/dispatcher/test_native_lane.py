@@ -13,13 +13,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from dispatcher import fcntl
-from dispatcher.native_lane import native_phases
+from dispatcher import fcntl, native_intake, native_intake_systemd
+from dispatcher import native_lane as lane
 from dispatcher.scheduler import run_dispatch_cycle
 from native_broker_registry import _read_owner, _registry, _workspace_key
 from native_pipeline import _RECEIPT
 from tests.unit.dispatcher.native_lane_wait import wait_for_package
 from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
+from tests.unit.test_native_worker import _populated
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
 from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
 
@@ -175,7 +176,7 @@ def _native_admin(db, task_id, action):
 def _phases(db, *task_ids):
     with closing(sqlite3.connect(db)) as conn:
         conn.row_factory = sqlite3.Row
-        return native_phases(conn.cursor(), task_ids)
+        return lane.native_phases(conn.cursor(), task_ids)
 
 
 def _cycle(db):
@@ -202,8 +203,285 @@ def _read_json(response):
     return response.json()
 
 
+def _wait_for_builder(db, cgroup):
+    deadline = time.monotonic() + _TIMEOUT
+    while not _populated(cgroup):
+        assert time.monotonic() < deadline, _phases(db, "native")
+        time.sleep(0.02)
+
+
+@pytest.fixture
+def restart_job(initialized_db, tmp_path, monkeypatch):
+    """Use real private pins, SQLite, and locks without touching user services."""
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("native dispatch requires an unprivileged Linux user")
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_DISPATCH", "1")
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(tmp_path / "legacy"))
+    registry_path = tmp_path.joinpath(*lane._pins._REGISTRY_PARTS)
+    monkeypatch.setattr(lane._pins, "_registry_path", lambda: registry_path)
+
+    db = initialized_db.resolve()
+    job_dir = tmp_path / "job"
+    job_dir.mkdir(mode=0o700)
+    workspace, state, cgroup = locations = (
+        tmp_path / "checkout",
+        job_dir / native_intake._STATE,
+        tmp_path / "cg",
+    )
+    for path in locations:
+        path.mkdir(mode=0o700)
+
+    task, incarnation, intake_id = "native", "a" * 32, "b" * 32
+
+    def identity(path):
+        info = path.stat()
+        return [info.st_dev, info.st_ino]
+
+    def enroll(phase, *, supervised=True):
+        paths = list(map(str, locations))
+        board_owner = lane._owner(db, task, incarnation)
+        broker_owner = {
+            "version": 1,
+            "mode": "pipeline",
+            "boot_id": native_intake_systemd.boot_id(),
+            "locations": paths,
+            **{
+                label: [str(path), *identity(path)]
+                for label, path in zip(("workspace", "state", "cgroup"), locations)
+            },
+        }
+        if supervised:
+            broker_owner["intake_id"] = intake_id
+            with lane._state_dir(job_dir) as fd:
+                native_intake._save(
+                    fd,
+                    native_intake._KEEPER,
+                    {
+                        "unit": f"zerofactory-native-intake-{intake_id}.service",
+                        "job_dir": str(job_dir),
+                        "job_dir_inode": identity(job_dir),
+                        "cgroup": str(cgroup),
+                        "cgroup_inode": identity(cgroup),
+                    },
+                )
+        with lane._state_dir(state) as fd, lane._runner_lock(fd) as lock:
+            assert lock is not None
+            lane._pins._check_owner(fd, board_owner, reserve=True)
+        with lane._pins._registry(create=True) as fd:
+            key = _workspace_key(workspace)
+            lane._pins._check_owner(
+                fd, {**board_owner, "locations": paths}, name=key, reserve=True
+            )
+            lane._pins._check_owner(
+                fd, broker_owner, name=f"broker-{key}", reserve=True
+            )
+        with closing(sqlite3.connect(db)) as conn, conn:
+            _insert_holds(conn, task, "legacy")
+            conn.execute(
+                "INSERT INTO native_jobs (task_id, board_slug, workspace, state, "
+                "cgroup, incarnation, generation, builder_argv, check_argv, phase, created_at) "
+                "VALUES (?, 'test', ?, ?, ?, ?, 1, ?, ?, ?, 1)",
+                (
+                    task,
+                    *paths,
+                    incarnation,
+                    json.dumps(_BUILDER),
+                    json.dumps(_CHECK),
+                    phase,
+                ),
+            )
+
+    return db, task, incarnation, state, enroll
+
+
+def _tick_native(db):
+    with closing(lane._connect(db)) as conn:
+        return lane.tick_native_lane(conn, db)
+
+
+def _job_outcome(db, task):
+    with closing(lane._connect(db)) as conn:
+        job = lane._job(conn, task)
+        return job["phase"], job["reason"], job["drained"], job["cancel_requested"]
+
+
+def _run_scheduled_native(command):
+    assert lane.main(command[command.index("_run") :]) == 0
+
+
+@pytest.mark.parametrize("supervised", [True, False], ids=["intake", "manual"])
+def test_starting_runner_uses_the_authenticated_pin_and_rejects_stale_incarnation(
+    restart_job, monkeypatch, supervised
+):
+    db, task, incarnation, _, enroll = restart_job
+    enroll("starting", supervised=supervised)
+    actions = []
+    launches = []
+
+    def broker(workspace, state, cgroup, action, ticket, argv, *, lock):
+        actions.append(action)
+        number, phase = {
+            "dispatch": (1, "built"),
+            "package": (3, "packaged"),
+            "status": (3, "packaged"),
+        }[action]
+        return incarnation, number, phase
+
+    def start_supervised(job_incarnation, command, **kwargs):
+        assert supervised, "manual enrollment must remain detached"
+        assert job_incarnation == incarnation
+        launches.append(command)
+
+    def start_detached(command, **kwargs):
+        assert not supervised, "automatic intake must survive dispatcher teardown"
+        launches.append(command)
+
+    def verify_keeper(unit, binding):
+        assert supervised, "manual enrollment has no keeper"
+        assert binding["unit"] == unit
+
+    monkeypatch.setattr(native_intake_systemd, "verify", verify_keeper)
+    monkeypatch.setattr(native_intake_systemd, "launch_runner", start_supervised)
+    monkeypatch.setattr(lane.subprocess, "Popen", start_detached)
+    monkeypatch.setattr(lane, "_ticket", broker)
+
+    _tick_native(db)
+    (command,) = launches
+    assert (
+        lane.main(["_run", "--db", str(db), "--task", task, "--incarnation", "f" * 32])
+        == 0
+    )
+    assert _job_outcome(db, task) == ("starting", None, 0, 0)
+    assert actions == []
+
+    _run_scheduled_native(command)
+    assert _job_outcome(db, task) == ("packaged", None, 1, 0)
+    assert actions == ["dispatch", "package", "status"]
+
+
+@pytest.mark.parametrize(
+    ("receipt", "outcome"),
+    [
+        (("a" * 32, 3, "packaged"), ("packaged", None, 1, 0)),
+        (("f" * 32, 3, "packaged"), ("held", "interrupted", 0, 0)),
+        (("a" * 32, 1, "ready"), ("held", "interrupted", 0, 0)),
+        (("a" * 32, 1, "built"), ("held", "interrupted", 0, 0)),
+        (None, ("held", "interrupted", 0, 0)),
+    ],
+)
+def test_restarted_dispatcher_only_reconciles_after_inherited_runner_lock_is_released(
+    restart_job, monkeypatch, receipt, outcome
+):
+    db, task, _, state, enroll = restart_job
+    enroll("running")
+    actions = []
+    commands = []
+
+    def broker(workspace, state, cgroup, action, ticket, argv, *, lock):
+        assert action == "status", f"restart replayed native {action}"
+        actions.append(action)
+        if receipt is None:
+            raise subprocess.TimeoutExpired("native_pipeline", 1)
+        return receipt
+
+    def schedule_poll(command, **kwargs):
+        commands.append(command)
+
+    def restarted_tick():
+        _tick_native(db)
+        if commands:
+            (command,) = commands
+            commands.clear()
+            _run_scheduled_native(command)
+
+    def no_supervised_start(*args, **kwargs):
+        pytest.fail("a running job must not start a supervised builder again")
+
+    monkeypatch.setattr(native_intake_systemd, "launch_runner", no_supervised_start)
+    monkeypatch.setattr(lane.subprocess, "Popen", schedule_poll)
+    monkeypatch.setattr(lane, "_ticket", broker)
+
+    with lane._state_dir(state) as fd, lane._runner_lock(fd) as lock:
+        assert lock is not None
+        # As with a broker inheriting its runner's lock, closing the owner's
+        # FD does not release the flock while another holder remains.
+        inherited = os.dup(lock)
+    try:
+        restarted_tick()
+        assert _job_outcome(db, task) == ("running", None, 0, 0)
+        assert actions == []
+    finally:
+        os.close(inherited)
+
+    restarted_tick()
+    restarted_tick()
+    assert _job_outcome(db, task) == outcome
+    assert actions == ["status"]
+
+
+def test_starting_refuses_automatic_intake_without_its_keeper(restart_job, monkeypatch):
+    db, task, _, state, enroll = restart_job
+    enroll("starting")
+    (state.parent / native_intake._KEEPER).unlink()
+
+    def no_runner(*args, **kwargs):
+        pytest.fail("an automatic pin without its keeper cannot authorize any runner")
+
+    monkeypatch.setattr(native_intake_systemd, "verify", no_runner)
+    monkeypatch.setattr(native_intake_systemd, "launch_runner", no_runner)
+    monkeypatch.setattr(lane.subprocess, "Popen", no_runner)
+
+    _tick_native(db)
+    assert _job_outcome(db, task) == ("held", "scheduler_launch_failed", 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("advance", "uncertain", "expected"),
+    [
+        (False, False, ("held", "scheduler_launch_failed")),
+        (False, True, ("starting", None)),
+        (True, False, ("running", None)),
+        (True, True, ("running", None)),
+    ],
+)
+def test_starting_launch_outcome_preserves_possible_admission(
+    restart_job, monkeypatch, advance, uncertain, expected
+):
+    db, task, _, _, enroll = restart_job
+    enroll("queued")
+
+    def refuse_launch(*args, **kwargs):
+        if advance:
+            # Another launch can win before this caller sees a failure.
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(
+                    "UPDATE native_jobs SET phase = 'running' WHERE task_id = ?",
+                    (task,),
+                )
+        if uncertain:
+            raise native_intake_systemd.RunnerLaunchUnconfirmed("ambiguous unit start")
+        raise OSError("systemd client did not execute")
+
+    def no_detached_fallback(*args, **kwargs):
+        pytest.fail("intake launch refusal must not fall back to a detached builder")
+
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, binding: None)
+    monkeypatch.setattr(native_intake_systemd, "launch_runner", refuse_launch)
+    monkeypatch.setattr(lane.subprocess, "Popen", no_detached_fallback)
+
+    _tick_native(db)
+    assert _job_outcome(db, task) == (*expected, 0, 0)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT id, status, assignee, worker_pid, pr_url FROM tasks ORDER BY id"
+        ).fetchall() == [
+            ("legacy", "blocked", "human", None, None),
+            (task, "blocked", "human", None, None),
+        ]
+
+
 def test_native_scheduler_packages_locally_once_and_projects_board_ownership(
-    initialized_db, provisioned, tmp_path, monkeypatch
+    initialized_db, provisioned, disposable_cgroup, tmp_path, monkeypatch
 ):
     from dashboard.standalone import app
 
@@ -241,8 +519,12 @@ def test_native_scheduler_packages_locally_once_and_projects_board_ownership(
     assert all(r["ok"] and not r.get("skipped") for r in results), results
     assert sorted(r.get("native_claimed", 0) for r in results) == [0, 1], results
 
-    # Keep the builder held for a separate cycle before waiting on the runner.
-    assert _cycle(db).get("native_claimed", 0) == 0
+    # A fresh dispatcher process sees the live, locked builder, not a new claim.
+    _wait_for_builder(db, disposable_cgroup)
+    restarted = _cycle_process(db, tmp_path / "restarted.lock")
+    assert restarted["ok"] and not restarted.get("skipped"), restarted
+    assert restarted.get("native_claimed", 0) == 0
+    assert _phases(db, "native") == {"native": "running"}
     (workspace / ".git/release-builder").touch()
     # Read the durable receipt directly so diagnostics don't wait on the broker.
     phases = wait_for_package(
@@ -312,8 +594,6 @@ def test_native_scheduler_packages_locally_once_and_projects_board_ownership(
 def test_cancel_drains_a_scheduler_owned_builder(
     initialized_db, provisioned, disposable_cgroup, monkeypatch
 ):
-    from tests.unit.test_native_worker import _populated
-
     _, workspace, _, pipeline, enroll = provisioned
     with closing(sqlite3.connect(initialized_db)) as conn, conn:
         _insert_holds(conn, "native")
@@ -323,10 +603,7 @@ def test_cancel_drains_a_scheduler_owned_builder(
     monkeypatch.setenv("ZEROFACTORY_SKIP_GIT", "1")
     monkeypatch.setenv("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
     assert _cycle(initialized_db)["native_claimed"] == 1
-    deadline = time.monotonic() + _TIMEOUT
-    while not _populated(disposable_cgroup):
-        assert time.monotonic() < deadline, _phases(initialized_db, "native")
-        time.sleep(0.02)
+    _wait_for_builder(initialized_db, disposable_cgroup)
     cancelled = _json(
         _run(
             "-m",
@@ -382,7 +659,6 @@ def test_retire_drained_native_job_releases_only_board_ownership(
     from dashboard.standalone import app
     from dispatcher.native_lane import _runner_lock, _state_dir
     from paths import resolve_local_git_checkout
-    from tests.unit.test_native_worker import _populated
 
     db = initialized_db
     _, workspace, options, pipeline, enroll = provisioned

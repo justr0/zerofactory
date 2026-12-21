@@ -74,7 +74,16 @@ def packaged(initialized_db, provisioned, tmp_path, monkeypatch):
         conn.execute(
             "UPDATE native_jobs SET phase = 'starting' WHERE task_id = ?", (_TASK,)
         )
-    assert native_lane.main(["_run", "--db", str(db), "--task", _TASK]) == 0
+    runner = [
+        "_run",
+        "--db",
+        str(db),
+        "--task",
+        _TASK,
+        "--incarnation",
+        _state(pipeline)["incarnation"],
+    ]
+    assert native_lane.main(runner) == 0
     receipt = _state(pipeline)
     assert (receipt["number"], receipt["phase"]) == (3, "packaged")
     assert _phases(db, _TASK) == {_TASK: "packaged"}

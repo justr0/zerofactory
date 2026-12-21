@@ -1,4 +1,4 @@
-"""Provision and pin a dedicated cgroup from the local user systemd manager."""
+"""Launch native services and pin keeper cgroups with the local user manager."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ else:
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _PROC = Path("/proc")
 _UNIT = re.compile(r"zerofactory-native-intake-[0-9a-f]{32}\.service")
+_RUNNER_ID = re.compile(r"[0-9a-f]{32}")
 _BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CHILD = "native-task"
 _PYTHON = "/usr/bin/python3"
@@ -64,6 +65,93 @@ _ACTIVE = {
     "KillMode": "process",
 }
 _PROPERTIES = ",".join(("Id", *_ABSENT))
+
+
+class RunnerLaunchUnconfirmed(LaneRefused):
+    """The manager may already have accepted the start request."""
+
+
+def _runner_manager_env() -> dict[str, str]:
+    # The dispatcher environment, not the separately supplied runner environment,
+    # identifies the manager. systemd uses the session bus only without XDG_RUNTIME_DIR.
+    env = {"LANG": "C"}
+    for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if value := os.environ.get(name):
+            env[name] = value
+    if "XDG_RUNTIME_DIR" not in env and "DBUS_SESSION_BUS_ADDRESS" not in env:
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.geteuid()}"
+    return env
+
+
+def launch_runner(
+    incarnation: str, command: list[str], *, cwd: Path, environment: dict[str, str]
+) -> None:
+    """Request one detached start; the lane must still prove runner ownership.
+
+    The caller must supply only public argv and environment values: systemd
+    includes them in the transient unit's runtime definition until collection.
+    """
+    if not isinstance(incarnation, str) or not _RUNNER_ID.fullmatch(incarnation):
+        raise LaneRefused("invalid native runner incarnation")
+    # GNU env treats a token containing '=' as an assignment until the first
+    # command token. An absolute executable also avoids PATH lookup.
+    if not command or not command[0].startswith("/") or "=" in command[0]:
+        raise LaneRefused("invalid native runner executable")
+    if not cwd.is_absolute():
+        raise LaneRefused("invalid native runner directory")
+    if any(not name or "=" in name for name in environment):
+        raise LaneRefused("invalid native runner environment")
+
+    # StartTransientUnit is create-only. Do not query then start an existing
+    # unit, retry a timed-out request, or stop anything with this name.
+    # The D-Bus ExecStartEx argv is literal; systemd itself escapes '%' when
+    # writing its unit file. Pass cwd as argv too, not as a unit-file setting.
+    argv = [
+        _SYSTEMD_RUN,
+        "--user",
+        "--quiet",
+        "--no-ask-password",
+        "--collect",
+        f"--unit=zerofactory-native-runner-{incarnation}.service",
+        "--description=ZeroFactory native runner",
+        _FAIL_JOB_MODE,
+        "--property=Type=exec",
+        "--property=Restart=no",
+        "--property=KillMode=control-group",
+        "--property=TimeoutStartSec=8s",
+        "--property=UMask=0077",
+        "--property=StandardOutput=null",
+        "--property=StandardError=null",
+        _LITERAL_ARGS,
+        "--",
+        "/usr/bin/env",
+        "-i",
+        "--chdir",
+        str(cwd),
+        "--",
+        *(f"{name}={value}" for name, value in environment.items()),
+        *command,
+    ]
+    if any("\0" in argument for argument in argv):
+        raise LaneRefused("invalid NUL in native runner launch arguments")
+    try:
+        subprocess.run(
+            argv,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            env=_runner_manager_env(),
+        )
+    except (FileNotFoundError, PermissionError):
+        raise LaneRefused("cannot execute systemd-run for native runner") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # A timeout/disconnect can follow manager acceptance. Surface uncertainty
+        # without echoing a command line or attempting to compensate for it.
+        raise RunnerLaunchUnconfirmed(
+            "cannot confirm native runner start with user systemd"
+        ) from None
 
 
 def boot_id() -> str:

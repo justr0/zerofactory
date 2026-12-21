@@ -311,10 +311,21 @@ concurrent cycles skip safely.
    lost or replaced keepers, and partial or uncertain initialization. It
    leaves the board database, tasks, and checkout reservations unchanged.
 
+For jobs enrolled through automated intake, the dispatcher starts a per-job
+runner in a transient user systemd service separate from the dispatcher unit.
+When only the dispatcher restarts on the same boot, the same build or
+packaging attempt continues if the runner and original keeper both survive.
+The restarted dispatcher checks the existing attempt without launching
+another. It does not retry after runner or keeper interruption or a boot
+change. An unconfirmed outcome stays on human hold; host reboot recovery is
+not supported. Cancellation still requires an explicit broker drain, and
+retirement still requires proof of a drained terminal result.
+
 The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
-still works. Intake does not create tasks, sweep holds, release legacy work,
-publish packages, or merge PRs. The existing exact-artifact publication
-approval and separate merge decision still apply.
+still uses a detached runner without the separate systemd service. Intake
+does not create tasks, sweep holds, release legacy work, publish packages,
+or merge PRs. Publication still requires explicit approval of the exact
+artifact and board auto-merge off. Merging remains a separate decision.
 
 ### Legacy checkout safety
 

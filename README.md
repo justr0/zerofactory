@@ -395,6 +395,15 @@ scheduler runs the builder and packages locally only with the explicit
 does not work, even for the same account. Without the opt-in, enrolled tasks
 stay parked rather than falling back to a legacy worker.
 
+For jobs enrolled by automated local intake, the dispatcher starts a per-job
+runner in a transient user systemd service separate from the dispatcher unit.
+If only the dispatcher restarts on the same boot and both the runner and its
+original keeper survive, the same build or packaging attempt continues. The
+restarted dispatcher checks the existing attempt without launching another.
+If the runner or keeper is interrupted, or the boot changes, the dispatcher
+does not retry the job. An unconfirmed outcome stays on human hold; host
+reboot recovery is not supported.
+
 If intake explicitly reports `another native reservation is in progress`,
 it is safe to rerun the exact original command on the same boot. If intake
 already has a verified keeper for the request, it reuses that keeper rather
@@ -431,8 +440,10 @@ python3 -m dispatcher.native_lane enroll --db "$db" --task "$task_id" \
   --check-argv '["/usr/bin/sh","-ec","test \"$(cat result.txt)\" = ready"]'
 ```
 
-The same scheduler opt-in applies. Neither intake nor enrollment creates
-tasks, scans for holds, releases legacy work, publishes packages, or merges PRs.
+The same scheduler opt-in applies. Manually enrolled jobs still use a detached
+runner without the separate systemd service. Neither intake nor enrollment
+creates tasks, scans for holds, releases legacy work, publishes packages, or
+merges PRs.
 
 Inspect or stop a task using `python3 -m dispatcher.native_lane status` or
 `cancel` with `--db "$db" --task "$task_id"`. Cancellation is complete only
