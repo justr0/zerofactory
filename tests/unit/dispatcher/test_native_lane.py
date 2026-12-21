@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from dispatcher import fcntl, native_intake, native_intake_systemd
 from dispatcher import native_lane as lane
 from dispatcher.scheduler import run_dispatch_cycle
+from migrations.runner import run_migrations
 from native_broker_registry import _read_owner, _registry, _workspace_key
 from native_pipeline import _RECEIPT
 from tests.unit.dispatcher.native_lane_wait import wait_for_package
@@ -211,7 +212,7 @@ def _wait_for_builder(db, cgroup):
 
 
 @pytest.fixture
-def restart_job(initialized_db, tmp_path, monkeypatch):
+def restart_job(initialized_db, tmp_path, monkeypatch, request):
     """Use real private pins, SQLite, and locks without touching user services."""
     if sys.platform != "linux" or os.geteuid() == 0:
         pytest.skip("native dispatch requires an unprivileged Linux user")
@@ -221,6 +222,21 @@ def restart_job(initialized_db, tmp_path, monkeypatch):
     monkeypatch.setattr(lane._pins, "_registry_path", lambda: registry_path)
 
     db = initialized_db.resolve()
+    if schema := getattr(request, "param", None):
+        db = tmp_path / "pre-admission.db"
+        source = _ROOT / "migrations"
+        older = tmp_path / "migrations"
+        older.mkdir()
+        for path in source.glob("*.sql"):
+            if path.stem < lane._RUNNER_START_MIGRATION:
+                (older / path.name).write_bytes(path.read_bytes())
+        run_migrations(db, migrations_dir=older)
+        if schema == "pending":
+            # DDL is visible, but the framework did not record completion.
+            migration = source / f"{lane._RUNNER_START_MIGRATION}.sql"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.executescript(migration.read_text(encoding="utf-8"))
+
     job_dir = tmp_path / "job"
     job_dir.mkdir(mode=0o700)
     workspace, state, cgroup = locations = (
@@ -533,9 +549,16 @@ def test_start_intent_is_committed_before_send_and_never_replayed(
     assert _job_outcome(db, task) == ("starting", None, 0, 0)
     assert _tick_native(db) == 0
 
-    # A vanished manager/keeper cannot trigger a retry or an early hold.
+    # A vanished manager/keeper cannot trigger a retry, early hold, or
+    # contention with the original runner before expiry.
     (state.parent / native_intake._KEEPER).unlink()
-    assert _tick_native(db) == 0
+    with monkeypatch.context() as observing:
+        observing.setattr(
+            lane,
+            "_existing_runner_lock",
+            lambda *a, **k: pytest.fail("observation took lock"),
+        )
+        assert _tick_native(db) == 0
     assert _job_outcome(db, task) == ("starting", None, 0, 0)
     clock += lane._RUNNER_START_GRACE_NS
     with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
@@ -674,6 +697,182 @@ def test_managed_overlap_is_held_without_a_starting_reservation(
     assert _launch_deadline(db, task) is None
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["unexpired", "expired"])
+def test_pending_start_overlap_fences_only_under_original_lock(
+    restart_job, monkeypatch, expired
+):
+    db, task, _, state, enroll = restart_job
+    enroll("queued")
+    clock = 100
+    launches = []
+    monkeypatch.setattr(lane.time, "monotonic_ns", lambda: clock)
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    assert _tick_native(db) == 1
+    deadline = _launch_deadline(db, task)
+
+    monkeypatch.setenv("ZEROFACTORY_WORKSPACES_DIR", str(state.parent))
+    if expired:
+        clock = deadline
+    with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
+        assert lock is not None
+        assert _tick_native(db) == 0
+        assert _job_outcome(db, task) == ("starting", None, 0, 0)
+
+    assert _tick_native(db) == 0
+    assert _job_outcome(db, task) == ("held", "managed_workspace_overlap", 0, 0)
+    assert _launch_deadline(db, task) == deadline
+    (command,) = launches
+    monkeypatch.setattr(
+        lane, "_ticket", lambda *a, **k: pytest.fail("held runner called broker")
+    )
+    _run_scheduled_native(command)
+
+
+@pytest.mark.parametrize("supervised", [False, True], ids=["manual", "intake"])
+def test_starting_runner_rechecks_the_scheduler_managed_root(
+    restart_job, monkeypatch, supervised
+):
+    db, task, _, state, enroll = restart_job
+    enroll("queued", supervised=supervised)
+    launches = []
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    monkeypatch.setattr(lane, "_spawn_runner", launches.append)
+    assert _tick_native(db) == 1
+    (command,) = launches
+
+    managed = Path(os.environ["ZEROFACTORY_WORKSPACES_DIR"])
+    managed.symlink_to(state.parent, target_is_directory=True)
+    # Match the launched child's environment, not the dispatcher's defaults.
+    monkeypatch.delenv("ZEROFACTORY_WORKSPACES_DIR")
+    monkeypatch.setenv("HOME", lane._ENV["HOME"])
+    monkeypatch.setattr(
+        lane, "_ticket", lambda *a, **k: pytest.fail("overlapping runner called broker")
+    )
+    _run_scheduled_native(command)
+    assert _job_outcome(db, task) == ("held", "managed_workspace_overlap", 0, 0)
+
+
+@pytest.mark.parametrize("outcome", ["admitted", "expired", "cancelled"])
+def test_original_runner_can_wait_briefly_for_original_lock(
+    restart_job, monkeypatch, outcome
+):
+    db, task, incarnation, state, enroll = restart_job
+    enroll("queued")
+    clock = 100
+    launches, actions = [], []
+    monkeypatch.setattr(lane.time, "monotonic_ns", lambda: clock)
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    assert _tick_native(db) == 1
+    (command,) = launches
+    deadline = _launch_deadline(db, task)
+    if outcome == "expired":
+        clock = deadline - 5_000_000
+
+    def broker(workspace, state, cgroup, action, ticket, argv, *, lock):
+        actions.append(action)
+        number, phase = (1, "built") if action == "dispatch" else (3, "packaged")
+        return incarnation, number, phase
+
+    monkeypatch.setattr(lane, "_ticket", broker)
+    with lane._state_dir(state) as fd, lane._existing_runner_lock(fd) as lock:
+        assert lock is not None
+        inherited = os.dup(lock)
+    try:
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                lane.time, "sleep", lambda _: pytest.fail("legacy runner waited")
+            )
+            with closing(lane._connect(db)) as conn:
+                lane._run(conn, db, task, incarnation=incarnation)
+        assert not actions
+
+        def release_after_contention(delay):
+            nonlocal clock, inherited
+            assert 0 < delay <= min(0.05, (deadline - clock) / 1_000_000_000)
+            assert inherited is not None, (
+                "retry waited again after the lock was released"
+            )
+            if outcome == "expired":
+                clock = deadline
+            elif outcome == "cancelled":
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute(
+                        "UPDATE native_jobs SET phase = 'held', cancel_requested = 1, "
+                        "reason = 'cancel_pending' WHERE task_id = ?",
+                        (task,),
+                    )
+            os.close(inherited)
+            inherited = None
+
+        monkeypatch.setattr(lane.time, "sleep", release_after_contention)
+        _run_scheduled_native(command)
+        assert inherited is None, "the original runner did not wait for the lock"
+    finally:
+        if inherited is not None:
+            os.close(inherited)
+
+    _run_scheduled_native(command)
+    if outcome == "admitted":
+        assert _job_outcome(db, task) == ("packaged", None, 1, 0)
+        assert actions == ["dispatch", "package", "status"]
+    else:
+        expected = (
+            ("held", "cancel_pending", 0, 1)
+            if outcome == "cancelled"
+            else ("starting", None, 0, 0)
+        )
+        assert _job_outcome(db, task) == expected
+        assert not actions
+
+
+@pytest.mark.parametrize("changed", ["state_owner", "registry_owner", "broker_pin"])
+def test_keeper_probe_cannot_authorize_a_runner_after_ownership_changes(
+    restart_job, monkeypatch, changed
+):
+    db, task, _, state, enroll = restart_job
+    enroll("queued")
+    launches = []
+    monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
+    assert _tick_native(db) == 1
+    (command,) = launches
+
+    def verify(unit, keeper):
+        if changed == "state_owner":
+            (state / lane._pins._OWNER).unlink()
+            return
+        with closing(lane._connect(db)) as conn:
+            key = _workspace_key(lane._job(conn, task)["workspace"])
+        registry = lane._pins._registry_path()
+        if changed == "registry_owner":
+            (registry / key).unlink()
+        else:
+            pin_file = registry / f"broker-{key}"
+            pin = json.loads(pin_file.read_text(encoding="utf-8"))
+            pin["intake_id"] = "c" * 32
+            pin_file.write_text(json.dumps(pin), encoding="utf-8")
+
+    monkeypatch.setattr(native_intake_systemd, "verify", verify)
+    monkeypatch.setattr(
+        lane,
+        "_ticket",
+        lambda *a, **k: pytest.fail("runner lost authority before dispatch"),
+    )
+    assert lane.main(command[command.index("_run") :]) == 1
+    assert _job_outcome(db, task) == ("starting", None, 0, 0)
+
+
 def test_overdue_admission_cannot_start_even_when_verified_in_time(
     restart_job, monkeypatch
 ):
@@ -711,10 +910,14 @@ def test_overdue_admission_cannot_start_even_when_verified_in_time(
 def test_previous_boot_start_intent_is_not_reinterpreted(restart_job, monkeypatch):
     db, task, _, _, enroll = restart_job
     enroll("queued")
+    launches = []
     monkeypatch.setattr(lane.time, "monotonic_ns", lambda: 100)
     monkeypatch.setattr(native_intake_systemd, "verify", lambda unit, keeper: None)
-    monkeypatch.setattr(native_intake_systemd, "launch_runner", lambda *a, **k: None)
+    monkeypatch.setattr(
+        native_intake_systemd, "launch_runner", lambda _, cmd, **k: launches.append(cmd)
+    )
     assert _tick_native(db) == 1
+    (command,) = launches
 
     monkeypatch.setattr(lane.time, "monotonic_ns", lambda: 1)
     monkeypatch.setattr(
@@ -725,6 +928,14 @@ def test_previous_boot_start_intent_is_not_reinterpreted(restart_job, monkeypatc
         "launch_runner",
         lambda *a, **k: pytest.fail("resent start"),
     )
+    with monkeypatch.context() as foreign:
+        foreign.setattr(
+            lane,
+            "_existing_runner_lock",
+            lambda *a, **k: pytest.fail("foreign runner opened the lock"),
+        )
+        _run_scheduled_native(command)
+    assert _job_outcome(db, task) == ("starting", None, 0, 0)
     assert _tick_native(db) == 0
     assert _job_outcome(db, task) == ("held", "runner_start_unconfirmed", 0, 0)
 
@@ -1072,6 +1283,42 @@ def test_retire_drained_native_job_releases_only_board_ownership(
             "SELECT status, assignee, workspace_path, pr_url, worker_pid "
             "FROM tasks WHERE id = 'native'"
         ).fetchone() == ("triage", "human", None, None, None)
+
+
+@pytest.mark.parametrize("restart_job", ["old", "pending"], indirect=True)
+def test_retire_requires_admission_migration_before_broker_finalization(
+    restart_job, monkeypatch
+):
+    db, task, incarnation, _, enroll = restart_job
+    enroll("held")
+    with closing(lane._connect(db)) as conn, conn:
+        conn.execute("UPDATE native_jobs SET drained = 1 WHERE task_id = ?", (task,))
+
+    calls = []
+
+    def terminal_receipt(workspace, state, cgroup, action, ticket, argv, *, lock):
+        calls.append(action)
+        return incarnation, 2, "build_failed"
+
+    monkeypatch.setattr(lane, "_ticket", terminal_receipt)
+    with closing(lane._connect(db)) as conn:
+        with pytest.raises(lane.LaneRefused, match="requires database migration 0006"):
+            lane._retire(conn, db, task)
+        assert not calls
+        assert lane.native_owned(conn.cursor(), task)
+        assert not lane._archived(conn, task)
+
+        # A retirement recorded by an older process can still be replayed.
+        columns = ", ".join(lane._job(conn, task).keys())
+        with conn:
+            conn.execute(
+                f"INSERT INTO native_retired_jobs ({columns}, broker_number, broker_phase, retired_at) "
+                f"SELECT {columns}, 2, 'build_failed', 1 FROM native_jobs WHERE task_id = ?",
+                (task,),
+            )
+            conn.execute("DELETE FROM native_jobs WHERE task_id = ?", (task,))
+        assert lane._retire(conn, db, task) == {"task_id": task, "phase": "retired"}
+        assert not calls
 
 
 def test_retire_refuses_database_terminal_claim_without_broker_evidence(

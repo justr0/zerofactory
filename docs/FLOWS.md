@@ -316,17 +316,21 @@ launch attempt before asking user systemd to start a runner in a transient
 service separate from the dispatcher unit. If an interrupted or ambiguous
 start leaves admission unconfirmed at the end of the bounded acknowledgement
 window, the dispatcher places the task on human hold
-(`runner_start_unconfirmed`) without launching another runner. Only the
-admitted original runner can build. Before packaging, that runner must prove
-again that it still has authority for the exact job and its original keeper.
+(`runner_start_unconfirmed`) only if it can verify the exact original runner
+lock and confirm that the same start attempt is still in the `starting` phase.
+If the original lock cannot be verified, the start stays unresolved, further
+native admission is blocked, and operator intervention is required. Do not
+re-create or reclaim the lock. The dispatcher does not launch another runner.
+Only the admitted original runner can build. Before packaging, that runner must
+prove again that it still has authority for the exact job and its original keeper.
 
 When only the dispatcher restarts on the same boot, the same build or packaging
 attempt continues if the admitted runner and original keeper both survive.
 The restarted dispatcher checks the existing attempt without launching
 another. It does not retry after runner or keeper interruption or a boot
-change. An unconfirmed outcome stays on human hold; host reboot recovery is
-not supported. Cancellation still requires an explicit broker drain, and
-retirement still requires proof of a drained terminal result.
+change. An unconfirmed build or packaging outcome stays on human hold; host
+reboot recovery is not supported. Cancellation still requires an explicit
+broker drain, and retirement still requires proof of a drained terminal result.
 
 The [manual initialization and enrollment path](../README.md#native-tasks-on-the-zero-factory-board)
 still uses a detached runner without the separate systemd service. Intake

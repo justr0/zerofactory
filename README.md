@@ -400,16 +400,20 @@ launch attempt before asking user systemd to start a runner in a transient
 service separate from the dispatcher unit. If the start is interrupted or
 ambiguous and the original runner does not acknowledge admission within the
 bounded window, the dispatcher places the task on human hold
-(`runner_start_unconfirmed`). It does not launch another runner. Only the
-admitted original runner may build, and it must prove again before packaging
-that it still has authority for the exact job and its original keeper.
+(`runner_start_unconfirmed`) only if it can verify the exact original runner
+lock and confirm that the same start attempt is still in the `starting` phase.
+If the original lock cannot be verified, the start stays unresolved, further
+native admission is blocked, and operator intervention is required. Do not
+re-create or reclaim the lock. The dispatcher does not launch another runner.
+Only the admitted original runner may build, and it must prove again before
+packaging that it still has authority for the exact job and its original keeper.
 
 If only the dispatcher restarts on the same boot and both the admitted runner
 and its original keeper survive, the same build or packaging attempt continues.
 The restarted dispatcher checks that attempt without launching another. If the
 runner or keeper is interrupted, or the boot changes, the dispatcher does not
-retry the job. An unconfirmed outcome stays on human hold; host reboot recovery
-is not supported.
+retry the job. An unconfirmed build or packaging outcome stays on human hold;
+host reboot recovery is not supported.
 
 If intake explicitly reports `another native reservation is in progress`,
 it is safe to rerun the exact original command on the same boot. If intake

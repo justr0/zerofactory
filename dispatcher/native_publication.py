@@ -736,6 +736,11 @@ def _run(conn, db, args):
         )
         if (receipt := _published(conn, task, alias, args)) is not None:
             return receipt
+    # Both actions finalize the broker. Only a committed receipt is read-only.
+    _require(
+        lane._runner_admission_ready(conn),
+        "native publication requires database migration 0006",
+    )
     snapshot = _snapshot(conn, task, alias)
     row, board, job, link = snapshot
     branch = f"task/{task}"
