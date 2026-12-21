@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -757,18 +757,26 @@ def _run(conn, db, args):
         fields = _review_fields(row)
     db_identity = db.stat()
     with (
-        _review_checkout_fence(
-            conn, task, db, _review_poll_snapshot(row)
-        ) as legacy_lock,
         lane._state_dir(job["state"]) as state,
         lane._runner_lock(state) as lock,
+        ExitStack() as stack,
     ):
-        _require(
-            legacy_lock is not None and lock is not None,
-            "task checkout or native pipeline is already in use",
-        )
-        locks = (legacy_lock, lock)
+        busy = "task checkout or native pipeline is already in use"
+        _require(lock is not None, busy)
+        lane._check_runner_lock(job["state"], state, lock)
         lane._verify_job_owner(state, db, job)
+        legacy_lock = stack.enter_context(
+            _review_checkout_fence(
+                conn, task, db, _review_poll_snapshot(row), native_runner_locked=True
+            )
+        )
+        _require(legacy_lock is not None, busy)
+        locks = (legacy_lock, lock)
+        _require(
+            _snapshot(conn, task, alias) == snapshot
+            and os.path.samestat(db_identity, db.stat()),
+            "publication task, board, repository, or native pin changed",
+        )
         terminal = (job["incarnation"], 3, "packaged")
         _require(
             lane._pipeline(job, "status", lock=lock) == terminal,

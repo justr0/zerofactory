@@ -3,13 +3,19 @@
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from dispatcher import native_lane, native_publication
+from dispatcher.scheduler import (
+    _recover_review_checkout_fence,
+    _review_checkout_fence,
+    _review_poll_snapshot,
+)
+from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
 from migrations.runner import run_migrations
 from native_pipeline import PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.test_native_lane import (
@@ -528,6 +534,82 @@ def test_publish_rechecks_remote_base_after_the_final_pr_guard(
     assert remote.refs["main"] != packaged.base
     assert not remote.writes
     _assert_board_held(packaged)
+
+
+def test_active_publication_keeps_its_fence_after_checkout_lock_replacement(
+    packaged, capsys, monkeypatch
+):
+    prepared = _prepare(packaged, capsys)
+    remote = _OfflineRemote(monkeypatch, prepared)
+    fence_query = "SELECT task_id FROM zf_checkout_fences WHERE task_id = ?"
+
+    def collide_during_push(git_dir, destination, ref, candidate, *, locks):
+        with closing(sqlite3.connect(packaged.db)) as observer:
+            path = _task_checkout_lock_path(observer, packaged.db, _TASK)
+            assert observer.execute(fence_query, (_TASK,)).fetchone() == (_TASK,)
+            version = observer.execute("PRAGMA data_version").fetchone()
+
+            # The outer push still owns the displaced inode. Contenders can
+            # now acquire the checkout flock at its original pathname.
+            path.rename(path.with_suffix(".displaced"))
+            with _checkout_file_lock(path) as replacement:
+                assert replacement is not None
+
+            assert native_publication.main(_command("prepare", packaged.db)) == 1
+            assert not capsys.readouterr().out
+            assert observer.execute(fence_query, (_TASK,)).fetchone() == (_TASK,)
+            # An identical task_id could be deleted and reinserted. Neither
+            # contender may commit writes while the publisher holds the fence.
+            assert observer.execute("PRAGMA data_version").fetchone() == version
+
+            assert not _recover_review_checkout_fence(observer, _TASK, packaged.db)
+            assert observer.execute(fence_query, (_TASK,)).fetchone() == (_TASK,)
+            assert observer.execute("PRAGMA data_version").fetchone() == version
+
+        remote.push(git_dir, destination, ref, candidate, locks=locks)
+
+    monkeypatch.setattr(native_publication, "_push", collide_during_push)
+    route = native_publication._route
+    with closing(sqlite3.connect(packaged.db)) as observer:
+        with ExitStack() as successor:
+
+            def route_and_acquire_successor(*args, **kwargs):
+                route(*args, **kwargs)
+                assert observer.execute(fence_query, (_TASK,)).fetchone() is None
+
+                # The handoff committed and released the database fence, but
+                # the publisher still holds the displaced checkout flock.
+                conn = successor.enter_context(
+                    closing(native_lane._connect(packaged.db))
+                )
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (_TASK,)
+                ).fetchone()
+                assert (row["status"], row["assignee"]) == ("todo", "zf-reviewer")
+                lock = successor.enter_context(
+                    _review_checkout_fence(
+                        conn, _TASK, packaged.db, _review_poll_snapshot(row)
+                    )
+                )
+                assert lock is not None
+                assert observer.execute(fence_query, (_TASK,)).fetchone() == (_TASK,)
+
+            monkeypatch.setattr(
+                native_publication, "_route", route_and_acquire_successor
+            )
+            status = native_publication.main(_approval(packaged.db, prepared))
+            output = capsys.readouterr()
+            assert status == 0, output.err
+            assert json.loads(output.out) == {**prepared, "pr_url": remote.url}
+            head = prepared["head"]
+            assert remote.writes == [("push", head), ("create", head)]
+            assert observer.execute(fence_query, (_TASK,)).fetchone() == (_TASK,)
+
+        assert observer.execute(fence_query, (_TASK,)).fetchone() is None
+        assert observer.execute(
+            "SELECT head_sha, pr_url FROM native_publication_receipts WHERE task_id = ?",
+            (_TASK,),
+        ).fetchall() == [(head, remote.url)]
 
 
 def test_approved_publication_routes_the_exact_pr_and_replays_committed_receipt(

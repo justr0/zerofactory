@@ -16,7 +16,11 @@ from fastapi.testclient import TestClient
 from dispatcher import fcntl, native_intake, native_intake_systemd
 from dispatcher import native_lane as lane
 from dispatcher.native_db_identity import open_bound_db
-from dispatcher.scheduler import run_dispatch_cycle
+from dispatcher.scheduler import (
+    _review_checkout_fence,
+    _review_poll_snapshot,
+    run_dispatch_cycle,
+)
 from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
 from migrations.runner import run_migrations
 from native_broker_registry import _read_owner, _registry, _workspace_key
@@ -1471,6 +1475,68 @@ def test_packaged_boot_hold_waits_for_publication_checkout_flock(
 
     assert _tick_native(db) == 0
     assert _boot_row(db, task) == {**original, "phase": "held", "reason": reason}
+
+
+@pytest.mark.parametrize(
+    ("boot", "reason"),
+    [
+        (_CURRENT_BOOT, "native_packaged_binding_lost"),
+        (_PREVIOUS_BOOT, "native_previous_boot"),
+    ],
+    ids=["same-boot", "previous-boot"],
+)
+def test_packaged_boot_hold_waits_for_durable_publication_fence_after_lock_replacement(
+    restart_job, monkeypatch, boot, reason
+):
+    db, task, _, _, enroll = restart_job
+    monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: boot)
+    enroll("packaged", supervised=False)
+    monkeypatch.setattr(lane, "_ticket", _no_boot_execution)
+    monkeypatch.setattr(lane, "_spawn_runner", _no_boot_execution)
+
+    with (
+        closing(lane._connect(db)) as publisher,
+        closing(sqlite3.connect(db)) as observer,
+    ):
+        with publisher:
+            publisher.execute(
+                "UPDATE native_jobs SET drained = 1 WHERE task_id = ?", (task,)
+            )
+        original = _boot_row(db, task)
+        row = publisher.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
+        checkout_lock = _task_checkout_lock_path(publisher, db, task)
+        fence_query = "SELECT * FROM zf_checkout_fences"
+        with (
+            lane._state_dir(original["state"]) as state,
+            lane._runner_lock(state) as runner,
+            _review_checkout_fence(
+                publisher,
+                task,
+                db,
+                _review_poll_snapshot(row),
+                native_runner_locked=True,
+            ) as publishing,
+        ):
+            assert runner is not None
+            assert publishing is not None
+            assert observer.execute(fence_query).fetchall() == [(task,)]
+            checkout_lock.unlink()
+            # The publisher still holds its unlinked inode, but the lock at
+            # the stable path is available on a different inode.
+            with _checkout_file_lock(checkout_lock) as replacement:
+                assert replacement is not None
+                assert not os.path.samestat(os.fstat(publishing), os.fstat(replacement))
+
+            Path(original["cgroup"]).rmdir()
+            monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: _CURRENT_BOOT)
+            for _ in range(2):
+                assert _tick_native(db) == 0
+                assert _boot_row(db, task) == original
+                assert observer.execute(fence_query).fetchall() == [(task,)]
+
+        assert observer.execute(fence_query).fetchall() == []
+        assert _tick_native(db) == 0
+        assert _boot_row(db, task) == {**original, "phase": "held", "reason": reason}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SQLite descriptor binding")

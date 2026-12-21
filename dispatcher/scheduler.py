@@ -5376,13 +5376,16 @@ def _review_checkout_fence(
     task_id: str,
     db_path: Path,
     snapshot: tuple[str, tuple] | None,
+    *,
+    native_runner_locked: bool = False,
 ):
     """Exclude task updates while Git runs, without retaining a SQLite writer.
 
     A committed row protects against writers that don't know about this
     protocol. Its stable file lock permits recovery after a dispatcher dies;
     a removing Git process retains that lock until it stops touching files.
-    A null snapshot means recover an abandoned fence without acquiring one.
+    Native publication must also hold the native runner lock before recovering
+    or acquiring its fence. A null snapshot means recover without acquiring.
     """
     from .worktree import _checkout_file_lock, _task_checkout_lock_path
 
@@ -5397,33 +5400,40 @@ def _review_checkout_fence(
 
         conn.execute("BEGIN IMMEDIATE")
         with conn:
-            if snapshot is not None:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS zf_checkout_fences (task_id TEXT PRIMARY KEY)"
-                )
-                for event, predicate in (
-                    ("update", "task_id IN (OLD.id, NEW.id)"),
-                    ("delete", "task_id = OLD.id"),
-                    ("insert", "task_id = NEW.id"),
-                ):
-                    conn.execute(
-                        f"CREATE TRIGGER IF NOT EXISTS zf_checkout_fence_{event} "
-                        f"BEFORE {event} ON tasks WHEN EXISTS "
-                        f"(SELECT 1 FROM zf_checkout_fences WHERE {predicate}) "
-                        f"BEGIN SELECT RAISE(ABORT, '{_CHECKOUT_FENCE_ERROR}'); END"
-                    )
-            conn.execute("DELETE FROM zf_checkout_fences WHERE task_id = ?", (task_id,))
+            matches_owner = native_owned(conn.cursor(), task_id) == native_runner_locked
             acquired = False
-            if snapshot is not None:
-                where, expected = snapshot
-                acquired = (
+            if matches_owner:
+                if snapshot is not None:
                     conn.execute(
-                        "INSERT INTO zf_checkout_fences (task_id) "
-                        f"SELECT id FROM tasks WHERE id = ? AND ({where})",
-                        (task_id, *expected),
-                    ).rowcount
-                    == 1
+                        "CREATE TABLE IF NOT EXISTS zf_checkout_fences (task_id TEXT PRIMARY KEY)"
+                    )
+                    for event, predicate in (
+                        ("update", "task_id IN (OLD.id, NEW.id)"),
+                        ("delete", "task_id = OLD.id"),
+                        ("insert", "task_id = NEW.id"),
+                    ):
+                        conn.execute(
+                            f"CREATE TRIGGER IF NOT EXISTS zf_checkout_fence_{event} "
+                            f"BEFORE {event} ON tasks WHEN EXISTS "
+                            f"(SELECT 1 FROM zf_checkout_fences WHERE {predicate}) "
+                            f"BEGIN SELECT RAISE(ABORT, '{_CHECKOUT_FENCE_ERROR}'); END"
+                        )
+                conn.execute(
+                    "DELETE FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
                 )
+                if snapshot is not None:
+                    where, expected = snapshot
+                    acquired = (
+                        conn.execute(
+                            "INSERT INTO zf_checkout_fences (task_id) "
+                            f"SELECT id FROM tasks WHERE id = ? AND ({where})",
+                            (task_id, *expected),
+                        ).rowcount
+                        == 1
+                    )
+        if not matches_owner:
+            yield None
+            return
         try:
             yield fd if acquired or snapshot is None else None
         finally:
@@ -5433,9 +5443,19 @@ def _review_checkout_fence(
                         "checkout fence release requires a committed connection"
                     )
                 with conn:
-                    conn.execute(
-                        "DELETE FROM zf_checkout_fences WHERE task_id = ?", (task_id,)
-                    )
+                    if native_runner_locked:
+                        # A committed native handoff already removed its fence.
+                        # Leave any successor legacy fence alone.
+                        conn.execute(
+                            "DELETE FROM zf_checkout_fences WHERE task_id = ? "
+                            "AND EXISTS (SELECT 1 FROM main.native_jobs WHERE task_id = ?)",
+                            (task_id, task_id),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM zf_checkout_fences WHERE task_id = ?",
+                            (task_id,),
+                        )
 
 
 def _recover_review_checkout_fence(

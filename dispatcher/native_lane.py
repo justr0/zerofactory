@@ -460,6 +460,18 @@ def _reconcile_boot_holds(
                 deferred.add(task)
                 continue
             with _scheduled_write(conn, db, pin):
+                # The file lock may be on a replacement inode. A durable
+                # publication fence still blocks reconciliation in that case.
+                if (
+                    _has_table(conn.cursor(), "zf_checkout_fences")
+                    and conn.execute(
+                        "SELECT 1 FROM main.zf_checkout_fences WHERE task_id = ?",
+                        (task,),
+                    ).fetchone()
+                    is not None
+                ):
+                    deferred.add(task)
+                    continue
                 current = conn.execute(
                     "SELECT * FROM main.native_jobs WHERE task_id = ?", (task,)
                 ).fetchone()
