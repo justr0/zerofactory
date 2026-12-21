@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -138,39 +139,33 @@ def get_migration_status(
             conn.close()
 
 
-def _execute_sql_file(conn: sqlite3.Connection, file_path: Path) -> None:
-    """Execute a .sql migration file statement-by-statement.
-
-    Safely handles statements like `ALTER TABLE ADD COLUMN` if the column already exists.
-    """
+def _sql_statements(file_path: Path) -> Iterator[str]:
+    """Yield executable migration statements, including whole trigger bodies."""
     content = file_path.read_text(encoding="utf-8")
     # SQLite's parser knows whether a semicolon terminates a statement, including
     # semicolons inside string literals and trigger bodies.
-    raw_statements = []
     statement = []
     for char in content:
         statement.append(char)
         if char == ";":
             candidate = "".join(statement)
             if sqlite3.complete_statement(candidate):
-                raw_statements.append(candidate)
+                yield candidate.strip()
                 statement = []
-    trailing = "".join(statement)
-    if trailing.strip():
-        raw_statements.append(trailing)
+    trailing = "".join(statement).strip()
+    if any(
+        line.strip() and not line.lstrip().startswith("--")
+        for line in trailing.splitlines()
+    ):
+        yield trailing
 
-    for raw in raw_statements:
-        stmt = raw.strip()
-        if not stmt:
-            continue
-        # Remove comment lines to see if there is actual executable SQL
-        lines = [
-            line for line in stmt.splitlines() if not line.strip().startswith("--")
-        ]
-        executable_sql = "\n".join(lines).strip()
-        if not executable_sql:
-            continue
 
+def _execute_sql_file(conn: sqlite3.Connection, file_path: Path) -> None:
+    """Execute a .sql migration file statement-by-statement.
+
+    Safely handles statements like `ALTER TABLE ADD COLUMN` if the column already exists.
+    """
+    for stmt in _sql_statements(file_path):
         try:
             conn.execute(stmt)
         except sqlite3.OperationalError as e:
@@ -189,8 +184,9 @@ def _execute_sql_file(conn: sqlite3.Connection, file_path: Path) -> None:
 
 def _execute_py_file(conn: sqlite3.Connection, file_path: Path) -> None:
     """Execute a .py migration file by invoking its `up(conn)` function."""
+    package = __package__ or "migrations"
     spec = importlib.util.spec_from_file_location(
-        f"migration_{file_path.stem}", str(file_path)
+        f"{package}.migration_{file_path.stem}", file_path
     )
     if not spec or not spec.loader:
         raise ImportError(f"Cannot load migration module from {file_path}")
@@ -217,6 +213,10 @@ def run_migrations(
 
     Returns:
         A list of migration versions applied during this invocation.
+
+    Raises:
+        ValueError: The connection uses autocommit=True, which prevents the
+            connection context manager from committing or rolling back migrations.
     """
     should_close = False
     conn: sqlite3.Connection
@@ -236,6 +236,9 @@ def run_migrations(
     applied_now: List[str] = []
 
     try:
+        if getattr(conn, "autocommit", None) is True:
+            raise ValueError("run_migrations does not support autocommit=True")
+
         has_migration_history = (
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"

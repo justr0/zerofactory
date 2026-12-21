@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -31,6 +32,18 @@ os.environ.setdefault("ZEROFACTORY_SKIP_CRON_SYNC", "1")
 os.environ.setdefault("ZEROFACTORY_DISABLE_DISPATCHER", "1")
 os.environ.setdefault("ZEROFACTORY_SKIP_WORKER_SPAWN", "1")
 os.environ.setdefault("ZEROFACTORY_SKIP_UPDATE_CHECK", "1")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # Package imports can initialize the board before function fixtures run.
+    scratch = tempfile.TemporaryDirectory(prefix="zerofactory-pytest-")
+    config.add_cleanup(scratch.cleanup)
+    environ = pytest.MonkeyPatch()
+    config.add_cleanup(environ.undo)
+    home = Path(scratch.name) / "hermes"
+    environ.setenv("HERMES_HOME", str(home))
+    environ.setenv("ZEROFACTORY_DB", str(home / "zerofactory.db"))
 
 
 @pytest.fixture
