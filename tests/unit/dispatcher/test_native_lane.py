@@ -15,11 +15,14 @@ from fastapi.testclient import TestClient
 
 from dispatcher import fcntl, native_intake, native_intake_systemd
 from dispatcher import native_lane as lane
+from dispatcher.native_db_identity import open_bound_db
 from dispatcher.scheduler import run_dispatch_cycle
+from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
 from migrations.runner import run_migrations
 from native_broker_registry import _read_owner, _registry, _workspace_key
 from native_pipeline import _RECEIPT, PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.native_lane_wait import wait_for_package
+from tests.unit.test_migrations import _install_native_0006_draft
 from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
 from tests.unit.test_native_worker import _populated
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
@@ -241,6 +244,9 @@ def restart_job(initialized_db, tmp_path, monkeypatch, request):
             migration = source / f"{lane._RUNNER_START_MIGRATION}.sql"
             with closing(sqlite3.connect(db)) as conn:
                 conn.executescript(migration.read_text(encoding="utf-8"))
+        elif schema in ("live", "56ca20c"):
+            with closing(sqlite3.connect(db)) as conn:
+                _install_native_0006_draft(conn, historical_archive=schema == "56ca20c")
 
     database_targets = (str(db), f"{db} (deleted)")
 
@@ -356,8 +362,8 @@ def restart_job(initialized_db, tmp_path, monkeypatch, request):
 
 
 def _tick_native(db):
-    with closing(lane._connect(db)) as conn:
-        return lane.tick_native_lane(conn, db)
+    with open_bound_db(db, lambda: lane._connect(db)) as (conn, pin):
+        return lane.tick_native_lane(conn, db, pin)
 
 
 def _job_outcome(db, task):
@@ -1430,6 +1436,110 @@ def test_same_boot_package_holds_only_on_proven_loss_of_a_drained_cgroup(
             assert _boot_row(db, task) == expected
     assert lane.reserved_native_workspace(Path(original["workspace"]))
     assert cgroup.exists() == (fault in ("replaced", "inaccessible"))
+
+
+@pytest.mark.parametrize(
+    ("boot", "reason"),
+    [
+        (_CURRENT_BOOT, "native_packaged_binding_lost"),
+        (_PREVIOUS_BOOT, "native_previous_boot"),
+    ],
+    ids=["same-boot", "previous-boot"],
+)
+def test_packaged_boot_hold_waits_for_publication_checkout_flock(
+    restart_job, monkeypatch, boot, reason
+):
+    db, task, _, _, enroll = restart_job
+    monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: boot)
+    enroll("packaged", supervised=False)
+    with closing(lane._connect(db)) as conn, conn:
+        conn.execute("UPDATE native_jobs SET drained = 1 WHERE task_id = ?", (task,))
+        checkout_lock = _task_checkout_lock_path(conn, db, task)
+    original = _boot_row(db, task)
+    monkeypatch.setattr(lane, "_ticket", _no_boot_execution)
+    monkeypatch.setattr(lane, "_spawn_runner", _no_boot_execution)
+
+    # Use the publisher's actual flock, without a database fence row that
+    # could hide a scheduler that never tried to acquire the lock.
+    with _checkout_file_lock(checkout_lock) as publishing:
+        assert publishing is not None
+        Path(original["cgroup"]).rmdir()
+        monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: _CURRENT_BOOT)
+        for _ in range(2):
+            assert _tick_native(db) == 0
+            assert _boot_row(db, task) == original
+
+    assert _tick_native(db) == 0
+    assert _boot_row(db, task) == {**original, "phase": "held", "reason": reason}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux SQLite descriptor binding")
+@pytest.mark.parametrize("restore_path", [False, True], ids=["path-swap", "aba"])
+def test_bound_db_refuses_actual_sqlite_file_replacement(tmp_path, restore_path):
+    db = tmp_path.resolve() / "board.db"
+    original = db.with_name("original.db")
+    replacement = db.with_name("replacement.db")
+    for path, marker in ((db, "original"), (replacement, "replacement")):
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE marker (value TEXT NOT NULL)")
+            conn.execute("INSERT INTO marker VALUES (?)", (marker,))
+
+    def swap_path():
+        db.rename(original)
+        replacement.rename(db)
+
+    def marker_in(conn):
+        return conn.execute("SELECT value FROM marker").fetchone()[0]
+
+    opened = []
+
+    def connect():
+        if restore_path:
+            swap_path()
+        conn = lane._connect(db)
+        opened.append(marker_in(conn))
+        if restore_path:
+            db.rename(replacement)
+            original.rename(db)
+        else:
+            swap_path()
+        return conn
+
+    with pytest.raises(lane.LaneRefused), open_bound_db(db, connect):
+        pytest.fail("a connection to a displaced SQLite file granted native authority")
+    assert opened == ["replacement" if restore_path else "original"]
+
+    current, displaced = (db, replacement) if restore_path else (original, db)
+    with closing(sqlite3.connect(current)) as conn:
+        assert marker_in(conn) == "original"
+    with closing(sqlite3.connect(displaced)) as conn:
+        assert marker_in(conn) == "replacement"
+
+
+@pytest.mark.parametrize("restart_job", ["live", "56ca20c"], indirect=True)
+def test_0006_draft_does_not_reserve_successor_behind_previous_boot_hold(
+    restart_job, monkeypatch
+):
+    db, task, _, _, enroll = restart_job
+    monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: _PREVIOUS_BOOT)
+    enroll("held", supervised=False)
+    with closing(lane._connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE native_jobs SET reason = 'native_previous_boot' WHERE task_id = ?",
+            (task,),
+        )
+    monkeypatch.setattr(native_intake_systemd, "boot_id", lambda: _CURRENT_BOOT)
+    enroll("queued", followup=True)
+    monkeypatch.setattr(native_intake_systemd, "launch_runner", _no_boot_execution)
+    monkeypatch.setattr(lane, "_spawn_runner", _no_boot_execution)
+    monkeypatch.setattr(lane, "_ticket", _no_boot_execution)
+    hold = _boot_row(db, task)
+    successor = _boot_row(db, "next")
+
+    for _ in range(2):
+        assert _tick_native(db) == 0
+        assert _boot_row(db, task) == hold
+        assert _boot_row(db, "next") == successor
 
 
 @pytest.mark.parametrize(

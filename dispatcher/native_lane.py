@@ -17,6 +17,11 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
 from . import native_intake_systemd
+from .native_db_identity import (
+    NativeDatabasePin,
+    NativeDatabaseRefused,
+    native_dispatch_enabled,
+)
 
 if __package__ == "dispatcher":
     import native_broker_registry as _pins
@@ -34,6 +39,8 @@ _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
 _LOG = logging.getLogger(__name__)
 _RUNNER_START_GRACE_NS = 30_000_000_000
 _RUNNER_START_MIGRATION = "0006_native_runner_start_intent"
+_RUNNER_INTENT_COLUMNS = frozenset({"runner_start_deadline_ns", "runner_start_lock"})
+_RUNNER_ADMISSION_COLUMNS = _RUNNER_INTENT_COLUMNS | {"runner_admission_version"}
 _RUNNER_LOCK_TOKEN_BYTES = 16
 _RUNNER_LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
 _MANAGED_WORKSPACE_RESOLUTION_FAILED = "managed_workspace_resolution_failed"
@@ -60,9 +67,9 @@ def _has_table(cursor: sqlite3.Cursor, name: str) -> bool:
     )
 
 
-def _runner_admission_ready(conn: sqlite3.Connection) -> bool:
-    # A migration interrupted between DDL statements may have added columns
-    # without the immutability triggers. Require the migration receipt.
+def _runner_start_schema_ready(
+    conn: sqlite3.Connection, columns: frozenset[str]
+) -> bool:
     return (
         _has_table(conn.cursor(), "schema_migrations")
         and conn.execute(
@@ -70,7 +77,16 @@ def _runner_admission_ready(conn: sqlite3.Connection) -> bool:
             (_RUNNER_START_MIGRATION,),
         ).fetchone()
         is not None
+        and columns.issubset(
+            row[1] for row in conn.execute("PRAGMA main.table_info(native_jobs)")
+        )
     )
+
+
+def _runner_admission_ready(conn: sqlite3.Connection) -> bool:
+    # Require both the receipt and the admission columns: a historical 0006
+    # draft can authenticate start intents, but cannot admit new runners.
+    return _runner_start_schema_ready(conn, _RUNNER_ADMISSION_COLUMNS)
 
 
 def native_owned(cursor: sqlite3.Cursor, task_id: str) -> bool:
@@ -138,6 +154,15 @@ def _write(conn: sqlite3.Connection):
         yield
 
 
+@contextmanager
+def _scheduled_write(conn: sqlite3.Connection, db: Path, pin: NativeDatabasePin):
+    pin.check(db)
+    with _write(conn):
+        yield
+        pin.check(db)
+    pin.check(db)
+
+
 def _spawn_args(module: str) -> list[str]:
     return [sys.executable, "-B", "-E", "-s", "-m", module]
 
@@ -183,9 +208,9 @@ def _managed_workspace_refusal(job: sqlite3.Row, managed: Path | None) -> str | 
     return None
 
 
-def _current_start(conn, db, db_info, job, state, lock, expected=None) -> bool:
+def _current_start(conn, db, pin, job, state, lock, expected=None) -> bool:
     _check_runner_lock(job["state"], state, lock, expected)
-    _check_scheduled_db(db, db_info)
+    pin.check(db)
     return (
         conn.execute(
             "SELECT * FROM native_jobs WHERE task_id = ? AND incarnation = ? "
@@ -205,9 +230,9 @@ def _hold_starting(conn, job, reason) -> None:
     )
 
 
-def _park_starting_launch(conn, db, db_info, job, state, lock, expected=None) -> None:
-    with _write(conn):
-        if _current_start(conn, db, db_info, job, state, lock, expected):
+def _park_starting_launch(conn, db, pin, job, state, lock, expected=None) -> None:
+    with _scheduled_write(conn, db, pin):
+        if _current_start(conn, db, pin, job, state, lock, expected):
             _hold_starting(conn, job, "scheduler_launch_failed")
 
 
@@ -218,7 +243,7 @@ def _pending_start_expired(launch_boot: str, deadline: int) -> bool:
     )
 
 
-def _launch_starting_runner(conn, db, db_info, job, command, managed, boot) -> None:
+def _launch_starting_runner(conn, db, pin, job, command, managed, boot) -> None:
     task, incarnation = job["task_id"], job["incarnation"]
     deadline = job["runner_start_deadline_ns"]
     launch_boot, lock_identity = (
@@ -232,13 +257,13 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed, boot) -> N
             if lock is None:
                 return
             if deadline is not None:
-                with _write(conn):
+                with _scheduled_write(conn, db, pin):
                     if _current_start(
-                        conn, db, db_info, job, state, lock, lock_identity
+                        conn, db, pin, job, state, lock, lock_identity
                     ) and _pending_start_expired(launch_boot, deadline):
                         _hold_starting(conn, job, "runner_start_unconfirmed")
                 return
-            if not _current_start(conn, db, db_info, job, state, lock):
+            if not _current_start(conn, db, pin, job, state, lock):
                 return
             lock_identity = (*_pins._identity(os.fstat(lock)), None)
             try:
@@ -249,8 +274,8 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed, boot) -> N
                     )
                 automated = "intake_id" in broker
                 if automated:
-                    with _runner_keeper(state, broker), _write(conn):
-                        if not _current_start(conn, db, db_info, job, state, lock):
+                    with _runner_keeper(state, broker), _scheduled_write(conn, db, pin):
+                        if not _current_start(conn, db, pin, job, state, lock):
                             return
                         if reason := _managed_workspace_refusal(job, managed):
                             _hold_starting(conn, job, reason)
@@ -279,14 +304,15 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed, boot) -> N
                         ).rowcount:
                             return
                         job = _job(conn, task)
+            except NativeDatabaseRefused:
+                raise
             except _BROKER_ERRORS:
-                _park_starting_launch(
-                    conn, db, db_info, job, state, lock, lock_identity
-                )
+                _park_starting_launch(conn, db, pin, job, state, lock, lock_identity)
                 return
 
         # The original runner must be able to take the lock as soon as it
         # starts. Neither a lost response nor a crash here allows a resend.
+        pin.check(db)
         try:
             if automated:
                 native_intake_systemd.launch_runner(
@@ -303,7 +329,7 @@ def _launch_starting_runner(conn, db, db_info, job, command, managed, boot) -> N
             with _existing_runner_lock(state, expected=lock_identity) as lock:
                 if lock is not None:
                     _park_starting_launch(
-                        conn, db, db_info, job, state, lock, lock_identity
+                        conn, db, pin, job, state, lock, lock_identity
                     )
 
 
@@ -336,6 +362,7 @@ def _runner_start_lock(job: sqlite3.Row) -> tuple[str, _RunnerLockIdentity]:
 
 
 def _scheduled_db(conn: sqlite3.Connection, db_path: Path) -> Path:
+    """Check SQLite's reported main pathname in addition to the descriptor pin."""
     db = db_path.resolve(strict=True)
     main_file = next(
         name
@@ -408,60 +435,83 @@ def _boot_hold_reason(
     return None
 
 
-def _check_scheduled_db(db: Path, db_info: os.stat_result) -> None:
-    if not os.path.samestat(db.lstat(), db_info):
-        raise LaneRefused("scheduled native database identity changed")
-
-
 def _reconcile_boot_holds(
-    conn: sqlite3.Connection,
-    db: Path,
-    db_info: os.stat_result,
-    boot: str,
-    intent_ready: bool,
-) -> None:
+    conn: sqlite3.Connection, db: Path, pin: NativeDatabasePin, boot: str
+) -> set[str]:
+    from .worktree import _checkout_file_lock, _task_checkout_lock_path
+
+    db_info = pin.check(db)
+    intent_ready = _runner_start_schema_ready(conn, _RUNNER_INTENT_COLUMNS)
     jobs = conn.execute(
         "SELECT * FROM main.native_jobs WHERE phase IN ('queued', 'starting', 'running', 'packaged') "
         "OR (phase = 'held' AND reason IS NOT ? AND reason IS NOT ?)",
         _BOOT_HOLD_REASONS,
     ).fetchall()
+    deferred: set[str] = set()
     for job in jobs:
         reason = _boot_hold_reason(db, db_info, job, boot, intent_ready)
-        if reason is not None:
-            _check_scheduled_db(db, db_info)
-            # The DB writer lock still binds this exact row. Neither proof
-            # establishes a broker outcome, drains a generation, or transfers it.
-            conn.execute(
-                "UPDATE main.native_jobs SET phase = 'held', reason = ? "
-                "WHERE task_id = ? AND incarnation = ?",
-                (reason, job["task_id"], job["incarnation"]),
-            )
+        if reason is None:
+            continue
+        task = job["task_id"]
+        # Publication uses this lock across remote effects. Take it before
+        # opening a writer transaction, without touching the legacy task row.
+        with _checkout_file_lock(_task_checkout_lock_path(conn, db, task)) as lock:
+            if lock is None:
+                deferred.add(task)
+                continue
+            with _scheduled_write(conn, db, pin):
+                current = conn.execute(
+                    "SELECT * FROM main.native_jobs WHERE task_id = ?", (task,)
+                ).fetchone()
+                if (
+                    current is None
+                    or current != job
+                    or _boot_hold_reason(
+                        db,
+                        db_info,
+                        current,
+                        boot,
+                        _runner_start_schema_ready(conn, _RUNNER_INTENT_COLUMNS),
+                    )
+                    != reason
+                ):
+                    deferred.add(task)
+                    continue
+                pin.check(db)
+                # Neither proof establishes a broker outcome, drains a
+                # generation, or transfers it.
+                conn.execute(
+                    "UPDATE main.native_jobs SET phase = 'held', reason = ? "
+                    "WHERE task_id = ? AND incarnation = ?",
+                    (reason, task, job["incarnation"]),
+                )
+    return deferred
 
 
-def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
+def tick_native_lane(
+    conn: sqlite3.Connection, db_path: Path, pin: NativeDatabasePin | None
+) -> int:
     """Reserve one native job or poll its receipt without admitting a builder."""
-    if (
-        os.environ.get("ZEROFACTORY_NATIVE_DISPATCH") != "1"
-        or sys.platform != "linux"
-        or os.geteuid() == 0
-    ):
+    if not native_dispatch_enabled():
         return 0
+    if pin is None or conn.in_transaction:
+        raise LaneRefused(
+            "native scheduling requires a pinned database outside a transaction"
+        )
+    db_info = pin.check(db_path)
+    db = _scheduled_db(conn, db_path)
     if not _has_table(conn.cursor(), "native_jobs"):
         return 0
-    db = _scheduled_db(conn, db_path)
-    db_info = db.lstat()
+    try:
+        boot = native_intake_systemd.boot_id()
+    except (OSError, ValueError) as error:
+        _LOG.warning("Cannot read native boot identity: %s", error)
+        return 0
+    if not _valid_boot_id(boot):
+        return 0
+    deferred = _reconcile_boot_holds(conn, db, pin, boot)
     claimed = 0
-    with _write(conn):
-        _check_scheduled_db(db, db_info)
-        try:
-            boot = native_intake_systemd.boot_id()
-        except (OSError, ValueError) as error:
-            _LOG.warning("Cannot read native boot identity: %s", error)
-            return 0
-        if not _valid_boot_id(boot):
-            return 0
-        intent_ready = _runner_admission_ready(conn)
-        _reconcile_boot_holds(conn, db, db_info, boot, intent_ready)
+    with _scheduled_write(conn, db, pin):
         job = conn.execute(
             "SELECT * FROM main.native_jobs WHERE phase IN ('starting', 'running') LIMIT 1"
         ).fetchone()
@@ -472,10 +522,10 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
                 "AND reason IS NOT ?) ORDER BY created_at, task_id LIMIT 1",
                 (_PREVIOUS_BOOT,),
             ).fetchone()
-        if job is None:
+        if job is None or job["task_id"] in deferred:
             return 0
         task, phase, incarnation = job["task_id"], job["phase"], job["incarnation"]
-        if phase != "running" and not intent_ready:
+        if phase != "running" and not _runner_admission_ready(conn):
             _LOG.warning("Native runner admission requires database migration 0006")
             return 0
         if phase != "running":
@@ -485,7 +535,7 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
                 reason = _MANAGED_WORKSPACE_RESOLUTION_FAILED
             else:
                 reason = _managed_workspace_refusal(job, managed)
-            _check_scheduled_db(db, db_info)
+            pin.check(db)
             if phase == "starting" and reason is not None:
                 # Revoke admission under the same writer lock used to admit the
                 # runner, independently of flock. This proves no drain.
@@ -513,28 +563,34 @@ def tick_native_lane(conn: sqlite3.Connection, db_path: Path) -> int:
         f"--incarnation={incarnation}",
     ]
     if phase == "running":
+        pin.check(db)
         try:
             _spawn_runner([*command, "--reconcile-only"])
         except OSError:
             pass
+        finally:
+            pin.check(db)
         return 0
 
     command.append(f"--managed-root={managed}")
     try:
-        _launch_starting_runner(conn, db, db_info, job, command, managed, boot)
+        _launch_starting_runner(conn, db, pin, job, command, managed, boot)
+    except NativeDatabaseRefused:
+        raise
     except _BROKER_ERRORS as error:
         _LOG.warning("Cannot check native runner start for %s: %s", task, error)
         # A missing initial state/lock must not strand an unissued reservation.
         # Never treat an unavailable lock as evidence against a recorded launch.
         if job["runner_start_deadline_ns"] is None:
-            with _write(conn):
-                if db.exists() and os.path.samestat(db.lstat(), db_info):
-                    conn.execute(
-                        "UPDATE native_jobs SET phase = 'held', reason = 'scheduler_launch_failed' "
-                        "WHERE task_id = ? AND incarnation = ? AND phase = 'starting' "
-                        "AND cancel_requested = 0 AND runner_start_deadline_ns IS NULL",
-                        (task, incarnation),
-                    )
+            with _scheduled_write(conn, db, pin):
+                conn.execute(
+                    "UPDATE native_jobs SET phase = 'held', reason = 'scheduler_launch_failed' "
+                    "WHERE task_id = ? AND incarnation = ? AND phase = 'starting' "
+                    "AND cancel_requested = 0 AND runner_start_deadline_ns IS NULL",
+                    (task, incarnation),
+                )
+    finally:
+        pin.check(db)
     return claimed
 
 

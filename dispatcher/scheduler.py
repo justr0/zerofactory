@@ -78,6 +78,7 @@ from .config import (
     normalize_assignee,
 )
 from .git_ops import git_subprocess_env
+from .native_db_identity import native_dispatch_enabled, open_bound_db
 from .native_lane import native_owned, tick_native_lane
 from . import pipeline_observation as _pipeline
 from .process_manager import (
@@ -2829,11 +2830,24 @@ def _run_dispatch_cycle(db_path: Path) -> dict[str, Any]:
             lock_fd = None
 
         try:
-            with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+            with ExitStack() as stack:
+                pin = None
+                if lock_fd is not None and native_dispatch_enabled():
+                    conn, pin = stack.enter_context(
+                        open_bound_db(
+                            db_path,
+                            lambda: sqlite3.connect(
+                                f"{db_path.as_uri()}?mode=rw", uri=True, timeout=15.0
+                            ),
+                        )
+                    )
+                else:
+                    conn = sqlite3.connect(str(db_path), timeout=15.0)
+                conn = stack.enter_context(conn)
                 conn.execute("PRAGMA busy_timeout=15000;")
                 conn.row_factory = sqlite3.Row
-                if lock_fd is not None and not conn.in_transaction:
-                    native_claimed = tick_native_lane(conn, db_path)
+                if pin is not None and not conn.in_transaction:
+                    native_claimed = tick_native_lane(conn, db_path, pin)
                 cursor = conn.cursor()
                 legacy_fenced = _legacy_fence.active()
                 native_reviews = (
