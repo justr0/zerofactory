@@ -282,6 +282,34 @@ keeper, or Git refs. Neither command changes board metadata or activity,
 provisions anything, starts a service, runs the recipes, enrolls or releases
 work, publishes, or merges. They do not change any human gate.
 
+**Read-only intake status.** On the trusted operator host, run with absolute
+paths, using the consumer's persistent attempts directory:
+
+```text
+python3 -m dispatcher.native_intake_status --db ABS --queue ABS \
+  --profiles ABS --attempts ABS [--check-base]
+```
+
+The command returns one JSON object with `profiles` and `requests`. Only
+explicitly saved requests appear:
+
+- `queued`: valid pending request.
+- `rejected`: request rejected, with a reason.
+- `attempted`: durable attempt marker but no native enrollment record. This
+  is not proof of failure; inspect the preserved attempt.
+- `enrolled`: exact native phase `queued`. Other native phases are reported
+  as `starting`, `running`, `held`, `packaged`, `cancelled`, or `retired`.
+  Native rows include a `drained` boolean and a reason when available.
+
+The command is offline by default (`base_status: unchecked`). With
+`--check-base`, it reads the configured target branch head from public
+GitHub over HTTPS without credentials: `current` means it matches the
+pinned base, `stale` means it differs, and `unknown` means it cannot be
+determined (for example, the repository is private, unavailable, or
+unsupported). Do not treat `unknown` as `current`. Staleness is advisory.
+After `main` advances, rotate the pinned seed and profile to the reviewed
+new base and update the fixed timer digest before accepting new work.
+
 **Single-profile scheduled intake (operator opt-in).**
 
 1. The authorized operator configures one named profile for one board

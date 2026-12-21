@@ -406,6 +406,32 @@ activity, provisions a checkout or service, starts work, enrolls or releases
 a task or hold, publishes a package, or merges a PR. Actual local intake,
 publication approval, and merge approval remain separate.
 
+**Intake status and base freshness.** On the trusted operator host, use
+absolute paths, including the consumer's persistent attempts directory:
+
+```bash
+python3 -m dispatcher.native_intake_status --db "$db" --queue "$queue" \
+  --profiles "$profiles" --attempts "$attempts"
+```
+
+The command is read-only and returns one JSON object with `profiles` and
+`requests`. It lists only explicitly saved requests. A valid pending
+request is `queued`; a `rejected` request has a reason. `attempted` means a
+durable attempt marker exists without a native enrollment record; it is
+not proof of failure. Native rows show `enrolled` (native phase `queued`),
+`starting`, `running`, `held`, `packaged`, `cancelled`, or `retired`, plus
+`drained` and a reason when available.
+
+By default the command is offline and every profile's base is `unchecked`.
+Add `--check-base` to compare each pinned `base_sha` with the head of its
+configured target branch on public GitHub over HTTPS without credentials.
+The result is `current` for a match, `stale` for a mismatch, or `unknown` when
+the head cannot be checked, such as for a private, unavailable, or unsupported
+repository. `unknown` does not mean `current`. `stale` is advisory and
+changes no submission, enrollment, publication, or merge gate. After `main`
+advances, rotate the pinned seed and profile to the reviewed new base and
+update the timer's fixed profile digest before accepting new work.
+
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer
 from a user timer on the trusted scheduler host, under the dispatcher account
