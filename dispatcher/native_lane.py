@@ -1266,11 +1266,11 @@ def _run(
     deadline = (
         job["runner_start_deadline_ns"] if "runner_start_lock" in job.keys() else None
     )
+    if not reconcile_only and start_deadline_ns != deadline:
+        return
     launch_boot, lock_identity = (
         _runner_start_lock(job) if deadline is not None else (None, None)
     )
-    if start_deadline_ns is not None and start_deadline_ns != deadline:
-        return
 
     pending_start = not reconcile_only and deadline is not None
 
@@ -1287,9 +1287,9 @@ def _run(
     def current_attempt() -> bool:
         return current_job() == job and (not pending_start or start_remaining() > 0)
 
-    # The launch argv ties retries to the committed start intent. Legacy
-    # callers (including manual runners) and reconciliation never wait.
-    retry = retry_delay if pending_start and start_deadline_ns is not None else None
+    # Only a command matching the committed automated intent can wait for the
+    # lock. Manual runners and receipt reconciliation stay nonblocking.
+    retry = retry_delay if pending_start else None
     if pending_start and not start_remaining():
         return
 

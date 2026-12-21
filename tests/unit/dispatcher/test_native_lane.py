@@ -380,6 +380,11 @@ def test_starting_runner_uses_the_authenticated_pin_and_rejects_stale_incarnatio
         lane.main(["_run", "--db", str(db), "--task", task, "--incarnation", "f" * 32])
         == 0
     )
+    if supervised:
+        deadline = _launch_deadline(db, task)
+        stale = [arg for arg in command if not arg.startswith("--start-deadline-ns=")]
+        _run_scheduled_native(stale)
+        _run_scheduled_native([*stale, f"--start-deadline-ns={deadline + 1}"])
     assert _job_outcome(db, task) == ("starting", None, 0, 0)
     assert actions == []
 
