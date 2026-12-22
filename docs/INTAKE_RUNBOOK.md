@@ -1,12 +1,13 @@
-# Scheduled native intake: operator runbook
+# Native intake: operator runbook
 
 The operator on intake duty owns readiness checks, incident follow-up, and the
 handoff at shift change. Run the checks below as the intake account on the
-trusted scheduler host. They do not change the board, start units, acknowledge
-alerts, or authorize publication or merge. The scheduled consumer takes at most
-one eligible explicit request per pass; it does not sweep existing holds.
-That consumer is separate from board nominations and never consumes their
-inbox.
+trusted scheduler host. The read-only readiness checks do not change the
+board, start units, acknowledge alerts, or authorize publication or merge.
+The scheduled consumer takes at most one eligible explicit request per pass;
+it does not sweep existing holds. That consumer is separate from board
+nominations and never consumes their inbox. The optional manual handoff is
+not authorization to resume production intake or enable a timer.
 
 ## Capture a board nomination
 
@@ -40,10 +41,27 @@ reviewed profile, digest and base from the preserved file. Check the current
 target head against the base pin and verify the offline seed separately;
 capture does neither. For advisory checks, create the four-field selector
 snapshot below. To execute instead, obtain separate approval for that exact
-original nomination, recipe and base, then follow the
-[one-nomination runner procedure](#run-one-restart-safe-handoff) with the
-original JSON and its separately approved private state. A nomination or a
-passing advisory report is not execution, publication, or merge approval.
+original nomination, recipe, base, and private state, then follow the
+[optional approval-pinned inbox handoff](#run-one-approved-inbox-handoff)
+or the [direct runner procedure](#run-one-restart-safe-handoff). A nomination
+or a passing advisory report is not execution, publication, or merge approval.
+
+### Retire the temporary Hermes dashboard overlay
+
+The workstation pilot uses `60-zerofactory-board-nominations.conf` under
+`~/.config/systemd/user/hermes-dashboard.service.d/`. It mounts pinned copies
+of both `dashboard/` and `dispatcher/` into the dashboard service only. The
+standalone dispatcher and gateway are unaffected, but any dispatch cycle
+started inside the dashboard uses the pinned dispatcher code.
+
+Before restarting the dashboard as part of a new ZeroFactory release, remove
+the drop-in if the new release supersedes it, or update both mount sources to
+the tested successor overlay. Run `systemctl --user daemon-reload` before the
+quiescent dashboard restart, then verify the authenticated live routes and
+assets against the intended release. Fast-forwarding the installed plugin
+alone does not replace the mounted code. Do not remove the overlay directory
+until no drop-in references it: a missing bind source prevents startup.
+Retire or replace the overlay before lifting the legacy checkout fence.
 
 ## Preview nominated Todos without submitting
 
@@ -88,7 +106,55 @@ heads, and unverified seeds cannot be selected. `eligible` is advisory: the
 selector never changes task rows or queue entries, reserves work, executes a
 recipe, or authorizes publication or merge.
 
+## Run one approved inbox handoff
+
+On the trusted operator host, review one original inbox file and record
+its task ID, creation event, profile and profile digest, and reviewed
+base. Compute the SHA-256 of the **original file bytes** (for example,
+`sha256sum -- "$nomination"`) and record the 64 lowercase hexadecimal
+characters with the approval for that exact file, recipe, base, and
+state root. The SHA-256 is a byte pin, not proof that approval was given.
+Do not use the profile digest, hash the advisory snapshot or report,
+reformat the original, or recompute a replacement digest at execution
+time to make a changed file pass. Use the digest from the approval.
+
+Use absolute paths, the existing private inbox nomination (mode `0600`),
+and an existing operator-owned private state root (mode `0700`) separate
+from the inbox and scheduled queue. Keep this root across invocations.
+Supply the approved profiles and seed:
+
+```bash
+python3 -m dispatcher.native_intake_handoff --db "$db" --profiles "$profiles" \
+  --seed "$seed" --nomination "$nomination" --state-root "$state_root" \
+  --approval-sha256 "$approved_sha256"
+```
+
+The command reads only the named file. It pins an immutable byte-for-byte
+copy at `<state-root>/<task-id>/approval.json` and uses the existing runner
+with `<state-root>/<task-id>/state/queue` and `state/attempts`. Keep operator
+evidence outside runner state, for example in `<state-root>/<task-id>/evidence/`
+alongside `state/`. Do not point any separate consumer at the runner queue.
+
+The runner can hold and enroll that one approved Todo after its own checks.
+Repeat the exact command with the same original nomination, digest, and
+paths to observe `enrolled`, `starting`, `running`, or verified `packaged`
+status, or to resume the runner's own interrupted queue write. Enrolled
+does not mean packaged: the existing dispatcher advances enrolled native
+work. If the runner refuses because an attempt is ambiguous or a binding
+does not match, preserve the approval snapshot, runner state, card, and
+any checkout, keeper, or receipts. Do not move the card back to Todo,
+clear the attempt, or try a new slot or digest.
+
+The handoff does not scan the inbox, install or enable a timer, publish,
+or merge. A local package does not authorize resuming production intake.
+Keep existing holds and approval gates unchanged, and
+[retire or replace the temporary dashboard overlay](#retire-the-temporary-hermes-dashboard-overlay)
+before lifting the legacy checkout fence in a separately authorized change.
+
 ## Run one restart-safe handoff
+
+This lower-level runner remains available for an explicitly approved
+one-nomination handoff.
 
 Use a separate private state directory for each explicitly approved Todo.
 Create it with private `queue/` and `attempts/` subdirectories (all mode
@@ -140,6 +206,9 @@ repeat only the original command with the original binding. Do not use
 **Move to Todo**, **Recover**, or a different queue or profile to retry.
 
 ## Read-only readiness and resume checks
+
+These checks observe the scheduled lane. Active timers are expected only
+after separately authorized resumption; leave a paused timer disabled.
 
 1. **Verify the binding and base.** Run the installed status launcher:
 

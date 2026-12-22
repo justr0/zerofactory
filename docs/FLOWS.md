@@ -302,9 +302,25 @@ binds each candidate to an exact recipe and base. The selector previews only
 those cards and reports why a candidate failed the task, recipe, target, or
 seed checks. It does not derive nominations from task text or save a request.
 
-**Restart-safe native handoff.** For one explicitly approved nomination,
-the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff) pins the
-original card creation and exact recipe to its private state. It may resume
+**One-shot approval-pinned inbox handoff (optional).** On the trusted
+operator host, run `dispatcher.native_intake_handoff` with the absolute
+`--db`, `--profiles`, `--seed`, `--nomination`, and `--state-root` paths
+and `--approval-sha256` from the separate operator approval. The digest
+pins the exact original nomination bytes, not the profile or the advisory
+selector snapshot or report. The command reads only the named file and
+pins its bytes in `<state-root>/<task-id>/approval.json`; the runner owns
+`state/queue` and `state/attempts` in that same private slot. Rerun the
+same binding to see the runner's status or resume its exact intent;
+preserve an ambiguous attempt without opening a new slot. There is no
+inbox scan, scheduling, publication, or merge. The
+[runbook](INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) describes
+approval and replay. This path does not clear the legacy checkout fence:
+[retire or replace the temporary dashboard overlay](INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
+before any separately authorized lift. Leave the intake timer disabled.
+
+**Restart-safe native handoff (direct runner).** For one explicitly
+approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
+pins the original card creation and exact recipe to its private state. It may resume
 its own interrupted queue write, but never starts a second attempt when an
 existing reservation has no matching enrollment. A verified local package
 does not advance publication or merge.

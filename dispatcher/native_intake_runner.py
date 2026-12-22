@@ -25,10 +25,36 @@ _TEMP = _INTENT + ".tmp"
 _FIELDS = {"task_id", "profile", "profile_digest", "base_sha", "task_creation"}
 
 
-def _nomination(path: Path) -> dict:
+def _read_nomination(path: Path, *, limit: int | None = None) -> bytes:
     with queue._private_path(path, directory=False, label="nomination file") as fd:
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            nomination = json.load(stream, object_pairs_hook=queue._unique_object)
+            if limit is None:
+                return stream.read()
+            before = os.fstat(fd)
+            if before.st_size > limit:
+                raise lane.LaneRefused("nomination exceeds the size limit")
+            content = stream.read(before.st_size + 1)
+            after = os.fstat(fd)
+            if (
+                len(content) != before.st_size
+                or after.st_size != before.st_size
+                or after.st_mtime_ns != before.st_mtime_ns
+                or after.st_ctime_ns != before.st_ctime_ns
+                or after.st_uid != os.geteuid()
+                or stat.S_IMODE(after.st_mode) != 0o600
+                or after.st_nlink != 1
+                or not os.path.samestat(after, path.lstat())
+                or path.resolve(strict=True) != path
+            ):
+                raise lane.LaneRefused("nomination file changed while reading")
+            return content
+
+
+def _parse_nomination(content: bytes) -> dict:
+    try:
+        nomination = json.loads(content, object_pairs_hook=queue._unique_object)
+    except (ValueError, RecursionError):
+        raise lane.LaneRefused("nomination file contains invalid JSON") from None
     if (
         not isinstance(nomination, dict)
         or nomination.keys() != _FIELDS
@@ -46,6 +72,13 @@ def _nomination(path: Path) -> dict:
     ):
         raise lane.LaneRefused("nomination must pin the original task creation")
     return nomination
+
+
+def _nomination(path: Path, *, expected: bytes | None = None) -> dict:
+    content = _read_nomination(path, limit=None if expected is None else len(expected))
+    if expected is not None and content != expected:
+        raise lane.LaneRefused("approved nomination changed before runner entry")
+    return _parse_nomination(content)
 
 
 def _read_intent(state: int) -> dict | None:
@@ -276,10 +309,15 @@ def _advance(args, nominee, state, pending, attempts):
     return {"task_id": task, "status": "enrolled"}
 
 
-def _run(args) -> dict:
+def _run(
+    args,
+    *,
+    expected_nomination: bytes | None = None,
+    expected_paths: tuple | None = None,
+) -> dict:
     if any(not path.is_absolute() for path in vars(args).values()):
         raise lane.LaneRefused("all path arguments must be absolute")
-    nominee = _nomination(args.nomination)
+    nominee = _nomination(args.nomination, expected=expected_nomination)
     args = argparse.Namespace(
         **vars(args),
         task=nominee["task_id"],
@@ -299,6 +337,12 @@ def _run(args) -> dict:
             queue._private_path(args.queue, directory=True) as pending,
             queue._private_path(args.attempts, directory=True) as attempts,
         ):
+            if expected_paths is not None and expected_paths != (
+                queue._queue_identity(args.state, state),
+                queue._queue_identity(args.queue, pending),
+                queue._queue_identity(args.attempts, attempts),
+            ):
+                raise lane.LaneRefused("approved runner directory identity changed")
             return _advance(args, nominee, state, pending, attempts)
 
 
