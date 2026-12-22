@@ -7,9 +7,10 @@ board, start units, acknowledge alerts, or authorize publication or merge.
 The scheduled consumer takes at most one eligible explicit request per pass;
 it does not sweep existing holds. That consumer is separate from board
 nominations and never consumes their inbox. The optional manual consumer,
-one-shot scheduled runner, and approval-event launcher use a separate
-approved-offer inbox. None authorizes resuming production intake or
-enabling a timer.
+one-shot scheduled runner, and approved-envelope launcher use a separate
+approved-offer inbox. The recorded approval event hook calls the installed
+launcher explicitly. None authorizes resuming production intake or enabling
+a timer.
 
 ## Capture a board nomination
 
@@ -46,7 +47,8 @@ snapshot below. To execute instead, obtain separate approval for that exact
 original nomination, recipe, base, and private state, then follow the
 [manual intake inbox procedure](#run-one-approved-inbox-handoff),
 the [one-shot scheduled runner](#run-one-approved-inbox-offer-automatically),
-the [approval-event launcher](#launch-intake-for-one-approved-envelope),
+the [approved-envelope launcher](#launch-intake-for-one-approved-envelope)
+(including its [recorded approval event hook](#hand-off-one-recorded-approval-event)),
 the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
 [direct runner procedure](#run-one-restart-safe-handoff). A nomination
 or a passing advisory report is not execution, publication, or merge approval.
@@ -328,6 +330,67 @@ not install or activate a timer or service, resume the scheduled canary
 lane, release existing holds, lift the legacy checkout fence, or change
 publication and merge gates. The manual and scheduled commands above
 remain available for their own procedures.
+
+## Hand off one recorded approval event
+
+Use this opt-in hook on the trusted operator host only after a trusted
+operator approval recorder has separately approved one exact envelope
+and durably recorded the event. The hook is not an approval source or an
+authorization mechanism: the recorder is responsible for enforcing the
+approval decision before invoking it. Do not pass events from board
+nominations, advisory reports, or other untrusted sources.
+
+Keep the event outside the launcher's inbox and receipt directories.
+Use an operator-owned regular file with mode `0600` and exactly one hard
+link, named by an absolute canonical path without symlinks or aliases.
+Keep the original event immutable: do not edit, replace, rename, or remove
+it after recording it. It contains exactly one JSON object with exactly
+these three string fields; do not include duplicate keys or extra fields:
+
+| Field | Required value |
+| --- | --- |
+| `type` | Literal `zerofactory.native-intake.approved.v1`. |
+| `approval` | Absolute canonical path to the original approved six-field envelope. |
+| `approval_sha256` | Exactly 64 lowercase hexadecimal characters recording the SHA-256 of the final, exact outer envelope bytes at approval, including whitespace. |
+
+The event's `approval_sha256` is the outer pin passed to the launcher's
+`--approval-sha256`. It is not a digest of the event itself. The
+envelope's own `approval_sha256` is still the inner pin of the exact
+original nomination bytes. Preserve both recorded pins; never recalculate
+one to accept changed input.
+
+Invoke once from the trusted environment that provides the dispatcher
+module and the fixed, already installed launcher:
+
+```bash
+python3 -m dispatcher.native_intake_approval_event --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+Use the same absolute canonical inbox and receipt paths and directory
+requirements as for the [approved-envelope launcher](#launch-intake-for-one-approved-envelope).
+These paths are explicit arguments, not event fields. The optional
+`--wait-seconds N` accepts an integer from 1 to 300; omitting it uses the
+launcher's default of 120 seconds. The hook runs
+`~/.local/bin/zerofactory-intake-approval-launcher` directly; after launch,
+the launcher supplies the output and exit status. The hook does not modify
+the event, choose other work, or retry on its own.
+
+After `busy`, an interruption, or an unresolved failure, preserve the
+original event, envelope, nomination, state, receipts, and any staged offer
+or active pin. After operator review where needed, repeat only the same
+command with the same event path and bytes, approved envelope and pins,
+inbox, receipts, and options. Do not change paths, digests, or files to
+bypass a refusal. For a completed offer, replay with an empty inbox uses
+the launcher's existing archive and receipt to report `already-recorded`
+without restaging, starting new work, or writing another receipt. The source
+event remains in place; it is not a completion receipt.
+
+This hook is deliberately not a configurable event bus. No live producer
+subscription, board trigger, service, timer, or automatic lifecycle
+advancement is installed or enabled. For a wiring check, use disposable
+inputs and launcher state only. Leave production intake, existing holds,
+the legacy checkout fence, and publication and merge gates unchanged.
 
 ## Run the raw named-file handoff
 

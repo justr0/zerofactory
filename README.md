@@ -529,6 +529,34 @@ does not install or activate a schedule, resume the scheduled canary lane,
 release existing holds, lift the legacy checkout fence, or change
 publication or merge gates.
 
+**Hand off one recorded approval event (optional).** A trusted operator
+approval recorder can explicitly invoke this hook after durably writing
+one private, immutable event file. The event must be an operator-owned
+regular file (mode `0600`, one hard link) at an absolute canonical path.
+It contains exactly one JSON object with exactly three string fields:
+`type` (literal `zerofactory.native-intake.approved.v1`), `approval`
+(the absolute canonical path to the original approved envelope), and
+`approval_sha256` (64 lowercase hex characters pinning the exact outer
+envelope bytes at approval, not the nomination or the event).
+
+```bash
+python3 -m dispatcher.native_intake_approval_event --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+Supply the launcher's existing private inbox and receipt directories
+explicitly, by absolute canonical path. The hook invokes the fixed
+installed launcher at `~/.local/bin/zerofactory-intake-approval-launcher`
+and leaves the event unchanged. After interruption, retry only the same
+event, envelope, pins, inbox, receipts, and options; the launcher checks
+its existing archive and receipt on replay. See the
+[approval event runbook](docs/INTAKE_RUNBOOK.md#hand-off-one-recorded-approval-event).
+
+This hook does not grant approval or subscribe to events. No live recorder
+integration, board trigger, service, timer, or lifecycle automation is
+installed or enabled. Existing holds, the legacy checkout fence, and
+publication and merge gates remain unchanged.
+
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 requires an explicitly approved card creation, recipe and base. It uses a

@@ -365,8 +365,8 @@ The command does not install or activate a schedule, release existing
 holds, lift the legacy checkout fence, publish, merge, or change any
 approval gate.
 
-**Approval-event launcher (optional).** An operator or external caller can
-name one separately approved envelope:
+**Approved-envelope launcher (optional).** An operator or external caller
+can name one separately approved envelope:
 
 ```bash
 python3 -m dispatcher.native_intake_approval_launcher --approval ABS \
@@ -402,6 +402,39 @@ See the [approval launcher runbook](INTAKE_RUNBOOK.md#launch-intake-for-one-appr
 This is a one-shot entry point, not schedule installation or activation.
 Existing holds, the legacy checkout fence, and publication and merge gates
 remain unchanged.
+
+**Recorded approval event hook (optional).** After a trusted operator
+approval recorder has durably written the event, it can hand off that
+single event explicitly:
+
+```bash
+python3 -m dispatcher.native_intake_approval_event --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+The event is immutable: keep the operator-owned regular file (mode
+`0600`, one hard link) at its absolute canonical path. It contains
+exactly one JSON object with exactly three string fields: `type`
+(`zerofactory.native-intake.approved.v1`), `approval` (absolute canonical
+path to the approved envelope), and `approval_sha256` (64 lowercase hex
+characters previously recorded for the exact outer envelope bytes). The
+envelope's own `approval_sha256` still pins the original nomination.
+
+The hook invokes only the fixed installed launcher at
+`~/.local/bin/zerofactory-intake-approval-launcher`. The caller supplies
+the launcher inbox and receipts as absolute canonical paths, not as event
+fields. The hook neither modifies nor consumes the event and does not
+retry for the caller. Retry only with the same event, envelope, pins,
+inbox, receipts, and options. Completion and replay use the launcher's
+existing archive and receipt, not a second event receipt. See the
+[approval event runbook](INTAKE_RUNBOOK.md#hand-off-one-recorded-approval-event).
+
+The recorder is responsible for separate approval; an event or digest is
+not an authorization mechanism. This is not a general event bus: no live
+producer subscription, board trigger, service, timer, or lifecycle
+automation is installed or enabled. Do not resume production intake,
+release existing holds, lift the legacy checkout fence, publish, merge,
+or change gates as part of wiring this hook.
 
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
