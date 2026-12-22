@@ -1,8 +1,11 @@
 """Integration tests for Task API endpoints (/api/plugins/zerofactory/tasks)."""
 
+import hashlib
 import json
 import os
+import stat
 import subprocess
+import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -646,6 +649,225 @@ def _stub_bug_issues(monkeypatch, path, issue_title, before_write=None):
         return subprocess.CompletedProcess(command, 0, ISSUE_URL, "")
 
     monkeypatch.setattr(subprocess, "run", gh)
+
+
+@pytest.fixture
+def native_intake_nomination(tmp_path, monkeypatch, default_board, create_task):
+    if sys.platform != "linux":
+        pytest.skip("Native intake uses Linux database identity and file publication")
+
+    inbox = tmp_path / "nominations"
+    inbox.mkdir(mode=0o700)
+    profiles = tmp_path / "profiles.json"
+    profiles.touch(mode=0o600)
+    profile = {
+        "board_slug": default_board,
+        "repo_alias": "native-checks",
+        "git_url": "https://example.invalid/native.git",
+        "target_branch": "main",
+        "base_sha": "a" * 40,
+        "builder_argv": ["/bin/false"],
+        "check_argv": ["/bin/false"],
+    }
+    profiles.write_text(json.dumps({"reviewed": profile}), encoding="utf-8")
+    digest = hashlib.sha256(
+        json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATIONS", str(inbox))
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATION_PROFILES", str(profiles))
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATION_PROFILE", "reviewed")
+    monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATION_DIGEST", digest)
+    with get_db_conn() as conn, conn:
+        conn.execute(
+            "INSERT INTO board_repositories "
+            "(board_slug, repo_alias, git_url, target_branch, created_at, updated_at) "
+            "VALUES (:board_slug, :repo_alias, :git_url, :target_branch, 1, 1)",
+            profile,
+        )
+    task_id, task_url = create_task(
+        "Pristine native candidate",
+        status="todo",
+        actor="user",
+        repo_alias=profile["repo_alias"],
+    )
+    return SimpleNamespace(
+        inbox=inbox,
+        profiles=profiles,
+        profile=profile,
+        digest=digest,
+        task_id=task_id,
+        url=f"{task_url}/native-intake-nomination",
+    )
+
+
+def _intake_board_dump():
+    with get_db_conn() as conn:
+        return tuple(conn.iterdump())
+
+
+def test_native_intake_nomination_pins_original_card_without_writing_board(
+    api_client, native_intake_nomination
+):
+    intake = native_intake_nomination
+    with get_db_conn() as conn:
+        creation = dict(
+            conn.execute(
+                "SELECT tasks.created_at, task_activity.id AS event_id "
+                "FROM tasks JOIN task_activity ON task_activity.task_id = tasks.id "
+                "WHERE tasks.id = ? AND task_activity.action = 'create'",
+                (intake.task_id,),
+            ).fetchone()
+        )
+    before = _intake_board_dump()
+
+    assert api_client.get(intake.url).raise_for_status().json() == {"enabled": True}
+    assert list(intake.inbox.iterdir()) == []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(api_client.post, (intake.url, intake.url)))
+    for result in results:
+        assert result.raise_for_status().json() == {
+            "status": "queued",
+            "task_id": intake.task_id,
+        }
+    (nomination,) = intake.inbox.iterdir()
+    assert nomination.name == f"{intake.task_id}.json"
+    info = nomination.stat()
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    assert info.st_nlink == 1
+    saved = json.loads(nomination.read_text(encoding="utf-8"))
+    assert saved == {
+        "task_id": intake.task_id,
+        "profile": "reviewed",
+        "profile_digest": intake.digest,
+        "base_sha": intake.profile["base_sha"],
+        "task_creation": creation,
+    }
+
+    # Even the same numeric event ID encoded with a different type is not
+    # the exact creation pin. A later request must not replace the file.
+    saved["task_creation"]["event_id"] = float(creation["event_id"])
+    altered = json.dumps(saved)
+    nomination.write_text(altered, encoding="utf-8")
+    assert api_client.post(intake.url).status_code == 409
+    assert nomination.read_text(encoding="utf-8") == altered
+    assert _intake_board_dump() == before
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        ("legacy-metadata", "legacy identity"),
+        ("activity", "pristine"),
+        ("linked-card", "linked tasks"),
+        ("auto-merge", "auto-merge must be off"),
+        ("wrong-repository", "does not match the profile"),
+        ("stale-digest", "digest does not match"),
+        ("extra-profile", "exactly one reviewed"),
+    ],
+)
+def test_native_intake_nomination_rejects_ineligible_cards_and_profiles(
+    api_client, create_task, native_intake_nomination, change, detail
+):
+    intake = native_intake_nomination
+    with get_db_conn() as conn, conn:
+        if change == "legacy-metadata":
+            conn.execute(
+                "UPDATE tasks SET metadata = ? WHERE id = ?",
+                (json.dumps({"last_recovered_at": 1}), intake.task_id),
+            )
+        elif change == "activity":
+            conn.execute(
+                "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+                "VALUES (?, 'user', 'status_change', 'triage -> todo', 1)",
+                (intake.task_id,),
+            )
+        elif change == "linked-card":
+            related, _ = create_task("Related card")
+            conn.execute(
+                "INSERT INTO task_links (parent_id, child_id, created_at) VALUES (?, ?, 1)",
+                (related, intake.task_id),
+            )
+        elif change == "auto-merge":
+            conn.execute(
+                "UPDATE boards SET automerge = 1 WHERE slug = ?",
+                (intake.profile["board_slug"],),
+            )
+        elif change == "wrong-repository":
+            conn.execute(
+                "UPDATE board_repositories SET target_branch = 'next' WHERE board_slug = ?",
+                (intake.profile["board_slug"],),
+            )
+        elif change == "stale-digest":
+            intake.profiles.write_text(
+                json.dumps({"reviewed": intake.profile | {"base_sha": "b" * 40}}),
+                encoding="utf-8",
+            )
+        elif change == "extra-profile":
+            intake.profiles.write_text(
+                json.dumps({"reviewed": intake.profile, "other": intake.profile}),
+                encoding="utf-8",
+            )
+    before = _intake_board_dump()
+
+    rejected = api_client.post(intake.url)
+    assert rejected.status_code == 409, rejected.text
+    assert detail in rejected.json()["detail"]
+    assert list(intake.inbox.iterdir()) == []
+    assert _intake_board_dump() == before
+
+
+@pytest.mark.parametrize("alias", ["inbox", "profiles", "database", "nomination"])
+def test_native_intake_nomination_refuses_symlinks(
+    api_client, initialized_db, native_intake_nomination, monkeypatch, tmp_path, alias
+):
+    intake = native_intake_nomination
+    before = _intake_board_dump()
+    if alias == "nomination":
+        target = tmp_path / "unchanged"
+        target.write_text("not a nomination", encoding="utf-8")
+        (intake.inbox / f"{intake.task_id}.json").symlink_to(target)
+    else:
+        env, target = {
+            "inbox": ("ZEROFACTORY_NATIVE_NOMINATIONS", intake.inbox),
+            "profiles": ("ZEROFACTORY_NATIVE_NOMINATION_PROFILES", intake.profiles),
+            "database": ("ZEROFACTORY_DB", initialized_db),
+        }[alias]
+        symlink = tmp_path / "alias"
+        symlink.symlink_to(target, target_is_directory=alias == "inbox")
+        monkeypatch.setenv(env, str(symlink))
+
+    assert api_client.post(intake.url).status_code == 409
+    if alias == "nomination":
+        assert target.read_text(encoding="utf-8") == "not a nomination"
+    else:
+        assert list(intake.inbox.iterdir()) == []
+    assert _intake_board_dump() == before
+
+
+def test_native_intake_nomination_refuses_automation_even_with_user_actor(
+    api_client, native_intake_nomination, monkeypatch
+):
+    intake = native_intake_nomination
+    before = _intake_board_dump()
+    monkeypatch.setenv("HERMES_PROFILE", "zf-builder")
+
+    rejected = api_client.post(intake.url, json={"actor": "user"})
+    assert rejected.status_code == 403, rejected.text
+    assert list(intake.inbox.iterdir()) == []
+    assert _intake_board_dump() == before
+
+
+def test_native_intake_nomination_disabled_without_complete_configuration(
+    api_client, native_intake_nomination, monkeypatch
+):
+    intake = native_intake_nomination
+    before = _intake_board_dump()
+    monkeypatch.delenv("ZEROFACTORY_NATIVE_NOMINATION_DIGEST")
+
+    assert api_client.get(intake.url).raise_for_status().json() == {"enabled": False}
+    assert api_client.post(intake.url).status_code == 404
+    assert list(intake.inbox.iterdir()) == []
+    assert _intake_board_dump() == before
 
 
 def _persisted_task(task_id):

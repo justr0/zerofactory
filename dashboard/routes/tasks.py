@@ -135,6 +135,7 @@ except (ImportError, ValueError):
 try:
     from ..db import (
         _mark_scanner_task_created,
+        _validated_db_path,
         generate_task_id,
         get_db_conn,
         get_db_path,
@@ -171,6 +172,7 @@ try:
 except (ImportError, ValueError):
     from db import (  # type: ignore
         _mark_scanner_task_created,
+        _validated_db_path,
         generate_task_id,
         get_db_conn,
         get_db_path,
@@ -1200,6 +1202,48 @@ def get_task(
     task["session_progress"] = _projected_session_progress(task)
 
     return {"ok": True, "task": task}
+
+
+def _native_intake_nomination_config() -> tuple[str, str, str, str] | None:
+    inbox = os.environ.get("ZEROFACTORY_NATIVE_NOMINATIONS")
+    profiles = os.environ.get("ZEROFACTORY_NATIVE_NOMINATION_PROFILES")
+    profile = os.environ.get("ZEROFACTORY_NATIVE_NOMINATION_PROFILE")
+    digest = os.environ.get("ZEROFACTORY_NATIVE_NOMINATION_DIGEST")
+    if sys.platform == "linux" and inbox and profiles and profile and digest:
+        return inbox, profiles, profile, digest
+    return None
+
+
+@router.get("/tasks/{task_id}/native-intake-nomination")
+def get_native_intake_nomination(task_id: str):
+    return {"enabled": _native_intake_nomination_config() is not None}
+
+
+@router.post("/tasks/{task_id}/native-intake-nomination")
+def queue_native_intake_nomination(task_id: str):
+    config = _native_intake_nomination_config()
+    if config is None:
+        raise HTTPException(404, detail="Native intake nomination is disabled.")
+    if _automation_actor(_spec_actor(None)):
+        raise HTTPException(403, detail="Only operators can queue native intake.")
+    try:
+        from ...dispatcher import native_intake_queue as queue
+    except ImportError:
+        from dispatcher import native_intake_queue as queue
+
+    inbox, profiles, profile, digest = config
+    try:
+        queue._nominate_todo(
+            _validated_db_path(), task_id, Path(inbox), Path(profiles), profile, digest
+        )
+    except queue.lane.LaneRefused as error:
+        raise HTTPException(409, detail=str(error)) from error
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+        raise HTTPException(
+            409,
+            detail="Could not verify or write the private native intake nomination.",
+        ) from error
+    return {"status": "queued", "task_id": task_id}
 
 
 @router.get("/tasks/{task_id}/session")

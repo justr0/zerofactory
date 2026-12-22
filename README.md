@@ -353,6 +353,373 @@ dispatch-to-commit pipeline; the Hermes dashboard can display its progress,
 but Hermes is not required to execute it. The standalone dashboard displays
 the same status.
 
+**Report-only intake queue.** On the trusted operator host, create a private
+queue directory (mode `0700`) and an operator-owned profile JSON file (mode
+`0600`). Use absolute paths for `--db`, `--queue`, and `--profiles`; `--db`
+must point to an existing board database. Profiles are named objects with
+exactly the fields below. Set the board slug, repository alias, Git URL, and
+target branch to the configured values, and use the full lowercase 40-hex
+base commit ID. Both argv arrays must be nonempty and contain valid
+arguments. Use only trusted operator recipes, not secrets or task text.
+
+```json
+{
+  "example": {
+    "board_slug": "example",
+    "repo_alias": "app",
+    "git_url": "https://github.com/example/app.git",
+    "target_branch": "main",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "builder_argv": ["/usr/bin/make"],
+    "check_argv": ["/usr/bin/make", "check"]
+  }
+}
+```
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit --task "$task_id" --profile example
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" report
+```
+
+`submit` saves one immutable private request for the explicitly selected
+task and profile. Both must be identifiable, but the task need not be
+eligible to save the request. The request pins the existing database, the
+task's creation event and timestamp, and the exact named profile, including
+its repository, base, and recipe. Identical submissions are idempotent;
+changed bindings cannot overwrite the request. The queue does not store,
+print, or run the profile's command arguments.
+
+`report` reads only saved requests, not all board holds, and uses one
+read-only SQLite snapshot. It prints a JSON array with one entry per saved
+task: `task_id`, `profile`, `base_sha`, and `status` (`eligible` or
+`rejected`), with `reason` on rejection. It rejects a replaced task, a
+changed database or profile binding, repository or board policy drift
+(including auto-merge being on), a task already enrolled or retired, or a
+task that fails enrollment's pristine metadata or activity checks.
+
+`eligible` means board, task, and policy preflight passed at that point in
+time. It is not authorization to enroll, a reservation, or proof about a
+workspace, keeper, or Git ref. Neither command changes board metadata or
+activity, provisions a checkout or service, starts work, enrolls or releases
+a task or hold, publishes a package, or merges a PR. Actual local intake,
+publication approval, and merge approval remain separate.
+
+**Queue for native intake (board, opt-in).** Disabled by default, this
+action saves a durable private nomination for one eligible Todo without
+changing the card, its status, or its history. Configure the dashboard
+server with `ZEROFACTORY_NATIVE_NOMINATIONS` (absolute private inbox,
+mode `0700`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILES` (absolute private
+profiles JSON file, mode `0600`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILE`
+(the one reviewed profile name), and `ZEROFACTORY_NATIVE_NOMINATION_DIGEST`
+(its exact lowercase 64-hex digest). Keep the inbox separate from any
+intake queue. Each immutable `<task_id>.json` pins the reviewed profile,
+base, and original card creation timestamp and event ID. Nothing consumes
+this inbox automatically. The action does not schedule work, run base or
+seed preflight, call `submit-todo`, or change any hold or approval gate.
+See the [operator handoff](docs/INTAKE_RUNBOOK.md#capture-a-board-nomination)
+for shadow review and separately approved local execution.
+
+**Preview nominated Todos.** Use
+[`dispatcher.native_intake_selector`](docs/INTAKE_RUNBOOK.md#preview-nominated-todos-without-submitting)
+to check an explicit task-to-profile list, the target head, and the offline
+seed before submission. It reports eligibility without holding, queuing, or
+enrolling any task.
+
+**Run one approved inbox handoff (optional).** After separate operator
+approval, stage one `approval.json` in an operator-owned single-slot inbox
+(mode `0700`), separate from board nominations, the scheduled canary
+inbox/queue, and runner state. The offer must be an operator-owned regular
+file with one hard link and mode `0600`. It is a JSON object with exactly
+six string fields: `db`, `profiles`, `seed`, `nomination`, `state_root`
+(all absolute canonical paths outside the inbox), and `approval_sha256`
+(the 64 lowercase hex characters recorded when approving the exact
+original nomination bytes, not a selector snapshot or profile digest).
+
+```bash
+python3 -m dispatcher.native_intake_manual_consumer --inbox "$inbox"
+```
+
+Run manually once per invocation. An empty inbox returns `{"status":"idle"}`.
+A nonblocking inbox lock excludes concurrent invocations; the private
+`active.json` pin survives exit or interruption. Keep `approval.json` and
+the original nomination unchanged. Repeat only the same command and inputs
+to observe or resume; do not clear an ambiguous attempt or start it under
+new state. Only verified `status: packaged` with `drained: true` clears the
+active pin and lets the operator replace the offer. Repeating the completed
+offer reports the same attempt, not a new one.
+
+An offline clone timeout during the read-only seed preflight creates no
+native attempt. After reservation, a timeout preserves the exact approval,
+the active pin, and any partial checkout for operator diagnosis. Retrying
+the exact inputs refuses an unconfirmed reservation rather than recloning
+or cleaning it up.
+
+The [runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) covers
+approval and recovery, and distinguishes the
+[raw named-file handoff](docs/INTAKE_RUNBOOK.md#run-the-raw-named-file-handoff)
+(`dispatcher.native_intake_handoff`), which has no manual inbox. Neither
+path scans board nominations, enables a timer, releases existing holds,
+changes approval gates, publishes, or merges. Follow the
+[dashboard overlay requirement](docs/INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
+before any separately authorized lift of the legacy checkout fence.
+
+**Run one approved inbox offer automatically (optional).** The one-shot
+command for an external scheduler is separate from the manual command
+above and from the scheduled canary queue:
+
+```bash
+python3 -m dispatcher.native_intake_scheduled_runner --inbox ABS --receipts ABS
+```
+
+Use existing operator-owned directories (mode `0700`) with absolute
+canonical paths. Keep the receipt directory separate from the inbox,
+handoff state root, offline seed, and every named input, including through
+bind mounts. The runner uses the same inbox lock and only the operator's
+`approval.json`; it does not scan for or create offers. `busy` means
+nothing advanced; `enrolled`, `starting`, and `running` mean progress,
+not completion. A nonzero exit with a stderr diagnostic calls for operator
+review; preserve the offer, original nomination, state, and any active pin.
+
+After verified `packaged` with `drained: true`, the runner makes a
+private, append-only receipt durable before removing the active pin or
+reporting the package. The receipt is keyed by the SHA-256 of the exact
+`approval.json` bytes and records completion even if stdout is lost.
+Repeat the same invocation after interruption: with no receipt, it
+re-verifies the pinned attempt; with a receipt and a matching pin, it
+re-verifies the same drained task, base, and commit before removing the
+pin and returning `already-recorded`. A valid receipt for an unchanged
+offer without a pin returns `already-recorded` without rerunning the
+handoff. See the
+[scheduled runner runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-offer-automatically)
+for recovery. This command does not install or activate a schedule, release
+existing holds, lift the legacy checkout fence, change any approval gate,
+publish, or merge.
+
+**Launch intake for one approved envelope (optional).** On the trusted
+operator host, pass one separately approved envelope by name:
+
+```bash
+python3 -m dispatcher.native_intake_approval_launcher --approval ABS \
+  --approval-sha256 HEX --inbox ABS --receipts ABS [--wait-seconds N]
+```
+
+Use an operator-owned regular envelope file (mode `0600`, one hard link)
+outside the separate, existing operator-owned inbox and receipt directories
+(mode `0700`), which must be on the same filesystem mount. Use absolute canonical
+paths. Pass the separately recorded SHA-256 of the exact envelope bytes as
+`--approval-sha256`; the envelope's `approval_sha256` field still pins the
+original nomination bytes.
+
+The launcher stages only those approved bytes and uses the scheduled runner
+under the same inbox lock. An overlapping invocation returns `busy` without
+advancing anything. The launcher observes only this offer for up to 120
+seconds by default (`--wait-seconds` takes an integer from 1 to 300); the
+limit does not interrupt an operation already in progress. Timeout, queue
+contention, or mismatched evidence causes a nonzero exit with a diagnostic.
+The launcher preserves any staged offer and pin and does not stop a worker
+or pick up other work. Retry only with the same inputs. Only verified
+drained `packaged` or a valid `already-recorded` result retires the exact
+staged offer after the active pin is gone. The launcher atomically moves
+it to `<approval-sha256>.approval` in the receipt directory without
+replacing an existing file, beside the durable `<approval-sha256>.json`
+receipt. It keeps the original envelope; with an empty inbox, a replay
+validates the archived offer and receipt without restaging, starting work,
+or writing a second receipt. If an archive exists and the inbox is not
+empty, the launcher refuses and preserves both.
+
+See the [approval launcher runbook](docs/INTAKE_RUNBOOK.md#launch-intake-for-one-approved-envelope).
+The launcher neither creates approvals nor scans the board for work. It
+does not install or activate a schedule, resume the scheduled canary lane,
+release existing holds, lift the legacy checkout fence, or change
+publication or merge gates.
+
+**Record and hand off one approved envelope (optional).** On the trusted
+operator host, separately review and approve the final envelope and retain
+the SHA-256 of its exact bytes. Running this command is the operator's
+explicit decision to record that approval and attempt one handoff:
+
+```bash
+python3 -m dispatcher.native_intake_approval_record --approval ABS \
+  --approval-sha256 HEX --event ABS --inbox ABS --receipts ABS [--wait-seconds N]
+```
+
+Use the previously recorded outer digest, not the nomination digest or a
+fresh digest to accept changed bytes. Use absolute canonical paths and an
+existing operator-owned event parent (mode `0700`) outside the launcher's
+private inbox and receipt directories. The recorder verifies the private
+envelope against the supplied pin and durably records a private sibling
+delivery binding before the private event (both mode `0600`). It replaces
+neither file and then hands the event directly to the existing hook.
+After interruption, retry only the exact command with the same inputs and
+directories; keep both records and the original envelope unchanged. The
+launcher receipt acknowledges verified local packaging; the archive
+preserves the exact offer for replay. The event is not that acknowledgment.
+See the [recorder runbook](docs/INTAKE_RUNBOOK.md#record-and-hand-off-one-approved-envelope)
+for recovery and preparing a fixed launcher wrapper from a clean release
+checkout without installing or activating it.
+
+This one-shot action can produce only a local native package, not approval
+to publish or merge it. It does not scan queues, select nominations, retry
+automatically, advance to another event, activate production intake,
+install a service or timer, release existing holds, lift the legacy
+checkout fence, or change any gate.
+
+**Run the lower-level runner directly.** The
+[one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
+requires an explicitly approved card creation, recipe and base. It uses a
+dedicated private queue, resumes only that exact request, and stops at a
+verified local package. It does not install a timer, publish, or merge.
+
+**Submit a fresh Todo to native intake.** On the trusted operator host,
+use `submit-todo` with the reviewed profile digest:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit-todo --task "$task_id" --profile example \
+  --profile-digest "$profile_digest"
+```
+
+This explicit action places one pristine, unlinked Todo on a native intake
+hold and saves its request. Only the original queue directory and exact
+request, including the reviewed profile and base, can admit that held
+Todo. The queue report and status reject mismatched pending requests.
+The command does not release any existing hold, start a worker, publish,
+or merge. An already-running consumer may pick up the queued request on
+its next pass. Use `submit` instead for report-only preflight. See the
+[operator runbook](docs/INTAKE_RUNBOOK.md) for interruption handling.
+
+ **Intake status and base freshness.** See the
+ [intake operator runbook](docs/INTAKE_RUNBOOK.md) for scheduled readiness,
+ incident handoff, and base rotation. On the trusted operator host, use
+ absolute paths, including the consumer's persistent attempts directory:
+
+```bash
+python3 -m dispatcher.native_intake_status --db "$db" --queue "$queue" \
+  --profiles "$profiles" --attempts "$attempts"
+```
+
+The command is read-only and returns one JSON object with `profiles` and
+`requests`. It lists only explicitly saved requests. A valid pending
+request is `queued`; a `rejected` request has a reason. Status and the
+consumer both refuse malformed request files, including JSON with
+duplicate keys. `attempted` means a durable attempt marker exists without
+a native enrollment record; it is not proof of failure. Native rows show
+`enrolled` (native phase `queued`), `starting`, `running`, `held`,
+`packaged`, `cancelled`, or `retired`, plus `drained` and a reason when
+available.
+
+By default the command is offline and every profile's base is `unchecked`.
+Add `--check-base` to compare each pinned `base_sha` with the head of its
+configured target branch on public GitHub over HTTPS without credentials.
+The result is `current` for a match, `stale` for a mismatch, or `unknown` when
+the head cannot be checked, such as for a private, unavailable, or unsupported
+repository. `unknown` does not mean `current`. `stale` is advisory and
+changes no submission, enrollment, publication, or merge gate. After `main`
+advances, rotate the pinned seed and profile to the reviewed new base and
+update the timer's fixed profile digest before accepting new work.
+
+**Alert-only intake monitoring.** On the trusted operator host, create a
+separate private directory (mode `0700`) for monitor state. Run periodically
+as the intake account with absolute paths:
+
+```bash
+python3 -m dispatcher.native_intake_monitor --db "$db" --queue "$queue" \
+  --profiles "$profiles" --attempts "$attempts" --state "$monitor_state"
+```
+
+The monitor prints one JSON line when an alert opens, resolves, or leaves
+the monitored inputs (`unwatched`). A handoff is not a recovery: before
+switching inputs, record who will follow up on open alerts and preserve the
+old queue and attempts. The monitor checks the public target head, timer,
+consumer, and dispatcher. Held requests alert immediately with the recorded
+reason; queued requests, ambiguous attempts, and stalled enrollment or startup alert
+after `--grace-seconds` (default: 600). A stale base alerts immediately; two
+consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
+(default: 300) above the timer's normal interval. Only monitor state is
+written. Nothing is retried, released, enrolled, published, or merged.
+
+**Desktop alert delivery.** Run the separate
+`python3 -m dispatcher.native_intake_delivery --state "$delivery_state"`
+periodically as the same user, with an existing private directory (mode
+`0700`) distinct from monitor state. It forwards alerts, recoveries, and
+handoffs from `zerofactory-intake-monitor.service` to the local desktop.
+Keep the delivery state across runs so failed sends can be retried
+from the journal. The delivery job also warns if the monitor stops
+completing. A watchdog alert resolves only after delivery observes a
+recent successful monitor completion; startup grace is not recovery.
+This same-host check cannot notify during host or user-manager outages,
+and desktop delivery requires a running notification daemon.
+
+**External heartbeat is deferred.** The local monitor and desktop delivery
+do not provide off-host outage detection. This release does not ship or
+activate an external heartbeat sender or monitor integration.
+
+**Opt in to scheduled intake for one profile.** Submit and report remain
+report-only. An authorized operator can run a separate one-shot consumer
+from a user timer on the trusted scheduler host, under the dispatcher account
+and with the local intake prerequisites below. This is not a dashboard
+control or a change to the dispatcher configuration.
+
+1. Select one named profile for one board repository. Review its exact base
+   and recipe. Prepare a trusted private ordinary Git seed with the complete
+   pinned base available locally, and a private persistent attempts directory
+   (mode `0700`). Use a fresh empty private request queue for activation, not
+   a queue with a report-only backlog. Submit only explicitly intended tasks
+   to this activated queue.
+2. Pin the SHA-256 digest of the selected recipe object, not the whole
+   profiles file. The digest uses sorted keys and compact JSON (comma and
+   colon separators, no whitespace or trailing newline). For the reviewed
+   profile, compute it once and save it as a fixed timer argument:
+
+   ```bash
+   profile_digest=$(python3 -c '
+   import hashlib, json, sys
+   with open(sys.argv[1], encoding="utf-8") as f:
+       recipe = json.load(f)[sys.argv[2]]
+   data = json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode("ascii")
+   print(hashlib.sha256(data).hexdigest())
+   ' "$profiles" "$profile")
+   ```
+
+   Do not recalculate the pin on every run. Review and explicitly update it
+   before scheduling a different recipe or base.
+3. Before enabling a new or rotated configuration, run the standalone seed
+   preflight with the exact seed, profile, and digest intended for the timer:
+
+   ```bash
+   python3 -m dispatcher.native_intake_seed_check \
+     --profiles "$profiles" --profile "$profile" \
+     --profile-digest "$profile_digest" --seed "$seed"
+   ```
+
+   `verified` means an offline temporary clone could check out the pinned
+   commit. The seed is not changed. This is a point-in-time operator check,
+   not a timer step or an enrollment, publication, or merge gate.
+4. Use this command for each pass, with absolute paths:
+
+   ```bash
+   python3 -m dispatcher.native_intake_consumer --db "$db" --queue "$queue" \
+     --profiles "$profiles" --profile "$profile" --profile-digest "$profile_digest" \
+     --seed "$seed" --attempts "$attempts"
+   ```
+
+Each pass rechecks saved requests for the selected profile and provisions at
+most one eligible explicit request. It reserves a persistent per-task attempt
+directory before cloning from the seed, using only local Git file transport:
+no network, GitHub credentials, or remote writes. The existing local intake
+command owns enrollment; the consumer adds no board comments or activity
+before enrollment. It never sweeps holds, releases work, publishes, or merges.
+
+Preserve attempt directories and inspect an interrupted or ambiguous attempt;
+the next pass will not retry it. Do not delete a reservation to force a retry.
+Pausing the timer prevents future passes but does not cancel one in flight
+or any enrolled work. Retirement and keeper release still use the explicit
+existing paths below.
+
+**Actual native intake.**
+
 Select one existing, fresh single-repository task from the Dashboard in
 `blocked` status assigned to `human`, with no dependencies, prior worker,
 checkout, or PR. Pass that task's exact ID to `--task`. Intake binds the
@@ -439,8 +806,9 @@ executables to continue native work on the migrated board. Do not roll back
 native writers, reverse the migration in place, or retry unconfirmed attempts;
 leave them on human hold.
 
-If intake explicitly reports `another native reservation is in progress`,
-it is safe to rerun the exact original command on the same boot. If intake
+For direct local intake, if it explicitly reports `another native reservation
+is in progress`, it is safe to rerun the exact original command on the same
+boot. The scheduled consumer does not retry a reserved attempt. If local intake
 already has a verified keeper for the request, it reuses that keeper rather
 than starting a second one.
 

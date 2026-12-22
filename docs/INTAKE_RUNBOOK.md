@@ -1,0 +1,761 @@
+# Native intake: operator runbook
+
+The operator on intake duty owns readiness checks, incident follow-up, and the
+handoff at shift change. Run the checks below as the intake account on the
+trusted scheduler host. The read-only readiness checks do not change the
+board, start units, acknowledge alerts, or authorize publication or merge.
+The scheduled consumer takes at most one eligible explicit request per pass;
+it does not sweep existing holds. That consumer is separate from board
+nominations and never consumes their inbox. The optional manual consumer,
+one-shot scheduled runner, and approved-envelope launcher use a separate
+approved-offer inbox. The optional recorder hands one explicitly approved
+envelope to the installed launcher through the recorded approval event
+hook. None authorizes resuming production intake or enabling a timer.
+
+## Capture a board nomination
+
+**Queue for native intake** is an opt-in board action, disabled by default.
+Configure the following environment variables on the dashboard server:
+
+| Variable | Value |
+| --- | --- |
+| `ZEROFACTORY_NATIVE_NOMINATIONS` | Absolute path to a dedicated private inbox directory (mode `0700`), separate from any scheduled queue or runner state. Use a Linux filesystem that supports `O_TMPFILE`, with `/proc` available to the board process. |
+| `ZEROFACTORY_NATIVE_NOMINATION_PROFILES` | Absolute path to the private profiles JSON file (mode `0600`), containing only the reviewed named profile. |
+| `ZEROFACTORY_NATIVE_NOMINATION_PROFILE` | The exact reviewed profile name. |
+| `ZEROFACTORY_NATIVE_NOMINATION_DIGEST` | The exact reviewed profile digest (64 lowercase hexadecimal characters). |
+
+The inbox and profiles file must be owned by the dashboard service account;
+use paths without symlinks. Use the [reviewed recipe format](../README.md#native-tasks-on-the-zero-factory-board),
+including the full pinned base. Leave the inbox variable unset to keep the
+action disabled.
+
+On an eligible, pristine, unlinked Todo, the action writes a private
+`<task_id>.json` file (mode `0600`) in the inbox. The durable record is an
+immutable nomination, not a queue request. It contains `task_id`, `profile`,
+`profile_digest`, `base_sha`, and `task_creation` (the card's original
+`created_at` timestamp and `event_id` for its create activity). Preserve the
+original file; a different binding cannot replace it. A queued nomination
+does not change the card or its activity. The action does not call
+`submit-todo`, change holds or approval gates, enroll a task, start a worker,
+or publish or merge. No timer or consumer processes the inbox.
+
+For an operator or shadow handoff, record the exact task, creation event,
+reviewed profile, digest and base from the preserved file. Check the current
+target head against the base pin and verify the offline seed separately;
+capture does neither. For advisory checks, create the four-field selector
+snapshot below. To execute instead, obtain separate approval for that exact
+original nomination, recipe, base, and private state, then follow the
+[manual intake inbox procedure](#run-one-approved-inbox-handoff),
+the [one-shot scheduled runner](#run-one-approved-inbox-offer-automatically),
+the [approved-envelope launcher](#launch-intake-for-one-approved-envelope)
+(including the [explicit approval recorder](#record-and-hand-off-one-approved-envelope)),
+the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
+[direct runner procedure](#run-one-restart-safe-handoff). A nomination
+or a passing advisory report is not execution, publication, or merge approval.
+
+### Retire the temporary Hermes dashboard overlay
+
+The workstation pilot uses `60-zerofactory-board-nominations.conf` under
+`~/.config/systemd/user/hermes-dashboard.service.d/`. It mounts pinned copies
+of both `dashboard/` and `dispatcher/` into the dashboard service only. The
+standalone dispatcher and gateway are unaffected, but any dispatch cycle
+started inside the dashboard uses the pinned dispatcher code.
+
+Before restarting the dashboard as part of a new ZeroFactory release, remove
+the drop-in if the new release supersedes it, or update both mount sources to
+the tested successor overlay. Run `systemctl --user daemon-reload` before the
+quiescent dashboard restart, then verify the authenticated live routes and
+assets against the intended release. Fast-forwarding the installed plugin
+alone does not replace the mounted code. Do not remove the overlay directory
+until no drop-in references it: a missing bind source prevents startup.
+Retire or replace the overlay before lifting the legacy checkout fence.
+
+## Preview nominated Todos without submitting
+
+Keep the explicit nominations in an operator-owned private JSON file (mode
+`0600`). Each entry names one task and the exact reviewed profile and base:
+
+```json
+[
+  {
+    "task_id": "zf-jz-example",
+    "profile": "reviewed-docs",
+    "profile_digest": "<full 64-character profile digest>",
+    "base_sha": "<full 40-character reviewed commit>"
+  }
+]
+```
+
+The selector requires an array with exactly those four fields per entry; it
+does not accept the original five-field board nomination. To make an advisory
+snapshot of a board nomination, set `nomination` to the original absolute
+`<task_id>.json` path and `nominations` to a **new** absolute output path in a
+private operator directory:
+
+```bash
+(umask 077; set -C; jq -s 'map({task_id, profile, profile_digest, base_sha})' \
+  "$nomination" > "$nominations")
+```
+
+Use the snapshot only for advisory checks: it does not carry the creation
+event needed for the runner. Pass absolute paths, including the intake
+request queue (not the board inbox) and the pinned offline seed:
+
+```bash
+python3 -m dispatcher.native_intake_selector --db "$db" --queue "$queue" \
+  --profiles "$profiles" --seed "$seed" --nominations "$nominations"
+```
+
+The JSON report lists nominations in input order, with `eligible` or `rejected`
+and a reason for rejections. Unlisted cards are not candidates. Duplicate
+nominations, already queued work, holds, linked cards, stale or unknown target
+heads, and unverified seeds cannot be selected. `eligible` is advisory: the
+selector never changes task rows or queue entries, reserves work, executes a
+recipe, or authorizes publication or merge.
+
+## Run one approved inbox handoff
+
+On the trusted operator host, review one original board nomination and
+record its task ID, creation timestamp and event ID, profile and profile
+digest, and reviewed base. When issuing separate approval, compute the
+SHA-256 of the **original file bytes** (for example, `sha256sum -- "$nomination"`)
+and record the 64 lowercase hexadecimal characters with the approval
+for that exact file, recipe, base, and state root. The SHA-256 is a byte
+pin, not proof that approval was given. Use the digest already recorded
+in the approval. Do not use the profile digest, hash the advisory
+snapshot or report, reformat or copy a replacement over the original, or
+recalculate a digest at execution time to make a changed file pass.
+
+Use an existing operator-owned single-slot directory (mode `0700`), separate
+from the board nomination inbox, the scheduled canary inbox/queue, and the
+handoff state root. Do not nest the manual inbox and state root inside one
+another. Stage only `approval.json`, an operator-owned regular file with
+one hard link and mode `0600`. It must be a JSON object with exactly these
+six string fields:
+
+| Field | Approved value |
+| --- | --- |
+| `db` | The existing board database. |
+| `profiles` | The private profiles JSON (mode `0600`) containing the reviewed profile. |
+| `seed` | The pinned offline seed. |
+| `nomination` | The existing original board nomination (mode `0600`), not an advisory snapshot. |
+| `state_root` | The existing operator-owned private state root (mode `0700`); keep it across invocations. |
+| `approval_sha256` | The 64 lowercase hexadecimal characters recorded at approval for the exact original nomination bytes. |
+
+Use absolute canonical paths (no symlinks or path aliases) for the inbox
+and all five path fields. Every named input must be outside the manual
+inbox. Keep notes and staging files elsewhere: the only other allowed
+entry is `active.json`, owned by the consumer's operator account (regular,
+one hard link, mode `0600`).
+
+Invoke the consumer manually, once:
+
+```bash
+python3 -m dispatcher.native_intake_manual_consumer --inbox "$inbox"
+```
+
+If both files are absent, it returns `{"status":"idle"}`. Otherwise it
+takes at most one offer and returns the named handoff's result. A
+nonblocking advisory lock on the directory prevents overlapping consumer
+invocations. Before advancing the handoff, the consumer durably pins the
+exact `approval.json` bytes in `active.json`. The lock is held only during
+the invocation; the active pin survives exit or interruption. Do not edit
+the inbox while the consumer is running. If an active pin exists and the
+offer is missing or differs, the consumer refuses to advance.
+
+Keep the original offer, nomination, and state unchanged. Repeat only
+the same invocation to observe `enrolled`, `starting`, or `running`, or
+to resume the exact handoff after an interruption. There is no loop or
+timer. The active pin remains on stale, ambiguous, or failed results.
+Preserve it along with the original approval, card, runner state, and
+other evidence. Never delete the pin, move the card back to Todo, or use
+a new inbox, state root, or digest to bypass an unresolved attempt.
+
+Distinguish where an offline clone timed out. The read-only seed preflight
+uses a scratch checkout and creates no native attempt; keep the original
+offer and its active pin for an exact retry. A timeout reported with
+`reservation retained` occurred after reservation. Preserve the exact
+approval, active pin, reservation, and any partial checkout for operator
+diagnosis. The timeout stops the clone and its Git helpers; it does not
+clear the reservation or remove the partial checkout. Retrying with the
+exact inputs refuses an unconfirmed reserved attempt rather than recloning.
+
+Completion requires the handoff to verify `status: packaged` and
+`drained: true`. Only then does the consumer remove its active pin; it
+never deletes the operator's `approval.json`. After successful completion
+and release of that pin, the operator may remove the offer or replace it
+with a separately approved one. Leaving the original offer in place and
+invoking the consumer again reports the same packaged attempt without
+starting new work. This procedure does not release existing holds, change
+approval gates, enable timers, publish, or merge.
+
+## Run one approved inbox offer automatically
+
+On the trusted operator host, stage exactly one separately approved
+`approval.json` using the [same inbox and offer rules as for manual
+intake](#run-one-approved-inbox-handoff). For an automatic invocation, use:
+
+```bash
+python3 -m dispatcher.native_intake_scheduled_runner --inbox "$inbox" \
+  --receipts "$receipts"
+```
+
+Both paths must be absolute and canonical and name existing operator-owned
+directories (mode `0700`). Keep the receipt directory separate from the
+inbox, state root, seed, and all named inputs: do not place it inside
+them, above them, or use bind mounts or other aliases to overlap them.
+The runner makes one pass under the same lock as the manual command. It
+reads only the staged offer, never scans nominations or queues, and cannot
+create an approval. Use the scheduled runner for every pass, including
+recovery. Do not run the manual command on a scheduled inbox: it does
+not manage completion receipts and can remove the active pin after
+verifying a package without writing a receipt.
+
+| Result | Operator action |
+| --- | --- |
+| `idle` | No offer to advance. |
+| `busy` | Another invocation holds the inbox lock. Nothing advanced on this pass; leave the offer alone. |
+| `enrolled`, `starting`, or `running` | Work is in progress. Repeat only the same invocation with the same offer, paths, and state. |
+| `packaged` with `drained: true` | The local package was verified and its completion receipt was made durable before the active pin was removed. |
+| `already-recorded` with `task_id` | The receipt is valid for the unchanged offer. If a matching pin survived an interruption, the runner re-verified the same drained package and removed the pin. It does not report a new package. |
+| Nonzero exit with a stderr diagnostic | Treat as an alert for operator review, not permission to process a different offer. |
+
+The runner writes and syncs a private, append-only receipt keyed by the
+SHA-256 of the exact `approval.json` bytes before removing the active pin
+or reporting the package. Use the persisted receipt as the completion
+record: stdout may be lost after the receipt is written. Leave the
+receipt in place after retiring the offer.
+
+After interruption, repeat the exact scheduled runner invocation:
+
+- If interrupted before the receipt became durable, the pin remains. When
+  no receipt is present, the next pass re-verifies the same attempt and
+  records the receipt once the package is verified and drained.
+- If the receipt and matching pin both remain, the runner must re-verify
+  the same drained task, pinned base, and packaged commit before removing
+  the pin and returning `already-recorded`. It does not report the package
+  again or publish anything. If it cannot match or verify the receipt and
+  package, it refuses and preserves the pin.
+- If the pin is gone, the runner checks the receipt against the unchanged
+  offer's approved task, pinned base, and original nomination digest and
+  returns `already-recorded` without running the handoff.
+
+A changed or missing offer while pinned, or an unreadable, non-private, or
+mismatched receipt, is a refusal. Preserve the staged offer, original
+nomination, receipt, state, and any active pin for review. Do not edit or
+delete a receipt, clear the pin, move the card back to Todo, or switch
+inboxes, receipt directories, state roots, or digests to get past a
+refusal. Replace the staged offer only after durable completion, with the
+active pin gone and separate approval for the next offer.
+
+This command does not install or activate a schedule or resume the
+scheduled canary lane. Leave existing holds, the legacy checkout fence,
+and all approval gates unchanged. The completion receipt records only a
+local package; it neither publishes nor merges, and authorizes neither.
+
+## Launch intake for one approved envelope
+
+On the trusted operator host, start with one separately approved envelope
+using the [six-field offer format](#run-one-approved-inbox-handoff). Store it
+outside the inbox and receipt directories as an operator-owned regular file
+(mode `0600`, one hard link). The inbox and receipt directory must already
+exist, be operator-owned (mode `0700`), and be disjoint from each other
+while residing on the same filesystem mount. Separate bind mounts are not
+supported, even when they refer to the same filesystem. Use absolute
+canonical paths, without symlinks or aliases. Follow the scheduled runner's
+separation rules: keep the receipts disjoint from the state root, seed, and
+all named inputs, and keep the single-slot inbox
+separate from board nominations, the scheduled canary inbox/queue, and
+runner state. Do not stage the envelope by hand.
+
+At approval, record **two distinct SHA-256 pins** (64 lowercase hexadecimal
+characters each):
+
+- The JSON field `approval_sha256` pins the exact original nomination
+  bytes and is set when approving that nomination, its task creation event,
+  reviewed profile and base, and state root.
+- The CLI argument `--approval-sha256` is the separately recorded digest of
+  the complete, final envelope file bytes, including the inner digest and
+  any whitespace. For example, use `sha256sum -- "$approval"` when recording
+  approval for the finalized envelope. A digest pins bytes; it does not
+  grant approval. Use the recorded values, not fresh digests of changed
+  files, profile digests, or advisory snapshots.
+
+```bash
+python3 -m dispatcher.native_intake_approval_launcher --approval "$approval" \
+  --approval-sha256 "$approved_envelope_sha256" --inbox "$inbox" \
+  --receipts "$receipts"
+```
+
+The launcher checks the input and directories before staging only those
+exact bytes as `approval.json`. It can resume with an identical staged
+offer; it never replaces a different offer or advances past an orphaned
+or mismatched `active.json`. It holds the same nonblocking inbox lock as
+the manual consumer and scheduled runner for the whole invocation and
+uses the scheduled runner's receipt and recovery checks. An overlap
+returns `busy` without acting. Do not edit the inbox or mix manual
+consumption with this procedure.
+
+The launcher follows only `enrolled`, `starting`, and `running` for that
+offer. The default observation period is 120 seconds; pass
+`--wait-seconds N` to choose an integer from 1 to 300. This bounds follow-up
+observation. The launcher checks the deadline before advancing work or
+completing the handoff. If the deadline has passed at the completion check,
+it does not release the active pin or retire the staged offer. It does not
+interrupt an in-flight operation, wait on a held intake queue lock, stop a
+worker, or pick up another offer. Timeout, queue contention, mismatched
+evidence, or another refusal exits nonzero with a diagnostic. Preserve the
+original envelope, staged offer, nomination, state, receipts, and any active
+pin.
+Retry only the exact same command and inputs after timeout or interruption;
+do not clear or bypass an unresolved attempt.
+
+| JSON status | Meaning |
+| --- | --- |
+| `busy` | The inbox lock is held. This invocation did not advance anything. |
+| `packaged` | The same local package was verified with `drained: true` and its completion receipt made durable. |
+| `already-recorded` | A valid receipt already records completion for this exact offer. No new work or second receipt. |
+
+Only verified drained `packaged` or valid `already-recorded` permits
+automatic retirement. Once the active pin is gone, the launcher verifies
+and atomically moves only the exact staged `approval.json` under the inbox
+lock to the private `<approval-sha256>.approval` archive in the receipt
+directory without replacing an existing file. It keeps both the original
+envelope and the unchanged,
+append-only `<approval-sha256>.json` receipt. The receipt records completion
+even if stdout is lost. On replay after an interruption between writing the
+receipt and retirement, the scheduled runner re-verifies the same drained
+package if a matching pin survived. With an empty inbox, replay after
+retirement validates the archive and receipt and returns `already-recorded`
+without restaging the offer, rerunning the handoff, or creating a second
+receipt. If an archive exists for the envelope and the inbox is nonempty,
+the launcher refuses and preserves both, even if the staged offer matches.
+Preserve the archive as well as the receipt; do not edit either or remove
+one to retry.
+
+The launcher runs once for the named approval. It neither creates an
+approval nor scans the board, nominations, or queues for offers. It does
+not install or activate a timer or service, resume the scheduled canary
+lane, release existing holds, lift the legacy checkout fence, or change
+publication and merge gates. The manual and scheduled commands above
+remain available for their own procedures.
+
+## Record and hand off one approved envelope
+
+Use this one-shot command on the trusted operator host. Before invoking it,
+review and separately approve the original nomination, task creation,
+profile and base, private state, and final envelope as described in the
+[approved-envelope launcher procedure](#launch-intake-for-one-approved-envelope).
+Record the SHA-256 of the exact final outer envelope bytes at approval.
+Do not construct the command with a newly computed digest to accept an
+edited envelope. The inner `approval_sha256` field still pins the original
+nomination. A board nomination, advisory report, or digest is not approval.
+
+The command is the trusted operator's explicit decision to commit that
+approval to an event and hand it off for **local native packaging only**.
+Run it from the trusted environment that provides the dispatcher module
+and the fixed, already installed launcher:
+
+```bash
+python3 -m dispatcher.native_intake_approval_record --approval "$approval" \
+  --approval-sha256 "$approved_envelope_sha256" --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+Use absolute canonical paths without symlinks or aliases. The envelope must
+be an operator-owned regular file (mode `0600`, one hard link). Choose an
+event path outside the inbox and receipts, in an existing operator-owned
+directory with mode `0700`. Use the launcher's existing private inbox and
+receipt directories: they must be disjoint and on the same filesystem mount.
+The recorder checks these requirements and verifies the private envelope
+against the supplied outer digest before recording anything. The launcher
+still validates the contents of the envelope; recording is not evidence
+that the launcher accepted the offer. The recorder first durably creates
+a private delivery binding alongside the event
+(`<event filename>.binding.json`). The binding pins the effective
+operator, the exact event and its path, the inbox and
+receipt paths and directory identities, and the chosen wait option or its
+omission. It then durably creates the event using the unchanged three-field
+format below and invokes the [existing event hook](#hand-off-one-recorded-approval-event)
+directly. Both records are mode `0600` with one hard link, and neither
+write replaces an existing file. The launcher supplies the output and exit
+status; optional `--wait-seconds N` accepts an integer from 1 to 300 and
+defaults to 120 seconds if omitted.
+
+If interrupted, repeat **only the exact command** as the same operator with
+the same paths, original directories, pins, options, and immutable envelope.
+A binding without an event lets the recorder finish recording and deliver
+the event. When both matching records exist, the recorder makes them
+durable again and re-delivers the same event in place without rewriting
+either. It refuses an event without its binding or any different or unsafe
+record and leaves them untouched. Do not edit, replace, rename, or remove
+either record to bypass a refusal. If the launcher has already started,
+apply its preservation and replay rules. The launcher's private local
+receipt is the durable acknowledgment of verified local packaging; the
+archived envelope preserves the exact acknowledged offer for replay. The
+event and its binding are not completion receipts.
+
+There is no queue scan, automatic selection, retry or backoff, progression
+to another event, board trigger, or live subscription. Use disposable
+inputs and launcher state for verification. Do not install or activate a
+timer or service, start production intake, or restart a running component
+for this procedure. Any future rollout or needed restart belongs to a
+separately authorized managed release. Existing holds, the legacy checkout
+fence, and publication and merge gates remain unchanged. A verified local
+commit does not authorize the next gate.
+
+### Prepare the fixed launcher wrapper without installing it
+
+The recorder and event hook expect the launcher at
+`~/.local/bin/zerofactory-intake-approval-launcher`. From a clean trusted
+release checkout, use the tracked renderer to prepare its wrapper. Set
+`release_tree` to the approved, existing absolute canonical release
+directory containing `plugin.yaml` and
+`dispatcher/native_intake_approval_launcher.py`. Render to a fresh staging
+file, never to the installed launcher:
+
+```bash
+staged_launcher=$(mktemp) &&
+  ops/bin/render-native-intake-approval-launcher "$release_tree" > "$staged_launcher" &&
+  chmod 0700 "$staged_launcher"
+```
+
+Inspect the staged wrapper before any installation. The renderer only emits
+a Bash wrapper; it does not run the launcher or touch systemd. The wrapper
+runs the launcher module from the named release using the dedicated
+`~/.local/share/zerofactory/runtime/venv/bin/python3` and a minimal
+environment (`HOME` and `PATH=/usr/bin`). Keep the installed wrapper and its
+release intact when preparing the candidate. Any replacement requires a
+separately authorized managed release; retain the prior wrapper and its
+target release for rollback. Rendering, reviewing, or installing the
+wrapper does not implicitly activate anything.
+
+## Hand off one recorded approval event
+
+This lower-level hook remains available on the trusted operator host for
+an event already durably recorded under a separate operator approval. To
+record an approval and hand off in a single operator action, use the
+[recorder above](#record-and-hand-off-one-approved-envelope). The hook is
+not an approval source or an authorization mechanism. Do not pass events
+from board nominations, advisory reports, or other untrusted sources.
+
+Keep the event outside the launcher's inbox and receipt directories.
+Use an operator-owned regular file with mode `0600` and exactly one hard
+link, named by an absolute canonical path without symlinks or aliases.
+Keep the original event immutable: do not edit, replace, rename, or remove
+it after recording it. It contains exactly one JSON object with exactly
+these three string fields; do not include duplicate keys or extra fields:
+
+| Field | Required value |
+| --- | --- |
+| `type` | Literal `zerofactory.native-intake.approved.v1`. |
+| `approval` | Absolute canonical path to the original approved six-field envelope. |
+| `approval_sha256` | Exactly 64 lowercase hexadecimal characters recording the SHA-256 of the final, exact outer envelope bytes at approval, including whitespace. |
+
+The event's `approval_sha256` is the outer pin passed to the launcher's
+`--approval-sha256`. It is not a digest of the event itself. The
+envelope's own `approval_sha256` is still the inner pin of the exact
+original nomination bytes. Preserve both recorded pins; never recalculate
+one to accept changed input.
+
+Invoke once from the trusted environment that provides the dispatcher
+module and the fixed, already installed launcher:
+
+```bash
+python3 -m dispatcher.native_intake_approval_event --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+Use the same absolute canonical inbox and receipt paths and directory
+requirements as for the [approved-envelope launcher](#launch-intake-for-one-approved-envelope).
+These paths are explicit arguments, not event fields. The optional
+`--wait-seconds N` accepts an integer from 1 to 300; omitting it uses the
+launcher's default of 120 seconds. The hook runs
+`~/.local/bin/zerofactory-intake-approval-launcher` directly; after launch,
+the launcher supplies the output and exit status. The hook does not modify
+the event, choose other work, or retry on its own.
+
+After `busy`, an interruption, or an unresolved failure, preserve the
+original event, envelope, nomination, state, receipts, and any staged offer
+or active pin. After operator review where needed, repeat only the same
+command with the same event path and bytes, approved envelope and pins,
+inbox, receipts, and options. Do not change paths, digests, or files to
+bypass a refusal. For a completed offer, replay with an empty inbox uses
+the launcher's existing archive and receipt to report `already-recorded`
+without restaging, starting new work, or writing another receipt. The source
+event remains in place; it is not a completion receipt.
+
+This hook is deliberately not a configurable event bus. No live producer
+subscription, board trigger, service, timer, or automatic lifecycle
+advancement is installed or enabled. For a wiring check, use disposable
+inputs and launcher state only. Leave production intake, existing holds,
+the legacy checkout fence, and publication and merge gates unchanged.
+
+## Run the raw named-file handoff
+
+Use this form only when explicitly running the handoff by name, not to
+bypass an unresolved manual inbox. It does not use `approval.json` or
+`active.json` from the manual inbox. Pass the same original nomination
+and approval digest described above, with the approved profiles, seed,
+and private state root:
+
+```bash
+python3 -m dispatcher.native_intake_handoff --db "$db" --profiles "$profiles" \
+  --seed "$seed" --nomination "$nomination" --state-root "$state_root" \
+  --approval-sha256 "$approved_sha256"
+```
+
+The command reads only the named file. It pins an immutable byte-for-byte
+copy at `<state-root>/<task-id>/approval.json` and uses the existing runner
+with `<state-root>/<task-id>/state/queue` and `state/attempts`. Keep operator
+evidence outside runner state, for example in `<state-root>/<task-id>/evidence/`
+alongside `state/`. Do not point any separate consumer at the runner queue.
+
+The runner can hold and enroll that one approved Todo after its own checks.
+Repeat the exact command with the same original nomination, digest, and
+paths to observe `enrolled`, `starting`, `running`, or verified `packaged`
+status, or to resume the runner's own interrupted queue write. Enrolled
+does not mean packaged: the existing dispatcher advances enrolled native
+work. If the runner refuses because an attempt is ambiguous or a binding
+does not match, preserve the approval snapshot, runner state, card, and
+any checkout, keeper, or receipts. Do not move the card back to Todo,
+clear the attempt, or try a new slot or digest.
+
+The handoff does not scan the inbox, install or enable a timer, publish,
+or merge. A local package does not authorize resuming production intake.
+Keep existing holds and approval gates unchanged, and
+[retire or replace the temporary dashboard overlay](#retire-the-temporary-hermes-dashboard-overlay)
+before lifting the legacy checkout fence in a separately authorized change.
+
+## Run one restart-safe handoff
+
+This lower-level runner remains available for an explicitly approved
+one-nomination handoff.
+
+Use a separate private state directory for each explicitly approved Todo.
+Create it with private `queue/` and `attempts/` subdirectories (all mode
+`0700`) and do not point a separate consumer at that queue. The nominated
+task and its private state must be explicitly approved for this handoff.
+Point `--nomination` at the same original board nomination JSON, not the
+selector snapshot. A manually prepared nomination must use the same private
+file format (mode `0600`): **one JSON object** with the four selector fields
+plus `"task_creation":{"created_at":…,"event_id":…}`. The timestamp is the
+original card's `created_at`; the event ID is the ID of its original
+`task_activity` create row. Use a profiles file with only that approved
+profile and pass absolute paths.
+
+```bash
+python3 -m dispatcher.native_intake_runner --db "$db" --profiles "$profiles" \
+  --seed "$seed" --nomination "$nomination" --state "$state"
+```
+
+This command can hold and enroll the nominated card, unlike the report-only
+selector. It checks the exact card creation, recipe, current target, and
+offline seed before advancing work. Repeat the **same** command with the
+**same** inputs and state to observe the job and verify local packaging. It
+reports `packaged` only after checking a drained receipt, the local bundle,
+and the pinned commit as the package's sole parent.
+
+If the runner reports an ambiguous attempt or a mismatch, preserve the queue,
+attempt, and card. Do not move the card back to Todo, clear the attempt marker,
+or give the same nomination a different state directory. This command does
+not schedule itself or authorize publication or merge.
+
+## Submit one fresh Todo card
+
+This is separate from the board nomination action. After checking readiness,
+run the explicit `submit-todo` action from the trusted operator host. Use
+the queue, profile, and reviewed digest approved for the task, not a canary
+recipe that won't do its work.
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit-todo --task "$task_id" --profile "$profile" \
+  --profile-digest "$profile_digest"
+```
+
+Only a fresh, unlinked Todo may be selected. The command holds that card
+for native intake and saves its request; `queued` is not enrollment or
+local completion. An active consumer can admit it only from the original
+queue directory with the exact saved request, including the reviewed
+profile and base. A copied request in a different or recreated queue
+does not qualify. If the hold was recorded but saving the request failed,
+preserve the hold and repeat only the original command with the original
+binding. Do not use **Move to Todo**, **Recover**, or a different queue or
+profile to retry.
+
+## Read-only readiness and resume checks
+
+These checks observe the scheduled lane. Active timers are expected only
+after separately authorized resumption; leave a paused timer disabled.
+
+1. **Verify the binding and base.** Run the installed status launcher:
+
+   ```bash
+   ~/.local/bin/zerofactory-intake-status --check-base
+   ```
+
+   Confirm that `profiles` contains the one expected named profile and report
+   its name, target branch, full pinned `base_sha`, and `base_status`. Compare
+   the name with the loaded consumer's `--profile` and check the loaded
+   `--profile-digest` against the approved binding. `current` means the public
+   GitHub target head matches the pin. `stale` alerts immediately; `unknown`
+   is not healthy even on the first check. The monitor alerts on two
+   consecutive unknown checks and does not clear a stale alert for the same
+   pin on an unknown result. `unchecked` is not readiness evidence.
+2. **Verify scheduled runs.** Inspect the loaded unit properties and the last
+   and next triggers. If loaded commands override unit names or thresholds,
+   use the effective values; do not rely on a unit file that has not been
+   loaded by the user manager.
+
+   ```bash
+   systemctl --user list-timers --all --no-pager \
+     zerofactory-native-intake-one.timer zerofactory-intake-monitor.timer \
+     zerofactory-intake-delivery.timer
+   systemctl --user show --no-pager \
+     -p LoadState -p ActiveState -p SubState -p LastTriggerUSec -p Triggers \
+     zerofactory-native-intake-one.timer zerofactory-intake-monitor.timer \
+     zerofactory-intake-delivery.timer
+   systemctl --user show --no-pager \
+     -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus \
+     -p ExecMainExitTimestamp -p ExecStart -p TriggeredBy \
+     zerofactory-native-intake-one.service zerofactory-intake-monitor.service \
+     zerofactory-intake-delivery.service
+   journalctl --user --no-pager -n 60 \
+     -u zerofactory-native-intake-one.service -u zerofactory-intake-monitor.service \
+     -u zerofactory-intake-delivery.service
+   ```
+
+   Expect active timers with recent triggers and successful scheduled
+   completions for consumer, monitor, and delivery. `inactive` between runs
+   is normal for a oneshot service: corroborate `Result=success` and exit
+   status with actual completion timestamps or journal entries, not just
+   default result values for services that have never run. A quiet monitor or
+   delivery cycle can succeed without emitting an alert or notification line.
+3. **Read the two existing checkpoints and journal, not the jobs.** Take
+   each `--state` directory from its own loaded service command.
+   `monitor.json` records the current health problems and request/profile
+   observations. Nonempty `health`, a request's non-null `reason`, or a
+   profile's non-null alarm reason indicates an active alert. A first unknown
+   profile observation can have a null reason. Use the monitor journal for
+   alert history: `resolved` means the condition cleared; `unwatched` means it
+   is no longer observed, not that it cleared. `delivery.json` records the
+   journal source, saved cursor, and monitor-outage flag; it is not a second
+   intake status report. An `outage` flag means delivery last recorded loss
+   of timely monitor completions. A default `Result=success` without a
+   completion is not recovery. The flag stays set through startup grace
+   and clears only after delivery observes a recent successful monitor run.
+   Check the delivery journal for failures and, when there were notifications
+   to send, acknowledgements. No recent alert to send is not a delivery
+   failure. Do not run the monitor or delivery by hand for readiness: they
+   write their own checkpoints and delivery can send notifications. Do not
+   edit, reset, or delete either checkpoint.
+4. **Account for requests.** Compare the status rows with the expected intake
+   work. An empty queue is healthy when the other checks pass. Report known
+   local successes by task ID with `status: packaged` and `drained: true`.
+   Those fields report local completion, not publication or commit identity.
+   Use the preserved package evidence below to verify the commit and parent;
+   do not use a missing or null `package_commit` field. Account for terminal
+   cancellations or retirements and investigate unexpected rejections even
+   if no monitor alert exists. Status and the consumer both refuse malformed
+   request files, including JSON with duplicate keys. Preserve the original
+   file and reason for diagnosis rather than editing it in place. Do not
+   give an unqualified ready result with an unresolved request. Report
+   expected in-flight work separately with its phase and evidence of
+   progress: `queued`, `attempted`, `enrolled`, and `starting` must still be
+   inside their monitor grace window. Verify that an expected `running` job
+   is progressing (it is not covered by that grace alert). A held request or
+   an unexpected or overdue in-flight request needs follow-up.
+
+Use the thresholds from the loaded commands. The defaults are monitor
+`--grace-seconds 600` (since first observing the same phase and binding),
+monitor `--max-timer-age-seconds 300` (intake timer trigger age), and delivery
+`--max-silence-seconds 360` (time without a monitor completion). If the relevant
+evidence is missing or stale, report the gap rather than declaring readiness.
+
+Record the check time, duty operator, profile and pin, latest scheduled
+completions, active alerts or lack of them, and packaged/drained receipts or
+in-flight exceptions. External heartbeat is deferred. These local checks and
+notifications cannot detect a host or user service manager outage while it is
+down; on resume, the duty operator checks all three schedules, the checkpoints,
+and the journal across the gap before declaring readiness.
+
+## Verify the local package and its parent
+
+Use the exact task ID and reviewed pin from the recorded intake binding.
+Match the task to its preserved attempt: the read-only `native_jobs` row
+must name that attempt's checkout and state directory, with `phase=packaged`
+and `drained=1`. In the state directory, `pipeline.json` must report
+`phase=package_ok`. Use the bundle and checkout from that same attempt,
+not a branch tip or a newly recreated checkout.
+
+```bash
+# checkout is the absolute workspace path recorded for this task.
+bundle="$checkout/.git/zf-native-export.bundle"
+GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git -C "$checkout" bundle verify "$bundle"
+git -C "$checkout" bundle list-heads "$bundle"
+# package_commit is the single exported commit shown by list-heads.
+GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git -C "$checkout" \
+  rev-list --parents -n 1 "$package_commit"
+```
+
+Record the exported commit and require exactly two fields in the `rev-list`
+output: that commit and the reviewed pin as its sole parent. If the receipt,
+bundle, or commit cannot be verified, report the gap and preserve the attempt.
+Package verification is read-only and does not authorize publication.
+
+## Triage and authorized pause
+
+- Separate an overdue timer trigger from a failed consumer pass, a dispatcher
+  problem, a status-read failure, or a desktop-delivery failure. Read the
+  affected unit and journal; a successful later pass is not proof that a
+  request from an earlier pass succeeded. For a delivery failure, leave its
+  cursor intact so scheduled delivery can retry when the desktop is available,
+  subject to journal retention.
+- For a held, stalled, or ambiguous attempt, capture the task ID, profile and
+  pin, status/reason, timestamps, original attempt directory, checkout, keeper
+  and any broker or package receipts. Keep the original evidence in place.
+  An `attempted` row only proves the durable attempt exists, not that it
+  failed or never enrolled. For stalled enrollment or startup, check the
+  dispatcher and original keeper. Do not remove the reservation, resubmit
+  against a replacement binding, start another attempt or runner, recreate
+  the keeper, or force a hold to clear. If the original outcome cannot be
+  proved, hand off the unresolved case without retrying.
+- **Pause is a separate authorized action.** Record the authorization, reason,
+  time, and named person responsible for follow-up and resumption. Stop only
+  `zerofactory-native-intake-one.timer` to prevent future scheduled passes.
+  Let an already-started intake pass finish and verify its completion; do
+  not kill the service, dispatcher, keeper, or already enrolled work. Leave
+  the monitor and delivery in place, expect an intake-timer alert during the
+  pause, and do not edit holds, reservations, alert checkpoints, or gates
+  to make the pause look healthy. Record unresolved work before a separately
+  authorized resume and verify the next scheduled cycle.
+
+## Reviewed base rotation
+
+When the target moves, treat the old pin as stale; do not re-pin to an
+unreviewed head. With separate rotation authorization, record the old and new
+full commits, reviewed profile digest, and named operator. Before changing the
+binding, wait for the intake pass to finish and verify intake is idle. Account
+for outstanding work and preserve old queue, attempts, receipts, and open alert
+evidence. Assign any old-queue alerts explicitly; a later `unwatched` event
+is not a recovery.
+
+Stage a separate seed and the reviewed named profile for the new commit. Run
+`dispatcher.native_intake_seed_check` with the staged absolute paths and exact
+reviewed digest as described in [the intake flow](FLOWS.md#local-native-intake)
+to verify an ordinary offline clone can obtain the pin.
+
+Switch the consumer, status, and monitor to the approved binding together,
+including the fixed digest in the scheduled consumer invocation. Use a fresh
+queue and attempts directory; preserve the old records rather than rebinding
+saved requests. Keep the monitor and delivery checkpoints intact for alert
+handoff and delivery continuity. Verify all three see the new binding before
+submitting one separately authorized fresh task for a local-only canary.
+
+After authorized resumption, verify that the package commit's sole parent is
+the reviewed pin, the receipt says packaged and drained, and the next
+scheduled pass is idle. Repeat the read-only checks before taking more work.
+If the canary fails, preserve the attempt and follow the authorized pause
+procedure instead of retrying. Do not publish or merge the canary, release
+existing holds, enable auto-merge, or change any approval gate.

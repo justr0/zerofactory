@@ -60,7 +60,9 @@ def _check_paths(args, request, job_fd):
         raise lane.LaneRefused("native intake job directory identity changed")
 
 
-def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
+def _check_checkout(
+    workspace: Path, origin: str, *, clean=True, expected_base=None
+) -> None:
     git_dir = workspace / ".git"
     if clean and any(
         lane._exists(git_dir / name)
@@ -149,6 +151,13 @@ def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
         raise lane.LaneRefused(
             "native intake origin must exactly match the linked repository"
         )
+    if expected_base is not None and (
+        git("rev-parse", "--verify", "HEAD^{commit}").stdout
+        != os.fsencode(expected_base) + b"\n"
+    ):
+        raise lane.LaneRefused(
+            "native intake checkout HEAD does not match the requested base"
+        )
     if not clean:
         return
 
@@ -165,7 +174,8 @@ def _check_checkout(workspace: Path, origin: str, *, clean=True) -> None:
         raise lane.LaneRefused(
             "native intake checkout config defines executable Git filters"
         )
-    git("rev-parse", "--verify", "HEAD^{commit}")
+    if expected_base is None:
+        git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("ls-files", "-v", "--stage", "-z").stdout.split(b"\0")
     for entry in tracked[:-1]:
         metadata, _, path = entry.partition(b"\t")
@@ -272,12 +282,42 @@ def _separate_checkout(workspace: Path, job: Path, job_fd: int) -> None:
         )
 
 
+def _task_creation(conn, task):
+    events = conn.execute(
+        "SELECT id FROM task_activity WHERE task_id = ? AND action = 'create' LIMIT 2",
+        (task["id"],),
+    ).fetchall()
+    if len(events) != 1:
+        raise lane.LaneRefused("native intake requires a unique task creation event")
+    if type(task["created_at"]) is not int:
+        raise lane.LaneRefused("invalid native intake task creation timestamp")
+    return {"created_at": task["created_at"], "event_id": events[0]["id"]}
+
+
 class _Intake:
-    def __init__(self, args, conn, db_fd, sqlite_fd, job_fd, request, roots):
+    def __init__(
+        self,
+        args,
+        conn,
+        db_fd,
+        sqlite_fd,
+        job_fd,
+        request,
+        roots,
+        *,
+        queue_guard,
+        expected_base,
+    ):
         self.args, self.conn = args, conn
         self.job_fd, self.db_fd, self.sqlite_fd = job_fd, db_fd, sqlite_fd
         self.request, self.roots = request, roots
         self.locations = args.workspace, args.job_dir
+        self.queue_guard, self.expected_base = queue_guard, expected_base
+
+    def check_queue(self):
+        if self.queue_guard is not None:
+            lane._verify_intake_db(self.conn, self.args.db, self.db_fd, self.sqlite_fd)
+            self.queue_guard(self.conn, self.request["db"])
 
     def check_paths(self):
         lane._verify_intake_db(self.conn, self.args.db, self.db_fd, self.sqlite_fd)
@@ -292,21 +332,8 @@ class _Intake:
             raise lane.LaneRefused("native intake requires an existing task")
         return row
 
-    def task_creation(self, task):
-        events = self.conn.execute(
-            "SELECT id FROM task_activity WHERE task_id = ? AND action = 'create' LIMIT 2",
-            (task["id"],),
-        ).fetchall()
-        if len(events) != 1:
-            raise lane.LaneRefused(
-                "native intake requires a unique task creation event"
-            )
-        if type(task["created_at"]) is not int:
-            raise lane.LaneRefused("invalid native intake task creation timestamp")
-        return {"created_at": task["created_at"], "event_id": events[0]["id"]}
-
     def check_task_creation(self, task):
-        creation = self.task_creation(task)
+        creation = _task_creation(self.conn, task)
         if self.request["task_creation"] != creation:
             raise lane.LaneRefused("native intake task creation identity changed")
         return creation
@@ -319,6 +346,7 @@ class _Intake:
             raise lane.LaneRefused("native intake requires migrations 0003 and 0004")
 
     def preflight(self, locations):
+        self.check_queue()
         self.require_lifecycle_schema()
         if lane.native_owned(self.conn.cursor(), self.args.task):
             raise lane.LaneRefused("task is already enrolled in the native lane")
@@ -327,14 +355,16 @@ class _Intake:
         creation = (
             self.check_task_creation(task)
             if "task_creation" in self.request
-            else self.task_creation(task)
+            else _task_creation(self.conn, task)
         )
         repo = lane._intake_repo(self.conn, task)
         if self.request.get("repo", repo) != repo:
             raise lane.LaneRefused("native intake task repository binding changed")
         _check_workspace_access(self.args.workspace)
         lane._ordinary_workspace(self.args.workspace)
-        _check_checkout(self.args.workspace, repo["git_url"])
+        _check_checkout(
+            self.args.workspace, repo["git_url"], expected_base=self.expected_base
+        )
         lane._legacy_checkouts(
             task, lane._board_repos(self.conn), self.roots, locations
         )
@@ -471,6 +501,10 @@ class _Intake:
                     _save(self.job_fd, _REQUEST, self.request)
                     return self.load_keeper(release=False, registry=registry)
 
+        if self.queue_guard is not None:
+            raise lane.LaneRefused(
+                "queued native intake cannot resume an existing request"
+            )
         self.accept_request(saved, pin)
         return self.load_keeper(release=False)
 
@@ -600,6 +634,7 @@ class _Intake:
             self.lock_recorded_checkout(stack, lock_path)
             return self.release(self.load_keeper(release=True), stack, lock_path)
         with lane._write(self.conn):
+            self.check_queue()
             self.require_lifecycle_schema()
             self.check_metadata_paths((task_dir,))
             with self.registry((task_dir,)):
@@ -738,8 +773,12 @@ class _Intake:
 
             def check_enrollment(fd):
                 check_state(fd)
+                self.check_queue()
                 _check_checkout(
-                    args.workspace, self.request["repo"]["git_url"], clean=False
+                    args.workspace,
+                    self.request["repo"]["git_url"],
+                    clean=self.expected_base is not None,
+                    expected_base=self.expected_base,
                 )
                 self.check_task_creation(self.row())
 
@@ -850,8 +889,16 @@ class _Intake:
         return {"task_id": args.task, "phase": "released", "unit": unit}
 
 
-def _intake(args: argparse.Namespace) -> dict:
+def _intake(args: argparse.Namespace, *, queue_guard=None, expected_base=None) -> dict:
     import fcntl
+
+    release = getattr(args, "release", False)
+    if (queue_guard is None) != (expected_base is None) or (
+        queue_guard is not None and release
+    ):
+        raise lane.LaneRefused(
+            "queued native intake requires a guard and an expected base without release"
+        )
 
     request = {
         "version": 3,
@@ -881,9 +928,19 @@ def _intake(args: argparse.Namespace) -> dict:
         if list(lane._pins._identity(os.fstat(db_fd))) != request["db"][1:]:
             raise lane.LaneRefused("native intake database identity changed")
         with _open_intake_db(args.db, db_fd) as (conn, sqlite_fd):
-            operation = _Intake(args, conn, db_fd, sqlite_fd, job_fd, request, roots)
+            operation = _Intake(
+                args,
+                conn,
+                db_fd,
+                sqlite_fd,
+                job_fd,
+                request,
+                roots,
+                queue_guard=queue_guard,
+                expected_base=expected_base,
+            )
             operation.check_paths()
-            return operation.run(stack, release=getattr(args, "release", False))
+            return operation.run(stack, release=release)
 
 
 def main(argv: list[str] | None = None) -> int:
