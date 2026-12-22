@@ -334,6 +334,37 @@ holds or approval gates, publishes, or merges. Leave the intake timer
 disabled and [retire or replace the temporary dashboard overlay](INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
 before any separately authorized lift of the legacy checkout fence.
 
+**One-shot scheduled runner for an approved inbox offer (optional).** For
+automatic invocation, use
+`python3 -m dispatcher.native_intake_scheduled_runner --inbox ABS --receipts ABS`.
+Use existing operator-owned directories (mode `0700`) with absolute
+canonical paths. Keep the receipt directory disjoint from the inbox,
+handoff state root, offline seed, and every named input, including through
+bind aliases. The runner shares the manual inbox lock and consumes only
+the operator-staged `approval.json`. It neither discovers nominations nor
+reads the separate scheduled canary queue. Manual invocation remains
+available through the manual command above, without scheduled receipts.
+
+An overlap returns `busy` and does not advance work. `enrolled`,
+`starting`, and `running` are progress. Nonzero exit and diagnostic stderr
+call for operator review: preserve the exact offer, original nomination,
+state, and any active pin; do not switch offers or paths to bypass a refusal.
+Only verified `packaged` with `drained: true` earns a private,
+append-only receipt, keyed by SHA-256 of the exact offer bytes. The runner
+makes the receipt durable before removing the active pin. The receipt is
+the completion record; stdout is not guaranteed to be delivered.
+If interrupted before the receipt is durable, the next pass re-verifies
+the pinned attempt and records completion. If the receipt and matching
+pin both remain, the runner re-verifies the same drained task, base, and
+commit before removing the pin and returning `already-recorded`; if it
+cannot match or verify them, it refuses and preserves the pin. With no
+pin, a valid receipt for the unchanged offer returns `already-recorded`
+without rerunning the handoff. See the
+[scheduled runner runbook](INTAKE_RUNBOOK.md#run-one-approved-inbox-offer-automatically).
+The command does not install or activate a schedule, release existing
+holds, lift the legacy checkout fence, publish, merge, or change any
+approval gate.
+
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 pins the original card creation and exact recipe to its private state. It may resume

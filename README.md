@@ -459,6 +459,38 @@ changes approval gates, publishes, or merges. Follow the
 [dashboard overlay requirement](docs/INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
 before any separately authorized lift of the legacy checkout fence.
 
+**Run one approved inbox offer automatically (optional).** The one-shot
+command for an external scheduler is separate from the manual command
+above and from the scheduled canary queue:
+
+```bash
+python3 -m dispatcher.native_intake_scheduled_runner --inbox ABS --receipts ABS
+```
+
+Use existing operator-owned directories (mode `0700`) with absolute
+canonical paths. Keep the receipt directory separate from the inbox,
+handoff state root, offline seed, and every named input, including through
+bind mounts. The runner uses the same inbox lock and only the operator's
+`approval.json`; it does not scan for or create offers. `busy` means
+nothing advanced; `enrolled`, `starting`, and `running` mean progress,
+not completion. A nonzero exit with a stderr diagnostic calls for operator
+review; preserve the offer, original nomination, state, and any active pin.
+
+After verified `packaged` with `drained: true`, the runner makes a
+private, append-only receipt durable before removing the active pin or
+reporting the package. The receipt is keyed by the SHA-256 of the exact
+`approval.json` bytes and records completion even if stdout is lost.
+Repeat the same invocation after interruption: with no receipt, it
+re-verifies the pinned attempt; with a receipt and a matching pin, it
+re-verifies the same drained task, base, and commit before removing the
+pin and returning `already-recorded`. A valid receipt for an unchanged
+offer without a pin returns `already-recorded` without rerunning the
+handoff. See the
+[scheduled runner runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-offer-automatically)
+for recovery. This command does not install or activate a schedule, release
+existing holds, lift the legacy checkout fence, change any approval gate,
+publish, or merge.
+
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 requires an explicitly approved card creation, recipe and base. It uses a

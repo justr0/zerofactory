@@ -7,8 +7,8 @@ board, start units, acknowledge alerts, or authorize publication or merge.
 The scheduled consumer takes at most one eligible explicit request per pass;
 it does not sweep existing holds. That consumer is separate from board
 nominations and never consumes their inbox. The optional manual consumer
-uses a separate inbox and is not authorization to resume production intake
-or enable a timer.
+and one-shot scheduled runner use a separate approved-offer inbox.
+Neither authorizes resuming production intake or enabling a timer.
 
 ## Capture a board nomination
 
@@ -43,7 +43,8 @@ target head against the base pin and verify the offline seed separately;
 capture does neither. For advisory checks, create the four-field selector
 snapshot below. To execute instead, obtain separate approval for that exact
 original nomination, recipe, base, and private state, then follow the
-[optional manual intake inbox procedure](#run-one-approved-inbox-handoff),
+[manual intake inbox procedure](#run-one-approved-inbox-handoff),
+the [one-shot scheduled runner](#run-one-approved-inbox-offer-automatically),
 the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
 [direct runner procedure](#run-one-restart-safe-handoff). A nomination
 or a passing advisory report is not execution, publication, or merge approval.
@@ -174,6 +175,70 @@ with a separately approved one. Leaving the original offer in place and
 invoking the consumer again reports the same packaged attempt without
 starting new work. This procedure does not release existing holds, change
 approval gates, enable timers, publish, or merge.
+
+## Run one approved inbox offer automatically
+
+On the trusted operator host, stage exactly one separately approved
+`approval.json` using the [same inbox and offer rules as for manual
+intake](#run-one-approved-inbox-handoff). For an automatic invocation, use:
+
+```bash
+python3 -m dispatcher.native_intake_scheduled_runner --inbox "$inbox" \
+  --receipts "$receipts"
+```
+
+Both paths must be absolute and canonical and name existing operator-owned
+directories (mode `0700`). Keep the receipt directory separate from the
+inbox, state root, seed, and all named inputs: do not place it inside
+them, above them, or use bind mounts or other aliases to overlap them.
+The runner makes one pass under the same lock as the manual command. It
+reads only the staged offer, never scans nominations or queues, and cannot
+create an approval. Use the scheduled runner for every pass, including
+recovery. Do not run the manual command on a scheduled inbox: it does
+not manage completion receipts and can remove the active pin after
+verifying a package without writing a receipt.
+
+| Result | Operator action |
+| --- | --- |
+| `idle` | No offer to advance. |
+| `busy` | Another invocation holds the inbox lock. Nothing advanced on this pass; leave the offer alone. |
+| `enrolled`, `starting`, or `running` | Work is in progress. Repeat only the same invocation with the same offer, paths, and state. |
+| `packaged` with `drained: true` | The local package was verified and its completion receipt was made durable before the active pin was removed. |
+| `already-recorded` with `task_id` | The receipt is valid for the unchanged offer. If a matching pin survived an interruption, the runner re-verified the same drained package and removed the pin. It does not report a new package. |
+| Nonzero exit with a stderr diagnostic | Treat as an alert for operator review, not permission to process a different offer. |
+
+The runner writes and syncs a private, append-only receipt keyed by the
+SHA-256 of the exact `approval.json` bytes before removing the active pin
+or reporting the package. Use the persisted receipt as the completion
+record: stdout may be lost after the receipt is written. Leave the
+receipt in place after retiring the offer.
+
+After interruption, repeat the exact scheduled runner invocation:
+
+- If interrupted before the receipt became durable, the pin remains. When
+  no receipt is present, the next pass re-verifies the same attempt and
+  records the receipt once the package is verified and drained.
+- If the receipt and matching pin both remain, the runner must re-verify
+  the same drained task, pinned base, and packaged commit before removing
+  the pin and returning `already-recorded`. It does not report the package
+  again or publish anything. If it cannot match or verify the receipt and
+  package, it refuses and preserves the pin.
+- If the pin is gone, the runner checks the receipt against the unchanged
+  offer's approved task, pinned base, and original nomination digest and
+  returns `already-recorded` without running the handoff.
+
+A changed or missing offer while pinned, or an unreadable, non-private, or
+mismatched receipt, is a refusal. Preserve the staged offer, original
+nomination, receipt, state, and any active pin for review. Do not edit or
+delete a receipt, clear the pin, move the card back to Todo, or switch
+inboxes, receipt directories, state roots, or digests to get past a
+refusal. Replace the staged offer only after durable completion, with the
+active pin gone and separate approval for the next offer.
+
+This command does not install or activate a schedule or resume the
+scheduled canary lane. Leave existing holds, the legacy checkout fence,
+and all approval gates unchanged. The completion receipt records only a
+local package; it neither publishes nor merges, and authorizes neither.
 
 ## Run the raw named-file handoff
 

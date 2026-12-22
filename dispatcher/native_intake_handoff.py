@@ -106,6 +106,19 @@ def advance(
     expected_digest: str,
 ) -> dict:
     """Advance only the nomination whose original bytes match the approval digest."""
+    return _advance(db, profiles, seed, nomination, state_root, expected_digest)
+
+
+def _advance(
+    db: Path,
+    profiles: Path,
+    seed: Path,
+    nomination: Path,
+    state_root: Path,
+    expected_digest: str,
+    *,
+    verify_only: bool = False,
+) -> dict:
     seed_check._require_unprivileged_linux()
     paths = (db, profiles, seed, nomination, state_root)
     if any(not path.is_absolute() for path in paths):
@@ -130,7 +143,8 @@ def advance(
     state_path = slot_path / "state"
     approval_path = slot_path / _APPROVAL
     with queue._private_path(state_root, directory=True, label="state root") as root:
-        _ensure_directory(root, task)
+        if not verify_only:
+            _ensure_directory(root, task)
         with (
             consumer._directory(slot_path, private=True, at=root) as slot,
             ExitStack() as stack,
@@ -150,6 +164,10 @@ def advance(
             entries = set(runner._fresh_directory_entries(slot))
             initializing = _APPROVAL not in entries
             if initializing:
+                if verify_only:
+                    raise LaneRefused(
+                        "completion receipt requires an existing approved slot"
+                    )
                 if entries - {"state"}:
                     raise LaneRefused(
                         "unapproved slot already contains unexpected files"
@@ -205,7 +223,7 @@ def advance(
                     _pin_approval(slot, content, check_staging)
                 finally:
                     fcntl.flock(state, fcntl.LOCK_UN)
-            else:
+            elif not verify_only:
                 # A previously interrupted invocation may have linked approval
                 # but not yet synced its directory.
                 os.fsync(slot)
@@ -220,6 +238,7 @@ def advance(
                 ),
                 expected_nomination=content,
                 expected_paths=binding,
+                **({"verify_only": True} if verify_only else {}),
             )
 
 

@@ -9,7 +9,9 @@ import os
 import sqlite3
 import stat
 import sys
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import native_intake_consumer as consumer
@@ -26,6 +28,25 @@ _DIGEST_FIELD = "approval_sha256"
 _FIELDS = {*_PATH_FIELDS, _DIGEST_FIELD}
 _MAX_APPROVAL_BYTES = 64 * 1024
 
+_ApprovalArgs = tuple[Path, Path, Path, Path, Path, str]
+_FinishReceipt = Callable[[dict], dict | None]
+
+
+@dataclass(frozen=True)
+class _ReceiptAction:
+    recorded: dict | None = None
+    finish: _FinishReceipt | None = None
+    verify_only: bool = False
+
+
+_PrepareReceipt = Callable[
+    [bytes, _ApprovalArgs, bool, Callable[[], None]], _ReceiptAction
+]
+
+
+class _InboxBusy(LaneRefused):
+    pass
+
 
 def _at_or_under(path: Path, ancestor: os.stat_result) -> bool:
     # Real paths remove symlink aliases but not bind-mount aliases.
@@ -34,9 +55,7 @@ def _at_or_under(path: Path, ancestor: os.stat_result) -> bool:
     )
 
 
-def _approval_args(
-    inbox: Path, directory: int, content: bytes
-) -> tuple[Path, Path, Path, Path, Path, str]:
+def _approval_args(inbox: Path, directory: int, content: bytes) -> _ApprovalArgs:
     try:
         approval = json.loads(content, object_pairs_hook=queue._unique_object)
     except (ValueError, RecursionError):
@@ -81,16 +100,20 @@ def _version(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
-def _check_entry(directory: int, name: str, info: os.stat_result) -> None:
+def _check_entry(
+    directory: int, name: str, info: os.stat_result, *, location: str = "the inbox"
+) -> None:
     try:
         current = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
-        raise LaneRefused(f"{name} disappeared from the inbox") from None
+        raise LaneRefused(f"{name} disappeared from {location}") from None
     if _version(info) != _version(current):
-        raise LaneRefused(f"{name} changed in the inbox")
+        raise LaneRefused(f"{name} changed in {location}")
 
 
-def _read_entry(directory: int, name: str, fd: int) -> tuple[bytes, os.stat_result]:
+def _read_entry(
+    directory: int, name: str, fd: int, *, location: str = "the inbox"
+) -> tuple[bytes, os.stat_result]:
     info = os.fstat(fd)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -104,22 +127,30 @@ def _read_entry(directory: int, name: str, fd: int) -> tuple[bytes, os.stat_resu
     content = os.pread(fd, info.st_size + 1, 0)
     if len(content) != info.st_size:
         raise LaneRefused(f"{name} changed while reading")
-    _check_entry(directory, name, info)
+    _check_entry(directory, name, info, location=location)
     return content, info
 
 
-def advance(inbox: Path) -> dict:
-    """Advance the exact approval currently staged by the operator, if any."""
-    with (
-        queue._private_path(inbox, directory=True, label="inbox") as directory,
-        ExitStack() as stack,
-    ):
+@contextmanager
+def _locked_inbox(inbox: Path):
+    with queue._private_path(inbox, directory=True, label="inbox") as directory:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise LaneRefused(
+            raise _InboxBusy(
                 "another manual consumer is running for this inbox"
             ) from None
+        yield directory
+
+
+def _drained_package(result: dict) -> bool:
+    return result.get("status") == "packaged" and result.get("drained") is True
+
+
+def _advance_locked(
+    inbox: Path, directory: int, *, prepare_receipt: _PrepareReceipt | None = None
+) -> dict:
+    with ExitStack() as stack:
 
         def entries() -> set[str]:
             names = set(runner._fresh_directory_entries(directory))
@@ -161,6 +192,11 @@ def advance(inbox: Path) -> dict:
         if _ACTIVE in names and load(_ACTIVE) != approval:
             raise LaneRefused("approval.json does not match pinned active.json")
         args = _approval_args(inbox, directory, approval)
+        action = None
+        if prepare_receipt is not None:
+            action = prepare_receipt(approval, args, _ACTIVE in names, check)
+            if action.recorded is not None:
+                return action.recorded
         if _ACTIVE in names:
             # An earlier invocation may have linked the pin without syncing it.
             os.fsync(directory)
@@ -170,12 +206,25 @@ def advance(inbox: Path) -> dict:
                 raise LaneRefused("active.json does not match approval.json")
 
         check()
-        result = handoff.advance(*args)
-        if result.get("status") == "packaged" and result.get("drained") is True:
+        if action is not None and action.verify_only:
+            result = handoff._advance(*args, verify_only=True)
+        else:
+            result = handoff.advance(*args)
+        # A scheduled completion must be durable before retiring the pinned offer.
+        reported = (
+            action.finish(result) if action is not None and action.finish else None
+        )
+        if _drained_package(result):
             check()
             os.unlink(_ACTIVE, dir_fd=directory)
             os.fsync(directory)
-        return result
+        return result if reported is None else reported
+
+
+def advance(inbox: Path) -> dict:
+    """Advance the exact approval currently staged by the operator, if any."""
+    with _locked_inbox(inbox) as directory:
+        return _advance_locked(inbox, directory)
 
 
 def main(argv: list[str] | None = None) -> int:

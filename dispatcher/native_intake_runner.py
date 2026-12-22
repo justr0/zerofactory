@@ -165,7 +165,7 @@ def _fresh_directory_entries(directory: int) -> list[str]:
         os.close(fresh)
 
 
-def _advance(args, nominee, state, pending, attempts):
+def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = False):
     task, name, base = args.task, args.profile, nominee["base_sha"]
     filename = f"{task}.json"
     state_id = queue._queue_identity(args.state, state)
@@ -264,6 +264,14 @@ def _advance(args, nominee, state, pending, attempts):
             entries()
     finally:
         fcntl.flock(pending, fcntl.LOCK_UN)
+    if verify_only and (
+        observed is None
+        or observed.get("status") != "packaged"
+        or observed.get("drained") is not True
+    ):
+        raise lane.LaneRefused(
+            "completion receipt requires an existing verified drained package"
+        )
     if observed is not None:
         return observed
 
@@ -323,6 +331,7 @@ def _run(
     *,
     expected_nomination: bytes | None = None,
     expected_paths: tuple | None = None,
+    verify_only: bool = False,
 ) -> dict:
     if any(not path.is_absolute() for path in vars(args).values()):
         raise lane.LaneRefused("all path arguments must be absolute")
@@ -352,6 +361,10 @@ def _run(
                 queue._queue_identity(args.attempts, attempts),
             ):
                 raise lane.LaneRefused("approved runner directory identity changed")
+            if verify_only:
+                return _advance(
+                    args, nominee, state, pending, attempts, verify_only=True
+                )
             return _advance(args, nominee, state, pending, attempts)
 
 
