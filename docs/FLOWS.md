@@ -282,8 +282,48 @@ keeper, or Git refs. Neither command changes board metadata or activity,
 provisions anything, starts a service, runs the recipes, enrolls or releases
 work, publishes, or merges. They do not change any human gate.
 
-**Read-only intake status.** On the trusted operator host, run with absolute
-paths, using the consumer's persistent attempts directory:
+**Board nomination (opt-in).** **Queue for native intake** saves one durable
+`<task_id>.json` in a private operator inbox for the selected eligible Todo.
+It leaves the card and its activity unchanged. The saved nomination pins the
+one reviewed dashboard-server profile by name, digest and base, plus the
+original creation timestamp and event ID. The feature is disabled by default.
+Set `ZEROFACTORY_NATIVE_NOMINATIONS` to the absolute private inbox path,
+`ZEROFACTORY_NATIVE_NOMINATION_PROFILES` to the absolute private profiles
+file, and `ZEROFACTORY_NATIVE_NOMINATION_PROFILE` and
+`ZEROFACTORY_NATIVE_NOMINATION_DIGEST` to the exact reviewed profile and digest.
+This is not `submit-todo`: there is no hold, enrollment, schedule, or consumer.
+The [operator handoff](INTAKE_RUNBOOK.md#capture-a-board-nomination) keeps
+target-base and seed preflight separate from capture and requires separate
+approval before running the original nomination.
+
+**Report-only Todo selection.** The
+[operator nominations file](INTAKE_RUNBOOK.md#preview-nominated-todos-without-submitting)
+binds each candidate to an exact recipe and base. The selector previews only
+those cards and reports why a candidate failed the task, recipe, target, or
+seed checks. It does not derive nominations from task text or save a request.
+
+**Restart-safe native handoff.** For one explicitly approved nomination,
+the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff) pins the
+original card creation and exact recipe to its private state. It may resume
+its own interrupted queue write, but never starts a second attempt when an
+existing reservation has no matching enrollment. A verified local package
+does not advance publication or merge.
+
+**Explicit Todo intake.** From the trusted operator host, use
+`submit-todo --task ID --profile NAME --profile-digest HEX` with the same
+absolute database, private queue and profile paths. This action is not
+**Move to Todo**. It checks the reviewed digest and existing native
+eligibility, then puts one fresh unlinked Todo card on a native intake
+hold and saves its request. It never changes another hold or starts a
+consumer. An enabled consumer can pick up the saved request on its
+normal schedule. If saving fails after the hold was recorded, leave the
+card held and retry only the exact original command; never move it back
+to Todo to retry.
+
+ **Read-only intake status.** See the [intake operator runbook](INTAKE_RUNBOOK.md)
+ for scheduled readiness, incident handoff, and base rotation. On the trusted
+ operator host, run with absolute paths, using the consumer's persistent
+ attempts directory:
 
 ```text
 python3 -m dispatcher.native_intake_status --db ABS --queue ABS \
@@ -347,6 +387,30 @@ before saving the cursor can replay a notification. The delivery job also
 checks for missed monitor completions; it cannot detect a stopped host or
 user service manager while either is down. Use an external heartbeat if
 that coverage is required.
+
+**External heartbeat (operator opt-in).** Configure a push check on an
+independent host or provider, with a deadline longer than the monitor
+interval plus expected startup and scheduling delays. Route missed-check
+alerts from that provider to an operator. Store its HTTPS ping URL in a
+private file, not in the unit or shell command.
+
+The files in `ops/systemd/user/` are activation templates, not installed
+units. Only after live sending is authorized, stage the trusted sender
+release at `~/.local/state/zerofactory-intake-heartbeat/release` and place
+the URL in `~/.local/state/zerofactory-intake-heartbeat/heartbeat-url`
+as an operator-owned file with mode `0600`. Install the sender service
+and copy the monitor drop-in into
+`~/.config/systemd/user/zerofactory-intake-monitor.service.d/heartbeat.conf`.
+Reload the user manager and verify the monitor's loaded `OnSuccess=`
+points to `zerofactory-intake-heartbeat.service`. Do not edit the monitor's
+main unit or add a heartbeat timer: the drop-in survives replacing the
+main unit, and only monitor completion should trigger a ping.
+
+The ping proves the monitor completed; it does not assert that intake had
+no alerts. If the monitor fails, the host goes down, or the receiver
+cannot be reached, no accepted ping arrives. The off-host checker, not
+the local sender, must alert on silence. No board or task information
+is sent.
 
 **Single-profile scheduled intake (operator opt-in).**
 

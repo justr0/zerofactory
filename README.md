@@ -406,8 +406,53 @@ activity, provisions a checkout or service, starts work, enrolls or releases
 a task or hold, publishes a package, or merges a PR. Actual local intake,
 publication approval, and merge approval remain separate.
 
-**Intake status and base freshness.** On the trusted operator host, use
-absolute paths, including the consumer's persistent attempts directory:
+**Queue for native intake (board, opt-in).** Disabled by default, this
+action saves a durable private nomination for one eligible Todo without
+changing the card, its status, or its history. Configure the dashboard
+server with `ZEROFACTORY_NATIVE_NOMINATIONS` (absolute private inbox,
+mode `0700`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILES` (absolute private
+profiles JSON file, mode `0600`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILE`
+(the one reviewed profile name), and `ZEROFACTORY_NATIVE_NOMINATION_DIGEST`
+(its exact lowercase 64-hex digest). Keep the inbox separate from any
+intake queue. Each immutable `<task_id>.json` pins the reviewed profile,
+base, and original card creation timestamp and event ID. Nothing consumes
+this inbox automatically. The action does not schedule work, run base or
+seed preflight, call `submit-todo`, or change any hold or approval gate.
+See the [operator handoff](docs/INTAKE_RUNBOOK.md#capture-a-board-nomination)
+for shadow review and separately approved local execution.
+
+**Preview nominated Todos.** Use
+[`dispatcher.native_intake_selector`](docs/INTAKE_RUNBOOK.md#preview-nominated-todos-without-submitting)
+to check an explicit task-to-profile list, the target head, and the offline
+seed before submission. It reports eligibility without holding, queuing, or
+enrolling any task.
+
+**Run a restart-safe handoff.** The
+[one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
+requires an explicitly approved card creation, recipe and base. It uses a
+dedicated private queue, resumes only that exact request, and stops at a
+verified local package. It does not install a timer, publish, or merge.
+
+**Submit a fresh Todo to native intake.** On the trusted operator host,
+use `submit-todo` with the reviewed profile digest:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit-todo --task "$task_id" --profile example \
+  --profile-digest "$profile_digest"
+```
+
+This explicit action places the selected pristine, unlinked Todo card on
+a native intake hold and saves its request. It does not release any existing
+hold, start a worker, publish, or merge. An already-running consumer may
+pick up the queued request on its next pass. Use `submit` instead for
+report-only preflight. See the [operator runbook](docs/INTAKE_RUNBOOK.md)
+for interruption handling.
+
+ **Intake status and base freshness.** See the
+ [intake operator runbook](docs/INTAKE_RUNBOOK.md) for scheduled readiness,
+ incident handoff, and base rotation. On the trusted operator host, use
+ absolute paths, including the consumer's persistent attempts directory:
 
 ```bash
 python3 -m dispatcher.native_intake_status --db "$db" --queue "$queue" \
@@ -462,6 +507,15 @@ from the journal. The delivery job also warns if the monitor stops
 completing. This is a same-host check, not an external heartbeat: it cannot
 notify during host or user-manager outages, and desktop delivery requires
 a running notification daemon.
+
+**External heartbeat (operator opt-in).** For unattended operation, use a
+separate off-host checker configured to alert when pings stop. Trigger
+`dispatcher.native_intake_heartbeat_ping` only after a successful monitor
+run. It sends one empty HTTPS GET to a URL read from a private credential
+file; it sends no board data. Keep the URL out of command-line arguments
+and logs. The templates in `ops/systemd/user/` are inert until an operator
+installs them. Use the monitor drop-in instead of editing its main unit so
+a monitor upgrade does not remove the heartbeat. See `docs/FLOWS.md`.
 
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer

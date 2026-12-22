@@ -7,6 +7,59 @@ import { fetchJSON } from "../sdk.js";
 import { Modal } from "../components/Modal.jsx";
 import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
 
+function NativeIntakeNomination({ taskId, showToast }) {
+  const endpoint = API_BASE + "/tasks/" + encodeURIComponent(taskId) + "/native-intake-nomination";
+  const [enabled, setEnabled] = React.useState(false);
+  const [submission, setSubmission] = React.useState("idle");
+  const inFlight = React.useRef(null);
+
+  React.useEffect(() => {
+    let active = true;
+    fetchJSON(endpoint).then(({ enabled }) => {
+      if (active) setEnabled(enabled === true);
+    }, () => {
+      // Disabled or older hosts do not expose this action.
+    });
+    return () => {
+      active = false;
+      inFlight.current = null;
+    };
+  }, [endpoint]);
+
+  if (!enabled) return null;
+
+  const queueNomination = async () => {
+    if (inFlight.current || submission === "saved") return;
+    const request = {};
+    inFlight.current = request;
+    setSubmission("saving");
+    try {
+      await fetchJSON(endpoint, { method: "POST" });
+      if (inFlight.current !== request) return;
+      setSubmission("saved");
+      showToast("Native intake nomination saved. No task status or gates changed.", "success");
+    } catch (err) {
+      if (inFlight.current !== request) return;
+      setSubmission("idle");
+      showToast("Could not queue native intake: " + err.message, "error");
+    } finally {
+      if (inFlight.current === request) inFlight.current = null;
+    }
+  };
+
+  return React.createElement(
+    "button",
+    {
+      type: "button",
+      className: "px-3.5 py-1.5 rounded-lg text-xs font-semibold text-sky-300 hover:text-white bg-sky-950/70 hover:bg-sky-900 border border-sky-500/40 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed",
+      title: "Save a private nomination without starting work or changing task status",
+      disabled: submission !== "idle",
+      onClick: queueNomination
+    },
+    submission === "saving" ? "Saving nomination…" : submission === "saved" ? "Nomination saved" : "Queue for native intake"
+  );
+}
+
 export function TaskDetailModal(props) {
   const {
     selectedTask,
@@ -136,6 +189,12 @@ export function TaskDetailModal(props) {
         React.createElement(
           "div",
           { className: "flex flex-wrap items-center justify-end gap-2" },
+          selectedTask.status === "todo" &&
+            React.createElement(NativeIntakeNomination, {
+              key: selectedTask.id,
+              taskId: selectedTask.id,
+              showToast
+            }),
           selectedTask.spec_approval_open &&
             React.createElement(
               "button",

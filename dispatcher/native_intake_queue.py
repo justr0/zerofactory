@@ -356,6 +356,10 @@ def _check_unqueued_todo(directory, conn, task_id, profile) -> None:
         except FileNotFoundError:
             continue
         raise lane.LaneRefused("task already has a queue request or reservation")
+    _check_todo_eligibility(conn, task_id, profile)
+
+
+def _check_todo_eligibility(conn, task_id, profile) -> dict:
     _require_not_enrolled(conn, task_id)
     if lane._archived(conn, task_id):
         raise lane.LaneRefused("task has already retired from the native lane")
@@ -364,10 +368,92 @@ def _check_unqueued_todo(directory, conn, task_id, profile) -> None:
         raise lane.LaneRefused("native intake requires an existing Todo task")
     events, metadata = _todo_history(conn, task_id, task)
     _check_pristine_todo(task_id, task, events, metadata)
-    _task_creation(conn, task)
+    creation = _task_creation(conn, task)
     lane._task_board(conn, task, intake=True)
     lane._pristine_identity(conn, task, metadata)
     _check_repo(conn, task, profile)
+    return creation
+
+
+def _nomination_exists(directory: int, name: str, expected: dict) -> bool:
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+            or not _same_request(
+                json.load(stream, object_pairs_hook=_unique_object), expected
+            )
+            or not os.path.samestat(
+                info, os.stat(name, dir_fd=directory, follow_symlinks=False)
+            )
+        ):
+            raise lane.LaneRefused("existing nomination conflicts with this exact pin")
+    return True
+
+
+def _nominate_todo(
+    db: Path,
+    task_id: str,
+    inbox: Path,
+    profiles_path: Path,
+    profile_name: str,
+    approved_digest: str,
+) -> None:
+    if not _hex(_TASK_ID, task_id):
+        raise lane.LaneRefused("invalid native intake task ID")
+    profiles = _profiles(profiles_path)
+    if profiles.keys() != {profile_name}:
+        raise lane.LaneRefused("configure exactly one reviewed native intake profile")
+    profile, digest = _profile(profiles, profile_name)
+    if not _hex(_DIGEST, approved_digest) or digest != approved_digest:
+        raise lane.LaneRefused("configured native intake profile digest does not match")
+
+    name = f"{task_id}.json"
+    uri = db.as_uri() + "?mode=ro"
+    with _private_path(inbox, directory=True, label="nomination inbox") as directory:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with open_bound_db(db, lambda: sqlite3.connect(uri, uri=True)) as (conn, pin):
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            nomination = {
+                "task_id": task_id,
+                "profile": profile_name,
+                "profile_digest": digest,
+                "base_sha": profile["base_sha"],
+                "task_creation": _check_todo_eligibility(conn, task_id, profile),
+            }
+            if _nomination_exists(directory, name, nomination):
+                _queue_identity(inbox, directory)
+                pin.check(db)
+                os.fsync(directory)
+                return
+
+            # Stage an unnamed inode: a crash cannot leave a temp name or a
+            # second link that makes the runner reject a published nomination.
+            fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(fd, 0o600)
+                json.dump(nomination, stream)
+                stream.flush()
+                os.fsync(fd)
+                _queue_identity(inbox, directory)
+                pin.check(db)
+                os.link(
+                    f"/proc/self/fd/{fd}",
+                    name,
+                    dst_dir_fd=directory,
+                    follow_symlinks=True,
+                )
+            os.fsync(directory)
 
 
 def _hold_todo(conn, task_id, reason, task, events, metadata) -> None:
