@@ -302,21 +302,37 @@ binds each candidate to an exact recipe and base. The selector previews only
 those cards and reports why a candidate failed the task, recipe, target, or
 seed checks. It does not derive nominations from task text or save a request.
 
-**One-shot approval-pinned inbox handoff (optional).** On the trusted
-operator host, run `dispatcher.native_intake_handoff` with the absolute
-`--db`, `--profiles`, `--seed`, `--nomination`, and `--state-root` paths
-and `--approval-sha256` from the separate operator approval. The digest
-pins the exact original nomination bytes, not the profile or the advisory
-selector snapshot or report. The command reads only the named file and
-pins its bytes in `<state-root>/<task-id>/approval.json`; the runner owns
-`state/queue` and `state/attempts` in that same private slot. Rerun the
-same binding to see the runner's status or resume its exact intent;
-preserve an ambiguous attempt without opening a new slot. There is no
-inbox scan, scheduling, publication, or merge. The
-[runbook](INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) describes
-approval and replay. This path does not clear the legacy checkout fence:
-[retire or replace the temporary dashboard overlay](INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
-before any separately authorized lift. Leave the intake timer disabled.
+**One-shot manual intake inbox (optional).** On the trusted operator host,
+run `python3 -m dispatcher.native_intake_manual_consumer --inbox ABS`.
+The single-slot inbox is operator-owned (mode `0700`) and is not the board
+nomination inbox, scheduled canary inbox/queue, or runner state. The
+operator stages `approval.json` (owned by the operator, regular, one hard
+link, mode `0600`). Its exact string fields are `db`, `profiles`, `seed`,
+`nomination`, and `state_root` (absolute canonical paths outside the inbox),
+and `approval_sha256`. Record that 64-character lowercase hexadecimal
+digest when issuing separate approval for the exact original nomination
+bytes, including the task, creation event, profile and base; never
+substitute the advisory selector output or recalculate it to accept a change.
+
+The consumer attempts a nonblocking lock for this invocation and writes an
+identical durable `active.json` (mode `0600`) before the handoff. It handles
+at most one offer without scanning board nominations or any queue. Repeat
+only the same command, offer, nomination, and state to observe or resume
+the attempt. The active pin outlives the process and stays on unresolved
+results; do not clear ambiguous state to force progress. The consumer
+clears only the active pin on verified `packaged` with `drained: true`.
+Only then may the operator replace `approval.json`. Repeating the old
+offer reports the same package rather than starting a new attempt.
+
+The [raw named-file handoff](INTAKE_RUNBOOK.md#run-the-raw-named-file-handoff),
+`dispatcher.native_intake_handoff`, instead takes explicit named paths and
+the approval digest; it provides the per-task nomination snapshot and
+runner state, not the single-slot inbox controls. See the
+[manual intake runbook](INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff)
+for the full procedure. Neither path schedules intake, changes existing
+holds or approval gates, publishes, or merges. Leave the intake timer
+disabled and [retire or replace the temporary dashboard overlay](INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
+before any separately authorized lift of the legacy checkout fence.
 
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)

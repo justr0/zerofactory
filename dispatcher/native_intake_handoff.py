@@ -32,7 +32,9 @@ def _ensure_directory(parent: int, name: str) -> None:
         pass
 
 
-def _pin_approval(slot: int, content: bytes, check: Callable[[], None]) -> None:
+def _pin_approval(
+    slot: int, content: bytes, check: Callable[[], None], *, filename: str = _APPROVAL
+) -> os.stat_result:
     # An interrupted write leaves no temporary filename to adopt or clean up.
     fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=slot)
     with os.fdopen(fd, "wb") as stream:
@@ -43,11 +45,13 @@ def _pin_approval(slot: int, content: bytes, check: Callable[[], None]) -> None:
         check()
         os.link(
             f"/proc/self/fd/{fd}",
-            _APPROVAL,
+            filename,
             dst_dir_fd=slot,
             follow_symlinks=True,
         )
+        info = os.fstat(fd)
     os.fsync(slot)
+    return info
 
 
 def _check_empty_state(state: int, children: dict[str, int]) -> None:

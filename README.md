@@ -427,27 +427,37 @@ to check an explicit task-to-profile list, the target head, and the offline
 seed before submission. It reports eligibility without holding, queuing, or
 enrolling any task.
 
-**Run one approved inbox handoff (optional).** After a separate operator
-approval, pass the original nomination file and its separately recorded
-SHA-256 digest, not the advisory selector snapshot, report, or profile
-digest:
+**Run one approved inbox handoff (optional).** After separate operator
+approval, stage one `approval.json` in an operator-owned single-slot inbox
+(mode `0700`), separate from board nominations, the scheduled canary
+inbox/queue, and runner state. The offer must be an operator-owned regular
+file with one hard link and mode `0600`. It is a JSON object with exactly
+six string fields: `db`, `profiles`, `seed`, `nomination`, `state_root`
+(all absolute canonical paths outside the inbox), and `approval_sha256`
+(the 64 lowercase hex characters recorded when approving the exact
+original nomination bytes, not a selector snapshot or profile digest).
 
 ```bash
-python3 -m dispatcher.native_intake_handoff --db "$db" --profiles "$profiles" \
-  --seed "$seed" --nomination "$nomination" --state-root "$state_root" \
-  --approval-sha256 "$approved_sha256"
+python3 -m dispatcher.native_intake_manual_consumer --inbox "$inbox"
 ```
 
-Use absolute paths and an existing private state root (mode `0700`).
-Keep the same per-task slot: `<state-root>/<task-id>/approval.json` is the
-immutable byte-for-byte approval snapshot; `state/queue` and `state/attempts`
-belong to the runner. Repeat the same binding to observe its status, not
-to start another attempt. Preserve ambiguous attempts and their evidence.
-The handoff never scans the inbox, schedules intake, publishes, or merges.
-It is not a production readiness check or a reason to enable a timer. See
-the [runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) for the approval
-procedure and the [dashboard overlay requirement](docs/INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
-before lifting the legacy checkout fence.
+Run manually once per invocation. An empty inbox returns `{"status":"idle"}`.
+A nonblocking inbox lock excludes concurrent invocations; the private
+`active.json` pin survives exit or interruption. Keep `approval.json` and
+the original nomination unchanged. Repeat only the same command and inputs
+to observe or resume; do not clear an ambiguous attempt or start it under
+new state. Only verified `status: packaged` with `drained: true` clears the
+active pin and lets the operator replace the offer. Repeating the completed
+offer reports the same attempt, not a new one.
+
+The [runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) covers
+approval and recovery, and distinguishes the
+[raw named-file handoff](docs/INTAKE_RUNBOOK.md#run-the-raw-named-file-handoff)
+(`dispatcher.native_intake_handoff`), which has no manual inbox. Neither
+path scans board nominations, enables a timer, releases existing holds,
+changes approval gates, publishes, or merges. Follow the
+[dashboard overlay requirement](docs/INTAKE_RUNBOOK.md#retire-the-temporary-hermes-dashboard-overlay)
+before any separately authorized lift of the legacy checkout fence.
 
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)

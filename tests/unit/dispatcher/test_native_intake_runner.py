@@ -143,7 +143,7 @@ class _Pilot:
                     str(args.workspace),
                     str(state),
                     str(self.attempt / "cgroup"),
-                    _INCARNATION,
+                    _INCARNATION if args.task == _TASK else "b" * len(_INCARNATION),
                     json.dumps(args.builder_argv),
                     json.dumps(args.check_argv),
                 ),

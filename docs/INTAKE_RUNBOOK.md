@@ -6,8 +6,9 @@ trusted scheduler host. The read-only readiness checks do not change the
 board, start units, acknowledge alerts, or authorize publication or merge.
 The scheduled consumer takes at most one eligible explicit request per pass;
 it does not sweep existing holds. That consumer is separate from board
-nominations and never consumes their inbox. The optional manual handoff is
-not authorization to resume production intake or enable a timer.
+nominations and never consumes their inbox. The optional manual consumer
+uses a separate inbox and is not authorization to resume production intake
+or enable a timer.
 
 ## Capture a board nomination
 
@@ -42,8 +43,9 @@ target head against the base pin and verify the offline seed separately;
 capture does neither. For advisory checks, create the four-field selector
 snapshot below. To execute instead, obtain separate approval for that exact
 original nomination, recipe, base, and private state, then follow the
-[optional approval-pinned inbox handoff](#run-one-approved-inbox-handoff)
-or the [direct runner procedure](#run-one-restart-safe-handoff). A nomination
+[optional manual intake inbox procedure](#run-one-approved-inbox-handoff),
+the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
+[direct runner procedure](#run-one-restart-safe-handoff). A nomination
 or a passing advisory report is not execution, publication, or merge approval.
 
 ### Retire the temporary Hermes dashboard overlay
@@ -108,20 +110,78 @@ recipe, or authorizes publication or merge.
 
 ## Run one approved inbox handoff
 
-On the trusted operator host, review one original inbox file and record
-its task ID, creation event, profile and profile digest, and reviewed
-base. Compute the SHA-256 of the **original file bytes** (for example,
-`sha256sum -- "$nomination"`) and record the 64 lowercase hexadecimal
-characters with the approval for that exact file, recipe, base, and
-state root. The SHA-256 is a byte pin, not proof that approval was given.
-Do not use the profile digest, hash the advisory snapshot or report,
-reformat the original, or recompute a replacement digest at execution
-time to make a changed file pass. Use the digest from the approval.
+On the trusted operator host, review one original board nomination and
+record its task ID, creation timestamp and event ID, profile and profile
+digest, and reviewed base. When issuing separate approval, compute the
+SHA-256 of the **original file bytes** (for example, `sha256sum -- "$nomination"`)
+and record the 64 lowercase hexadecimal characters with the approval
+for that exact file, recipe, base, and state root. The SHA-256 is a byte
+pin, not proof that approval was given. Use the digest already recorded
+in the approval. Do not use the profile digest, hash the advisory
+snapshot or report, reformat or copy a replacement over the original, or
+recalculate a digest at execution time to make a changed file pass.
 
-Use absolute paths, the existing private inbox nomination (mode `0600`),
-and an existing operator-owned private state root (mode `0700`) separate
-from the inbox and scheduled queue. Keep this root across invocations.
-Supply the approved profiles and seed:
+Use an existing operator-owned single-slot directory (mode `0700`), separate
+from the board nomination inbox, the scheduled canary inbox/queue, and the
+handoff state root. Do not nest the manual inbox and state root inside one
+another. Stage only `approval.json`, an operator-owned regular file with
+one hard link and mode `0600`. It must be a JSON object with exactly these
+six string fields:
+
+| Field | Approved value |
+| --- | --- |
+| `db` | The existing board database. |
+| `profiles` | The private profiles JSON (mode `0600`) containing the reviewed profile. |
+| `seed` | The pinned offline seed. |
+| `nomination` | The existing original board nomination (mode `0600`), not an advisory snapshot. |
+| `state_root` | The existing operator-owned private state root (mode `0700`); keep it across invocations. |
+| `approval_sha256` | The 64 lowercase hexadecimal characters recorded at approval for the exact original nomination bytes. |
+
+Use absolute canonical paths (no symlinks or path aliases) for the inbox
+and all five path fields. Every named input must be outside the manual
+inbox. Keep notes and staging files elsewhere: the only other allowed
+entry is `active.json`, owned by the consumer's operator account (regular,
+one hard link, mode `0600`).
+
+Invoke the consumer manually, once:
+
+```bash
+python3 -m dispatcher.native_intake_manual_consumer --inbox "$inbox"
+```
+
+If both files are absent, it returns `{"status":"idle"}`. Otherwise it
+takes at most one offer and returns the named handoff's result. A
+nonblocking advisory lock on the directory prevents overlapping consumer
+invocations. Before advancing the handoff, the consumer durably pins the
+exact `approval.json` bytes in `active.json`. The lock is held only during
+the invocation; the active pin survives exit or interruption. Do not edit
+the inbox while the consumer is running. If an active pin exists and the
+offer is missing or differs, the consumer refuses to advance.
+
+Keep the original offer, nomination, and state unchanged. Repeat only
+the same invocation to observe `enrolled`, `starting`, or `running`, or
+to resume the exact handoff after an interruption. There is no loop or
+timer. The active pin remains on stale, ambiguous, or failed results.
+Preserve it along with the original approval, card, runner state, and
+other evidence. Never delete the pin, move the card back to Todo, or use
+a new inbox, state root, or digest to bypass an unresolved attempt.
+
+Completion requires the handoff to verify `status: packaged` and
+`drained: true`. Only then does the consumer remove its active pin; it
+never deletes the operator's `approval.json`. After successful completion
+and release of that pin, the operator may remove the offer or replace it
+with a separately approved one. Leaving the original offer in place and
+invoking the consumer again reports the same packaged attempt without
+starting new work. This procedure does not release existing holds, change
+approval gates, enable timers, publish, or merge.
+
+## Run the raw named-file handoff
+
+Use this form only when explicitly running the handoff by name, not to
+bypass an unresolved manual inbox. It does not use `approval.json` or
+`active.json` from the manual inbox. Pass the same original nomination
+and approval digest described above, with the approved profiles, seed,
+and private state root:
 
 ```bash
 python3 -m dispatcher.native_intake_handoff --db "$db" --profiles "$profiles" \
