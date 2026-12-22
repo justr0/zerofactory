@@ -184,16 +184,42 @@ def _clone(seed: Path, attempt_fd: int, profile: dict) -> None:
     )
 
 
-def _reserve(args, directory, attempts, conn, pin, db_identity, profiles):
+def _check_request_hold(args, directory, conn, request):
+    queue_id = queue._queue_identity(args.queue, directory)
+    reason = queue._todo_hold_reason(queue_id, request)
+    queue._check_todo_hold(reason, *queue._todo_snapshot(conn, request["task_id"]))
+
+
+def _reserve(
+    args,
+    directory,
+    attempts,
+    conn,
+    pin,
+    db_identity,
+    profiles,
+    *,
+    expected_request=None,
+):
     profile_filename = (
         args.profiles.name if args.profiles.parent == args.queue else None
     )
-    tasks = (
-        name.removesuffix(".json")
-        for name in os.listdir(directory)
-        if name != profile_filename and name.endswith(".json")
-    )
-    for task in sorted(task for task in tasks if queue._TASK_ID.fullmatch(task)):
+    if expected_request is None:
+        tasks = sorted(
+            name.removesuffix(".json")
+            for name in os.listdir(directory)
+            if name != profile_filename
+            and name.endswith(".json")
+            and queue._TASK_ID.fullmatch(name.removesuffix(".json"))
+        )
+    else:
+        task = (
+            expected_request.get("task_id") if type(expected_request) is dict else None
+        )
+        if type(task) is not str or not queue._TASK_ID.fullmatch(task):
+            raise _Refused("expected request has an invalid task ID")
+        tasks = () if f"{task}.json" == profile_filename else (task,)
+    for task in tasks:
         try:
             os.stat(task, dir_fd=attempts, follow_symlinks=False)
         except FileNotFoundError:
@@ -201,10 +227,17 @@ def _reserve(args, directory, attempts, conn, pin, db_identity, profiles):
         else:
             continue
         try:
-            request = lane._pins._read_owner(directory, f"{task}.json")
+            if expected_request is None:
+                request = lane._pins._read_owner(directory, f"{task}.json")
+            else:
+                request = queue._exact_saved_request(
+                    directory, expected_request, required=True
+                )
             if request.get("profile") != args.profile:
                 continue
             queue._preflight(conn, db_identity, profiles, task, request)
+            if expected_request is not None:
+                _check_request_hold(args, directory, conn, request)
         except (OSError, ValueError, RecursionError):
             continue
         _check_directory(args.queue, directory, private=True)
@@ -225,7 +258,9 @@ def _reserve(args, directory, attempts, conn, pin, db_identity, profiles):
     return None
 
 
-def _enroll(args, attempts, task, request, profile, profiles, pin):
+def _enroll(
+    args, attempts, task, request, profile, profiles, pin, *, check_request=None
+):
     attempt_path = args.attempts / task
     with _directory(attempt_path, private=True, at=attempts) as attempt_fd:
         _clone(args.seed, attempt_fd, profile)
@@ -247,6 +282,8 @@ def _enroll(args, attempts, task, request, profile, profiles, pin):
 
             def guard(conn, db_identity):
                 check_paths()
+                if check_request is not None:
+                    check_request(conn)
                 queue._preflight(conn, db_identity, profiles, task, request)
                 check_paths()
 
@@ -271,37 +308,80 @@ def _enroll(args, attempts, task, request, profile, profiles, pin):
     }
 
 
-def _consume(args) -> dict:
+def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
     uri = args.db.as_uri() + "?mode=ro"
     with (
         _directory(args.attempts, private=True) as attempts,
         open_bound_db(args.db, lambda: sqlite3.connect(uri, uri=True)) as (conn, pin),
+        queue._private_path(args.queue, directory=True) as directory,
     ):
-        with queue._private_path(args.queue, directory=True) as directory:
-            fcntl.flock(directory, fcntl.LOCK_SH)
-            _check_directory(args.queue, directory, private=True)
-            profiles = queue._profiles(args.profiles)
-            if set(profiles) != {args.profile}:
-                raise _Refused("configure exactly the selected profile")
-            profile, digest = queue._profile(profiles, args.profile)
-            if digest != args.profile_digest:
-                raise _Refused("configured profile digest does not match its pin")
-            conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN")
-            info = pin.check(args.db)
-            db_identity = [str(args.db), info.st_dev, info.st_ino]
-            selected = _reserve(
-                args, directory, attempts, conn, pin, db_identity, profiles
-            )
-            # Retain pathname continuity, but drop the read transaction before
-            # native intake opens its own writer connection.
-            conn.rollback()
+
+        def check_expected_paths():
+            if expected_paths is not None:
+                queue_id, attempts_id = expected_paths
+                if not queue._same_request(
+                    queue._queue_identity(args.queue, directory), queue_id
+                ) or not queue._same_request(
+                    queue._queue_identity(args.attempts, attempts), attempts_id
+                ):
+                    raise _Refused("intake queue or attempts identity changed")
+
+        fcntl.flock(directory, fcntl.LOCK_SH)
+        _check_directory(args.queue, directory, private=True)
+        check_expected_paths()
+        profiles = queue._profiles(args.profiles)
+        if set(profiles) != {args.profile}:
+            raise _Refused("configure exactly the selected profile")
+        profile, digest = queue._profile(profiles, args.profile)
+        if digest != args.profile_digest:
+            raise _Refused("configured profile digest does not match its pin")
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        info = pin.check(args.db)
+        db_identity = [str(args.db), info.st_dev, info.st_ino]
+        selected = _reserve(
+            args,
+            directory,
+            attempts,
+            conn,
+            pin,
+            db_identity,
+            profiles,
+            expected_request=expected_request,
+        )
+        # Retain pathname continuity, but drop the read transaction before
+        # native intake opens its own writer connection.
+        conn.rollback()
+        exact = expected_request is not None or expected_paths is not None
+        if not exact:
+            fcntl.flock(directory, fcntl.LOCK_UN)
         if selected is None:
             pin.check(args.db)
             return {"task_id": None, "status": "idle"}
         task, request = selected
+
+        def check_request(conn):
+            # Keep the shared queue lock through the exact enrollment so a
+            # cooperating queue writer cannot change the saved authority.
+            _check_directory(args.queue, directory, private=True)
+            check_expected_paths()
+            if expected_request is not None:
+                if not queue._same_request(request, expected_request):
+                    raise _Refused("selected request differs from the expected request")
+                queue._exact_saved_request(directory, request, required=True)
+                _check_request_hold(args, directory, conn, request)
+
         try:
-            return _enroll(args, attempts, task, request, profile, profiles, pin)
+            return _enroll(
+                args,
+                attempts,
+                task,
+                request,
+                profile,
+                profiles,
+                pin,
+                check_request=check_request if exact else None,
+            )
         except _Refused as error:
             raise _Refused(f"task {task}: {error}; reservation retained") from None
         except _ERRORS:

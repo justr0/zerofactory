@@ -238,7 +238,26 @@ def _queue_identity(path: Path, directory: int) -> list:
     return [str(path), info.st_dev, info.st_ino]
 
 
-def _exact_saved_request(directory, request, *, resuming=False) -> None:
+def _same_request(actual, expected) -> bool:
+    # In particular, JSON booleans and floats must not stand in for integers.
+    if type(actual) is not type(expected):
+        return False
+    if type(actual) is dict:
+        return actual.keys() == expected.keys() and all(
+            type(key) is str and _same_request(actual[key], value)
+            for key, value in expected.items()
+        )
+    if type(actual) is list:
+        return len(actual) == len(expected) and all(
+            _same_request(left, right)
+            for left, right in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
+def _exact_saved_request(
+    directory, request, *, resuming=False, required=False
+) -> dict | None:
     name = f"{request['task_id']}.json"
     try:
         try:
@@ -246,7 +265,9 @@ def _exact_saved_request(directory, request, *, resuming=False) -> None:
                 name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
             )
         except FileNotFoundError:
-            return
+            if required:
+                raise
+            return None
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if (
@@ -268,9 +289,9 @@ def _exact_saved_request(directory, request, *, resuming=False) -> None:
                 ):
                     raise ValueError
             actual = json.load(file, object_pairs_hook=_unique_object)
-        # Python equality alone equates booleans and floats with some integers.
-        if json.dumps(actual, sort_keys=True) != json.dumps(request, sort_keys=True):
+        if not _same_request(actual, request):
             raise ValueError
+        return actual
     except (OSError, ValueError, RecursionError):
         raise lane.LaneRefused(
             "saved request is invalid or conflicts with this database, task creation, or profile binding"
@@ -384,7 +405,14 @@ def _check_todo_hold(reason, task, events, metadata) -> None:
         )
 
 
-def _submit_todo(args, directory, conn, pin, profiles) -> dict:
+def _todo_hold_reason(queue_id, request) -> str:
+    binding = json.dumps([queue_id, request], sort_keys=True, separators=(",", ":"))
+    return _TODO_HOLD_PREFIX + hashlib.sha256(binding.encode("ascii")).hexdigest()
+
+
+def _submit_todo(
+    args, directory, conn, pin, profiles, *, expected_request=None
+) -> dict:
     task_id = args.task
     profile, digest = _profile(profiles, args.profile)
     if digest != args.profile_digest:
@@ -398,8 +426,13 @@ def _submit_todo(args, directory, conn, pin, profiles) -> dict:
         info = pin.check(args.db)
         db = [str(args.db), info.st_dev, info.st_ino]
         request = _request(conn, db, task_id, args.profile, profile, digest)
-        binding = json.dumps([queue_id, request], sort_keys=True, separators=(",", ":"))
-        reason = _TODO_HOLD_PREFIX + hashlib.sha256(binding.encode("ascii")).hexdigest()
+        if expected_request is not None and not _same_request(
+            request, expected_request
+        ):
+            raise lane.LaneRefused(
+                "native intake request differs from the expected request"
+            )
+        reason = _todo_hold_reason(queue_id, request)
         task, events, metadata = _todo_snapshot(conn, task_id)
         if task["status"] == "todo":
             _exact_saved_request(directory, request)
