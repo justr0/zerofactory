@@ -485,7 +485,9 @@ def test_recovery_refuses_replaced_private_directory(pilot, monkeypatch, directo
     pilot.assert_no_attempt()
 
 
-@pytest.mark.parametrize("artifact", ["exact", "wrong-base", "truncated"])
+@pytest.mark.parametrize(
+    "artifact", ["exact", "wrong-base", "truncated", "missing-head"]
+)
 def test_packaged_reports_only_verified_real_bundle(pilot, monkeypatch, artifact):
     pilot.success("enrolled")
     workspace = pilot.attempt / "checkout"
@@ -503,6 +505,9 @@ def test_packaged_reports_only_verified_real_bundle(pilot, monkeypatch, artifact
     if artifact == "truncated":
         header, _, _ = bundle.read_bytes().partition(b"\n\n")
         bundle.write_bytes(header + b"\n\n")
+    elif artifact == "missing-head":
+        # Preserve the detached HEAD pointer and the intact bundle.
+        (workspace / ".git" / "objects" / head[:2] / head[2:]).unlink()
     _private_json(
         pilot.attempt / "job" / "state" / "pipeline.json",
         {"incarnation": _INCARNATION, "number": 3, "phase": "package_ok"},

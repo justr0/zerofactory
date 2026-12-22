@@ -254,7 +254,7 @@ def verify_package(
                     f"--git-dir=/proc/self/fd/{git_fd}",
                     "rev-parse",
                     "--verify",
-                    "HEAD",
+                    "HEAD^{commit}",
                     cwd=f"/proc/self/fd/{workspace_fd}",
                     remaining=git_remaining,
                     inherited=(workspace_fd, git_fd),
