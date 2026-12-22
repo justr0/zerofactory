@@ -156,6 +156,15 @@ def _attempt_result(conn, db, args, request, profile, attempt_path):
     )
 
 
+def _fresh_directory_entries(directory: int) -> list[str]:
+    # Btrfs can keep a stale view on an already-read directory description.
+    fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        return os.listdir(fresh)
+    finally:
+        os.close(fresh)
+
+
 def _advance(args, nominee, state, pending, attempts):
     task, name, base = args.task, args.profile, nominee["base_sha"]
     filename = f"{task}.json"
@@ -172,9 +181,9 @@ def _advance(args, nominee, state, pending, attempts):
             or queue._queue_identity(args.attempts, attempts) != paths[1]
         ):
             raise lane.LaneRefused("runner directory identity changed")
-        root_entries = set(os.listdir(state))
-        queued = set(os.listdir(pending))
-        attempted = set(os.listdir(attempts))
+        root_entries = set(_fresh_directory_entries(state))
+        queued = set(_fresh_directory_entries(pending))
+        attempted = set(_fresh_directory_entries(attempts))
         if (
             root_entries - {"queue", "attempts", _INTENT, _TEMP}
             or queued - {filename, filename + ".tmp"}

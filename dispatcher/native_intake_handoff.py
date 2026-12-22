@@ -50,19 +50,10 @@ def _pin_approval(slot: int, content: bytes, check: Callable[[], None]) -> None:
     os.fsync(slot)
 
 
-def _entries(directory: int) -> list[str]:
-    # Btrfs can keep a stale view on an already-read directory description.
-    fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory)
-    try:
-        return os.listdir(fresh)
-    finally:
-        os.close(fresh)
-
-
 def _check_empty_state(state: int, children: dict[str, int]) -> None:
-    if any(name not in _CHILDREN for name in _entries(state)):
+    if any(name not in _CHILDREN for name in runner._fresh_directory_entries(state)):
         raise LaneRefused("unapproved slot already contains runner state")
-    if any(_entries(fd) for fd in children.values()):
+    if any(runner._fresh_directory_entries(fd) for fd in children.values()):
         raise LaneRefused("unapproved slot already has a request or attempt")
 
 
@@ -75,7 +66,7 @@ def _open_state(
         state = stack.enter_context(
             consumer._directory(state_path, private=True, at=slot)
         )
-        entries = _entries(state) if initializing else _CHILDREN
+        entries = runner._fresh_directory_entries(state) if initializing else _CHILDREN
         if any(name not in _CHILDREN for name in entries):
             raise LaneRefused("unapproved slot already contains runner state")
         children = {
@@ -152,7 +143,7 @@ def advance(
                 queue._queue_identity(slot_path, slot)
 
             check_slot()
-            entries = set(_entries(slot))
+            entries = set(runner._fresh_directory_entries(slot))
             initializing = _APPROVAL not in entries
             if initializing:
                 if entries - {"state"}:
@@ -201,7 +192,7 @@ def advance(
 
                     def check_staging() -> None:
                         state_binding()
-                        if _entries(slot) != ["state"]:
+                        if runner._fresh_directory_entries(slot) != ["state"]:
                             raise LaneRefused(
                                 "unapproved slot changed during approval staging"
                             )

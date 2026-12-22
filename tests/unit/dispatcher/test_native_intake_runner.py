@@ -293,6 +293,50 @@ def test_crash_at_submit_boundary_recovers_exact_intent(pilot, monkeypatch, cras
     assert pilot.sql("SELECT task_id FROM native_jobs") == [(_TASK,)]
 
 
+def test_runner_rejects_unrelated_queue_file_after_submit(pilot, monkeypatch):
+    submit_todo = queue._submit_todo
+    unrelated = pilot.queue / "unrelated.json"
+
+    def submit_then_add_unrelated_request(*args, **kwargs):
+        result = submit_todo(*args, **kwargs)
+        _private_json(unrelated, {})
+        return result
+
+    def unexpected_consume(*args, **kwargs):
+        pytest.fail("runner must refuse extra queue entries before calling consumer")
+
+    monkeypatch.setattr(queue, "_submit_todo", submit_then_add_unrelated_request)
+    monkeypatch.setattr(consumer, "_consume", unexpected_consume)
+
+    status, output = pilot.run()
+
+    assert (status, output.out) == (1, "")
+    assert "runner state contains another request, attempt, or file" in output.err
+    assert pilot.saved.is_file()
+    assert unrelated.read_text(encoding="utf-8") == "{}"
+    pilot.assert_no_attempt()
+
+
+def test_runner_rejects_unrelated_attempt_after_enrollment(pilot, monkeypatch):
+    consume = consumer._consume
+    unrelated = pilot.attempts / "unrelated"
+
+    def consume_then_add_unrelated_attempt(*args, **kwargs):
+        enrolled = consume(*args, **kwargs)
+        unrelated.mkdir(mode=0o700)
+        return enrolled
+
+    monkeypatch.setattr(consumer, "_consume", consume_then_add_unrelated_attempt)
+
+    status, output = pilot.run()
+
+    assert (status, output.out) == (1, "")
+    assert "runner state contains another request, attempt, or file" in output.err
+    assert unrelated.is_dir()
+    assert pilot.enrolls == [_TASK]
+    assert pilot.sql("SELECT task_id FROM native_jobs") == [(_TASK,)]
+
+
 def test_retry_rechecks_public_head_before_consuming_saved_request(pilot, monkeypatch):
     submit = queue._submit
 
