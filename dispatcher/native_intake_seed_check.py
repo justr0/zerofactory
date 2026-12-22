@@ -17,6 +17,22 @@ from . import native_lane as lane
 _SCRATCH_ROOT = Path("/tmp")
 
 
+def _require_unprivileged_linux() -> None:
+    if sys.platform != "linux" or os.geteuid() == 0:
+        raise lane.LaneRefused("seed check requires an unprivileged Linux user")
+
+
+def _probe(seed: Path, profile: dict) -> None:
+    scratch_root = _SCRATCH_ROOT.resolve(strict=True)
+    if scratch_root.is_relative_to(seed.resolve(strict=True)):
+        raise lane.LaneRefused("scratch directory must be outside the seed")
+    with tempfile.TemporaryDirectory(
+        prefix="zerofactory-native-intake-seed-", dir=scratch_root
+    ) as scratch:
+        with consumer._directory(Path(scratch), private=True) as scratch_fd:
+            consumer._clone(seed, scratch_fd, profile)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profiles", required=True, type=Path)
@@ -30,8 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--profile-digest must be 64 lowercase hexadecimal digits")
 
     try:
-        if sys.platform != "linux" or os.geteuid() == 0:
-            raise lane.LaneRefused("seed check requires an unprivileged Linux user")
+        _require_unprivileged_linux()
         profiles = queue._profiles(args.profiles)
         if set(profiles) != {args.profile}:
             raise lane.LaneRefused("configure exactly the selected profile")
@@ -39,14 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         if digest != args.profile_digest:
             raise lane.LaneRefused("configured profile digest does not match its pin")
 
-        scratch_root = _SCRATCH_ROOT.resolve(strict=True)
-        if scratch_root.is_relative_to(args.seed.resolve(strict=True)):
-            raise lane.LaneRefused("scratch directory must be outside the seed")
-        with tempfile.TemporaryDirectory(
-            prefix="zerofactory-native-intake-seed-", dir=scratch_root
-        ) as scratch:
-            with consumer._directory(Path(scratch), private=True) as scratch_fd:
-                consumer._clone(args.seed, scratch_fd, profile)
+        _probe(args.seed, profile)
     except lane.LaneRefused as error:
         print(f"native_intake_seed_check: {error}", file=sys.stderr)
         return 1

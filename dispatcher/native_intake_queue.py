@@ -47,8 +47,9 @@ def _hex(pattern: re.Pattern[str], value: object) -> bool:
 
 
 @contextmanager
-def _private_path(path: Path, *, directory: bool):
-    label = "queue directory" if directory else "profile file"
+def _private_path(path: Path, *, directory: bool, label: str | None = None):
+    if label is None:
+        label = "queue directory" if directory else "profile file"
     mode = 0o700 if directory else 0o600
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise lane.LaneRefused(f"{label} must be an absolute path without symlinks")
@@ -184,13 +185,7 @@ def _preflight(conn, db, profiles, task_id, request) -> None:
         or profile["base_sha"] != request["base_sha"]
     ):
         raise lane.LaneRefused("saved request profile binding changed")
-    if not all(
-        lane._has_table(conn.cursor(), table)
-        for table in ("native_jobs", "native_retired_jobs")
-    ):
-        raise lane.LaneRefused("native intake requires migrations 0003 and 0004")
-    if lane.native_owned(conn.cursor(), task_id):
-        raise lane.LaneRefused("task is already enrolled in the native lane")
+    _require_not_enrolled(conn, task_id)
     try:
         task, _ = lane._enrollment_task(conn, task_id, intake=True)
     except lane.LaneRefused:
@@ -209,6 +204,21 @@ def _preflight(conn, db, profiles, task_id, request) -> None:
         or saved_creation != _task_creation(conn, task)
     ):
         raise lane.LaneRefused("native intake task creation identity changed")
+    _check_repo(conn, task, profile)
+
+
+def _require_not_enrolled(conn, task_id) -> None:
+    cursor = conn.cursor()
+    if not all(
+        lane._has_table(cursor, table)
+        for table in ("native_jobs", "native_retired_jobs")
+    ):
+        raise lane.LaneRefused("native intake requires migrations 0003 and 0004")
+    if lane.native_owned(cursor, task_id):
+        raise lane.LaneRefused("task is already enrolled in the native lane")
+
+
+def _check_repo(conn, task, profile) -> None:
     repo = lane._intake_repo(conn, task)
     if any(repo[field] != profile[field] for field in _REPO_FIELDS):
         raise lane.LaneRefused(
@@ -275,6 +285,11 @@ def _todo_snapshot(conn, task_id):
     ).fetchone()
     if task is None:
         raise lane.LaneRefused("native intake request requires an existing task")
+    events, metadata = _todo_history(conn, task_id, task)
+    return task, events, metadata
+
+
+def _todo_history(conn, task_id, task):
     events = conn.execute(
         "SELECT actor, action, details, created_at FROM task_activity WHERE task_id = ? "
         "ORDER BY id LIMIT 3",
@@ -295,10 +310,10 @@ def _todo_snapshot(conn, task_id):
         metadata = None
     if not isinstance(metadata, dict):
         raise lane.LaneRefused("task contains invalid metadata")
-    return task, events, metadata
+    return events, metadata
 
 
-def _hold_todo(conn, task_id, reason, task, events, metadata) -> None:
+def _check_pristine_todo(task_id, task, events, metadata) -> None:
     if (
         len(events) != 1
         or task["created_at"] != task["updated_at"]
@@ -311,6 +326,31 @@ def _hold_todo(conn, task_id, reason, task, events, metadata) -> None:
         or metadata.get("blocked_reason_type", "human-gate") != "human-gate"
     ):
         raise lane.LaneRefused("task has non-pristine block metadata")
+
+
+def _check_unqueued_todo(directory, conn, task_id, profile) -> None:
+    for suffix in (".json", ".json.tmp"):
+        try:
+            os.stat(task_id + suffix, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise lane.LaneRefused("task already has a queue request or reservation")
+    _require_not_enrolled(conn, task_id)
+    if lane._archived(conn, task_id):
+        raise lane.LaneRefused("task has already retired from the native lane")
+    task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if task is None or task["status"] != "todo":
+        raise lane.LaneRefused("native intake requires an existing Todo task")
+    events, metadata = _todo_history(conn, task_id, task)
+    _check_pristine_todo(task_id, task, events, metadata)
+    _task_creation(conn, task)
+    lane._task_board(conn, task, intake=True)
+    lane._pristine_identity(conn, task, metadata)
+    _check_repo(conn, task, profile)
+
+
+def _hold_todo(conn, task_id, reason, task, events, metadata) -> None:
+    _check_pristine_todo(task_id, task, events, metadata)
     now = int(time.time())
     metadata.update(blocked_reason=reason, blocked_reason_type="human-gate")
     updated = conn.execute(

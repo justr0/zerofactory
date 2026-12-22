@@ -1095,25 +1095,32 @@ def _verify_job_owner(
     _check_registry(owner, (job["workspace"], job["state"], job["cgroup"]))
 
 
-def _snapshot(conn: sqlite3.Connection, task: str) -> tuple[sqlite3.Row, sqlite3.Row]:
-    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
-    if row is None or row["status"] != "blocked" or row["assignee"] != "human":
-        raise LaneRefused("enrollment requires an existing blocked/human task")
+def _task_board(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, intake: bool
+) -> sqlite3.Row:
     board = conn.execute(
         "SELECT * FROM boards WHERE slug = ?", (row["board_slug"],)
     ).fetchone()
     if board is None or not row["board_slug"]:
         raise LaneRefused("enrollment requires an existing board")
-    return row, board
+    if intake and board["automerge"] != 0:
+        raise LaneRefused("board auto-merge must be off for native intake")
+    return board
 
 
-def _pristine(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+def _snapshot(
+    conn: sqlite3.Connection, task: str, *, intake: bool = False
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task,)).fetchone()
+    if row is None or row["status"] != "blocked" or row["assignee"] != "human":
+        raise LaneRefused("enrollment requires an existing blocked/human task")
+    return row, _task_board(conn, row, intake=intake)
+
+
+def _pristine_identity(conn: sqlite3.Connection, row: sqlite3.Row, meta) -> None:
     from .config import _paths
 
-    raw_meta = row["metadata"]
-    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else None
     task = row["id"]
-    placeholder = row["branch_name"] == f"task/{task}"
     reason = row["blocked_reason"]
     if not (
         isinstance(meta, dict)
@@ -1126,7 +1133,7 @@ def _pristine(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
         and _paths.normalize_blocked_reason_type(reason) == "human-gate"
         and not row["tenant"]
         and row["workspace_kind"] in (None, "worktree")
-        and (row["branch_name"] is None or placeholder)
+        and row["branch_name"] in (None, f"task/{task}")
         and all(
             row[key] is None
             for key in ("workspace_path", "pr_url", "worker_pid", "started_at")
@@ -1150,7 +1157,15 @@ def _pristine(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
             ).fetchone()
         ):
             raise LaneRefused("task has legacy execution or review records")
-    if placeholder:
+
+
+def _pristine(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+    raw_meta = row["metadata"]
+    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else None
+    _pristine_identity(conn, row, meta)
+    task = row["id"]
+    if row["branch_name"] is not None:
+        reason = row["blocked_reason"]
         # Dashboard task creation supplies task/<id> even when it never creates
         # a Git ref. Only a direct, unused operator hold can shed that default.
         creation = conn.execute(
@@ -1257,9 +1272,7 @@ def _legacy_checkouts(row, repos, roots, locations, *, check_refs=True) -> None:
 def _enrollment_task(conn: sqlite3.Connection, task: str, *, intake=False):
     if _archived(conn, task):
         raise LaneRefused("task has already retired from the native lane")
-    snapshot = _snapshot(conn, task)
-    if intake and snapshot[1]["automerge"] != 0:
-        raise LaneRefused("board auto-merge must be off for native intake")
+    snapshot = _snapshot(conn, task, intake=intake)
     _pristine(conn, snapshot[0])
     return snapshot
 
