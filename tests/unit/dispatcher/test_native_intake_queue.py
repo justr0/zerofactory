@@ -1,6 +1,9 @@
-"""Exercise report-only intake against a real, disposable board database."""
+"""Exercise native intake against a real, disposable board database."""
 
+import errno
+import hashlib
 import json
+import os
 import sqlite3
 import stat
 import sys
@@ -65,16 +68,19 @@ class IntakeQueue:
         with closing(sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)) as conn:
             return tuple(conn.iterdump())
 
-    def create_task(self, task):
+    def create_task(self, task, *, status="blocked"):
         self.sql(
             "INSERT INTO tasks (id, title, board_slug, repo_alias, status, assignee, created_at, updated_at) "
-            "VALUES (?, 'Intake', 'test', 'code', 'blocked', 'human', 1, 1)",
+            "VALUES (?, 'Intake', 'test', 'code', ?, ?, 1, 1)",
             task,
+            status,
+            "zf-builder" if status == "todo" else "human",
         )
         self.sql(
             "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
-            "VALUES (?, 'human', 'create', 'Task created in blocked', 1)",
+            "VALUES (?, 'human', 'create', ?, 1)",
             task,
+            f"Task created in {status}",
         )
 
     def run(self, *command, db=None, queue=None, profiles=None):
@@ -93,6 +99,22 @@ class IntakeQueue:
 
     def submit(self, task, profile=_PROFILE):
         return self.run("submit", "--task", task, "--profile", profile)
+
+    def profile_digest(self):
+        profile = json.loads(self.profiles.read_text(encoding="utf-8"))[_PROFILE]
+        recipe = json.dumps(profile, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(recipe.encode("ascii")).hexdigest()
+
+    def submit_todo(self, task, *, digest=None):
+        return self.run(
+            "submit-todo",
+            "--task",
+            task,
+            "--profile",
+            _PROFILE,
+            "--profile-digest",
+            self.profile_digest() if digest is None else digest,
+        )
 
     def report(self):
         status, output = self.run("report")
@@ -180,6 +202,230 @@ def test_identical_submit_keeps_one_private_request_without_raw_argv(intake_queu
         assert all(
             token not in text for output in (first, second, report) for text in output
         )
+
+
+def test_submit_todo_creates_eligible_request_without_starting_work(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    queue.sql("UPDATE tasks SET branch_name = 'task/selected' WHERE id = 'selected'")
+
+    status, output = queue.submit_todo("selected")
+    assert status == 0, output.err
+    queued = {
+        "task_id": "selected",
+        "profile": _PROFILE,
+        "base_sha": _BASE,
+        "status": "queued",
+    }
+    assert json.loads(output.out) == queued
+    assert queue.sql(
+        "SELECT status, assignee, branch_name FROM tasks WHERE id = 'selected'"
+    ) == [("blocked", "human", None)]
+    assert queue.sql(
+        "SELECT actor, action, details FROM task_activity "
+        "WHERE task_id = 'selected' ORDER BY id"
+    ) == [
+        ("human", "create", "Task created in todo"),
+        ("user", "status_change", "todo -> blocked"),
+    ]
+    assert queue.report() == [queued | {"status": "eligible"}]
+    assert queue.sql("SELECT task_id FROM native_jobs") == []
+    assert not queue.recipe_marker.exists()
+
+    after = queue.snapshot()
+    (request,) = queue.directory.iterdir()
+    original = request.stat()
+    record = request.read_bytes()
+
+    status, output = queue.submit_todo("selected")
+    assert status == 0, output.err
+    assert json.loads(output.out) == queued
+    assert queue.snapshot() == after
+    assert list(queue.directory.iterdir()) == [request]
+    assert request.stat().st_ino == original.st_ino
+    assert request.stat().st_mtime_ns == original.st_mtime_ns
+    assert request.read_bytes() == record
+    assert not queue.recipe_marker.exists()
+
+
+def test_submit_todo_refuses_unrelated_human_hold(intake_queue):
+    queue = intake_queue
+    queue.create_task("existing-hold")
+    before = queue.snapshot()
+
+    assert queue.submit_todo("existing-hold")[0] != 0
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("parent", "child"),
+    [("selected", "other"), ("other", "selected")],
+    ids=["outgoing-link", "incoming-link"],
+)
+def test_submit_todo_refuses_linked_tasks(intake_queue, parent, child):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    queue.create_task("other")
+    queue.sql(
+        "INSERT INTO task_links (parent_id, child_id, link_type, created_at) "
+        "VALUES (?, ?, 'blocks', 1)",
+        parent,
+        child,
+    )
+    before = queue.snapshot()
+
+    assert queue.submit_todo("selected")[0] != 0
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+@pytest.mark.parametrize(
+    "activity_or_work",
+    [
+        "UPDATE task_activity SET actor = 'zf-orchestrator' WHERE task_id = 'selected'",
+        "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+        "VALUES ('selected', 'user', 'status_change', 'running -> todo', 2)",
+        "UPDATE tasks SET branch_name = 'existing-work' WHERE id = 'selected'",
+        "UPDATE tasks SET metadata = '{\"category\": \"tests\"}' WHERE id = 'selected'",
+    ],
+    ids=["automation-created", "previous-activity", "existing-branch", "metadata"],
+)
+def test_submit_todo_refuses_nonpristine_task(intake_queue, activity_or_work):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    queue.sql(activity_or_work)
+    before = queue.snapshot()
+
+    assert queue.submit_todo("selected")[0] != 0
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+def test_submit_todo_refuses_stale_profile_digest(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    approved = queue.profile_digest()
+    queue.write_profiles(base_sha="b" * 40)
+    before = queue.snapshot()
+
+    assert queue.submit_todo("selected", digest=approved)[0] != 0
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+def test_submit_todo_refuses_conflicting_immutable_request_before_holding(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    status, output = queue.submit("selected")
+    assert status == 0, output.err
+    (request,) = queue.directory.iterdir()
+    original = request.read_bytes()
+    queue.write_profiles(base_sha="b" * 40)
+    before = queue.snapshot()
+
+    assert queue.submit_todo("selected")[0] != 0
+    assert queue.snapshot() == before
+    assert list(queue.directory.iterdir()) == [request]
+    assert request.read_bytes() == original
+
+
+def test_submit_todo_rolls_back_if_audit_write_fails(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    queue.sql(
+        "CREATE TRIGGER refuse_audit BEFORE INSERT ON task_activity "
+        "WHEN NEW.task_id = 'selected' AND NEW.action = 'status_change' "
+        "BEGIN SELECT RAISE(ABORT, 'injected audit write failure'); END"
+    )
+    before = queue.snapshot()
+
+    status, output = queue.submit_todo("selected")
+    assert status != 0
+    assert "injected audit write failure" in output.err
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+def test_submit_todo_resumes_only_exact_hold_after_queue_write_failure(
+    intake_queue, monkeypatch
+):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    digest = queue.profile_digest()
+
+    def fail_to_save(*args, **kwargs):
+        # A separate connection must already see the committed hold before a
+        # request can become visible on disk.
+        assert queue.sql(
+            "SELECT status, assignee FROM tasks WHERE id = 'selected'"
+        ) == [("blocked", "human")]
+        raise OSError(errno.ENOSPC, "injected queue write failure")
+
+    with monkeypatch.context() as failing_queue:
+        failing_queue.setattr(native_intake_queue, "_submit", fail_to_save)
+        status, output = queue.submit_todo("selected", digest=digest)
+    assert status != 0
+    assert "injected queue write failure" in output.err
+    assert queue.report() == []
+    held = queue.snapshot()
+
+    queue.write_profiles(base_sha="b" * 40)
+    assert queue.submit_todo("selected")[0] != 0
+    assert queue.snapshot() == held
+    assert queue.report() == []
+    queue.write_profiles()
+
+    # Even a private replacement at the same path is not the original queue.
+    original = queue.directory.with_name("original-queue")
+    queue.directory.rename(original)
+    queue.directory.mkdir(mode=0o700)
+    assert queue.submit_todo("selected", digest=digest)[0] != 0
+    assert queue.snapshot() == held
+    assert queue.report() == []
+    queue.directory.rmdir()
+    original.rename(queue.directory)
+
+    status, output = queue.submit_todo("selected", digest=digest)
+    assert status == 0, output.err
+    assert queue.snapshot() == held
+    assert queue.report() == [
+        {
+            "task_id": "selected",
+            "profile": _PROFILE,
+            "base_sha": _BASE,
+            "status": "eligible",
+        }
+    ]
+
+
+def test_submit_todo_recovers_an_interrupted_request_link(intake_queue, monkeypatch):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    request = queue.directory / "selected.json"
+    temporary_link = queue.directory / "selected.json.tmp"
+    unlink = os.unlink
+
+    def interrupt_after_link(name, *args, **kwargs):
+        if name == temporary_link.name and request.exists():
+            raise OSError(errno.EIO, "injected request link cleanup failure")
+        return unlink(name, *args, **kwargs)
+
+    with monkeypatch.context() as interrupted_queue:
+        interrupted_queue.setattr(os, "unlink", interrupt_after_link)
+        status, output = queue.submit_todo("selected")
+    assert status != 0
+    assert "injected request link cleanup failure" in output.err
+    original = request.stat()
+    assert temporary_link.samefile(request)
+    held = queue.snapshot()
+
+    status, output = queue.submit_todo("selected")
+    assert status == 0, output.err
+    assert list(queue.directory.iterdir()) == [request]
+    assert request.stat().st_ino == original.st_ino
+    assert queue.snapshot() == held
+    assert queue.report()[0]["status"] == "eligible"
 
 
 @pytest.mark.parametrize(

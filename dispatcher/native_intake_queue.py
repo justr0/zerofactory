@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,6 +26,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REPO_FIELDS = ("board_slug", "repo_alias", "git_url", "target_branch")
 _ARGV_FIELDS = ("builder_argv", "check_argv")
 _PROFILE_FIELDS = {*_REPO_FIELDS, *_ARGV_FIELDS, "base_sha"}
+_TODO_HOLD_PREFIX = "Native intake queued: "
 _REQUEST_FIELDS = {
     "version",
     "task_id",
@@ -132,6 +134,18 @@ def _creation(conn: sqlite3.Connection, task_id: str) -> dict:
     return _task_creation(conn, task)
 
 
+def _request(conn, db, task_id, profile_name, profile, digest) -> dict:
+    return {
+        "version": 1,
+        "task_id": task_id,
+        "profile": profile_name,
+        "base_sha": profile["base_sha"],
+        "db": db,
+        "task_creation": _creation(conn, task_id),
+        "profile_digest": digest,
+    }
+
+
 def _submit(directory: int, task_id: str, request: dict) -> None:
     try:
         lane._pins._check_owner(
@@ -202,6 +216,177 @@ def _preflight(conn, db, profiles, task_id, request) -> None:
         )
 
 
+def _queue_identity(path: Path, directory: int) -> list:
+    info = os.fstat(directory)
+    if (
+        not os.path.samestat(info, path.lstat())
+        or path.resolve(strict=True) != path
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise lane.LaneRefused("private queue directory identity changed")
+    return [str(path), info.st_dev, info.st_ino]
+
+
+def _exact_saved_request(directory, request, *, resuming=False) -> None:
+    name = f"{request['task_id']}.json"
+    try:
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        except FileNotFoundError:
+            return
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise ValueError
+            if info.st_nlink != 1:
+                # A crash between link and unlink leaves a temporary name
+                # for precisely this record. _submit cleans it up on retry.
+                if (
+                    not resuming
+                    or info.st_nlink != 2
+                    or not os.path.samestat(
+                        info,
+                        os.stat(name + ".tmp", dir_fd=directory, follow_symlinks=False),
+                    )
+                ):
+                    raise ValueError
+            actual = json.load(file, object_pairs_hook=_unique_object)
+        # Python equality alone equates booleans and floats with some integers.
+        if json.dumps(actual, sort_keys=True) != json.dumps(request, sort_keys=True):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise lane.LaneRefused(
+            "saved request is invalid or conflicts with this database, task creation, or profile binding"
+        ) from None
+
+
+def _todo_snapshot(conn, task_id):
+    task = conn.execute(
+        "SELECT status, assignee, branch_name, blocked_reason, metadata, created_at, updated_at "
+        "FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if task is None:
+        raise lane.LaneRefused("native intake request requires an existing task")
+    events = conn.execute(
+        "SELECT actor, action, details, created_at FROM task_activity WHERE task_id = ? "
+        "ORDER BY id LIMIT 3",
+        (task_id,),
+    ).fetchall()
+    if (
+        not events
+        or events[0]["actor"] not in ("user", "human")
+        or tuple(events[0])[1:3] != ("create", "Task created in todo")
+        or conn.execute(
+            "SELECT 1 FROM task_comments WHERE task_id = ? LIMIT 1", (task_id,)
+        ).fetchone()
+    ):
+        raise lane.LaneRefused("native intake requires a pristine Todo creation")
+    try:
+        metadata = json.loads(task["metadata"], object_pairs_hook=_unique_object)
+    except (TypeError, ValueError, RecursionError):
+        metadata = None
+    if not isinstance(metadata, dict):
+        raise lane.LaneRefused("task contains invalid metadata")
+    return task, events, metadata
+
+
+def _hold_todo(conn, task_id, reason, task, events, metadata) -> None:
+    if (
+        len(events) != 1
+        or task["created_at"] != task["updated_at"]
+        or task["branch_name"] not in (None, f"task/{task_id}")
+        or task["blocked_reason"] is not None
+    ):
+        raise lane.LaneRefused("native intake requires a pristine Todo task")
+    if (
+        "blocked_reason" in metadata
+        or metadata.get("blocked_reason_type", "human-gate") != "human-gate"
+    ):
+        raise lane.LaneRefused("task has non-pristine block metadata")
+    now = int(time.time())
+    metadata.update(blocked_reason=reason, blocked_reason_type="human-gate")
+    updated = conn.execute(
+        "UPDATE tasks SET status = 'blocked', assignee = 'human', branch_name = NULL, "
+        "blocked_reason = ?, metadata = ?, updated_at = ? WHERE id = ? AND status = 'todo'",
+        (reason, json.dumps(metadata), now, task_id),
+    )
+    if updated.rowcount != 1:
+        raise lane.LaneRefused("native intake Todo status changed")
+    conn.execute(
+        "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+        "VALUES (?, 'user', 'status_change', 'todo -> blocked', ?)",
+        (task_id, now),
+    )
+
+
+def _check_todo_hold(reason, task, events, metadata) -> None:
+    if (
+        task["status"] != "blocked"
+        or task["assignee"] != "human"
+        or task["branch_name"] is not None
+        or task["blocked_reason"] != reason
+        or len(events) != 2
+        or tuple(events[1])
+        != ("user", "status_change", "todo -> blocked", task["updated_at"])
+        or metadata.get("blocked_reason") != reason
+        or metadata.get("blocked_reason_type") != "human-gate"
+    ):
+        raise lane.LaneRefused(
+            "native intake requires a pristine Todo or this exact pending submit-todo hold"
+        )
+
+
+def _submit_todo(args, directory, conn, pin, profiles) -> dict:
+    task_id = args.task
+    profile, digest = _profile(profiles, args.profile)
+    if digest != args.profile_digest:
+        raise lane.LaneRefused(
+            "selected profile digest does not match --profile-digest"
+        )
+    queue_id = _queue_identity(args.queue, directory)
+    # Persist the hold even if the platform defaults to WAL synchronous=NORMAL.
+    conn.execute("PRAGMA synchronous = EXTRA")
+    with lane._scheduled_write(conn, args.db, pin):
+        info = pin.check(args.db)
+        db = [str(args.db), info.st_dev, info.st_ino]
+        request = _request(conn, db, task_id, args.profile, profile, digest)
+        binding = json.dumps([queue_id, request], sort_keys=True, separators=(",", ":"))
+        reason = _TODO_HOLD_PREFIX + hashlib.sha256(binding.encode("ascii")).hexdigest()
+        task, events, metadata = _todo_snapshot(conn, task_id)
+        if task["status"] == "todo":
+            _exact_saved_request(directory, request)
+            _hold_todo(conn, task_id, reason, task, events, metadata)
+            _preflight(conn, db, profiles, task_id, request)
+            _queue_identity(args.queue, directory)
+        else:
+            _check_todo_hold(reason, task, events, metadata)
+
+    # A request must never become visible before the new hold is durable.
+    # Fence board edits between checking the committed hold and publishing.
+    with lane._scheduled_write(conn, args.db, pin):
+        _check_todo_hold(reason, *_todo_snapshot(conn, task_id))
+        _preflight(conn, db, profiles, task_id, request)
+        _exact_saved_request(directory, request, resuming=True)
+        _queue_identity(args.queue, directory)
+        pin.check(args.db)
+        _submit(directory, task_id, request)
+        _queue_identity(args.queue, directory)
+    return {
+        "task_id": task_id,
+        "profile": args.profile,
+        "base_sha": profile["base_sha"],
+        "status": "queued",
+    }
+
+
 def _report(
     directory: int, conn, db, profiles, profile_filename: str | None
 ) -> list[dict]:
@@ -247,51 +432,57 @@ def main(argv: list[str] | None = None) -> int:
     submit = actions.add_parser("submit", allow_abbrev=False)
     submit.add_argument("--task", required=True)
     submit.add_argument("--profile", required=True)
+    submit_todo = actions.add_parser("submit-todo", allow_abbrev=False)
+    submit_todo.add_argument("--task", required=True)
+    submit_todo.add_argument("--profile", required=True)
+    submit_todo.add_argument("--profile-digest", required=True)
     actions.add_parser("report", allow_abbrev=False)
     args = parser.parse_args(argv)
-    if args.action == "submit" and not _TASK_ID.fullmatch(args.task):
+    writing_todo = args.action == "submit-todo"
+    submitting = args.action != "report"
+    if submitting and not _TASK_ID.fullmatch(args.task):
         parser.error("--task must be a filename-safe task ID")
+    if writing_todo and not _DIGEST.fullmatch(args.profile_digest):
+        parser.error("--profile-digest must be 64 lowercase hexadecimal digits")
     if not args.db.is_absolute():
         parser.error("--db must be an absolute path")
 
     try:
         with _private_path(args.queue, directory=True) as directory:
-            submitting = args.action == "submit"
             fcntl.flock(directory, fcntl.LOCK_EX if submitting else fcntl.LOCK_SH)
             if not os.path.samestat(os.fstat(directory), args.queue.lstat()):
                 raise lane.LaneRefused("queue directory identity changed")
             profiles = _profiles(args.profiles)
-            uri = args.db.as_uri() + "?mode=ro"
+            uri = args.db.as_uri() + ("?mode=rw" if writing_todo else "?mode=ro")
             with open_bound_db(args.db, lambda: sqlite3.connect(uri, uri=True)) as (
                 conn,
                 pin,
             ):
                 conn.row_factory = sqlite3.Row
-                conn.execute("BEGIN")
-                info = pin.check(args.db)
-                db = [str(args.db), info.st_dev, info.st_ino]
-                if submitting:
-                    profile, digest = _profile(profiles, args.profile)
-                    request = {
-                        "version": 1,
-                        "task_id": args.task,
-                        "profile": args.profile,
-                        "base_sha": profile["base_sha"],
-                        "db": db,
-                        "task_creation": _creation(conn, args.task),
-                        "profile_digest": digest,
-                    }
-                    pin.check(args.db)
-                    _submit(directory, args.task, request)
+                if writing_todo:
+                    result = _submit_todo(args, directory, conn, pin, profiles)
                 else:
-                    profile_filename = (
-                        args.profiles.name
-                        if args.profiles.parent == args.queue
-                        else None
-                    )
-                    result = _report(directory, conn, db, profiles, profile_filename)
-                    pin.check(args.db)
-        if not submitting:
+                    conn.execute("BEGIN")
+                    info = pin.check(args.db)
+                    db = [str(args.db), info.st_dev, info.st_ino]
+                    if submitting:
+                        profile, digest = _profile(profiles, args.profile)
+                        request = _request(
+                            conn, db, args.task, args.profile, profile, digest
+                        )
+                        pin.check(args.db)
+                        _submit(directory, args.task, request)
+                    else:
+                        profile_filename = (
+                            args.profiles.name
+                            if args.profiles.parent == args.queue
+                            else None
+                        )
+                        result = _report(
+                            directory, conn, db, profiles, profile_filename
+                        )
+                        pin.check(args.db)
+        if writing_todo or not submitting:
             print(json.dumps(result))
     except (OSError, RuntimeError, sqlite3.Error, lane.LaneRefused) as error:
         print(f"native_intake_queue: {error}", file=sys.stderr)
