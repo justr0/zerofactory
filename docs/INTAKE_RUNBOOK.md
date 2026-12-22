@@ -171,6 +171,14 @@ Preserve it along with the original approval, card, runner state, and
 other evidence. Never delete the pin, move the card back to Todo, or use
 a new inbox, state root, or digest to bypass an unresolved attempt.
 
+Distinguish where an offline clone timed out. The read-only seed preflight
+uses a scratch checkout and creates no native attempt; keep the original
+offer and its active pin for an exact retry. A timeout reported with
+`reservation retained` occurred after reservation. Preserve the exact
+approval, active pin, reservation, and any partial checkout for operator
+diagnosis. Retrying with the exact inputs refuses an unconfirmed reserved
+attempt rather than recloning; there is no automatic cleanup.
+
 Completion requires the handoff to verify `status: packaged` and
 `drained: true`. Only then does the consumer remove its active pin; it
 never deletes the operator's `approval.json`. After successful completion

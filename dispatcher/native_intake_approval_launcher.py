@@ -66,7 +66,7 @@ def launch(
         def remaining() -> float:
             seconds = deadline - monotonic()
             if seconds <= 0:
-                raise LaneRefused("timed out observing the approved offer")
+                raise consumer._Refused("timed out observing the approved offer")
             return seconds
 
         def checkpoint() -> None:

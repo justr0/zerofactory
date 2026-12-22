@@ -450,6 +450,12 @@ new state. Only verified `status: packaged` with `drained: true` clears the
 active pin and lets the operator replace the offer. Repeating the completed
 offer reports the same attempt, not a new one.
 
+An offline clone timeout during the read-only seed preflight creates no
+native attempt. After reservation, a timeout preserves the exact approval,
+the active pin, and any partial checkout for operator diagnosis. Retrying
+the exact inputs refuses an unconfirmed reservation rather than recloning
+or cleaning it up.
+
 The [runbook](docs/INTAKE_RUNBOOK.md#run-one-approved-inbox-handoff) covers
 approval and recovery, and distinguishes the
 [raw named-file handoff](docs/INTAKE_RUNBOOK.md#run-the-raw-named-file-handoff)

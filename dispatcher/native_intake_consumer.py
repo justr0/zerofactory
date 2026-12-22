@@ -97,6 +97,8 @@ def _git(
             timeout=timeout,
             check=True,
         ).stdout
+    except subprocess.TimeoutExpired:
+        raise _Refused(f"offline Git timed out trying to {operation}") from None
     except (OSError, subprocess.SubprocessError):
         raise _Refused(f"offline Git could not {operation}") from None
 

@@ -316,35 +316,78 @@ def test_expired_read_only_probe_budget_cannot_enroll(event, monkeypatch, expire
     assert event.pilot.enrolls == []
 
 
-def test_expired_budget_reaches_real_attempt_clone_without_starting_job(
-    event, monkeypatch
-):
+@pytest.mark.parametrize("timeout_at", ["observer-checkpoint", "git-subprocess"])
+def test_clone_timeout_retains_reservation(event, monkeypatch, timeout_at):
     clock = 0.0
-    clone = consumer._clone
+    clone, run = consumer._clone, subprocess.run
+    attempt = event.handoff.attempt
+    checkout = attempt / "checkout"
+    clone_calls = 0
+    reserved = offer = None
 
-    def clone_after_reservation(seed, attempt_fd, profile, *, remaining):
-        nonlocal clock
-        assert remaining() == 1.0
-        clock = 1.125
-        clone(seed, attempt_fd, profile, remaining=remaining)
+    def run_with_timeout(command, **kwargs):
+        if command[-3:-1] == ["cat-file", "-t"]:
+            assert kwargs["timeout"] == 1.0
+            assert (checkout / ".git" / "HEAD").is_file()
+            # Keep the real subprocess timeout and consumer error handling, but
+            # do not depend on how long a disposable Git operation takes.
+            kwargs["timeout"] = 0.01
+            return run(["/usr/bin/sleep", "30"], **kwargs)
+        return run(command, **kwargs)
+
+    def clone_with_fault(seed, attempt_fd, profile, *, remaining):
+        nonlocal clock, clone_calls, reserved, offer
+        clone_calls += 1
+        info = os.fstat(attempt_fd)
+        if not attempt.exists() or not os.path.samestat(info, attempt.stat()):
+            # The read-only seed probe calls this same helper on scratch space.
+            return clone(seed, attempt_fd, profile, remaining=remaining)
+
+        reserved = info
+        offer = _record(event.approval), _record(event.active)
+        if timeout_at == "observer-checkpoint":
+            clone(seed, attempt_fd, profile, remaining=remaining)
+            clock = 1.125
+        else:
+            with monkeypatch.context() as fault:
+                fault.setattr(consumer.subprocess, "run", run_with_timeout)
+                clone(seed, attempt_fd, profile, remaining=remaining)
+            pytest.fail("the reserved Git subprocess did not time out")
 
     monkeypatch.setattr(launcher, "monotonic", lambda: clock)
-    monkeypatch.setattr(consumer, "_clone", clone_after_reservation)
+    monkeypatch.setattr(consumer, "_clone", clone_with_fault)
 
-    assert "timed out" in event.refuse().lower()
+    diagnostic = event.refuse().lower()
+    if timeout_at == "observer-checkpoint":
+        assert "timed out observing the approved offer" in diagnostic
+        assert (checkout / "README.md").is_file()
+    else:
+        assert "offline git timed out trying to inspect pinned base" in diagnostic
+        assert not (checkout / "README.md").exists()
+    assert "reservation retained" in diagnostic
 
-    attempt = event.handoff.attempt
-    reserved = attempt.stat().st_ino
-    assert not list(attempt.iterdir())
-    assert event.approval.read_bytes() == event.active.read_bytes() == event.content
+    assert reserved is not None and os.path.samestat(attempt.stat(), reserved)
+    assert set(attempt.iterdir()) == {checkout}
+    checkout_info = checkout.stat()
+    head = _record(checkout / ".git" / "HEAD")
+    assert offer is not None
+    assert offer[0][1] == offer[1][1] == event.content
+    assert (_record(event.approval), _record(event.active)) == offer
     assert event.pilot.sql("SELECT task_id FROM native_jobs") == []
     assert not list(event.receipts.iterdir())
     board = event.pilot.snapshot()
+    clones_before_retry = clone_calls
 
+    clock = 0.0
     assert "ambiguous" in event.refuse().lower()
 
-    assert attempt.stat().st_ino == reserved
-    assert not list(attempt.iterdir())
+    assert clone_calls == clones_before_retry
+    assert os.path.samestat(attempt.stat(), reserved)
+    assert set(attempt.iterdir()) == {checkout}
+    assert os.path.samestat(checkout.stat(), checkout_info)
+    assert _record(checkout / ".git" / "HEAD") == head
+    assert (_record(event.approval), _record(event.active)) == offer
+    assert not list(event.receipts.iterdir())
     assert event.pilot.snapshot() == board
     assert event.pilot.enrolls == [_TASK]
 

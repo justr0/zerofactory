@@ -324,6 +324,12 @@ clears only the active pin on verified `packaged` with `drained: true`.
 Only then may the operator replace `approval.json`. Repeating the old
 offer reports the same package rather than starting a new attempt.
 
+An offline clone timeout during the read-only seed preflight creates no
+native attempt, though the inbox pin remains. A timeout after reservation
+leaves the exact approval, pin, reservation, and any partial checkout
+intact for operator diagnosis. An exact retry refuses an unconfirmed
+reservation; it does not reclone or clean up the attempt.
+
 The [raw named-file handoff](INTAKE_RUNBOOK.md#run-the-raw-named-file-handoff),
 `dispatcher.native_intake_handoff`, instead takes explicit named paths and
 the approval digest; it provides the per-task nomination snapshot and
