@@ -759,3 +759,26 @@ scheduled pass is idle. Repeat the read-only checks before taking more work.
 If the canary fails, preserve the attempt and follow the authorized pause
 procedure instead of retrying. Do not publish or merge the canary, release
 existing holds, enable auto-merge, or change any approval gate.
+
+### Rotate a separate board nomination profile
+
+The scheduled lane's rotation does not update the dashboard's nomination
+binding. If the board pin also needs to advance, stage a new private profile
+file at a separate path with only the reviewed recipe. Keep the old profile
+and inbox in place: existing nominations retain their original base and
+digest. Do not rewrite them or use the new pin to replay old approvals.
+
+For an authorized board rotation, switch only
+`ZEROFACTORY_NATIVE_NOMINATION_PROFILES` and
+`ZEROFACTORY_NATIVE_NOMINATION_DIGEST` in the dashboard's configuration.
+Keep the profile name and inbox unchanged. If the configuration is loaded
+at service startup, wait for dashboard-owned work to drain before restarting
+only the dashboard. Do not start the intake consumer or an approval hook.
+
+Afterward, compare the dashboard process's effective profile path and digest
+against the reviewed recipe, and confirm its full base matches the current
+reviewed target head. Use an authenticated read-only nomination `GET` to
+confirm the action is still available; it reports availability, not the pin.
+Do not submit a nomination just to check configuration. Verify existing
+nomination files, holds, activation settings, and publication and merge gates
+are unchanged.
