@@ -263,16 +263,27 @@ def test_seed_missing_pinned_base_never_reaches_enrollment(intake_consumer):
     assert not pilot.marker.exists()
 
 
-def test_provisioning_timeout_stops_helper_and_reaps_git(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure_type", [None, KeyboardInterrupt, RuntimeError])
+def test_provisioning_failure_stops_helper_and_reaps_git(
+    tmp_path, monkeypatch, failure_type
+):
     open_process = subprocess.Popen
     process = None
     code = """
 import os
+import select
 import sys
 
 fd = int(sys.argv[1])
-if os.fork() == 0:
-    os.write(fd, b"ready")
+leader = os.pidfd_open(os.getpid())
+if os.fork() != 0:
+    os._exit(0)
+poll = select.poll()
+poll.register(leader, select.POLLIN)
+if not poll.poll(2000):
+    os._exit(1)
+os.close(leader)
+os.write(fd, os.getpgrp().to_bytes(8, "big"))
 os.read(fd, 1)
 """
     observer, inherited = socket.socketpair()
@@ -288,25 +299,44 @@ os.read(fd, 1)
             nonlocal process
             process = open_process(*args, **kwargs)
             inherited.close()
-            assert observer.recv(5, socket.MSG_WAITALL) == b"ready"
+            assert observer.recv(8, socket.MSG_WAITALL) == process.pid.to_bytes(
+                8, "big"
+            )
             return process
 
         monkeypatch.setattr(native_intake_consumer.subprocess, "Popen", launch)
-        try:
-            with native_intake_consumer._directory(tmp_path, private=False) as cwd:
-                with pytest.raises(
-                    native_intake_consumer._Refused,
-                    match="offline Git timed out trying to clone pinned seed",
-                ):
-                    native_intake_consumer._git(
-                        cwd,
-                        "clone pinned seed",
-                        inherited=(inherited.fileno(),),
-                        remaining=lambda: 0.01,
-                    )
+        if failure_type is not None:
+            failure = failure_type("stdout interrupted")
 
-            # Both processes held the socket. Only killing Git leaves the
-            # helper (and its inherited stdout) alive until we close our end.
+            class InterruptingPoll(native_intake_consumer.PollSelector):
+                def select(self, timeout=None):
+                    raise failure
+
+            monkeypatch.setattr(
+                native_intake_consumer, "PollSelector", InterruptingPoll
+            )
+
+        expected = failure_type or native_intake_consumer._Refused
+        try:
+            with (
+                native_intake_consumer._directory(tmp_path, private=False) as cwd,
+                pytest.raises(expected) as caught,
+            ):
+                native_intake_consumer._git(
+                    cwd,
+                    "clone pinned seed",
+                    inherited=(inherited.fileno(),),
+                    remaining=lambda: 0.1 if failure_type is None else 30,
+                )
+            if failure_type is None:
+                assert str(caught.value) == (
+                    "offline Git timed out trying to clone pinned seed"
+                )
+            else:
+                assert caught.value is failure
+
+            # The readiness message identifies the disposable group and was
+            # sent after its leader exited. Only the helper still held the socket.
             assert observer.recv(1) == b""
             with pytest.raises(ChildProcessError):
                 os.waitpid(process.pid, os.WNOHANG)

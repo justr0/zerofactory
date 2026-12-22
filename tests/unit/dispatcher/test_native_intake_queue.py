@@ -234,6 +234,38 @@ def test_submit_todo_refuses_profiles_through_queue_directory_alias(
     assert queue.profiles.read_bytes() == profiles
 
 
+@pytest.mark.parametrize("name", ["selected.json", "selected.json.tmp"])
+def test_submit_todo_refuses_profiles_through_casefolded_name(
+    intake_queue, monkeypatch, name
+):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    queue.profiles = queue.profiles.rename(queue.directory / name.upper())
+    board = queue.snapshot()
+    profiles = queue.profiles.read_bytes()
+    directory = queue.directory.stat()
+    stat_path = os.stat
+
+    def stat_with_casefold(path, *, dir_fd=None, follow_symlinks=True):
+        if (
+            path == name
+            and dir_fd is not None
+            and os.path.samestat(os.fstat(dir_fd), directory)
+        ):
+            path = queue.profiles.name
+        return stat_path(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", stat_with_casefold)
+
+    status, output = queue.submit_todo("selected")
+
+    assert (status, output.out) == (1, "")
+    assert "conflicts with a configured input" in output.err
+    assert queue.snapshot() == board
+    assert list(queue.directory.iterdir()) == [queue.profiles]
+    assert queue.profiles.read_bytes() == profiles
+
+
 @pytest.mark.parametrize("todo", [False, True], ids=["submit", "submit-todo"])
 def test_submission_allows_profiles_inside_queue(intake_queue, todo):
     queue = intake_queue

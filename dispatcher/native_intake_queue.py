@@ -148,16 +148,40 @@ def _request(conn, db, task_id, profile_name, profile, digest) -> dict:
     }
 
 
+def _matches_reservation(path: Path, identities: set[tuple[int, int]]) -> bool:
+    if not identities:
+        return False
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return (info.st_dev, info.st_ino) in identities
+
+
 def _check_submission_paths(directory: int, task_id: str, *inputs: Path) -> None:
-    names = {f"{task_id}.json", f"{task_id}.json.tmp"}
+    names = (f"{task_id}.json", f"{task_id}.json.tmp")
     identity = os.fstat(directory)
+    entries = set()
+    directories = set()
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        entry = (info.st_dev, info.st_ino)
+        entries.add(entry)
+        if stat.S_ISDIR(info.st_mode):
+            directories.add(entry)
+
     # Reservation retries can unlink the temporary name. Compare the parent
-    # inode, since even canonical input paths may use a bind-mount alias.
+    # inode for bind mounts and the entries for case-insensitive names.
     for path in inputs:
         for candidate in chain((path,), path.parents):
-            if candidate.name in names and os.path.samestat(
-                identity, candidate.parent.stat()
-            ):
+            matching = entries if candidate == path else directories
+            if (
+                candidate.name in names
+                and os.path.samestat(identity, candidate.parent.stat())
+            ) or _matches_reservation(candidate, matching):
                 raise lane.LaneRefused(
                     "queue request or reservation path conflicts with a configured input"
                 )

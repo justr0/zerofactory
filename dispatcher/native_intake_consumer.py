@@ -13,6 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from selectors import EVENT_READ, PollSelector
 from time import monotonic
 
 from . import native_intake_queue as queue
@@ -82,6 +83,31 @@ def _directory(path: Path, *, private: bool, at: int | None = None):
         os.close(fd)
 
 
+def _git_output(process: subprocess.Popen, deadline: float) -> bytes:
+    """Wait for stdout EOF and process exit without reaping the group leader."""
+    pid_fd = os.pidfd_open(process.pid)
+    chunks = []
+    try:
+        with PollSelector() as selector:
+            selector.register(pid_fd, EVENT_READ)
+            selector.register(process.stdout, EVENT_READ)
+            while selector.get_map():
+                timeout = deadline - monotonic()
+                events = selector.select(timeout) if timeout > 0 else []
+                if not events or monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(process.args, 0)
+                for key, _ in events:
+                    if key.fd != pid_fd:
+                        chunk = os.read(key.fd, 65536)
+                        if chunk:
+                            chunks.append(chunk)
+                            continue
+                    selector.unregister(key.fd)
+    finally:
+        os.close(pid_fd)
+    return b"".join(chunks)
+
+
 def _git(
     cwd: int, operation: str, *args: str, inherited=(), allow_file=False, remaining=None
 ) -> bytes:
@@ -99,23 +125,24 @@ def _git(
             start_new_session=True,
         )
         try:
-            output, _ = process.communicate(timeout=max(0, deadline - monotonic()))
-        except subprocess.TimeoutExpired:
-            # Signal before reaping the leader: even if Git already exited,
-            # its PID still anchors the group while helpers hold the pipe open.
-            with suppress(ProcessLookupError):
+            output = _git_output(process, deadline)
+        except BaseException:
+            # Even an exited Git still anchors the group until it is reaped.
+            # Signal the group first, then reap without draining helper pipes.
+            with suppress(OSError):
                 os.killpg(process.pid, signal.SIGKILL)
-            # Reap the direct child without draining pipes held by descendants.
-            process.wait(timeout=1)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=1)
             raise
         finally:
-            process.stdout.close()
+            with suppress(OSError):
+                process.stdout.close()
+        if process.wait(timeout=0) != 0:
+            raise _Refused(f"offline Git could not {operation}")
     except subprocess.TimeoutExpired:
         raise _Refused(f"offline Git timed out trying to {operation}") from None
     except (OSError, subprocess.SubprocessError):
         raise _Refused(f"offline Git could not {operation}") from None
-    if process.returncode != 0:
-        raise _Refused(f"offline Git could not {operation}")
     return output
 
 
