@@ -135,9 +135,12 @@ def _attempt_result(conn, db, args, request, profile, attempt_path, *, remaining
         raise lane.LaneRefused(
             "ambiguous attempt has no enrollment; preserve the attempt"
         )
-    table = "native_retired_jobs" if phase == "retired" else "native_jobs"
+    retired = phase == "retired"
+    table = "native_retired_jobs" if retired else "native_jobs"
+    broker_fields = ", broker_number, broker_phase" if retired else ""
     job = conn.execute(
-        f"SELECT incarnation, phase, builder_argv, check_argv FROM {table} WHERE task_id = ?",
+        f"SELECT incarnation, phase, builder_argv, check_argv{broker_fields} "
+        f"FROM {table} WHERE task_id = ?",
         (task,),
     ).fetchone()
     if any(json.loads(job[field]) != profile[field] for field in queue._ARGV_FIELDS):
@@ -145,12 +148,17 @@ def _attempt_result(conn, db, args, request, profile, attempt_path, *, remaining
     if job["phase"] == "packaged":
         if not observed["drained"]:
             raise lane.LaneRefused("native package has not recorded a drained receipt")
-        budget = {} if remaining is None else {"remaining": remaining}
+        # Retirement freezes generation 3 before archiving the exact job.
+        if retired and (job["broker_number"], job["broker_phase"]) != (3, "packaged"):
+            raise lane.LaneRefused(
+                "native retirement has no exact packaged broker receipt"
+            )
         package = verify_package(
             attempt_path,
             request["base_sha"],
             incarnation=job["incarnation"],
-            **budget,
+            retired=retired,
+            remaining=remaining,
         )
         return {"task_id": task, "status": "packaged", "drained": True, **package}
     if phase in {"enrolled", "starting", "running"}:
@@ -181,6 +189,9 @@ def _advance(
     remaining=None,
 ):
     task, name, base = args.task, args.profile, nominee["base_sha"]
+    queue._check_submission_paths(
+        pending, task, args.db, args.profiles, args.nomination, args.seed
+    )
     filename = f"{task}.json"
     state_id = queue._queue_identity(args.state, state)
     paths = (

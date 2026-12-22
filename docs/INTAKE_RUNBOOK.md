@@ -176,8 +176,9 @@ uses a scratch checkout and creates no native attempt; keep the original
 offer and its active pin for an exact retry. A timeout reported with
 `reservation retained` occurred after reservation. Preserve the exact
 approval, active pin, reservation, and any partial checkout for operator
-diagnosis. Retrying with the exact inputs refuses an unconfirmed reserved
-attempt rather than recloning; there is no automatic cleanup.
+diagnosis. The timeout stops the clone and its Git helpers; it does not
+clear the reservation or remove the partial checkout. Retrying with the
+exact inputs refuses an unconfirmed reserved attempt rather than recloning.
 
 Completion requires the handoff to verify `status: packaged` and
 `drained: true`. Only then does the consumer remove its active pin; it
@@ -575,10 +576,13 @@ python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
 
 Only a fresh, unlinked Todo may be selected. The command holds that card
 for native intake and saves its request; `queued` is not enrollment or
-local completion. An active consumer can enroll it on its next pass. If
-the hold was recorded but saving the request failed, preserve the hold and
-repeat only the original command with the original binding. Do not use
-**Move to Todo**, **Recover**, or a different queue or profile to retry.
+local completion. An active consumer can admit it only from the original
+queue directory with the exact saved request, including the reviewed
+profile and base. A copied request in a different or recreated queue
+does not qualify. If the hold was recorded but saving the request failed,
+preserve the hold and repeat only the original command with the original
+binding. Do not use **Move to Todo**, **Recover**, or a different queue or
+profile to retry.
 
 ## Read-only readiness and resume checks
 
@@ -638,11 +642,14 @@ after separately authorized resumption; leave a paused timer disabled.
    is no longer observed, not that it cleared. `delivery.json` records the
    journal source, saved cursor, and monitor-outage flag; it is not a second
    intake status report. An `outage` flag means delivery last recorded loss
-   of timely monitor completions. Check the delivery journal for failures and,
-   when there were notifications to send, acknowledgements. No recent alert
-   to send is not a delivery failure. Do not run the monitor or delivery by
-   hand for readiness: they write their own checkpoints and delivery can send
-   notifications. Do not edit, reset, or delete either checkpoint.
+   of timely monitor completions. A default `Result=success` without a
+   completion is not recovery. The flag stays set through startup grace
+   and clears only after delivery observes a recent successful monitor run.
+   Check the delivery journal for failures and, when there were notifications
+   to send, acknowledgements. No recent alert to send is not a delivery
+   failure. Do not run the monitor or delivery by hand for readiness: they
+   write their own checkpoints and delivery can send notifications. Do not
+   edit, reset, or delete either checkpoint.
 4. **Account for requests.** Compare the status rows with the expected intake
    work. An empty queue is healthy when the other checks pass. Report known
    local successes by task ID with `status: packaged` and `drained: true`.
@@ -650,13 +657,15 @@ after separately authorized resumption; leave a paused timer disabled.
    Use the preserved package evidence below to verify the commit and parent;
    do not use a missing or null `package_commit` field. Account for terminal
    cancellations or retirements and investigate unexpected rejections even
-   if no monitor alert exists. Do not give an unqualified ready result with
-   an unresolved request. Report expected in-flight work separately with its
-   phase and evidence of progress: `queued`, `attempted`, `enrolled`, and
-   `starting` must still be inside their monitor grace window; verify an
-   expected `running` job is progressing (it is not covered by that grace
-   alert). A held request or an unexpected or overdue in-flight request needs
-   follow-up.
+   if no monitor alert exists. Status and the consumer both refuse malformed
+   request files, including JSON with duplicate keys. Preserve the original
+   file and reason for diagnosis rather than editing it in place. Do not
+   give an unqualified ready result with an unresolved request. Report
+   expected in-flight work separately with its phase and evidence of
+   progress: `queued`, `attempted`, `enrolled`, and `starting` must still be
+   inside their monitor grace window. Verify that an expected `running` job
+   is progressing (it is not covered by that grace alert). A held request or
+   an unexpected or overdue in-flight request needs follow-up.
 
 Use the thresholds from the loaded commands. The defaults are monitor
 `--grace-seconds 600` (since first observing the same phase and binding),

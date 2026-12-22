@@ -581,12 +581,14 @@ python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
   --profile-digest "$profile_digest"
 ```
 
-This explicit action places the selected pristine, unlinked Todo card on
-a native intake hold and saves its request. It does not release any existing
-hold, start a worker, publish, or merge. An already-running consumer may
-pick up the queued request on its next pass. Use `submit` instead for
-report-only preflight. See the [operator runbook](docs/INTAKE_RUNBOOK.md)
-for interruption handling.
+This explicit action places one pristine, unlinked Todo on a native intake
+hold and saves its request. Only the original queue directory and exact
+request, including the reviewed profile and base, can admit that held
+Todo. The queue report and status reject mismatched pending requests.
+The command does not release any existing hold, start a worker, publish,
+or merge. An already-running consumer may pick up the queued request on
+its next pass. Use `submit` instead for report-only preflight. See the
+[operator runbook](docs/INTAKE_RUNBOOK.md) for interruption handling.
 
  **Intake status and base freshness.** See the
  [intake operator runbook](docs/INTAKE_RUNBOOK.md) for scheduled readiness,
@@ -600,11 +602,13 @@ python3 -m dispatcher.native_intake_status --db "$db" --queue "$queue" \
 
 The command is read-only and returns one JSON object with `profiles` and
 `requests`. It lists only explicitly saved requests. A valid pending
-request is `queued`; a `rejected` request has a reason. `attempted` means a
-durable attempt marker exists without a native enrollment record; it is
-not proof of failure. Native rows show `enrolled` (native phase `queued`),
-`starting`, `running`, `held`, `packaged`, `cancelled`, or `retired`, plus
-`drained` and a reason when available.
+request is `queued`; a `rejected` request has a reason. Status and the
+consumer both refuse malformed request files, including JSON with
+duplicate keys. `attempted` means a durable attempt marker exists without
+a native enrollment record; it is not proof of failure. Native rows show
+`enrolled` (native phase `queued`), `starting`, `running`, `held`,
+`packaged`, `cancelled`, or `retired`, plus `drained` and a reason when
+available.
 
 By default the command is offline and every profile's base is `unchecked`.
 Add `--check-base` to compare each pinned `base_sha` with the head of its
@@ -643,9 +647,10 @@ periodically as the same user, with an existing private directory (mode
 handoffs from `zerofactory-intake-monitor.service` to the local desktop.
 Keep the delivery state across runs so failed sends can be retried
 from the journal. The delivery job also warns if the monitor stops
-completing. This is a same-host check, not an external heartbeat: it cannot
-notify during host or user-manager outages, and desktop delivery requires
-a running notification daemon.
+completing. A watchdog alert resolves only after delivery observes a
+recent successful monitor completion; startup grace is not recovery.
+This same-host check cannot notify during host or user-manager outages,
+and desktop delivery requires a running notification daemon.
 
 **External heartbeat is deferred.** The local monitor and desktop delivery
 do not provide off-host outage detection. This release does not ship or

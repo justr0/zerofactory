@@ -294,6 +294,32 @@ def test_crash_at_submit_boundary_recovers_exact_intent(pilot, monkeypatch, cras
     assert pilot.sql("SELECT task_id FROM native_jobs") == [(_TASK,)]
 
 
+def test_resuming_runner_preserves_nomination_at_queue_reservation_name(
+    pilot, monkeypatch
+):
+    def interrupt_request(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "request could not be written")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(queue, "_submit", interrupt_request)
+        pilot.refusal()
+    assert pilot.sql("SELECT status, assignee FROM tasks") == [("blocked", "human")]
+    pilot.nomination = pilot.nomination.rename(pilot.saved.with_suffix(".json.tmp"))
+    nomination = pilot.nomination.read_bytes()
+    intent = pilot.intent.read_bytes()
+    board = pilot.snapshot()
+
+    status, output = pilot.run()
+
+    assert (status, output.out) == (1, "")
+    assert "conflicts with a configured input" in output.err
+    assert pilot.snapshot() == board
+    assert list(pilot.queue.iterdir()) == [pilot.nomination]
+    assert pilot.nomination.read_bytes() == nomination
+    assert pilot.intent.read_bytes() == intent
+    pilot.assert_no_attempt()
+
+
 def test_recovered_request_requires_queue_sync_before_reservation(pilot, monkeypatch):
     queue_identity = pilot.queue.stat()
     fsync = os.fsync
@@ -377,7 +403,10 @@ def test_runner_rejects_unrelated_attempt_after_enrollment(pilot, monkeypatch):
     assert pilot.sql("SELECT task_id FROM native_jobs") == [(_TASK,)]
 
 
-def test_retry_rechecks_public_head_before_consuming_saved_request(pilot, monkeypatch):
+@pytest.mark.parametrize("changed", ["public-head", "ambiguous-request"])
+def test_retry_revalidates_head_and_saved_request_before_reservation(
+    pilot, monkeypatch, changed
+):
     submit = queue._submit
 
     def publish_then_interrupt(*args, **kwargs):
@@ -390,14 +419,23 @@ def test_retry_rechecks_public_head_before_consuming_saved_request(pilot, monkey
     board = pilot.snapshot()
     saved = pilot.saved.read_bytes()
 
-    pilot.public_base = "b" * 40
+    if changed == "public-head":
+        pilot.public_base = "b" * 40
+        observed = saved
+    else:
+        observed = saved.replace(b'"version": 1', b'"version": 2, "version": 1', 1)
+        assert observed != saved
+        pilot.saved.write_bytes(observed)
+
     pilot.refusal()
 
     assert pilot.snapshot() == board
-    assert pilot.saved.read_bytes() == saved
+    assert pilot.saved.read_bytes() == observed
     pilot.assert_no_attempt()
 
     pilot.public_base = pilot.base
+    if changed == "ambiguous-request":
+        pilot.saved.write_bytes(saved)
     pilot.success("enrolled")
     assert pilot.enrolls == [_TASK]
 

@@ -19,20 +19,6 @@ from .native_intake_target import _GITHUB_URL, target_head
 _PHASES = {"queued", "starting", "running", "held", "packaged", "cancelled"}
 
 
-def _read_request(directory: int, filename: str) -> dict:
-    fd = os.open(
-        filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-    )
-    with os.fdopen(fd, "rb") as file:
-        lane._pins._private_file(fd)
-        record = json.load(file, object_pairs_hook=queue._unique_object)
-        if not isinstance(record, dict) or not os.path.samestat(
-            os.fstat(fd), os.stat(filename, dir_fd=directory, follow_symlinks=False)
-        ):
-            raise ValueError("invalid saved request")
-    return record
-
-
 def _has_attempt(attempts: int, task_id: str) -> bool:
     try:
         fd = os.open(
@@ -155,7 +141,16 @@ def _attempt_status(conn, db, recipes, task_id, request, attempt_path):
 
 
 def _request_status(
-    conn, db, profiles, recipes, directory, attempts, attempts_path, task_id
+    conn,
+    db,
+    profiles,
+    recipes,
+    directory,
+    attempts,
+    attempts_path,
+    task_id,
+    *,
+    queue_id,
 ):
     entry = {
         "task_id": task_id,
@@ -164,7 +159,7 @@ def _request_status(
         "status": "rejected",
     }
     try:
-        request = _read_request(directory, f"{task_id}.json")
+        request = queue._read_saved_request(directory, f"{task_id}.json")
     except (OSError, ValueError, RecursionError):
         entry["reason"] = "saved request is not a valid private record"
         return entry
@@ -185,7 +180,9 @@ def _request_status(
                 )
             )
         else:
-            queue._preflight(conn, db, profiles, task_id, request)
+            queue._pending_preflight(
+                conn, db, profiles, task_id, request, queue_id=queue_id
+            )
             entry["status"] = "queued"
     except lane.LaneRefused as error:
         entry["reason"] = str(error)
@@ -279,6 +276,7 @@ def _report(args):
             conn.execute("BEGIN")
             info = pin.check(args.db)
             db = [str(args.db), info.st_dev, info.st_ino]
+            queue_id = queue._queue_identity(args.queue, directory)
             requests = [
                 _request_status(
                     conn,
@@ -289,6 +287,7 @@ def _report(args):
                     attempts,
                     args.attempts,
                     task_id,
+                    queue_id=queue_id,
                 )
                 for task_id in task_ids
             ]

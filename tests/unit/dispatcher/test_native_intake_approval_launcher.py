@@ -319,21 +319,28 @@ def test_expired_read_only_probe_budget_cannot_enroll(event, monkeypatch, expire
 @pytest.mark.parametrize("timeout_at", ["observer-checkpoint", "git-subprocess"])
 def test_clone_timeout_retains_reservation(event, monkeypatch, timeout_at):
     clock = 0.0
-    clone, run = consumer._clone, subprocess.run
+    clone, open_process = consumer._clone, subprocess.Popen
     attempt = event.handoff.attempt
     checkout = attempt / "checkout"
     clone_calls = 0
     reserved = offer = None
+    budgets = []
 
-    def run_with_timeout(command, **kwargs):
-        if command[-3:-1] == ["cat-file", "-t"]:
-            assert kwargs["timeout"] == 1.0
-            assert (checkout / ".git" / "HEAD").is_file()
-            # Keep the real subprocess timeout and consumer error handling, but
-            # do not depend on how long a disposable Git operation takes.
-            kwargs["timeout"] = 0.01
-            return run(["/usr/bin/sleep", "30"], **kwargs)
-        return run(command, **kwargs)
+    def open_with_timeout(command, **kwargs):
+        if command[-3:-1] != ["cat-file", "-t"]:
+            return open_process(command, **kwargs)
+        assert (checkout / ".git" / "HEAD").is_file()
+        # Use a real subprocess timeout without depending on the duration of
+        # a particular Git operation.
+        process = open_process(["/usr/bin/sleep", "30"], **kwargs)
+        communicate = process.communicate
+
+        def short_communicate(*, timeout):
+            budgets.append(timeout)
+            return communicate(timeout=min(timeout, 0.01))
+
+        process.communicate = short_communicate
+        return process
 
     def clone_with_fault(seed, attempt_fd, profile, *, remaining):
         nonlocal clock, clone_calls, reserved, offer
@@ -350,7 +357,8 @@ def test_clone_timeout_retains_reservation(event, monkeypatch, timeout_at):
             clock = 1.125
         else:
             with monkeypatch.context() as fault:
-                fault.setattr(consumer.subprocess, "run", run_with_timeout)
+                fault.setattr(consumer.subprocess, "Popen", open_with_timeout)
+                fault.setattr(consumer, "monotonic", lambda: clock)
                 clone(seed, attempt_fd, profile, remaining=remaining)
             pytest.fail("the reserved Git subprocess did not time out")
 
@@ -362,6 +370,7 @@ def test_clone_timeout_retains_reservation(event, monkeypatch, timeout_at):
         assert "timed out observing the approved offer" in diagnostic
         assert (checkout / "README.md").is_file()
     else:
+        assert budgets == [1.0]
         assert "offline git timed out trying to inspect pinned base" in diagnostic
         assert not (checkout / "README.md").exists()
     assert "reservation retained" in diagnostic

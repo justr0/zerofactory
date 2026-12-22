@@ -13,6 +13,7 @@ import stat
 import sys
 import time
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 
 from . import native_lane as lane
@@ -26,7 +27,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REPO_FIELDS = ("board_slug", "repo_alias", "git_url", "target_branch")
 _ARGV_FIELDS = ("builder_argv", "check_argv")
 _PROFILE_FIELDS = {*_REPO_FIELDS, *_ARGV_FIELDS, "base_sha"}
-_TODO_HOLD_PREFIX = "Native intake queued: "
+_TODO_HOLD_MARKER = "Native intake queued:"
 _REQUEST_FIELDS = {
     "version",
     "task_id",
@@ -80,7 +81,7 @@ def _unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("duplicate profile JSON key")
+            raise ValueError("duplicate JSON key")
         result[key] = value
     return result
 
@@ -147,6 +148,21 @@ def _request(conn, db, task_id, profile_name, profile, digest) -> dict:
     }
 
 
+def _check_submission_paths(directory: int, task_id: str, *inputs: Path) -> None:
+    names = {f"{task_id}.json", f"{task_id}.json.tmp"}
+    identity = os.fstat(directory)
+    # Reservation retries can unlink the temporary name. Compare the parent
+    # inode, since even canonical input paths may use a bind-mount alias.
+    for path in inputs:
+        for candidate in chain((path,), path.parents):
+            if candidate.name in names and os.path.samestat(
+                identity, candidate.parent.stat()
+            ):
+                raise lane.LaneRefused(
+                    "queue request or reservation path conflicts with a configured input"
+                )
+
+
 def _submit(directory: int, task_id: str, request: dict) -> None:
     try:
         lane._pins._check_owner(
@@ -160,7 +176,7 @@ def _submit(directory: int, task_id: str, request: dict) -> None:
         raise lane.LaneRefused("saved request contains invalid JSON") from None
 
 
-def _preflight(conn, db, profiles, task_id, request) -> None:
+def _preflight(conn, db, profiles, task_id, request):
     if (
         request.keys() != _REQUEST_FIELDS
         or type(request["version"]) is not int
@@ -205,6 +221,23 @@ def _preflight(conn, db, profiles, task_id, request) -> None:
     ):
         raise lane.LaneRefused("native intake task creation identity changed")
     _check_repo(conn, task, profile)
+    return task
+
+
+def _pending_preflight(
+    conn, db, profiles, task_id, request, *, queue_id, require_todo_hold=False
+) -> bool:
+    task = _preflight(conn, db, profiles, task_id, request)
+    reason = task["blocked_reason"]
+    # Recognize the marker even if its digest or separating space is missing.
+    if not require_todo_hold and not (reason and reason.startswith(_TODO_HOLD_MARKER)):
+        return False
+    _check_todo_hold(
+        _todo_hold_reason(queue_id, request),
+        task,
+        *_todo_history(conn, task_id, task),
+    )
+    return True
 
 
 def _require_not_enrolled(conn, task_id) -> None:
@@ -255,41 +288,56 @@ def _same_request(actual, expected) -> bool:
     return actual == expected
 
 
+def _read_saved_request(
+    directory: int, name: str, *, resuming=False, missing_ok=False
+) -> dict | None:
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        return None
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("invalid private saved request")
+        if info.st_nlink != 1:
+            # A crash between link and unlink leaves a temporary name
+            # for precisely this record. _submit cleans it up on retry.
+            if (
+                not resuming
+                or info.st_nlink != 2
+                or not os.path.samestat(
+                    info,
+                    os.stat(name + ".tmp", dir_fd=directory, follow_symlinks=False),
+                )
+            ):
+                raise ValueError("invalid private saved request")
+        record = json.load(file, object_pairs_hook=_unique_object)
+        if not isinstance(record, dict) or not os.path.samestat(
+            info, os.stat(name, dir_fd=directory, follow_symlinks=False)
+        ):
+            raise ValueError("invalid saved request")
+    return record
+
+
 def _exact_saved_request(
     directory, request, *, resuming=False, required=False
 ) -> dict | None:
-    name = f"{request['task_id']}.json"
     try:
-        try:
-            fd = os.open(
-                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-            )
-        except FileNotFoundError:
-            if required:
-                raise
-            return None
-        with os.fdopen(fd, "rb") as file:
-            info = os.fstat(file.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077
-            ):
-                raise ValueError
-            if info.st_nlink != 1:
-                # A crash between link and unlink leaves a temporary name
-                # for precisely this record. _submit cleans it up on retry.
-                if (
-                    not resuming
-                    or info.st_nlink != 2
-                    or not os.path.samestat(
-                        info,
-                        os.stat(name + ".tmp", dir_fd=directory, follow_symlinks=False),
-                    )
-                ):
-                    raise ValueError
-            actual = json.load(file, object_pairs_hook=_unique_object)
-        if not _same_request(actual, request):
+        actual = _read_saved_request(
+            directory,
+            f"{request['task_id']}.json",
+            resuming=resuming,
+            missing_ok=not required,
+        )
+        if actual is not None and not _same_request(actual, request):
             raise ValueError
         return actual
     except (OSError, ValueError, RecursionError):
@@ -493,13 +541,15 @@ def _check_todo_hold(reason, task, events, metadata) -> None:
 
 def _todo_hold_reason(queue_id, request) -> str:
     binding = json.dumps([queue_id, request], sort_keys=True, separators=(",", ":"))
-    return _TODO_HOLD_PREFIX + hashlib.sha256(binding.encode("ascii")).hexdigest()
+    digest = hashlib.sha256(binding.encode("ascii")).hexdigest()
+    return f"{_TODO_HOLD_MARKER} {digest}"
 
 
 def _submit_todo(
     args, directory, conn, pin, profiles, *, expected_request=None, checkpoint=None
 ) -> dict:
     task_id = args.task
+    _check_submission_paths(directory, task_id, args.db, args.profiles)
     profile, digest = _profile(profiles, args.profile)
     if digest != args.profile_digest:
         raise lane.LaneRefused(
@@ -551,7 +601,7 @@ def _submit_todo(
 
 
 def _report(
-    directory: int, conn, db, profiles, profile_filename: str | None
+    directory: int, conn, db, profiles, profile_filename: str | None, *, queue_id
 ) -> list[dict]:
     tasks = (
         name.removesuffix(".json")
@@ -567,7 +617,7 @@ def _report(
             "status": "rejected",
         }
         try:
-            request = lane._pins._read_owner(directory, f"{task_id}.json")
+            request = _read_saved_request(directory, f"{task_id}.json")
         except (OSError, ValueError, RecursionError):
             entry["reason"] = "saved request is not a valid private record"
         else:
@@ -578,7 +628,9 @@ def _report(
             if _hex(_SHA, base):
                 entry["base_sha"] = base
             try:
-                _preflight(conn, db, profiles, task_id, request)
+                _pending_preflight(
+                    conn, db, profiles, task_id, request, queue_id=queue_id
+                )
             except lane.LaneRefused as error:
                 entry["reason"] = str(error)
             else:
@@ -615,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
             fcntl.flock(directory, fcntl.LOCK_EX if submitting else fcntl.LOCK_SH)
             if not os.path.samestat(os.fstat(directory), args.queue.lstat()):
                 raise lane.LaneRefused("queue directory identity changed")
+            if submitting:
+                _check_submission_paths(directory, args.task, args.db, args.profiles)
             profiles = _profiles(args.profiles)
             uri = args.db.as_uri() + ("?mode=rw" if writing_todo else "?mode=ro")
             with open_bound_db(args.db, lambda: sqlite3.connect(uri, uri=True)) as (
@@ -642,7 +696,12 @@ def main(argv: list[str] | None = None) -> int:
                             else None
                         )
                         result = _report(
-                            directory, conn, db, profiles, profile_filename
+                            directory,
+                            conn,
+                            db,
+                            profiles,
+                            profile_filename,
+                            queue_id=_queue_identity(args.queue, directory),
                         )
                         pin.check(args.db)
         if writing_todo or not submitting:

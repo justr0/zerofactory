@@ -7,13 +7,17 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from checkout_handoff import Generation
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_scheduled_runner as scheduled
-from native_pipeline import PACKAGE_BUNDLE_NAME
+from dispatcher import native_lane as lane
+from native_pipeline import _Pipeline, PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
 from tests.unit.dispatcher.test_native_intake_manual_consumer import _Inbox
 from tests.unit.dispatcher.test_native_intake_runner import (
@@ -75,6 +79,75 @@ class _ScheduledInbox(_Inbox):
             "UPDATE native_jobs SET phase = 'packaged', drained = ?", drained
         )
         return head, bundle
+
+    def retire_package(self, monkeypatch):
+        # The enrollment fixture has no live cgroup. Supply its drained broker
+        # boundary but run the actual receipt finalization and retirement.
+        workspace = self.handoff.attempt / "checkout"
+        state = self.handoff.attempt / "job" / "state"
+        cgroup = self.handoff.attempt / "cgroup"
+        generation = Generation(str(workspace), _INCARNATION, 3, "test")
+
+        def expect(incarnation, number):
+            assert (incarnation, number) == (generation.incarnation, generation.number)
+            return generation
+
+        def require_quiescent(current):
+            assert current == generation
+
+        def ticket(checkout, saved_state, group, action, args, argv, *, lock):
+            assert (checkout, saved_state, group) == tuple(
+                map(str, (workspace, state, cgroup))
+            )
+            assert lock is not None and not argv
+            with lane._state_dir(state) as fd:
+                pipeline = _Pipeline(
+                    SimpleNamespace(
+                        ledger=None,
+                        generation=generation,
+                        state=SimpleNamespace(fd=fd),
+                        expect=expect,
+                        require_quiescent=require_quiescent,
+                    )
+                )
+                if action == "status":
+                    assert not args
+                    phase = pipeline.status()
+                else:
+                    assert action == "finalize"
+                    _, phase = pipeline.finalize(*args)
+                return generation.incarnation, generation.number, phase
+
+        db = self.pilot.db
+        registry = self.path.parent.joinpath(*lane._pins._REGISTRY_PARTS)
+        owner = lane._owner(db, _TASK, _INCARNATION)
+        with (
+            monkeypatch.context() as broker,
+            closing(lane._connect(db)) as conn,
+        ):
+            broker.setattr(lane._pins, "_registry_path", lambda: registry)
+            key, record = lane._registry_record(owner, (workspace, state, cgroup))
+            with lane._pins._registry(create=True) as fd:
+                lane._pins._check_owner(fd, record, name=key, reserve=True)
+            with lane._state_dir(state) as fd:
+                lane._pins._check_owner(fd, owner, reserve=True)
+            broker.setattr(lane, "_ticket", ticket)
+            assert lane._retire(conn, db, _TASK) == {
+                "task_id": _TASK,
+                "phase": "retired",
+            }
+        assert not self.pilot.sql("SELECT task_id FROM native_jobs")
+        assert self.pilot.sql(
+            "SELECT task_id, incarnation, phase, drained, broker_number, broker_phase "
+            "FROM native_retired_jobs"
+        ) == [(_TASK, _INCARNATION, "packaged", 1, 3, "packaged")]
+        receipt = state / "pipeline.json"
+        assert json.loads(receipt.read_bytes()) == {
+            "incarnation": _INCARNATION,
+            "number": 3,
+            "phase": "finalized:packaged",
+        }
+        return receipt
 
 
 @pytest.fixture
@@ -524,7 +597,10 @@ def test_exit_before_receipt_write_leaves_pin_and_only_same_offer_can_complete(i
     assert inbox.pilot.enrolls == [_TASK]
 
 
-def test_exit_after_receipt_sync_recovers_with_pin_and_exact_package(inbox):
+@pytest.mark.parametrize("retire", [False, True], ids=["active-job", "retired-job"])
+def test_exit_after_receipt_sync_recovers_with_pin_and_exact_package(
+    inbox, monkeypatch, retire
+):
     approval = inbox.stage()
     assert inbox.success() == {"task_id": _TASK, "status": "enrolled"}
     inbox.package()
@@ -557,12 +633,74 @@ def test_exit_after_receipt_sync_recovers_with_pin_and_exact_package(inbox):
     assert _record(inbox.active) == active
     recorded = _record(receipt)
     assert inbox.pilot.snapshot() == board
+    if retire:
+        inbox.retire_package(monkeypatch)
+        board = inbox.pilot.snapshot()
 
     child = inbox.run_child()
     assert child.returncode == 0, child.stderr
     assert json.loads(child.stdout) == {"task_id": _TASK, "status": "already-recorded"}
     assert not inbox.active.exists()
     assert _record(receipt) == recorded
+    assert inbox.pilot.snapshot() == board
+    assert inbox.pilot.enrolls == [_TASK]
+
+
+def test_finalized_package_receipt_cannot_complete_an_active_job(inbox):
+    approval = inbox.stage()
+    assert inbox.success() == {"task_id": _TASK, "status": "enrolled"}
+    inbox.package()
+    receipt = inbox.handoff.attempt / "job" / "state" / "pipeline.json"
+    record = json.loads(receipt.read_bytes())
+    record["phase"] = "finalized:packaged"
+    _private_json(receipt, record)
+    active, board = _record(inbox.active), inbox.pilot.snapshot()
+
+    inbox.refusal()
+
+    assert _record(inbox.active) == active
+    assert not inbox.receipt_for(approval).exists()
+    assert inbox.pilot.snapshot() == board
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(None, id="intact"),
+        pytest.param(("phase", "package_ok"), id="unfinalized"),
+        pytest.param(("phase", "finalized:incomplete"), id="wrong-phase"),
+        pytest.param(("incarnation", "a" * 32), id="wrong-incarnation"),
+        pytest.param(("number", 2), id="wrong-generation"),
+        pytest.param("payload", id="missing-payload"),
+    ],
+)
+def test_retired_job_needs_exact_finalized_receipt_and_artifact(
+    inbox, monkeypatch, change
+):
+    approval = inbox.stage()
+    assert inbox.success() == {"task_id": _TASK, "status": "enrolled"}
+    head, bundle = inbox.package()
+    receipt = inbox.retire_package(monkeypatch)
+    active, board = _record(inbox.active), inbox.pilot.snapshot()
+    completion = inbox.receipt_for(approval)
+
+    if change is None:
+        result = inbox.success()
+        assert (result["status"], result["commit"]) == ("packaged", head)
+        assert not inbox.active.exists()
+        assert json.loads(completion.read_bytes())["commit"] == head
+    else:
+        if change == "payload":
+            bundle.write_bytes(bundle.read_bytes().partition(b"\n\n")[0] + b"\n\n")
+        else:
+            field, value = change
+            record = json.loads(receipt.read_bytes())
+            record[field] = value
+            _private_json(receipt, record)
+        inbox.refusal()
+        assert _record(inbox.active) == active
+        assert not completion.exists()
+
     assert inbox.pilot.snapshot() == board
     assert inbox.pilot.enrolls == [_TASK]
 

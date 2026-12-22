@@ -6,12 +6,14 @@ import argparse
 import fcntl
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from time import monotonic
 
 from . import native_intake_queue as queue
 from . import native_lane as lane
@@ -84,9 +86,9 @@ def _git(
     cwd: int, operation: str, *args: str, inherited=(), allow_file=False, remaining=None
 ) -> bytes:
     env = {**_GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"} if allow_file else _GIT_ENV
-    timeout = 30 if remaining is None else min(30, remaining())
+    deadline = monotonic() + (30 if remaining is None else min(30, remaining()))
     try:
-        return subprocess.run(
+        process = subprocess.Popen(
             [*_GIT, *args],
             cwd=f"/proc/self/fd/{cwd}",
             env=env,
@@ -94,13 +96,27 @@ def _git(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=True,
-        ).stdout
+            start_new_session=True,
+        )
+        try:
+            output, _ = process.communicate(timeout=max(0, deadline - monotonic()))
+        except subprocess.TimeoutExpired:
+            # Signal before reaping the leader: even if Git already exited,
+            # its PID still anchors the group while helpers hold the pipe open.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # Reap the direct child without draining pipes held by descendants.
+            process.wait(timeout=1)
+            raise
+        finally:
+            process.stdout.close()
     except subprocess.TimeoutExpired:
         raise _Refused(f"offline Git timed out trying to {operation}") from None
     except (OSError, subprocess.SubprocessError):
         raise _Refused(f"offline Git could not {operation}") from None
+    if process.returncode != 0:
+        raise _Refused(f"offline Git could not {operation}")
+    return output
 
 
 def _check_seed_config(git_dir: int, *, remaining=None) -> None:
@@ -201,12 +217,6 @@ def _clone(seed: Path, attempt_fd: int, profile: dict, *, remaining=None) -> Non
     )
 
 
-def _check_request_hold(args, directory, conn, request):
-    queue_id = queue._queue_identity(args.queue, directory)
-    reason = queue._todo_hold_reason(queue_id, request)
-    queue._check_todo_hold(reason, *queue._todo_snapshot(conn, request["task_id"]))
-
-
 def _reserve(
     args,
     directory,
@@ -216,6 +226,7 @@ def _reserve(
     db_identity,
     profiles,
     *,
+    queue_id,
     expected_request=None,
     checkpoint=None,
 ):
@@ -246,16 +257,22 @@ def _reserve(
             continue
         try:
             if expected_request is None:
-                request = lane._pins._read_owner(directory, f"{task}.json")
+                request = queue._read_saved_request(directory, f"{task}.json")
             else:
                 request = queue._exact_saved_request(
                     directory, expected_request, required=True
                 )
             if request.get("profile") != args.profile:
                 continue
-            queue._preflight(conn, db_identity, profiles, task, request)
-            if expected_request is not None:
-                _check_request_hold(args, directory, conn, request)
+            todo_hold = queue._pending_preflight(
+                conn,
+                db_identity,
+                profiles,
+                task,
+                request,
+                queue_id=queue_id,
+                require_todo_hold=expected_request is not None,
+            )
         except (OSError, ValueError, RecursionError):
             continue
         _check_directory(args.queue, directory, private=True)
@@ -274,7 +291,7 @@ def _reserve(
             raise _Refused(
                 f"cannot confirm durable reservation for task {task}"
             ) from None
-        return task, request
+        return task, request, todo_hold
     return None
 
 
@@ -282,12 +299,10 @@ def _enroll(
     args,
     attempts,
     task,
-    request,
     profile,
-    profiles,
     pin,
     *,
-    check_request=None,
+    check_request,
     checkpoint=None,
     remaining=None,
 ):
@@ -319,9 +334,7 @@ def _enroll(
 
             def guard(conn, db_identity):
                 check_paths()
-                if check_request is not None:
-                    check_request(conn)
-                queue._preflight(conn, db_identity, profiles, task, request)
+                check_request(conn, db_identity)
                 check_paths()
 
             check_paths()
@@ -362,11 +375,11 @@ def _consume(
         queue._private_path(args.queue, directory=True) as directory,
     ):
 
-        def check_expected_paths():
+        def check_expected_paths(queue_id):
             if expected_paths is not None:
-                queue_id, attempts_id = expected_paths
+                expected_queue_id, attempts_id = expected_paths
                 if not queue._same_request(
-                    queue._queue_identity(args.queue, directory), queue_id
+                    queue_id, expected_queue_id
                 ) or not queue._same_request(
                     queue._queue_identity(args.attempts, attempts), attempts_id
                 ):
@@ -382,8 +395,8 @@ def _consume(
             if checkpoint is None:
                 raise
             raise _Refused("approved intake queue is busy") from None
-        _check_directory(args.queue, directory, private=True)
-        check_expected_paths()
+        queue_id = queue._queue_identity(args.queue, directory)
+        check_expected_paths(queue_id)
         profiles = queue._profiles(args.profiles)
         if set(profiles) != {args.profile}:
             raise _Refused("configure exactly the selected profile")
@@ -402,6 +415,7 @@ def _consume(
             pin,
             db_identity,
             profiles,
+            queue_id=queue_id,
             expected_request=expected_request,
             checkpoint=checkpoint,
         )
@@ -414,18 +428,24 @@ def _consume(
         if selected is None:
             pin.check(args.db)
             return {"task_id": None, "status": "idle"}
-        task, request = selected
+        task, request, todo_hold = selected
 
-        def check_request(conn):
-            # Keep the shared queue lock through the exact enrollment so a
-            # cooperating queue writer cannot change the saved authority.
-            _check_directory(args.queue, directory, private=True)
-            check_expected_paths()
-            if expected_request is not None:
-                if not queue._same_request(request, expected_request):
-                    raise _Refused("selected request differs from the expected request")
-                queue._exact_saved_request(directory, request, required=True)
-                _check_request_hold(args, directory, conn, request)
+        def check_request(conn, db_identity):
+            # Exact enrollment retains the shared queue lock. Ordinary intake
+            # rechecks the pinned queue without taking a lock in the DB writer.
+            if queue._queue_identity(args.queue, directory) != queue_id:
+                raise _Refused("intake queue identity changed")
+            check_expected_paths(queue_id)
+            queue._exact_saved_request(directory, request, required=True)
+            queue._pending_preflight(
+                conn,
+                db_identity,
+                profiles,
+                task,
+                request,
+                queue_id=queue_id,
+                require_todo_hold=todo_hold,
+            )
             if checkpoint is not None:
                 checkpoint()
 
@@ -434,11 +454,9 @@ def _consume(
                 args,
                 attempts,
                 task,
-                request,
                 profile,
-                profiles,
                 pin,
-                check_request=check_request if exact else None,
+                check_request=check_request,
                 **({"checkpoint": checkpoint} if checkpoint is not None else {}),
                 **({"remaining": remaining} if remaining is not None else {}),
             )

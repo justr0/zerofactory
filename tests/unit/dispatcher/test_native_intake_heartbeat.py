@@ -55,8 +55,8 @@ class Systemd:
             ExecMainExitTimestampMonotonic=0,
         )
 
-    def problem(self):
-        return heartbeat.monitor_problem(_UNIT, _LIMIT)
+    def status(self):
+        return heartbeat.monitor_status(_UNIT, _LIMIT)
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def systemd(monkeypatch):
 
 def test_recent_idle_oneshot_is_healthy_without_manager_query(systemd):
     systemd.manager = AssertionError("completed monitor does not need startup grace")
-    assert systemd.problem() is None
+    assert systemd.status() is heartbeat.MonitorStatus.HEALTHY
 
 
 def test_completion_age_not_start_age_or_active_state_controls_staleness(systemd):
@@ -76,31 +76,31 @@ def test_completion_age_not_start_age_or_active_state_controls_staleness(systemd
         ExecMainStartTimestampMonotonic=620 * _SECOND,
         ExecMainExitTimestampMonotonic=640 * _SECOND,
     )
-    assert systemd.problem() is None
+    assert systemd.status() is heartbeat.MonitorStatus.HEALTHY
     systemd.now += 1
-    assert "last intake monitor completion exceeded" in systemd.problem()
+    assert "last intake monitor completion exceeded" in systemd.status()
 
 
 def test_never_run_unit_is_not_healthy_on_old_manager(systemd):
     systemd.never_ran()
-    assert "has not completed" in systemd.problem()
+    assert "has not completed" in systemd.status()
 
 
 def test_never_run_unit_has_bounded_host_boot_grace(systemd):
     systemd.never_ran()
     systemd.manager = "UserspaceTimestampMonotonic=0\n"
     systemd.now = 359 * _SECOND
-    assert systemd.problem() is None
+    assert systemd.status() is heartbeat.MonitorStatus.GRACE
     systemd.now += 2 * _SECOND
-    assert "has not completed" in systemd.problem()
+    assert "has not completed" in systemd.status()
 
 
 def test_never_run_unit_has_bounded_late_manager_startup_grace(systemd):
     systemd.never_ran()
     systemd.manager = "UserspaceTimestampMonotonic=641000000\n"
-    assert systemd.problem() is None
+    assert systemd.status() is heartbeat.MonitorStatus.GRACE
     systemd.now += 2 * _SECOND
-    assert "has not completed" in systemd.problem()
+    assert "has not completed" in systemd.status()
 
 
 @pytest.mark.parametrize("main_started", [False, True])
@@ -111,20 +111,20 @@ def test_first_start_allows_bounded_completion_grace(systemd, main_started):
         InactiveExitTimestampMonotonic=999 * _SECOND,
         ExecMainStartTimestampMonotonic=999 * _SECOND if main_started else 0,
     )
-    assert systemd.problem() is None
+    assert systemd.status() is heartbeat.MonitorStatus.GRACE
     systemd.now += _LIMIT * _SECOND
-    assert "has not completed" in systemd.problem()
+    assert "has not completed" in systemd.status()
 
 
 @pytest.mark.parametrize("result", ["timeout", "exit-code"])
 def test_recent_failed_completion_is_reported(systemd, result):
     systemd.unit.update(ActiveState="failed", Result=result)
-    assert result in systemd.problem()
+    assert result in systemd.status()
 
 
 def test_unexpected_failure_result_is_not_echoed(systemd):
     systemd.unit.update(ActiveState="failed", Result="untrusted detail")
-    problem = systemd.problem()
+    problem = systemd.status()
     assert "unsuccessful" in problem
     assert "untrusted detail" not in problem
 
@@ -134,12 +134,12 @@ def test_unexpected_failure_result_is_not_echoed(systemd):
 )
 def test_unavailable_unit_query_is_reported(systemd, error):
     systemd.error = error
-    assert "could not query" in systemd.problem()
+    assert "could not query" in systemd.status()
 
 
 def test_unloaded_unit_is_rejected_despite_success_result(systemd):
     systemd.unit["LoadState"] = "not-found"
-    assert "not loaded" in systemd.problem()
+    assert "not loaded" in systemd.status()
 
 
 @pytest.mark.parametrize(
@@ -157,7 +157,7 @@ def test_unloaded_unit_is_rejected_despite_success_result(systemd):
 )
 def test_malformed_and_impossible_unit_data_fail_closed(systemd, key, value):
     systemd.unit[key] = value
-    assert "invalid" in systemd.problem()
+    assert "invalid" in systemd.status()
 
 
 @pytest.mark.parametrize("manager_started", ["garbled", "1001000000"])
@@ -166,17 +166,17 @@ def test_malformed_or_future_manager_anchor_cannot_extend_grace(
 ):
     systemd.never_ran()
     systemd.manager = f"UserspaceTimestampMonotonic={manager_started}\n"
-    assert "invalid" in systemd.problem()
+    assert "invalid" in systemd.status()
 
 
 def test_manager_unavailable_cannot_extend_grace(systemd):
     systemd.never_ran()
     systemd.manager = subprocess.TimeoutExpired("systemctl", 10)
-    assert "could not query" in systemd.problem()
+    assert "could not query" in systemd.status()
 
 
 def test_clock_regression_during_manager_query_fails_closed(systemd, monkeypatch):
     systemd.never_ran()
     samples = iter([systemd.now * 1_000, (systemd.now - 1) * 1_000])
     monkeypatch.setattr(time, "clock_gettime_ns", lambda _: next(samples))
-    assert "invalid" in systemd.problem()
+    assert "invalid" in systemd.status()

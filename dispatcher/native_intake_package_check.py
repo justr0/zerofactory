@@ -186,7 +186,12 @@ def _verify_pack(bundle, head, base, objects_fd, scratch_root, remaining):
 
 
 def verify_package(
-    attempt_path: Path, base_sha: str, *, incarnation: str, remaining=None
+    attempt_path: Path,
+    base_sha: str,
+    *,
+    incarnation: str,
+    retired: bool,
+    remaining=None,
 ) -> dict:
     """Return the exact commit and bundle for this recorded packaged incarnation."""
     if not isinstance(base_sha, str) or not _SHA.fullmatch(base_sha):
@@ -218,7 +223,7 @@ def verify_package(
                 != {
                     "incarnation": incarnation,
                     "number": 3,
-                    "phase": "package_ok",
+                    "phase": "finalized:packaged" if retired else "package_ok",
                 }
                 or type(record["number"]) is not int
             ):

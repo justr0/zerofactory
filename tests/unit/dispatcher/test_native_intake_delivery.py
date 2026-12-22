@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 from dispatcher import native_intake_delivery as delivery
+from dispatcher import native_intake_heartbeat as heartbeat
 
 _UNIT = "disposable-intake-monitor.service"
 _SECRET = "private diagnostic that must not reach the journal"
@@ -30,14 +31,14 @@ class RelayRun:
         self.notifications = []
         self.ack = b"42\n"
         self.failure = None
-        self.problem = None
+        self.status = heartbeat.MonitorStatus.HEALTHY
         self.probes = []
         monkeypatch.setattr(delivery.subprocess, "run", self.command)
-        monkeypatch.setattr(delivery, "monitor_problem", self.probe)
+        monkeypatch.setattr(delivery, "monitor_status", self.probe)
 
     def probe(self, unit, maximum):
         self.probes.append((unit, maximum))
-        return self.problem
+        return self.status
 
     def add(self, cursor, message, **overrides):
         self.records.append(
@@ -240,17 +241,17 @@ def test_batch_boundary_delivers_entire_retained_backlog_in_order(relay, monkeyp
 
 
 def test_watchdog_retries_failed_edges_and_does_not_spam(relay):
-    relay.problem = "last completion is too old <watchdog>"
+    relay.status = "last completion is too old <watchdog>"
     relay.ack = b""
     assert not relay.run(expected=1).out
     assert not relay.checkpoint.exists()
     relay.ack = b"42\n"
     assert "delivered alert watchdog id=42" in relay.run().out
     assert relay.saved() == {"source_unit": _UNIT, "cursor": None, "outage": True}
-    relay.problem = "monitor is now missing"
+    relay.status = "monitor is now missing"
     assert not relay.run().out
     assert len(relay.notifications) == 2
-    relay.problem = None
+    relay.status = heartbeat.MonitorStatus.HEALTHY
     relay.ack = b""
     assert not relay.run(expected=1).out
     assert relay.saved()["outage"] is True
@@ -271,6 +272,59 @@ def test_watchdog_retries_failed_edges_and_does_not_spam(relay):
         ("Native intake resolved", f"{_UNIT}: monitor is completing again"),
         ("Native intake resolved", f"{_UNIT}: monitor is completing again"),
     ]
+
+
+def test_watchdog_outage_survives_restart_grace_and_journal_delivery(
+    relay, monkeypatch
+):
+    second = 1_000_000
+    now = 100 * second
+    manager_started = second
+    fields = {
+        "LoadState": "loaded",
+        "ActiveState": "failed",
+        "Id": _UNIT,
+        "Result": "timeout",
+        "InactiveExitTimestampMonotonic": "0",
+        "ExecMainStartTimestampMonotonic": "0",
+        "ExecMainExitTimestampMonotonic": "0",
+    }
+    monkeypatch.setattr(delivery, "monitor_status", heartbeat.monitor_status)
+    monkeypatch.setattr(heartbeat, "_show", lambda unit, properties: fields)
+    monkeypatch.setattr(heartbeat, "_now_usec", lambda: now)
+    monkeypatch.setattr(heartbeat, "_manager_started_usec", lambda: manager_started)
+
+    assert relay.run().out.splitlines() == [
+        "native_intake_delivery: delivered alert watchdog id=42",
+    ]
+    assert relay.saved()["outage"] is True
+    before = relay.checkpoint.read_bytes()
+
+    # After a manager restart, the unit reports the default successful result
+    # despite never having completed in this manager.
+    manager_started = now
+    fields.update(ActiveState="inactive", Result="success")
+    assert not relay.run().out
+    assert relay.checkpoint.read_bytes() == before
+
+    fields.update(
+        ActiveState="activating",
+        InactiveExitTimestampMonotonic=str(now),
+        ExecMainStartTimestampMonotonic=str(now),
+    )
+    relay.add("s=1;i=1", _event("alert"))
+    assert relay.run().out.splitlines() == [
+        "native_intake_delivery: delivered alert journal id=42",
+    ]
+    assert relay.saved() == {"source_unit": _UNIT, "cursor": "s=1;i=1", "outage": True}
+
+    now += second
+    fields.update(ActiveState="inactive", ExecMainExitTimestampMonotonic=str(now))
+    assert relay.run().out.splitlines() == [
+        "native_intake_delivery: delivered resolved watchdog id=42",
+    ]
+    assert relay.saved() == {"source_unit": _UNIT, "cursor": "s=1;i=1", "outage": False}
+    assert not relay.run().out
 
 
 @pytest.mark.parametrize(

@@ -461,11 +461,15 @@ does not advance publication or merge.
 absolute database, private queue and profile paths. This action is not
 **Move to Todo**. It checks the reviewed digest and existing native
 eligibility, then puts one fresh unlinked Todo card on a native intake
-hold and saves its request. It never changes another hold or starts a
-consumer. An enabled consumer can pick up the saved request on its
-normal schedule. If saving fails after the hold was recorded, leave the
-card held and retry only the exact original command; never move it back
-to Todo to retry.
+hold and saves its request. The hold is bound to the original queue
+directory and exact request, including the reviewed profile and base.
+The queue report and status reject pending requests with a mismatched
+binding. The consumer checks that binding before reserving an attempt
+and again at enrollment. Ordinary human-created holds keep their existing
+eligibility rules. The command never changes another hold or starts a
+consumer. If saving fails after the hold was recorded, leave the card
+held and retry only the exact original command; never move it back to
+Todo to retry.
 
  **Read-only intake status.** See the [intake operator runbook](INTAKE_RUNBOOK.md)
  for scheduled readiness, incident handoff, and base rotation. On the trusted
@@ -481,7 +485,8 @@ The command returns one JSON object with `profiles` and `requests`. Only
 explicitly saved requests appear:
 
 - `queued`: valid pending request.
-- `rejected`: request rejected, with a reason.
+- `rejected`: request rejected, with a reason. Status and the consumer
+  both refuse malformed request files, including JSON with duplicate keys.
 - `attempted`: durable attempt marker but no native enrollment record. This
   is not proof of failure; inspect the preserved attempt.
 - `enrolled`: exact native phase `queued`. Other native phases are reported
@@ -531,7 +536,9 @@ delivery job before the monitor so it recognizes handoff events. If
 notifications are unavailable, fix the desktop session and leave the cursor
 in place for retry, subject to journal retention. A crash
 before saving the cursor can replay a notification. The delivery job also
-checks for missed monitor completions; it cannot detect a stopped host or
+checks for missed monitor completions. An open watchdog alert stays open
+through startup grace and resolves only after delivery observes a recent
+successful monitor completion. This check cannot detect a stopped host or
 user service manager while either is down.
 
 **External heartbeat is deferred.** Off-host outage detection is not part
@@ -544,9 +551,9 @@ is activated by the local monitoring procedure.
    repository, a trusted private ordinary Git seed already loaded with the
    profile's exact base, a fresh empty private queue, and a separate persistent
    private attempts directory (mode `0700`). The empty queue keeps previously
-   reported requests out of the activation. New work enters only through an
-   explicit `submit` for that queue. The seed and its objects must be usable
-   locally without fetching or GitHub credentials.
+   reported requests out of the activation. New work enters only through
+   an explicit `submit` or `submit-todo` for that queue. The seed and its
+   objects must be usable locally without fetching or GitHub credentials.
 2. Pin the lowercase SHA-256 hex digest of the selected recipe object, computed
    over `json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode("ascii")`.
    Pin the reviewed value in the timer invocation; do not derive it again on

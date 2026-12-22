@@ -14,7 +14,7 @@ import sys
 from html import escape
 from pathlib import Path
 
-from .native_intake_heartbeat import monitor_problem
+from .native_intake_heartbeat import MonitorStatus, monitor_status
 from .native_intake_queue import _private_path
 from .native_intake_systemd import _manager_env
 from .native_lane import LaneRefused
@@ -202,15 +202,20 @@ def _deliver(args: argparse.Namespace, directory: int, lock: int) -> None:
         "cursor": None,
         "outage": False,
     }
-    problem = monitor_problem(args.source_unit, args.max_silence_seconds)
-    if (problem is not None) != state["outage"]:
-        transition = "alert" if problem is not None else "resolved"
-        detail = problem if problem is not None else "monitor is completing again"
+    status = monitor_status(args.source_unit, args.max_silence_seconds)
+    if isinstance(status, str) and not state["outage"]:
         checkpoint(
-            transition,
+            "alert",
             "watchdog",
-            f"{_plain(args.source_unit)}: {_plain(detail)}",
-            outage=problem is not None,
+            f"{_plain(args.source_unit)}: {_plain(status)}",
+            outage=True,
+        )
+    elif status is MonitorStatus.HEALTHY and state["outage"]:
+        checkpoint(
+            "resolved",
+            "watchdog",
+            f"{_plain(args.source_unit)}: monitor is completing again",
+            outage=False,
         )
     for cursor, event in _journal(args.source_unit, state["cursor"]):
         if event is None:

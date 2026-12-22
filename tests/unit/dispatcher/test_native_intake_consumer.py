@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -9,7 +11,12 @@ from contextlib import closing
 
 import pytest
 
-from dispatcher import native_intake_consumer, native_intake_queue, native_lane
+from dispatcher import (
+    native_intake_consumer,
+    native_intake_queue,
+    native_intake_status,
+    native_lane,
+)
 from tests.unit.test_native_pipeline import _git
 
 _PROFILE = "native-packaging-canary"
@@ -98,11 +105,54 @@ class IntakeConsumer:
 
     def submit(self, task):
         self.create_hold(task)
+        self.save_request(task, "submit")
+
+    def submit_todo(self, task):
+        self.sql(
+            "INSERT INTO tasks "
+            "(id, title, board_slug, repo_alias, status, assignee, created_at, updated_at) "
+            "VALUES (?, 'Intake', 'test', 'code', 'todo', 'zf-builder', 1, 1)",
+            task,
+        )
+        self.sql(
+            "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+            "VALUES (?, 'human', 'create', 'Task created in todo', 1)",
+            task,
+        )
+        self.save_request(task, "submit-todo", "--profile-digest", self.digest)
+
+    def save_request(self, task, action, *flags):
         status = native_intake_queue.main(
-            [*self.queue_args(), "submit", "--task", task, "--profile", _PROFILE]
+            [*self.queue_args(), action, "--task", task, "--profile", _PROFILE, *flags]
         )
         output = self.capsys.readouterr()
         assert status == 0, output.err
+
+    def report_request(self):
+        code = native_intake_queue.main([*self.queue_args(), "report"])
+        output = self.capsys.readouterr()
+        assert code == 0, output.err
+        [entry] = json.loads(output.out)
+        code = native_intake_status.main(
+            [*self.queue_args(), "--attempts", str(self.attempts)]
+        )
+        output = self.capsys.readouterr()
+        assert code == 0, output.err
+        [status] = json.loads(output.out)["requests"]
+        return entry, status
+
+    def replace_hold_reason(self, task, reason):
+        metadata = (
+            {}
+            if reason is None
+            else {"blocked_reason": reason, "blocked_reason_type": "human-gate"}
+        )
+        self.sql(
+            "UPDATE tasks SET blocked_reason = ?, metadata = ? WHERE id = ?",
+            reason,
+            json.dumps(metadata),
+            task,
+        )
 
     def queue_args(self):
         return [
@@ -213,6 +263,59 @@ def test_seed_missing_pinned_base_never_reaches_enrollment(intake_consumer):
     assert not pilot.marker.exists()
 
 
+def test_provisioning_timeout_stops_helper_and_reaps_git(tmp_path, monkeypatch):
+    open_process = subprocess.Popen
+    process = None
+    code = """
+import os
+import sys
+
+fd = int(sys.argv[1])
+if os.fork() == 0:
+    os.write(fd, b"ready")
+os.read(fd, 1)
+"""
+    observer, inherited = socket.socketpair()
+    with observer, inherited:
+        observer.settimeout(2)
+        monkeypatch.setattr(
+            native_intake_consumer,
+            "_GIT",
+            (sys.executable, "-c", code, str(inherited.fileno())),
+        )
+
+        def launch(*args, **kwargs):
+            nonlocal process
+            process = open_process(*args, **kwargs)
+            inherited.close()
+            assert observer.recv(5, socket.MSG_WAITALL) == b"ready"
+            return process
+
+        monkeypatch.setattr(native_intake_consumer.subprocess, "Popen", launch)
+        try:
+            with native_intake_consumer._directory(tmp_path, private=False) as cwd:
+                with pytest.raises(
+                    native_intake_consumer._Refused,
+                    match="offline Git timed out trying to clone pinned seed",
+                ):
+                    native_intake_consumer._git(
+                        cwd,
+                        "clone pinned seed",
+                        inherited=(inherited.fileno(),),
+                        remaining=lambda: 0.01,
+                    )
+
+            # Both processes held the socket. Only killing Git leaves the
+            # helper (and its inherited stdout) alive until we close our end.
+            assert observer.recv(1) == b""
+            with pytest.raises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+        finally:
+            observer.close()
+            if process is not None:
+                process.wait(timeout=2)
+
+
 @pytest.mark.parametrize("second_request", [False, True], ids=["once", "at-most-one"])
 def test_admits_explicit_request_at_pinned_base(intake_consumer, second_request):
     pilot = intake_consumer
@@ -271,6 +374,128 @@ def test_ambiguous_failure_keeps_attempt_and_is_not_retried(intake_consumer):
     )
     assert pilot.snapshot() == before
     assert not pilot.marker.exists()
+
+
+@pytest.mark.parametrize(
+    "binding", ["matching", "other-path", "replacement-queue", "other-recipe"]
+)
+def test_todo_hold_requires_its_exact_queue_and_recipe(intake_consumer, binding):
+    pilot = intake_consumer
+    pilot.submit_todo("selected")
+    if binding == "other-path":
+        pilot.queue = pilot.queue.with_name("other")
+        pilot.queue.mkdir(mode=0o700)
+    elif binding == "replacement-queue":
+        pilot.queue.rename(pilot.queue.with_name("previous-queue"))
+        pilot.queue.mkdir(mode=0o700)
+    elif binding == "other-recipe":
+        (pilot.queue / "selected.json").unlink()
+        pilot.recipe["builder_argv"].append("different-recipe")
+        pilot.write_profile()
+    if binding != "matching":
+        pilot.save_request("selected", "submit")
+    before = pilot.snapshot()
+
+    report, status = pilot.report_request()
+    result = pilot.run()
+
+    if binding == "matching":
+        assert (report["status"], status["status"]) == ("eligible", "queued")
+        code, output = result
+        assert code == 0, output.err
+        assert json.loads(output.out)["status"] == "enrolled"
+        assert pilot.admitted == ["selected"]
+        assert list(pilot.attempts.iterdir()) == [pilot.attempts / "selected"]
+    else:
+        assert (report["status"], status["status"]) == ("rejected", "rejected")
+        _assert_idle(result)
+        assert not pilot.calls
+        assert not list(pilot.attempts.iterdir())
+    assert pilot.snapshot() == before
+
+
+@pytest.mark.parametrize("damage", ["marker", "metadata", "history"])
+def test_malformed_native_hold_never_reserves_an_attempt(intake_consumer, damage):
+    pilot = intake_consumer
+    pilot.submit_todo("selected")
+    if damage == "marker":
+        pilot.replace_hold_reason("selected", "Native intake queued:")
+    elif damage == "metadata":
+        pilot.sql("UPDATE tasks SET metadata = '{}' WHERE id = 'selected'")
+    else:
+        pilot.sql(
+            "UPDATE task_activity SET actor = 'human' "
+            "WHERE task_id = 'selected' AND action = 'status_change'"
+        )
+    before = pilot.snapshot()
+
+    assert [entry["status"] for entry in pilot.report_request()] == ["rejected"] * 2
+    _assert_idle(pilot.run())
+
+    assert not pilot.calls
+    assert not list(pilot.attempts.iterdir())
+    assert pilot.snapshot() == before
+
+
+@pytest.mark.parametrize("race", ["changed-hold", "ordinary-hold", "lost-request"])
+def test_enrollment_guard_rechecks_saved_authority_after_clone(intake_consumer, race):
+    pilot = intake_consumer
+    if race == "lost-request":
+        pilot.submit("selected")
+    else:
+        pilot.submit_todo("selected")
+
+    def change_after_clone(args):
+        if race == "lost-request":
+            (pilot.queue / f"{args.task}.json").unlink()
+        else:
+            reason = (
+                "Native intake queued: " + "f" * 64 if race == "changed-hold" else None
+            )
+            pilot.replace_hold_reason(args.task, reason)
+
+    pilot.before_guard = change_after_clone
+
+    code, output = pilot.run()
+
+    assert code == 1
+    assert "reservation retained" in output.err
+    assert len(pilot.calls) == 1
+    assert not pilot.admitted
+    assert list(pilot.attempts.iterdir()) == [pilot.attempts / "selected"]
+    _assert_idle(pilot.run())
+    assert len(pilot.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "key,duplicate",
+    [
+        ('"version": 1', r'"vers\u0069on": 2, "version": 1'),
+        ('"task_creation": {', '"task_creation": {"created_at": 99, '),
+    ],
+    ids=["top-level", "nested"],
+)
+def test_ambiguous_saved_request_is_rejected_by_both_reports_and_consumer(
+    intake_consumer, key, duplicate
+):
+    pilot = intake_consumer
+    pilot.submit("selected")
+    saved = pilot.queue / "selected.json"
+    original = saved.read_text(encoding="utf-8")
+    ambiguous = original.replace(key, duplicate, 1)
+    assert ambiguous != original
+    assert json.loads(ambiguous) == json.loads(original)
+    saved.write_text(ambiguous, encoding="utf-8")
+    before = pilot.snapshot()
+
+    for entry in pilot.report_request():
+        assert entry["status"] == "rejected"
+        assert entry["reason"] == "saved request is not a valid private record"
+    _assert_idle(pilot.run())
+
+    assert not pilot.calls
+    assert not list(pilot.attempts.iterdir())
+    assert pilot.snapshot() == before
 
 
 def test_enrollment_guard_rejects_creation_replaced_after_clone(intake_consumer):

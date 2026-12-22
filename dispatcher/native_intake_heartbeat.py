@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from enum import Enum, auto
 
 from .native_intake_monitor import _SERVICE_FAILURES, _show
 from .native_intake_systemd import _query
@@ -20,6 +21,11 @@ _UNAVAILABLE = "could not query intake monitor with user systemd"
 _INVALID = "invalid intake monitor heartbeat from user systemd"
 _MISSING = "intake monitor has not completed within the maximum silence interval"
 _STALE = "last intake monitor completion exceeded the maximum silence interval"
+
+
+class MonitorStatus(Enum):
+    HEALTHY = auto()
+    GRACE = auto()
 
 
 def _timestamp(value: str) -> int:
@@ -51,8 +57,8 @@ def _manager_started_usec() -> int:
     return _timestamp(value)
 
 
-def monitor_problem(unit: str, max_silence_seconds: int) -> str | None:
-    """Return a notification-safe problem for the CLI-validated literal unit."""
+def monitor_status(unit: str, max_silence_seconds: int) -> MonitorStatus | str:
+    """Return confirmed health, bounded grace, or a notification-safe problem."""
     limit = max_silence_seconds * 1_000_000
     try:
         fields = _show(unit, _UNIT_PROPERTIES)
@@ -90,15 +96,17 @@ def monitor_problem(unit: str, max_silence_seconds: int) -> str | None:
         ):
             return _INVALID
         if completed:
-            return _STALE if now - completed > limit else None
+            return _STALE if now - completed > limit else MonitorStatus.HEALTHY
 
         # Until the first completion, allow a running invocation time to finish.
         # While activating, the unit may be in ExecStartPre with no main PID yet.
         anchor = started or (entered if state == "activating" else 0)
         if anchor:
-            return _MISSING if state == "inactive" or now - anchor > limit else None
+            if state == "inactive" or now - anchor > limit:
+                return _MISSING
+            return MonitorStatus.GRACE
         if now <= limit:
-            return None  # Host boot grace, in the same clock domain as systemd.
+            return MonitorStatus.GRACE  # Host boot, using systemd's clock domain.
 
         # The user manager can start long after the host. Use its startup time,
         # never the time we first encountered an otherwise never-run unit.
@@ -106,7 +114,7 @@ def monitor_problem(unit: str, max_silence_seconds: int) -> str | None:
         later = _now_usec()
         if later < now or manager_started > later:
             return _INVALID
-        return _MISSING if later - manager_started > limit else None
+        return _MISSING if later - manager_started > limit else MonitorStatus.GRACE
     except LaneRefused:
         return _UNAVAILABLE
     except ValueError:

@@ -177,6 +177,80 @@ def test_only_explicit_submissions_are_reported_and_board_is_unchanged(intake_qu
     assert queue.snapshot() == before
 
 
+@pytest.mark.parametrize("todo", [False, True], ids=["submit", "submit-todo"])
+@pytest.mark.parametrize("suffix", [".json", ".json.tmp"], ids=["final", "temporary"])
+@pytest.mark.parametrize("input_name", ["profiles", "db"])
+def test_submission_refuses_to_use_a_configured_input_as_a_request(
+    intake_queue, todo, suffix, input_name
+):
+    queue = intake_queue
+    queue.create_task("selected", status="todo" if todo else "blocked")
+    collision = queue.directory / f"selected{suffix}"
+    getattr(queue, input_name).rename(collision)
+    setattr(queue, input_name, collision)
+    board = queue.snapshot()
+    entries = sorted(queue.directory.iterdir())
+    original = collision.read_bytes()
+    inode = collision.stat().st_ino
+
+    submit = queue.submit_todo if todo else queue.submit
+    status, output = submit("selected")
+
+    assert (status, output.out) == (1, "")
+    assert "conflicts with a configured input" in output.err
+    assert sorted(queue.directory.iterdir()) == entries
+    assert collision.read_bytes() == original
+    assert collision.stat().st_ino == inode
+    assert queue.snapshot() == board
+
+
+def test_submit_todo_refuses_profiles_through_queue_directory_alias(
+    intake_queue, monkeypatch
+):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    alias = queue.directory.with_name("queue-alias")
+    alias.mkdir(mode=0o700)
+    queue.profiles = queue.profiles.rename(alias / "selected.json.tmp")
+    assert alias.resolve() == alias
+    board = queue.snapshot()
+    profiles = queue.profiles.read_bytes()
+    queue_identity = queue.directory.stat()
+    path_type = type(alias)
+    stat_path = path_type.stat
+
+    def stat_with_alias(path, *args, **kwargs):
+        # Model the shared directory identity of a bind mount without CAP_SYS_ADMIN.
+        return queue_identity if path == alias else stat_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "stat", stat_with_alias)
+
+    status, output = queue.submit_todo("selected")
+
+    assert (status, output.out) == (1, "")
+    assert "conflicts with a configured input" in output.err
+    assert queue.snapshot() == board
+    assert not list(queue.directory.iterdir())
+    assert queue.profiles.read_bytes() == profiles
+
+
+@pytest.mark.parametrize("todo", [False, True], ids=["submit", "submit-todo"])
+def test_submission_allows_profiles_inside_queue(intake_queue, todo):
+    queue = intake_queue
+    queue.create_task("selected", status="todo" if todo else "blocked")
+    queue.profiles = queue.profiles.rename(queue.directory / "profiles.json")
+    profiles = queue.profiles.read_bytes()
+
+    submit = queue.submit_todo if todo else queue.submit
+    status, output = submit("selected")
+
+    assert status == 0, output.err
+    assert queue.profiles.read_bytes() == profiles
+    assert [(entry["task_id"], entry["status"]) for entry in queue.report()] == [
+        ("selected", "eligible")
+    ]
+
+
 def test_identical_submit_keeps_one_private_request_without_raw_argv(intake_queue):
     queue = intake_queue
     queue.create_task("selected")
