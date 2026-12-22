@@ -535,33 +535,36 @@ does not install or activate a schedule, resume the scheduled canary lane,
 release existing holds, lift the legacy checkout fence, or change
 publication or merge gates.
 
-**Hand off one recorded approval event (optional).** A trusted operator
-approval recorder can explicitly invoke this hook after durably writing
-one private, immutable event file. The event must be an operator-owned
-regular file (mode `0600`, one hard link) at an absolute canonical path.
-It contains exactly one JSON object with exactly three string fields:
-`type` (literal `zerofactory.native-intake.approved.v1`), `approval`
-(the absolute canonical path to the original approved envelope), and
-`approval_sha256` (64 lowercase hex characters pinning the exact outer
-envelope bytes at approval, not the nomination or the event).
+**Record and hand off one approved envelope (optional).** On the trusted
+operator host, separately review and approve the final envelope and retain
+the SHA-256 of its exact bytes. Running this command is the operator's
+explicit decision to record that approval and attempt one handoff:
 
 ```bash
-python3 -m dispatcher.native_intake_approval_event --event "$event" \
-  --inbox "$inbox" --receipts "$receipts"
+python3 -m dispatcher.native_intake_approval_record --approval ABS \
+  --approval-sha256 HEX --event ABS --inbox ABS --receipts ABS [--wait-seconds N]
 ```
 
-Supply the launcher's existing private inbox and receipt directories
-explicitly, by absolute canonical path. The hook invokes the fixed
-installed launcher at `~/.local/bin/zerofactory-intake-approval-launcher`
-and leaves the event unchanged. After interruption, retry only the same
-event, envelope, pins, inbox, receipts, and options; the launcher checks
-its existing archive and receipt on replay. See the
-[approval event runbook](docs/INTAKE_RUNBOOK.md#hand-off-one-recorded-approval-event).
+Use the previously recorded outer digest, not the nomination digest or a
+fresh digest to accept changed bytes. Use absolute canonical paths and an
+existing operator-owned event parent (mode `0700`) outside the launcher's
+private inbox and receipt directories. The recorder verifies the private
+envelope against the supplied pin and durably records a private sibling
+delivery binding before the private event (both mode `0600`). It replaces
+neither file and then hands the event directly to the existing hook.
+After interruption, retry only the exact command with the same inputs and
+directories; keep both records and the original envelope unchanged. The
+launcher receipt acknowledges verified local packaging; the archive
+preserves the exact offer for replay. The event is not that acknowledgment.
+See the [recorder runbook](docs/INTAKE_RUNBOOK.md#record-and-hand-off-one-approved-envelope)
+for recovery and preparing a fixed launcher wrapper from a clean release
+checkout without installing or activating it.
 
-This hook does not grant approval or subscribe to events. No live recorder
-integration, board trigger, service, timer, or lifecycle automation is
-installed or enabled. Existing holds, the legacy checkout fence, and
-publication and merge gates remain unchanged.
+This one-shot action can produce only a local native package, not approval
+to publish or merge it. It does not scan queues, select nominations, retry
+automatically, advance to another event, activate production intake,
+install a service or timer, release existing holds, lift the legacy
+checkout fence, or change any gate.
 
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
@@ -644,14 +647,9 @@ completing. This is a same-host check, not an external heartbeat: it cannot
 notify during host or user-manager outages, and desktop delivery requires
 a running notification daemon.
 
-**External heartbeat (operator opt-in).** For unattended operation, use a
-separate off-host checker configured to alert when pings stop. Trigger
-`dispatcher.native_intake_heartbeat_ping` only after a successful monitor
-run. It sends one empty HTTPS GET to a URL read from a private credential
-file; it sends no board data. Keep the URL out of command-line arguments
-and logs. The templates in `ops/systemd/user/` are inert until an operator
-installs them. Use the monitor drop-in instead of editing its main unit so
-a monitor upgrade does not remove the heartbeat. See `docs/FLOWS.md`.
+**External heartbeat is deferred.** The local monitor and desktop delivery
+do not provide off-host outage detection. This release does not ship or
+activate an external heartbeat sender or monitor integration.
 
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer

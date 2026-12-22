@@ -409,38 +409,45 @@ This is a one-shot entry point, not schedule installation or activation.
 Existing holds, the legacy checkout fence, and publication and merge gates
 remain unchanged.
 
-**Recorded approval event hook (optional).** After a trusted operator
-approval recorder has durably written the event, it can hand off that
-single event explicitly:
+**Record and hand off one approved envelope (optional).** The trusted
+operator reviews and separately approves the exact final envelope before
+explicitly committing that decision to a private event:
 
 ```bash
-python3 -m dispatcher.native_intake_approval_event --event "$event" \
-  --inbox "$inbox" --receipts "$receipts"
+python3 -m dispatcher.native_intake_approval_record --approval ABS \
+  --approval-sha256 HEX --event ABS --inbox ABS --receipts ABS [--wait-seconds N]
 ```
 
-The event is immutable: keep the operator-owned regular file (mode
-`0600`, one hard link) at its absolute canonical path. It contains
-exactly one JSON object with exactly three string fields: `type`
-(`zerofactory.native-intake.approved.v1`), `approval` (absolute canonical
-path to the approved envelope), and `approval_sha256` (64 lowercase hex
-characters previously recorded for the exact outer envelope bytes). The
-envelope's own `approval_sha256` still pins the original nomination.
+The supplied digest is the previously recorded SHA-256 of the exact outer
+envelope bytes, not the nomination digest. Use absolute canonical paths
+and an existing operator-owned event parent (mode `0700`) outside the
+private inbox and receipt directories. After verifying the private envelope
+against the supplied digest, the recorder durably commits a private sibling
+delivery binding first. It pins the operator, exact event and its path, inbox
+and receipt paths and directory identities, and wait option. The recorder
+then durably writes the unchanged three-field event format. Both files
+are mode `0600` with one hard link; neither write replaces an existing
+file. The recorder delivers the event directly through the
+[existing hook](INTAKE_RUNBOOK.md#hand-off-one-recorded-approval-event),
+which invokes the fixed installed launcher. The launcher's local receipt
+acknowledges verified packaging, and the archived offer supports exact replay;
+the event and binding do not acknowledge completion.
 
-The hook invokes only the fixed installed launcher at
-`~/.local/bin/zerofactory-intake-approval-launcher`. The caller supplies
-the launcher inbox and receipts as absolute canonical paths, not as event
-fields. The hook neither modifies nor consumes the event and does not
-retry for the caller. Retry only with the same event, envelope, pins,
-inbox, receipts, and options. Completion and replay use the launcher's
-existing archive and receipt, not a second event receipt. See the
-[approval event runbook](INTAKE_RUNBOOK.md#hand-off-one-recorded-approval-event).
+If interrupted, repeat only the exact command with the same inputs and
+directories. The recorder can finish from the binding alone or make the
+same safe event durable again and re-deliver it in place. A different or
+unsafe record, or an event without its binding, is preserved and refused.
+Keep both records and the original envelope immutable. See the
+[recorder runbook](INTAKE_RUNBOOK.md#record-and-hand-off-one-approved-envelope)
+for recovery and staged wrapper rendering from a clean release checkout.
 
-The recorder is responsible for separate approval; an event or digest is
-not an authorization mechanism. This is not a general event bus: no live
-producer subscription, board trigger, service, timer, or lifecycle
-automation is installed or enabled. Do not resume production intake,
-release existing holds, lift the legacy checkout fence, publish, merge,
-or change gates as part of wiring this hook.
+This one-shot action can produce only a local native package. A nomination,
+advisory report, digest, or event does not grant approval, and a packaged
+commit does not authorize publication or merge. There is no queue scan,
+automatic retry or backoff, progression to the next event, board trigger,
+live subscription, service, or timer. Do not resume production intake,
+release existing holds, lift the legacy checkout fence, or change gates
+as part of this procedure.
 
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
@@ -525,32 +532,11 @@ notifications are unavailable, fix the desktop session and leave the cursor
 in place for retry, subject to journal retention. A crash
 before saving the cursor can replay a notification. The delivery job also
 checks for missed monitor completions; it cannot detect a stopped host or
-user service manager while either is down. Use an external heartbeat if
-that coverage is required.
+user service manager while either is down.
 
-**External heartbeat (operator opt-in).** Configure a push check on an
-independent host or provider, with a deadline longer than the monitor
-interval plus expected startup and scheduling delays. Route missed-check
-alerts from that provider to an operator. Store its HTTPS ping URL in a
-private file, not in the unit or shell command.
-
-The files in `ops/systemd/user/` are activation templates, not installed
-units. Only after live sending is authorized, stage the trusted sender
-release at `~/.local/state/zerofactory-intake-heartbeat/release` and place
-the URL in `~/.local/state/zerofactory-intake-heartbeat/heartbeat-url`
-as an operator-owned file with mode `0600`. Install the sender service
-and copy the monitor drop-in into
-`~/.config/systemd/user/zerofactory-intake-monitor.service.d/heartbeat.conf`.
-Reload the user manager and verify the monitor's loaded `OnSuccess=`
-points to `zerofactory-intake-heartbeat.service`. Do not edit the monitor's
-main unit or add a heartbeat timer: the drop-in survives replacing the
-main unit, and only monitor completion should trigger a ping.
-
-The ping proves the monitor completed; it does not assert that intake had
-no alerts. If the monitor fails, the host goes down, or the receiver
-cannot be reached, no accepted ping arrives. The off-host checker, not
-the local sender, must alert on silence. No board or task information
-is sent.
+**External heartbeat is deferred.** Off-host outage detection is not part
+of this release. No heartbeat sender, service, or monitor drop-in ships or
+is activated by the local monitoring procedure.
 
 **Single-profile scheduled intake (operator opt-in).**
 

@@ -125,7 +125,7 @@ def _check_recipe(profiles, request):
     return profile
 
 
-def _attempt_result(conn, db, args, request, profile, attempt_path):
+def _attempt_result(conn, db, args, request, profile, attempt_path, *, remaining=None):
     task, name = args.task, args.profile
     observed = status._attempt_status(
         conn, db, {name: (profile, args.profile_digest)}, task, request, attempt_path
@@ -145,8 +145,12 @@ def _attempt_result(conn, db, args, request, profile, attempt_path):
     if job["phase"] == "packaged":
         if not observed["drained"]:
             raise lane.LaneRefused("native package has not recorded a drained receipt")
+        budget = {} if remaining is None else {"remaining": remaining}
         package = verify_package(
-            attempt_path, request["base_sha"], incarnation=job["incarnation"]
+            attempt_path,
+            request["base_sha"],
+            incarnation=job["incarnation"],
+            **budget,
         )
         return {"task_id": task, "status": "packaged", "drained": True, **package}
     if phase in {"enrolled", "starting", "running"}:
@@ -240,7 +244,9 @@ def _advance(
             with consumer._directory(
                 attempt_path, private=True, at=attempts
             ) as attempt:
-                result = _attempt_result(conn, db, args, request, recipe, attempt_path)
+                result = _attempt_result(
+                    conn, db, args, request, recipe, attempt_path, remaining=remaining
+                )
                 consumer._check_directory(attempt_path, attempt, private=True)
             return intent, False, result
 
@@ -351,6 +357,12 @@ def _advance(
                     expected_request=request,
                     checkpoint=checkpoint,
                 )
+            else:
+                # The final name can be visible after an interruption before
+                # the queue sync. Make it durable before allowing reservation.
+                if checkpoint is not None:
+                    checkpoint()
+                os.fsync(pending)
             pin.check(args.db)
             entries()
     finally:

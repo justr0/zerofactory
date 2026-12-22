@@ -1,15 +1,16 @@
-"""Verify the local artifact of a drained native intake attempt without writes."""
+"""Verify the artifact of a drained native intake attempt without writing to it."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
+import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from time import monotonic
 
 from native_pipeline import PACKAGE_BUNDLE_NAME
 
@@ -26,6 +27,9 @@ from .native_intake_queue import _unique_object
 _SHA = re.compile(r"[0-9a-f]{40}")
 _INCARNATION = re.compile(r"[0-9a-f]{32}")
 _EXPORT = re.compile(rb"([0-9a-f]{40}) HEAD\n")
+
+# Do not let TMPDIR redirect scratch writes into operational state.
+_SCRATCH_ROOT = Path("/tmp")
 
 
 def _stamp(info):
@@ -57,7 +61,7 @@ def _checked_file(directory, name, *, private=False):
             raise lane.LaneRefused(f"unsafe native package file: {name}")
         if private:
             lane._pins._private_file(fd)
-        yield file, info.st_size
+        yield file
         current = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if _stamp(info) != _stamp(current):
             raise lane.LaneRefused(
@@ -76,7 +80,7 @@ def _require_absent(directory, *names):
         )
 
 
-def _bundle_head(file, size, base):
+def _bundle_head(file, base):
     version = file.readline(32)
     if version == b"# v3 git bundle\n":
         if file.readline(64) != b"@object-format=sha1\n":
@@ -95,50 +99,95 @@ def _bundle_head(file, size, base):
             "native package bundle must declare only the exact base and HEAD"
         )
 
-    # Git's bundle verify checks the header and prerequisites, not the payload.
-    # Check the pack framing and trailer without importing any objects.
-    pack_size = size - file.tell() - 20
-    header = file.read(12)
-    if (
-        pack_size <= 12
-        or len(header) != 12
-        or header[:8] not in (b"PACK\x00\x00\x00\x02", b"PACK\x00\x00\x00\x03")
-        or header[8:] == b"\0" * 4
-    ):
-        raise lane.LaneRefused("invalid native package bundle pack header")
-    digest = hashlib.sha1(header, usedforsecurity=False)
-    remaining = pack_size - len(header)
-    while remaining:
-        chunk = file.read(min(remaining, 1024 * 1024))
-        if not chunk:
-            raise lane.LaneRefused("truncated native package bundle")
-        digest.update(chunk)
-        remaining -= len(chunk)
-    if file.read(20) != digest.digest():
-        raise lane.LaneRefused("native package bundle pack checksum does not match")
     return export[1]
 
 
-def _git(workspace, git_dir, objects, *args, bundle_fd=None):
-    pinned = (workspace, git_dir, objects)
+def _git(
+    *args,
+    cwd,
+    remaining,
+    inherited=(),
+    objects=None,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    input=None,
+):
+    env = {**_GIT_ENV, "GIT_GRAFT_FILE": "/dev/null"}
+    if objects is not None:
+        env["GIT_OBJECT_DIRECTORY"] = f"/proc/self/fd/{objects}"
+        inherited = (*inherited, objects)
     return subprocess.run(
-        [*_GIT, "--bare", f"--git-dir=/proc/self/fd/{git_dir}", *args],
-        cwd=f"/proc/self/fd/{workspace}",
-        env={
-            **_GIT_ENV,
-            "GIT_GRAFT_FILE": "/dev/null",
-            "GIT_OBJECT_DIRECTORY": f"/proc/self/fd/{objects}",
-        },
-        pass_fds=pinned if bundle_fd is None else (*pinned, bundle_fd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        [*_GIT, *args],
+        cwd=cwd,
+        env=env,
+        pass_fds=inherited,
+        stdin=stdin if input is None else None,
+        input=input,
+        stdout=stdout,
         stderr=subprocess.DEVNULL,
-        timeout=30,
+        timeout=remaining(),
         check=True,
     ).stdout
 
 
-def verify_package(attempt_path: Path, base_sha: str, *, incarnation: str) -> dict:
+def _verify_pack(bundle, head, base, objects_fd, scratch_root, remaining):
+    with tempfile.TemporaryDirectory(
+        prefix="zerofactory-native-intake-package-", dir=scratch_root
+    ) as scratch:
+        _git(
+            "init",
+            "--bare",
+            "--object-format=sha1",
+            "--template=",
+            cwd=scratch,
+            remaining=remaining,
+        )
+
+        def git(*args, **kwargs):
+            return _git(
+                "--bare",
+                f"--git-dir={scratch}",
+                *args,
+                cwd=scratch,
+                remaining=remaining,
+                **kwargs,
+            )
+
+        # Stream the exact base graph to scratch. Without --stdout, Git
+        # creates its temporary pack inside the source object directory.
+        with tempfile.TemporaryFile(dir=scratch) as base_pack:
+            git(
+                "-c",
+                "core.commitGraph=false",
+                "pack-objects",
+                "--stdout",
+                "--revs",
+                "--no-use-bitmap-index",
+                objects=objects_fd,
+                input=base + b"\n",
+                stdout=base_pack,
+            )
+            base_pack.seek(0)
+            git("index-pack", "--stdin", stdin=base_pack)
+        # Align the descriptor itself after buffered header reads. Reading the
+        # original regular file lets index-pack check both checksum and exact EOF.
+        os.lseek(bundle.fileno(), bundle.tell(), os.SEEK_SET)
+        git("index-pack", "--stdin", "--fix-thin", "--strict", stdin=bundle)
+
+        head_sha = head.decode("ascii")
+        if (
+            git("rev-list", "--parents", "-n", "1", head_sha)
+            != head + b" " + base + b"\n"
+        ):
+            raise lane.LaneRefused(
+                "native package commit must have the exact base as its sole parent"
+            )
+        git("rev-list", "--objects", "--quiet", head_sha)
+
+
+def verify_package(
+    attempt_path: Path, base_sha: str, *, incarnation: str, remaining=None
+) -> dict:
     """Return the exact commit and bundle for this recorded packaged incarnation."""
     if not isinstance(base_sha, str) or not _SHA.fullmatch(base_sha):
         raise lane.LaneRefused("invalid native package base SHA")
@@ -157,7 +206,7 @@ def verify_package(attempt_path: Path, base_sha: str, *, incarnation: str) -> di
             attempt_fd = directory(attempt_path, private=True)
             job_fd = directory(job, private=True, at=attempt_fd)
             state_fd = directory(job / "state", private=True, at=job_fd)
-            receipt, _ = stack.enter_context(
+            receipt = stack.enter_context(
                 _checked_file(state_fd, "pipeline.json", private=True)
             )
             raw = receipt.read(4097)
@@ -186,37 +235,40 @@ def verify_package(attempt_path: Path, base_sha: str, *, incarnation: str) -> di
             _require_absent(info_fd, "alternates", "http-alternates")
             stack.enter_context(_checked_file(git_fd, "HEAD"))
             stack.enter_context(_checked_file(git_fd, "config"))
-            _check_seed_config(git_fd)
+            deadline = monotonic() + 30
 
-            bundle, size = stack.enter_context(
-                _checked_file(git_fd, PACKAGE_BUNDLE_NAME)
-            )
-            head = _bundle_head(bundle, size, base)
-            bundle_fd = bundle.fileno()
-            bundle_ref = f"/proc/self/fd/{bundle_fd}"
+            def git_remaining():
+                seconds = deadline - monotonic()
+                if remaining is not None:
+                    seconds = min(seconds, remaining())
+                if seconds <= 0:
+                    raise lane.LaneRefused("native package Git verification timed out")
+                return seconds
 
-            def git(*args, bundle_fd=None):
-                return _git(
-                    workspace_fd, git_fd, objects_fd, *args, bundle_fd=bundle_fd
-                )
-
-            git("bundle", "verify", bundle_ref, bundle_fd=bundle_fd)
+            _check_seed_config(git_fd, remaining=git_remaining)
+            bundle = stack.enter_context(_checked_file(git_fd, PACKAGE_BUNDLE_NAME))
+            head = _bundle_head(bundle, base)
             if (
-                git("bundle", "list-heads", bundle_ref, bundle_fd=bundle_fd)
-                != head + b" HEAD\n"
-                or git("rev-parse", "--verify", "HEAD") != head + b"\n"
+                _git(
+                    "--bare",
+                    f"--git-dir=/proc/self/fd/{git_fd}",
+                    "rev-parse",
+                    "--verify",
+                    "HEAD",
+                    cwd=f"/proc/self/fd/{workspace_fd}",
+                    remaining=git_remaining,
+                    inherited=(workspace_fd, git_fd),
+                    objects=objects_fd,
+                )
+                != head + b"\n"
             ):
                 raise lane.LaneRefused(
                     "native package bundle must export the checkout HEAD alone"
                 )
-            if (
-                git("cat-file", "-t", base_sha) != b"commit\n"
-                or git("rev-list", "--parents", "-n", "1", head.decode("ascii"))
-                != head + b" " + base + b"\n"
-            ):
-                raise lane.LaneRefused(
-                    "native package commit must have the exact base as its sole parent"
-                )
+            scratch_root = _SCRATCH_ROOT.resolve(strict=True)
+            if scratch_root.is_relative_to(attempt_path):
+                raise lane.LaneRefused("scratch directory must be outside the attempt")
+            _verify_pack(bundle, head, base, objects_fd, scratch_root, git_remaining)
     except lane.LaneRefused:
         raise
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:

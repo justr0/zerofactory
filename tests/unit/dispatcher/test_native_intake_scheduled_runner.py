@@ -423,6 +423,66 @@ def test_receipt_must_match_exact_approval_and_cannot_override_active_pin(
         assert not inbox.handoff.attempt.exists()
 
 
+@pytest.mark.parametrize("recorded", [False, True], ids=["new-receipt", "recovery"])
+def test_scheduled_requires_payload_to_supply_advertised_head(inbox, recorded):
+    approval = inbox.stage()
+    assert inbox.success() == {"task_id": _TASK, "status": "enrolled"}
+    head, bundle = inbox.package()
+    intact = bundle.read_bytes()
+    receipt = inbox.receipt_for(approval)
+    previous = None
+    if recorded:
+        assert inbox.success()["commit"] == head
+        # Reproduce a receipt synced before active.json was removed.
+        inbox.active.touch(mode=0o600)
+        inbox.active.write_bytes(approval)
+        previous = _record(receipt)
+    active = _record(inbox.active)
+    board = inbox.pilot.snapshot()
+
+    # Both bundles have the same prerequisite. Keep the original advertised
+    # HEAD and substitute a complete, Git-generated pack for a sibling commit.
+    sibling = inbox.path.parent / "sibling"
+    _git(sibling.parent, "clone", "--no-local", str(inbox.pilot.seed), str(sibling))
+    (sibling / "README.md").write_text("another change\n", encoding="utf-8")
+    _git(
+        sibling,
+        "-c",
+        "user.name=Packager",
+        "-c",
+        "user.email=packager@example.invalid",
+        "commit",
+        "-am",
+        "Sibling build",
+    )
+    other = sibling / ".git" / PACKAGE_BUNDLE_NAME
+    _git(sibling, "bundle", "create", str(other), "HEAD^..HEAD")
+    header, separator, _ = intact.partition(b"\n\n")
+    wrong_payload = other.read_bytes().partition(b"\n\n")[2]
+    bundle.write_bytes(header + separator + wrong_payload)
+    # Header verification alone still passes, and checkout HEAD still exists.
+    _git(sibling, "bundle", "verify", str(bundle))
+
+    inbox.refusal()
+
+    assert _record(inbox.active) == active
+    assert inbox.pilot.snapshot() == board
+    if recorded:
+        assert _record(receipt) == previous
+    else:
+        assert not list(inbox.receipts.iterdir())
+
+    bundle.write_bytes(intact)
+    result = inbox.success()
+    if recorded:
+        assert result == {"task_id": _TASK, "status": "already-recorded"}
+        assert _record(receipt) == previous
+    else:
+        assert (result["status"], result["commit"]) == ("packaged", head)
+        assert json.loads(receipt.read_bytes())["commit"] == head
+    assert not inbox.active.exists()
+
+
 def test_exit_before_receipt_write_leaves_pin_and_only_same_offer_can_complete(inbox):
     approval = inbox.stage()
     assert inbox.success() == {"task_id": _TASK, "status": "enrolled"}

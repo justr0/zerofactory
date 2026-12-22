@@ -8,9 +8,9 @@ The scheduled consumer takes at most one eligible explicit request per pass;
 it does not sweep existing holds. That consumer is separate from board
 nominations and never consumes their inbox. The optional manual consumer,
 one-shot scheduled runner, and approved-envelope launcher use a separate
-approved-offer inbox. The recorded approval event hook calls the installed
-launcher explicitly. None authorizes resuming production intake or enabling
-a timer.
+approved-offer inbox. The optional recorder hands one explicitly approved
+envelope to the installed launcher through the recorded approval event
+hook. None authorizes resuming production intake or enabling a timer.
 
 ## Capture a board nomination
 
@@ -48,7 +48,7 @@ original nomination, recipe, base, and private state, then follow the
 [manual intake inbox procedure](#run-one-approved-inbox-handoff),
 the [one-shot scheduled runner](#run-one-approved-inbox-offer-automatically),
 the [approved-envelope launcher](#launch-intake-for-one-approved-envelope)
-(including its [recorded approval event hook](#hand-off-one-recorded-approval-event)),
+(including the [explicit approval recorder](#record-and-hand-off-one-approved-envelope)),
 the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
 [direct runner procedure](#run-one-restart-safe-handoff). A nomination
 or a passing advisory report is not execution, publication, or merge approval.
@@ -339,14 +339,104 @@ lane, release existing holds, lift the legacy checkout fence, or change
 publication and merge gates. The manual and scheduled commands above
 remain available for their own procedures.
 
+## Record and hand off one approved envelope
+
+Use this one-shot command on the trusted operator host. Before invoking it,
+review and separately approve the original nomination, task creation,
+profile and base, private state, and final envelope as described in the
+[approved-envelope launcher procedure](#launch-intake-for-one-approved-envelope).
+Record the SHA-256 of the exact final outer envelope bytes at approval.
+Do not construct the command with a newly computed digest to accept an
+edited envelope. The inner `approval_sha256` field still pins the original
+nomination. A board nomination, advisory report, or digest is not approval.
+
+The command is the trusted operator's explicit decision to commit that
+approval to an event and hand it off for **local native packaging only**.
+Run it from the trusted environment that provides the dispatcher module
+and the fixed, already installed launcher:
+
+```bash
+python3 -m dispatcher.native_intake_approval_record --approval "$approval" \
+  --approval-sha256 "$approved_envelope_sha256" --event "$event" \
+  --inbox "$inbox" --receipts "$receipts"
+```
+
+Use absolute canonical paths without symlinks or aliases. The envelope must
+be an operator-owned regular file (mode `0600`, one hard link). Choose an
+event path outside the inbox and receipts, in an existing operator-owned
+directory with mode `0700`. Use the launcher's existing private inbox and
+receipt directories: they must be disjoint and on the same filesystem mount.
+The recorder checks these requirements and verifies the private envelope
+against the supplied outer digest before recording anything. The launcher
+still validates the contents of the envelope; recording is not evidence
+that the launcher accepted the offer. The recorder first durably creates
+a private delivery binding alongside the event
+(`<event filename>.binding.json`). The binding pins the effective
+operator, the exact event and its path, the inbox and
+receipt paths and directory identities, and the chosen wait option or its
+omission. It then durably creates the event using the unchanged three-field
+format below and invokes the [existing event hook](#hand-off-one-recorded-approval-event)
+directly. Both records are mode `0600` with one hard link, and neither
+write replaces an existing file. The launcher supplies the output and exit
+status; optional `--wait-seconds N` accepts an integer from 1 to 300 and
+defaults to 120 seconds if omitted.
+
+If interrupted, repeat **only the exact command** as the same operator with
+the same paths, original directories, pins, options, and immutable envelope.
+A binding without an event lets the recorder finish recording and deliver
+the event. When both matching records exist, the recorder makes them
+durable again and re-delivers the same event in place without rewriting
+either. It refuses an event without its binding or any different or unsafe
+record and leaves them untouched. Do not edit, replace, rename, or remove
+either record to bypass a refusal. If the launcher has already started,
+apply its preservation and replay rules. The launcher's private local
+receipt is the durable acknowledgment of verified local packaging; the
+archived envelope preserves the exact acknowledged offer for replay. The
+event and its binding are not completion receipts.
+
+There is no queue scan, automatic selection, retry or backoff, progression
+to another event, board trigger, or live subscription. Use disposable
+inputs and launcher state for verification. Do not install or activate a
+timer or service, start production intake, or restart a running component
+for this procedure. Any future rollout or needed restart belongs to a
+separately authorized managed release. Existing holds, the legacy checkout
+fence, and publication and merge gates remain unchanged. A verified local
+commit does not authorize the next gate.
+
+### Prepare the fixed launcher wrapper without installing it
+
+The recorder and event hook expect the launcher at
+`~/.local/bin/zerofactory-intake-approval-launcher`. From a clean trusted
+release checkout, use the tracked renderer to prepare its wrapper. Set
+`release_tree` to the approved, existing absolute canonical release
+directory containing `plugin.yaml` and
+`dispatcher/native_intake_approval_launcher.py`. Render to a fresh staging
+file, never to the installed launcher:
+
+```bash
+staged_launcher=$(mktemp) &&
+  ops/bin/render-native-intake-approval-launcher "$release_tree" > "$staged_launcher" &&
+  chmod 0700 "$staged_launcher"
+```
+
+Inspect the staged wrapper before any installation. The renderer only emits
+a Bash wrapper; it does not run the launcher or touch systemd. The wrapper
+runs the launcher module from the named release using the dedicated
+`~/.local/share/zerofactory/runtime/venv/bin/python3` and a minimal
+environment (`HOME` and `PATH=/usr/bin`). Keep the installed wrapper and its
+release intact when preparing the candidate. Any replacement requires a
+separately authorized managed release; retain the prior wrapper and its
+target release for rollback. Rendering, reviewing, or installing the
+wrapper does not implicitly activate anything.
+
 ## Hand off one recorded approval event
 
-Use this opt-in hook on the trusted operator host only after a trusted
-operator approval recorder has separately approved one exact envelope
-and durably recorded the event. The hook is not an approval source or an
-authorization mechanism: the recorder is responsible for enforcing the
-approval decision before invoking it. Do not pass events from board
-nominations, advisory reports, or other untrusted sources.
+This lower-level hook remains available on the trusted operator host for
+an event already durably recorded under a separate operator approval. To
+record an approval and hand off in a single operator action, use the
+[recorder above](#record-and-hand-off-one-approved-envelope). The hook is
+not an approval source or an authorization mechanism. Do not pass events
+from board nominations, advisory reports, or other untrusted sources.
 
 Keep the event outside the launcher's inbox and receipt directories.
 Use an operator-owned regular file with mode `0600` and exactly one hard

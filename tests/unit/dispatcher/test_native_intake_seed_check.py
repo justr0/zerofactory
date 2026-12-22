@@ -102,6 +102,22 @@ def test_rotated_seed_transfers_a_pinned_ancestor(
     assert _snapshot(seed) == before
 
 
+def test_shallow_seed_is_refused_even_when_its_tip_is_pinned(
+    tmp_path, capsys, git_repo, scratch_root
+):
+    _git(git_repo, "commit", "--allow-empty", "-m", "make a shallow boundary")
+    seed = tmp_path / "shallow-seed"
+    _git(tmp_path, "clone", "--no-local", "--depth=1", str(git_repo), str(seed))
+    assert _git(seed, "rev-parse", "--is-shallow-repository") == "true"
+    profiles = tmp_path / "private-profiles.json"
+    digest = _write_profile(profiles, _git(seed, "rev-parse", "HEAD"))
+    before = _snapshot(seed)
+
+    assert seed_check.main(_argv(seed, profiles, digest)) == 1
+    _assert_refused(capsys, "offline Git could not clone pinned seed")
+    assert _snapshot(seed) == before
+
+
 def test_old_seed_does_not_transfer_the_rotated_pin(
     tmp_path, capsys, seed_rotation, scratch_root
 ):

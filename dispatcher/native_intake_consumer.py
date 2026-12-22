@@ -150,6 +150,7 @@ def _clone(seed: Path, attempt_fd: int, profile: dict, *, remaining=None) -> Non
             "clone pinned seed",
             "clone",
             "--no-local",
+            "--reject-shallow",
             "--no-checkout",
             "--no-recurse-submodules",
             "--template=",

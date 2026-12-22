@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import closing
 
@@ -291,6 +292,45 @@ def test_crash_at_submit_boundary_recovers_exact_intent(pilot, monkeypatch, cras
         ("status_change", "todo -> blocked"),
     ]
     assert pilot.sql("SELECT task_id FROM native_jobs") == [(_TASK,)]
+
+
+def test_recovered_request_requires_queue_sync_before_reservation(pilot, monkeypatch):
+    queue_identity = pilot.queue.stat()
+    fsync = os.fsync
+
+    def fail_queue_sync(fd):
+        if os.path.samestat(os.fstat(fd), queue_identity):
+            raise OSError(errno.EIO, "pending queue sync failed")
+        fsync(fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", fail_queue_sync)
+        # The first failed sync leaves the final request name visible, like an
+        # interruption between linking the request and syncing the directory.
+        status, output = pilot.run()
+        assert (status, output.out) == (1, "")
+        assert "pending queue sync failed" in output.err
+        pilot.assert_no_attempt()
+        assert pilot.sql("SELECT status, assignee FROM tasks") == [
+            ("blocked", "human"),
+        ]
+        board = pilot.snapshot()
+        saved = pilot.saved.read_bytes()
+        saved_inode = pilot.saved.stat().st_ino
+        intent = pilot.intent.read_bytes()
+
+        status, output = pilot.run()
+        assert (status, output.out) == (1, "")
+        assert "pending queue sync failed" in output.err
+        pilot.assert_no_attempt()
+        assert pilot.snapshot() == board
+        assert pilot.saved.read_bytes() == saved
+        assert pilot.saved.stat().st_ino == saved_inode
+        assert pilot.intent.read_bytes() == intent
+
+    pilot.success("enrolled")
+    assert pilot.enrolls == [_TASK]
+    assert pilot.saved.stat().st_ino == saved_inode
 
 
 def test_runner_rejects_unrelated_queue_file_after_submit(pilot, monkeypatch):
