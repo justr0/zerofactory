@@ -42,6 +42,7 @@ class _ReceiptAction:
 _PrepareReceipt = Callable[
     [bytes, _ApprovalArgs, bool, Callable[[], None]], _ReceiptAction
 ]
+_CheckOffer = Callable[[bytes, os.stat_result, os.stat_result | None], None]
 
 
 class _InboxBusy(LaneRefused):
@@ -148,7 +149,13 @@ def _drained_package(result: dict) -> bool:
 
 
 def _advance_locked(
-    inbox: Path, directory: int, *, prepare_receipt: _PrepareReceipt | None = None
+    inbox: Path,
+    directory: int,
+    *,
+    prepare_receipt: _PrepareReceipt | None = None,
+    check_offer: _CheckOffer | None = None,
+    checkpoint: Callable[[], None] | None = None,
+    remaining: Callable[[], float] | None = None,
 ) -> dict:
     with ExitStack() as stack:
 
@@ -182,11 +189,18 @@ def _advance_locked(
                 content, current = _read_entry(directory, name, fd)
                 if content != expected or _version(info) != _version(current):
                     raise LaneRefused(f"{name} changed in the inbox")
+            if check_offer is not None:
+                active = snapshots.get(_ACTIVE)
+                check_offer(
+                    approval, snapshots[_APPROVAL][2], active[2] if active else None
+                )
             if entries() != snapshots.keys():
                 raise LaneRefused("inbox entries changed")
             for name, (_, _, info) in snapshots.items():
                 _check_entry(directory, name, info)
             consumer._check_directory(inbox, directory, private=True)
+            if checkpoint is not None:
+                checkpoint()
 
         approval = load(_APPROVAL)
         if _ACTIVE in names and load(_ACTIVE) != approval:
@@ -206,7 +220,12 @@ def _advance_locked(
                 raise LaneRefused("active.json does not match approval.json")
 
         check()
-        if action is not None and action.verify_only:
+        verify_only = action is not None and action.verify_only
+        if checkpoint is not None:
+            result = handoff._advance(
+                *args, verify_only=verify_only, checkpoint=check, remaining=remaining
+            )
+        elif verify_only:
             result = handoff._advance(*args, verify_only=True)
         else:
             result = handoff.advance(*args)

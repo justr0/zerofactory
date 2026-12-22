@@ -365,6 +365,44 @@ The command does not install or activate a schedule, release existing
 holds, lift the legacy checkout fence, publish, merge, or change any
 approval gate.
 
+**Approval-event launcher (optional).** An operator or external caller can
+name one separately approved envelope:
+
+```bash
+python3 -m dispatcher.native_intake_approval_launcher --approval ABS \
+  --approval-sha256 HEX --inbox ABS --receipts ABS [--wait-seconds N]
+```
+
+The input is an operator-owned regular file (mode `0600`, one hard link)
+outside the two disjoint, existing operator-owned directories (mode `0700`).
+Both directories must be on the same filesystem mount. Use absolute canonical
+paths. The separately supplied CLI digest pins the exact envelope bytes;
+the envelope's `approval_sha256` field pins the exact original nomination
+bytes. The launcher cannot create an approval and
+does not scan the board, nominations, or queues for candidates.
+
+Under the shared nonblocking inbox lock, it stages only the exact approved
+bytes and uses the same scheduled runner as above. A concurrent trigger
+returns `busy` without acting. It follows only this offer through `enrolled`,
+`starting`, and `running`, for 120 seconds by default (integer 1–300).
+The observation limit does not interrupt an in-flight operation. Timeout or
+refusal exits nonzero with a diagnostic and preserves any staged offer and
+pin without stopping a worker or switching offers. Retry the exact same
+inputs to resume after a timeout or interruption. For verified `packaged`
+with `drained: true` or a valid `already-recorded`, it atomically moves only
+the exact staged offer without replacing an existing file, after the receipt
+is durable and the active pin is gone. It archives the offer as
+`<approval-sha256>.approval` beside `<approval-sha256>.json` in the receipt
+directory and keeps the original envelope. Replay after retirement requires
+an empty inbox and validates the archive and receipt without restaging.
+With an archive and a nonempty inbox, the launcher refuses and preserves
+both. Neither replay starts another attempt or creates a second receipt.
+
+See the [approval launcher runbook](INTAKE_RUNBOOK.md#launch-intake-for-one-approved-envelope).
+This is a one-shot entry point, not schedule installation or activation.
+Existing holds, the legacy checkout fence, and publication and merge gates
+remain unchanged.
+
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 pins the original card creation and exact recipe to its private state. It may resume

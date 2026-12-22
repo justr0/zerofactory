@@ -53,6 +53,9 @@ def _prepare_receipt(
     args: manual._ApprovalArgs,
     active: bool,
     check_approval: Callable[[], None],
+    *,
+    bind_receipt: Callable[[os.stat_result], None] | None = None,
+    begin_completion: Callable[[], None] | None = None,
 ) -> manual._ReceiptAction:
     db, profiles, seed, nomination, state_root, nomination_digest = args
     paths = (inbox, db, profiles, seed, nomination, state_root)
@@ -98,7 +101,12 @@ def _prepare_receipt(
         def check_recorded() -> None:
             check()
             manual._check_entry(directory, name, info, location=_LOCATION)
+            if bind_receipt is not None:
+                bind_receipt(info)
 
+        if not active and begin_completion is not None:
+            check_recorded()
+            begin_completion()
         # A previous invocation may have linked the file before its directory sync.
         os.fsync(directory)
         check_recorded()
@@ -118,6 +126,8 @@ def _prepare_receipt(
                     "preserve active.json"
                 )
             check_recorded()
+            if begin_completion is not None:
+                begin_completion()
             return recorded
 
         return manual._ReceiptAction(finish=recover, verify_only=True)
@@ -142,6 +152,8 @@ def _prepare_receipt(
             if _approved_subject(nomination, nomination_digest) != (task, base):
                 raise LaneRefused("verified package does not match the exact approval")
             check()
+            if begin_completion is not None:
+                begin_completion()
 
         try:
             linked = handoff._pin_approval(
@@ -151,8 +163,49 @@ def _prepare_receipt(
             raise LaneRefused("completion receipt appeared while recording") from None
         check()
         manual._check_entry(directory, name, linked, location=_LOCATION)
+        if bind_receipt is not None:
+            bind_receipt(linked)
 
     return manual._ReceiptAction(finish=finish)
+
+
+def _advance_locked(
+    inbox: Path,
+    inbox_fd: int,
+    receipts: Path,
+    directory: int,
+    *,
+    check_offer: manual._CheckOffer | None = None,
+    checkpoint: Callable[[], None] | None = None,
+    remaining: Callable[[], float] | None = None,
+    bind_receipt: Callable[[os.stat_result], None] | None = None,
+    begin_completion: Callable[[], None] | None = None,
+) -> dict:
+    _check_receipts(directory, receipts, (inbox,))
+    with ExitStack() as stack:
+
+        def prepare(approval, args, active, check):
+            return _prepare_receipt(
+                stack,
+                directory,
+                receipts,
+                inbox,
+                approval,
+                args,
+                active,
+                check,
+                bind_receipt=bind_receipt,
+                begin_completion=begin_completion,
+            )
+
+        return manual._advance_locked(
+            inbox,
+            inbox_fd,
+            prepare_receipt=prepare,
+            check_offer=check_offer,
+            checkpoint=checkpoint,
+            remaining=remaining,
+        )
 
 
 def advance(inbox: Path, receipts: Path) -> dict:
@@ -165,14 +218,7 @@ def advance(inbox: Path, receipts: Path) -> dict:
         directory = stack.enter_context(
             queue._private_path(receipts, directory=True, label="receipt directory")
         )
-        _check_receipts(directory, receipts, (inbox,))
-
-        def prepare(approval, args, active, check):
-            return _prepare_receipt(
-                stack, directory, receipts, inbox, approval, args, active, check
-            )
-
-        return manual._advance_locked(inbox, inbox_fd, prepare_receipt=prepare)
+        return _advance_locked(inbox, inbox_fd, receipts, directory)
 
 
 def main(argv: list[str] | None = None) -> int:

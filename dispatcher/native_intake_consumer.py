@@ -80,8 +80,11 @@ def _directory(path: Path, *, private: bool, at: int | None = None):
         os.close(fd)
 
 
-def _git(cwd: int, operation: str, *args: str, inherited=(), allow_file=False) -> bytes:
+def _git(
+    cwd: int, operation: str, *args: str, inherited=(), allow_file=False, remaining=None
+) -> bytes:
     env = {**_GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"} if allow_file else _GIT_ENV
+    timeout = 30 if remaining is None else min(30, remaining())
     try:
         return subprocess.run(
             [*_GIT, *args],
@@ -91,14 +94,14 @@ def _git(cwd: int, operation: str, *args: str, inherited=(), allow_file=False) -
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=30,
+            timeout=timeout,
             check=True,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         raise _Refused(f"offline Git could not {operation}") from None
 
 
-def _check_seed_config(git_dir: int) -> None:
+def _check_seed_config(git_dir: int, *, remaining=None) -> None:
     fd = os.open("config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=git_dir)
     try:
         info = os.fstat(fd)
@@ -119,6 +122,7 @@ def _check_seed_config(git_dir: int) -> None:
             "--null",
             "--list",
             inherited=(fd,),
+            remaining=remaining,
         )
         if any(
             key.startswith((b"include.", b"includeif.", b"uploadpack.", b"extensions."))
@@ -130,13 +134,13 @@ def _check_seed_config(git_dir: int) -> None:
         os.close(fd)
 
 
-def _clone(seed: Path, attempt_fd: int, profile: dict) -> None:
+def _clone(seed: Path, attempt_fd: int, profile: dict, *, remaining=None) -> None:
     with (
         _directory(seed, private=False) as seed_fd,
         _directory(seed / ".git", private=False, at=seed_fd) as git_dir,
     ):
         lane._ordinary_workspace(seed)
-        _check_seed_config(git_dir)
+        _check_seed_config(git_dir, remaining=remaining)
         # The local upload-pack follows the inherited Git directory fd, not
         # the seed pathname, and sends an independent pack to the fresh clone.
         _git(
@@ -152,10 +156,18 @@ def _clone(seed: Path, attempt_fd: int, profile: dict) -> None:
             "checkout",
             inherited=(git_dir,),
             allow_file=True,
+            remaining=remaining,
         )
     base = profile["base_sha"]
     kind = _git(
-        attempt_fd, "inspect pinned base", "-C", "checkout", "cat-file", "-t", base
+        attempt_fd,
+        "inspect pinned base",
+        "-C",
+        "checkout",
+        "cat-file",
+        "-t",
+        base,
+        remaining=remaining,
     )
     if kind != b"commit\n":
         raise _Refused("pinned base is not a commit")
@@ -169,6 +181,7 @@ def _clone(seed: Path, attempt_fd: int, profile: dict) -> None:
         "--no-recurse-submodules",
         base,
         "--",
+        remaining=remaining,
     )
     _git(
         attempt_fd,
@@ -181,6 +194,7 @@ def _clone(seed: Path, attempt_fd: int, profile: dict) -> None:
         "--",
         "remote.origin.url",
         profile["git_url"],
+        remaining=remaining,
     )
 
 
@@ -200,6 +214,7 @@ def _reserve(
     profiles,
     *,
     expected_request=None,
+    checkpoint=None,
 ):
     profile_filename = (
         args.profiles.name if args.profiles.parent == args.queue else None
@@ -243,6 +258,8 @@ def _reserve(
         _check_directory(args.queue, directory, private=True)
         _check_directory(args.attempts, attempts, private=True)
         pin.check(args.db)
+        if checkpoint is not None:
+            checkpoint()
         try:
             os.mkdir(task, mode=0o700, dir_fd=attempts)
         except FileExistsError:
@@ -259,11 +276,28 @@ def _reserve(
 
 
 def _enroll(
-    args, attempts, task, request, profile, profiles, pin, *, check_request=None
+    args,
+    attempts,
+    task,
+    request,
+    profile,
+    profiles,
+    pin,
+    *,
+    check_request=None,
+    checkpoint=None,
+    remaining=None,
 ):
     attempt_path = args.attempts / task
     with _directory(attempt_path, private=True, at=attempts) as attempt_fd:
-        _clone(args.seed, attempt_fd, profile)
+        if checkpoint is not None:
+            checkpoint()
+        if remaining is None:
+            _clone(args.seed, attempt_fd, profile)
+        else:
+            _clone(args.seed, attempt_fd, profile, remaining=remaining)
+        if checkpoint is not None:
+            checkpoint()
         os.mkdir("job", mode=0o700, dir_fd=attempt_fd)
         os.fsync(attempt_fd)
         workspace = attempt_path / "checkout"
@@ -288,6 +322,8 @@ def _enroll(
                 check_paths()
 
             check_paths()
+            if checkpoint is not None:
+                checkpoint()
             result = _intake(
                 argparse.Namespace(
                     db=args.db,
@@ -308,7 +344,14 @@ def _enroll(
     }
 
 
-def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
+def _consume(
+    args,
+    *,
+    expected_request=None,
+    expected_paths=None,
+    checkpoint=None,
+    remaining=None,
+) -> dict:
     uri = args.db.as_uri() + "?mode=ro"
     with (
         _directory(args.attempts, private=True) as attempts,
@@ -326,7 +369,16 @@ def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
                 ):
                     raise _Refused("intake queue or attempts identity changed")
 
-        fcntl.flock(directory, fcntl.LOCK_SH)
+        flags = fcntl.LOCK_SH
+        if checkpoint is not None:
+            checkpoint()
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(directory, flags)
+        except BlockingIOError:
+            if checkpoint is None:
+                raise
+            raise _Refused("approved intake queue is busy") from None
         _check_directory(args.queue, directory, private=True)
         check_expected_paths()
         profiles = queue._profiles(args.profiles)
@@ -348,6 +400,7 @@ def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
             db_identity,
             profiles,
             expected_request=expected_request,
+            checkpoint=checkpoint,
         )
         # Retain pathname continuity, but drop the read transaction before
         # native intake opens its own writer connection.
@@ -370,6 +423,8 @@ def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
                     raise _Refused("selected request differs from the expected request")
                 queue._exact_saved_request(directory, request, required=True)
                 _check_request_hold(args, directory, conn, request)
+            if checkpoint is not None:
+                checkpoint()
 
         try:
             return _enroll(
@@ -381,6 +436,8 @@ def _consume(args, *, expected_request=None, expected_paths=None) -> dict:
                 profiles,
                 pin,
                 check_request=check_request if exact else None,
+                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+                **({"remaining": remaining} if remaining is not None else {}),
             )
         except _Refused as error:
             raise _Refused(f"task {task}: {error}; reservation retained") from None

@@ -342,14 +342,22 @@ def _intent_for_destination(
     )
 
 
-def _move_stage(parent_fd: int, stage: Path, checkout: Path) -> None:
+def _rename_noreplace(source_fd: int, source: Path, dest_fd: int, dest: Path) -> None:
     if _renameat2 is None:
-        raise ValueError("Platform does not provide atomic no-replace directory rename")
+        raise ValueError("Platform does not provide atomic no-replace rename")
     if _renameat2(
-        parent_fd, os.fsencode(stage.name), parent_fd, os.fsencode(checkout.name), _RENAME_NOREPLACE,
+        source_fd,
+        os.fsencode(source.name),
+        dest_fd,
+        os.fsencode(dest.name),
+        _RENAME_NOREPLACE,
     ):
         code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(stage), None, str(checkout))
+        raise OSError(code, os.strerror(code), str(source), None, str(dest))
+
+
+def _move_stage(parent_fd: int, stage: Path, checkout: Path) -> None:
+    _rename_noreplace(parent_fd, stage, parent_fd, checkout)
 
 
 def _stage_stamp(plan: CheckoutAddPlan, directory_id: str) -> str:

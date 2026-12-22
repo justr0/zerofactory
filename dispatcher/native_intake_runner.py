@@ -165,7 +165,17 @@ def _fresh_directory_entries(directory: int) -> list[str]:
         os.close(fresh)
 
 
-def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = False):
+def _advance(
+    args,
+    nominee,
+    state,
+    pending,
+    attempts,
+    *,
+    verify_only: bool = False,
+    checkpoint=None,
+    remaining=None,
+):
     task, name, base = args.task, args.profile, nominee["base_sha"]
     filename = f"{task}.json"
     state_id = queue._queue_identity(args.state, state)
@@ -248,8 +258,20 @@ def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = Fal
             queue._exact_saved_request(pending, request, resuming=True)
         return intent, queued != {filename}, None
 
+    def lock_queue() -> None:
+        flags = fcntl.LOCK_EX
+        if checkpoint is not None:
+            checkpoint()
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(pending, flags)
+        except BlockingIOError:
+            if checkpoint is None:
+                raise
+            raise lane.LaneRefused("approved runner queue is busy") from None
+
     uri = args.db.as_uri()
-    fcntl.flock(pending, fcntl.LOCK_EX)
+    lock_queue()
     try:
         with open_bound_db(
             args.db, lambda: sqlite3.connect(uri + "?mode=ro", uri=True)
@@ -278,14 +300,25 @@ def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = Fal
     request = intent["request"]
     profiles = queue._profiles(args.profiles)
     profile = _check_recipe(profiles, request)
-    head = target_head(profile["git_url"], profile["target_branch"])
+    if checkpoint is not None:
+        checkpoint()
+    url, branch = profile["git_url"], profile["target_branch"]
+    if remaining is None:
+        head = target_head(url, branch)
+    else:
+        head = target_head(url, branch, timeout=remaining())
+    if checkpoint is not None:
+        checkpoint()
     if head is None:
         raise lane.LaneRefused("public target head is unavailable")
     if head != base:
         raise lane.LaneRefused("pinned base is stale for the public target head")
-    seed_check._probe(args.seed, profile)
+    if remaining is None:
+        seed_check._probe(args.seed, profile)
+    else:
+        seed_check._probe(args.seed, profile, remaining=remaining)
 
-    fcntl.flock(pending, fcntl.LOCK_EX)
+    lock_queue()
     try:
         with open_bound_db(
             args.db, lambda: sqlite3.connect(uri + "?mode=rw", uri=True)
@@ -304,11 +337,19 @@ def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = Fal
                 return observed
             # Commit the intent to disk before letting submit-todo mutate the board.
             # The reservation helper can finish cleaning up its own temporary link.
+            if checkpoint is not None:
+                checkpoint()
             lane._pins._check_owner(state, intent, reserve=True, name=_INTENT)
             conn.rollback()
             if submit:
                 queue._submit_todo(
-                    args, pending, conn, pin, profiles, expected_request=request
+                    args,
+                    pending,
+                    conn,
+                    pin,
+                    profiles,
+                    expected_request=request,
+                    checkpoint=checkpoint,
                 )
             pin.check(args.db)
             entries()
@@ -317,7 +358,13 @@ def _advance(args, nominee, state, pending, attempts, *, verify_only: bool = Fal
 
     # The consumer acquires its own queue lock and rechecks the exact request and
     # directory identities before reserving the one attempt.
-    enrolled = consumer._consume(args, expected_request=request, expected_paths=paths)
+    enrolled = consumer._consume(
+        args,
+        expected_request=request,
+        expected_paths=paths,
+        **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+        **({"remaining": remaining} if remaining is not None else {}),
+    )
     if enrolled["status"] != "enrolled" or enrolled["task_id"] != task:
         raise lane.LaneRefused(
             "cannot confirm exact enrollment; preserve request and attempt"
@@ -332,6 +379,8 @@ def _run(
     expected_nomination: bytes | None = None,
     expected_paths: tuple | None = None,
     verify_only: bool = False,
+    checkpoint=None,
+    remaining=None,
 ) -> dict:
     if any(not path.is_absolute() for path in vars(args).values()):
         raise lane.LaneRefused("all path arguments must be absolute")
@@ -361,11 +410,16 @@ def _run(
                 queue._queue_identity(args.attempts, attempts),
             ):
                 raise lane.LaneRefused("approved runner directory identity changed")
-            if verify_only:
-                return _advance(
-                    args, nominee, state, pending, attempts, verify_only=True
-                )
-            return _advance(args, nominee, state, pending, attempts)
+            return _advance(
+                args,
+                nominee,
+                state,
+                pending,
+                attempts,
+                verify_only=verify_only,
+                checkpoint=checkpoint,
+                remaining=remaining,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:

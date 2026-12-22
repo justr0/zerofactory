@@ -491,6 +491,44 @@ for recovery. This command does not install or activate a schedule, release
 existing holds, lift the legacy checkout fence, change any approval gate,
 publish, or merge.
 
+**Launch intake for one approved envelope (optional).** On the trusted
+operator host, pass one separately approved envelope by name:
+
+```bash
+python3 -m dispatcher.native_intake_approval_launcher --approval ABS \
+  --approval-sha256 HEX --inbox ABS --receipts ABS [--wait-seconds N]
+```
+
+Use an operator-owned regular envelope file (mode `0600`, one hard link)
+outside the separate, existing operator-owned inbox and receipt directories
+(mode `0700`), which must be on the same filesystem mount. Use absolute canonical
+paths. Pass the separately recorded SHA-256 of the exact envelope bytes as
+`--approval-sha256`; the envelope's `approval_sha256` field still pins the
+original nomination bytes.
+
+The launcher stages only those approved bytes and uses the scheduled runner
+under the same inbox lock. An overlapping invocation returns `busy` without
+advancing anything. The launcher observes only this offer for up to 120
+seconds by default (`--wait-seconds` takes an integer from 1 to 300); the
+limit does not interrupt an operation already in progress. Timeout, queue
+contention, or mismatched evidence causes a nonzero exit with a diagnostic.
+The launcher preserves any staged offer and pin and does not stop a worker
+or pick up other work. Retry only with the same inputs. Only verified
+drained `packaged` or a valid `already-recorded` result retires the exact
+staged offer after the active pin is gone. The launcher atomically moves
+it to `<approval-sha256>.approval` in the receipt directory without
+replacing an existing file, beside the durable `<approval-sha256>.json`
+receipt. It keeps the original envelope; with an empty inbox, a replay
+validates the archived offer and receipt without restaging, starting work,
+or writing a second receipt. If an archive exists and the inbox is not
+empty, the launcher refuses and preserves both.
+
+See the [approval launcher runbook](docs/INTAKE_RUNBOOK.md#launch-intake-for-one-approved-envelope).
+The launcher neither creates approvals nor scans the board for work. It
+does not install or activate a schedule, resume the scheduled canary lane,
+release existing holds, lift the legacy checkout fence, or change
+publication or merge gates.
+
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 requires an explicitly approved card creation, recipe and base. It uses a

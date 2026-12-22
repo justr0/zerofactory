@@ -118,6 +118,8 @@ def _advance(
     expected_digest: str,
     *,
     verify_only: bool = False,
+    checkpoint: Callable[[], None] | None = None,
+    remaining: Callable[[], float] | None = None,
 ) -> dict:
     seed_check._require_unprivileged_linux()
     paths = (db, profiles, seed, nomination, state_root)
@@ -144,6 +146,8 @@ def _advance(
     approval_path = slot_path / _APPROVAL
     with queue._private_path(state_root, directory=True, label="state root") as root:
         if not verify_only:
+            if checkpoint is not None:
+                checkpoint()
             _ensure_directory(root, task)
         with (
             consumer._directory(slot_path, private=True, at=root) as slot,
@@ -184,6 +188,8 @@ def _advance(
                         "the task already has a different approved nomination"
                     )
 
+            if initializing and checkpoint is not None:
+                checkpoint()
             state, children = _open_state(
                 stack, state_path, slot, initializing=initializing
             )
@@ -219,6 +225,8 @@ def _advance(
                                 "unapproved slot changed during approval staging"
                             )
                         _check_empty_state(state, children)
+                        if checkpoint is not None:
+                            checkpoint()
 
                     _pin_approval(slot, content, check_staging)
                 finally:
@@ -238,7 +246,9 @@ def _advance(
                 ),
                 expected_nomination=content,
                 expected_paths=binding,
-                **({"verify_only": True} if verify_only else {}),
+                verify_only=verify_only,
+                checkpoint=checkpoint,
+                remaining=remaining,
             )
 
 

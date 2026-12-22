@@ -6,9 +6,10 @@ trusted scheduler host. The read-only readiness checks do not change the
 board, start units, acknowledge alerts, or authorize publication or merge.
 The scheduled consumer takes at most one eligible explicit request per pass;
 it does not sweep existing holds. That consumer is separate from board
-nominations and never consumes their inbox. The optional manual consumer
-and one-shot scheduled runner use a separate approved-offer inbox.
-Neither authorizes resuming production intake or enabling a timer.
+nominations and never consumes their inbox. The optional manual consumer,
+one-shot scheduled runner, and approval-event launcher use a separate
+approved-offer inbox. None authorizes resuming production intake or
+enabling a timer.
 
 ## Capture a board nomination
 
@@ -45,6 +46,7 @@ snapshot below. To execute instead, obtain separate approval for that exact
 original nomination, recipe, base, and private state, then follow the
 [manual intake inbox procedure](#run-one-approved-inbox-handoff),
 the [one-shot scheduled runner](#run-one-approved-inbox-offer-automatically),
+the [approval-event launcher](#launch-intake-for-one-approved-envelope),
 the [raw named-file handoff](#run-the-raw-named-file-handoff), or the
 [direct runner procedure](#run-one-restart-safe-handoff). A nomination
 or a passing advisory report is not execution, publication, or merge approval.
@@ -239,6 +241,93 @@ This command does not install or activate a schedule or resume the
 scheduled canary lane. Leave existing holds, the legacy checkout fence,
 and all approval gates unchanged. The completion receipt records only a
 local package; it neither publishes nor merges, and authorizes neither.
+
+## Launch intake for one approved envelope
+
+On the trusted operator host, start with one separately approved envelope
+using the [six-field offer format](#run-one-approved-inbox-handoff). Store it
+outside the inbox and receipt directories as an operator-owned regular file
+(mode `0600`, one hard link). The inbox and receipt directory must already
+exist, be operator-owned (mode `0700`), and be disjoint from each other
+while residing on the same filesystem mount. Separate bind mounts are not
+supported, even when they refer to the same filesystem. Use absolute
+canonical paths, without symlinks or aliases. Follow the scheduled runner's
+separation rules: keep the receipts disjoint from the state root, seed, and
+all named inputs, and keep the single-slot inbox
+separate from board nominations, the scheduled canary inbox/queue, and
+runner state. Do not stage the envelope by hand.
+
+At approval, record **two distinct SHA-256 pins** (64 lowercase hexadecimal
+characters each):
+
+- The JSON field `approval_sha256` pins the exact original nomination
+  bytes and is set when approving that nomination, its task creation event,
+  reviewed profile and base, and state root.
+- The CLI argument `--approval-sha256` is the separately recorded digest of
+  the complete, final envelope file bytes, including the inner digest and
+  any whitespace. For example, use `sha256sum -- "$approval"` when recording
+  approval for the finalized envelope. A digest pins bytes; it does not
+  grant approval. Use the recorded values, not fresh digests of changed
+  files, profile digests, or advisory snapshots.
+
+```bash
+python3 -m dispatcher.native_intake_approval_launcher --approval "$approval" \
+  --approval-sha256 "$approved_envelope_sha256" --inbox "$inbox" \
+  --receipts "$receipts"
+```
+
+The launcher checks the input and directories before staging only those
+exact bytes as `approval.json`. It can resume with an identical staged
+offer; it never replaces a different offer or advances past an orphaned
+or mismatched `active.json`. It holds the same nonblocking inbox lock as
+the manual consumer and scheduled runner for the whole invocation and
+uses the scheduled runner's receipt and recovery checks. An overlap
+returns `busy` without acting. Do not edit the inbox or mix manual
+consumption with this procedure.
+
+The launcher follows only `enrolled`, `starting`, and `running` for that
+offer. The default observation period is 120 seconds; pass
+`--wait-seconds N` to choose an integer from 1 to 300. This bounds follow-up
+observation. The launcher checks the deadline before advancing work or
+completing the handoff. If the deadline has passed at the completion check,
+it does not release the active pin or retire the staged offer. It does not
+interrupt an in-flight operation, wait on a held intake queue lock, stop a
+worker, or pick up another offer. Timeout, queue contention, mismatched
+evidence, or another refusal exits nonzero with a diagnostic. Preserve the
+original envelope, staged offer, nomination, state, receipts, and any active
+pin.
+Retry only the exact same command and inputs after timeout or interruption;
+do not clear or bypass an unresolved attempt.
+
+| JSON status | Meaning |
+| --- | --- |
+| `busy` | The inbox lock is held. This invocation did not advance anything. |
+| `packaged` | The same local package was verified with `drained: true` and its completion receipt made durable. |
+| `already-recorded` | A valid receipt already records completion for this exact offer. No new work or second receipt. |
+
+Only verified drained `packaged` or valid `already-recorded` permits
+automatic retirement. Once the active pin is gone, the launcher verifies
+and atomically moves only the exact staged `approval.json` under the inbox
+lock to the private `<approval-sha256>.approval` archive in the receipt
+directory without replacing an existing file. It keeps both the original
+envelope and the unchanged,
+append-only `<approval-sha256>.json` receipt. The receipt records completion
+even if stdout is lost. On replay after an interruption between writing the
+receipt and retirement, the scheduled runner re-verifies the same drained
+package if a matching pin survived. With an empty inbox, replay after
+retirement validates the archive and receipt and returns `already-recorded`
+without restaging the offer, rerunning the handoff, or creating a second
+receipt. If an archive exists for the envelope and the inbox is nonempty,
+the launcher refuses and preserves both, even if the staged offer matches.
+Preserve the archive as well as the receipt; do not edit either or remove
+one to retry.
+
+The launcher runs once for the named approval. It neither creates an
+approval nor scans the board, nominations, or queues for offers. It does
+not install or activate a timer or service, resume the scheduled canary
+lane, release existing holds, lift the legacy checkout fence, or change
+publication and merge gates. The manual and scheduled commands above
+remain available for their own procedures.
 
 ## Run the raw named-file handoff
 

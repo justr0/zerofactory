@@ -42,7 +42,9 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def target_head(git_url: str, target_branch: str) -> str | None:
+def target_head(
+    git_url: str, target_branch: str, *, timeout: float = _TIMEOUT
+) -> str | None:
     """Return the public branch's commit SHA, or None if not supported or available."""
     match = _GITHUB_URL.fullmatch(git_url)
     if not match:
@@ -70,7 +72,7 @@ def target_head(git_url: str, target_branch: str) -> str | None:
             headers={"Accept": "application/vnd.github+json"},
             method="GET",
         )
-        with _OPENER.open(request, timeout=_TIMEOUT) as response:
+        with _OPENER.open(request, timeout=min(_TIMEOUT, timeout)) as response:
             body = response.read(_MAX_RESPONSE + 1)
         if len(body) > _MAX_RESPONSE:
             return None
