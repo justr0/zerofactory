@@ -497,7 +497,7 @@ def _todo_hold_reason(queue_id, request) -> str:
 
 
 def _submit_todo(
-    args, directory, conn, pin, profiles, *, expected_request=None
+    args, directory, conn, pin, profiles, *, expected_request=None, checkpoint=None
 ) -> dict:
     task_id = args.task
     profile, digest = _profile(profiles, args.profile)
@@ -522,6 +522,8 @@ def _submit_todo(
         task, events, metadata = _todo_snapshot(conn, task_id)
         if task["status"] == "todo":
             _exact_saved_request(directory, request)
+            if checkpoint is not None:
+                checkpoint()
             _hold_todo(conn, task_id, reason, task, events, metadata)
             _preflight(conn, db, profiles, task_id, request)
             _queue_identity(args.queue, directory)
@@ -536,6 +538,8 @@ def _submit_todo(
         _exact_saved_request(directory, request, resuming=True)
         _queue_identity(args.queue, directory)
         pin.check(args.db)
+        if checkpoint is not None:
+            checkpoint()
         _submit(directory, task_id, request)
         _queue_identity(args.queue, directory)
     return {
