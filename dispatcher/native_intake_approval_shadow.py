@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -43,6 +45,95 @@ def _private_input(
 
     check()
     return info, content, check
+
+
+def _inspect_slot(
+    stack: ExitStack, root: int, task: str, content: bytes
+) -> Callable[[], None]:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_version = manual._version(os.fstat(root))
+    try:
+        slot = os.open(task, directory_flags, dir_fd=root)
+    except FileNotFoundError:
+
+        def check_absent() -> None:
+            # Check the parent version too: a task slot may have appeared and
+            # disappeared between probes.
+            try:
+                os.stat(task, dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                if manual._version(os.fstat(root)) == root_version:
+                    return
+            raise LaneRefused("task slot changed under the state root")
+
+        return check_absent
+
+    snapshots: list[tuple[int, str, os.stat_result]] = []
+
+    def pin_directory(parent: int, name: str, fd: int) -> int:
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LaneRefused(
+                "task slot directories must be operator-owned with mode 0700"
+            )
+        snapshots.append((parent, name, info))
+        return fd
+
+    pin_directory(root, task, slot)
+
+    def lock(fd: int, label: str) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LaneRefused(f"another handoff is running for this {label}") from None
+
+    lock(slot, "task slot")
+    entries = set(runner._fresh_directory_entries(slot))
+    approval = handoff._APPROVAL
+    approved = approval in entries
+    if approved:
+        if entries - {approval, "state", "evidence"}:
+            raise LaneRefused("approved slot contains unexpected files")
+        fd = os.open(approval, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=slot)
+        stack.callback(os.close, fd)
+        pinned, info = manual._read_entry(slot, approval, fd, location="the task slot")
+        if pinned != content:
+            raise LaneRefused("the task already has a different approved nomination")
+        snapshots.append((slot, approval, info))
+    elif entries - {"state"}:
+        raise LaneRefused("unapproved slot already contains unexpected files")
+
+    def open_directory(parent: int, name: str) -> int:
+        fd = os.open(name, directory_flags, dir_fd=parent)
+        return pin_directory(parent, name, fd)
+
+    if "state" in entries:
+        state = open_directory(slot, "state")
+        # Direct runners also take an exclusive lock on the state directory.
+        lock(state, "runner state")
+        children = set(runner._fresh_directory_entries(state))
+        expected = set(handoff._CHILDREN)
+        if children - expected:
+            raise LaneRefused(
+                "task slot already contains runner state or foreign files"
+            )
+        if approved and children != expected:
+            raise LaneRefused("approved slot is missing runner state")
+        for name in handoff._CHILDREN:
+            if name in children and runner._fresh_directory_entries(
+                open_directory(state, name)
+            ):
+                raise LaneRefused("task slot already has a runner request or attempt")
+    elif approved:
+        raise LaneRefused("approved slot is missing runner state")
+
+    def check() -> None:
+        for parent, name, info in snapshots:
+            manual._check_entry(parent, name, info, location="the task slot")
+
+    check()
+    return check
 
 
 def _envelope(content: bytes) -> manual._ApprovalArgs:
@@ -136,6 +227,9 @@ def _report(args: argparse.Namespace) -> dict:
         ):
             raise LaneRefused("seed scratch directory must be outside the state root")
 
+        task = request["task_id"]
+        check_slot = _inspect_slot(stack, root_fd, task, content)
+
         def check_inputs() -> None:
             delivery.check()
             check_envelope()
@@ -151,13 +245,13 @@ def _report(args: argparse.Namespace) -> dict:
                 raise LaneRefused(
                     "state root ownership, mode, or identity changed"
                 ) from None
+            check_slot()
 
         uri = db.as_uri() + "?mode=ro"
         conn, db_pin = stack.enter_context(
             open_bound_db(db, lambda: sqlite3.connect(uri, uri=True))
         )
         conn.row_factory = sqlite3.Row
-        task = request["task_id"]
 
         def check_board() -> None:
             # Each pass uses a fresh snapshot; never hold it over HTTPS or Git.

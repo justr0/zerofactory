@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import sys
 from contextlib import closing
 from shutil import copytree
 
@@ -100,6 +102,20 @@ class _Approval:
         }
         self.record()
 
+    def make_slot(self, *, approved, children=()):
+        slot = self.state / _TASK
+        slot.mkdir(mode=0o700)
+        if approved:
+            pin = slot / "approval.json"
+            pin.touch(mode=0o600)
+            pin.write_bytes(self.nomination.read_bytes())
+        state = slot / "state"
+        if children:
+            state.mkdir(mode=0o700)
+            for name in children:
+                (state / name).mkdir(mode=0o700)
+        return slot
+
     def write_profile(self):
         self.profile_digest = hashlib.sha256(
             json.dumps(self.recipe, sort_keys=True, separators=(",", ":")).encode()
@@ -151,6 +167,8 @@ class _Approval:
 
 @pytest.fixture
 def approval(tmp_path, initialized_db, git_repo, monkeypatch):
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("native intake requires unprivileged Linux")
     seed = tmp_path / "offline seed"
     _git(tmp_path, "clone", "--quiet", "--no-local", str(git_repo), str(seed))
     record = _Approval(tmp_path, initialized_db, seed)
@@ -179,9 +197,17 @@ def _unexpected_probe(*args, **kwargs):
     pytest.fail("a refused approval must not reach this probe")
 
 
+@pytest.mark.parametrize("layout", ["absent", "approved", "empty", "interrupted"])
 def test_reports_exact_approval_without_mutating_inputs_or_board(
-    approval, capsys, monkeypatch
+    approval, capsys, monkeypatch, layout
 ):
+    if layout == "approved":
+        slot = approval.make_slot(approved=True, children=("queue", "attempts"))
+        (slot / "evidence").mkdir(mode=0o700)
+    elif layout != "absent":
+        approval.make_slot(
+            approved=False, children=("queue",) if layout == "interrupted" else ()
+        )
     roots = approval.inputs, approval.seed, approval.state
     files = tuple(map(_snapshot, roots))
     board = approval.board_snapshot()
@@ -199,6 +225,130 @@ def test_reports_exact_approval_without_mutating_inputs_or_board(
     )
     assert tuple(map(_snapshot, roots)) == files
     assert approval.board_snapshot() == board
+
+
+@pytest.mark.parametrize(
+    ("layout", "reason"),
+    [
+        ("conflict", "different approved nomination"),
+        ("missing-state", "approved slot is missing runner state"),
+        ("missing-attempts", "approved slot is missing runner state"),
+        ("public-state", "operator-owned with mode 0700"),
+        ("public-pin", "private, single-link regular file"),
+        ("approved-foreign", "approved slot contains unexpected files"),
+        ("unapproved-foreign", "unapproved slot already contains unexpected files"),
+        ("intent", "runner state or foreign files"),
+        ("foreign-state", "runner state or foreign files"),
+        ("request", "runner request or attempt"),
+        ("attempt", "runner request or attempt"),
+    ],
+)
+def test_refuses_ineligible_slot_without_mutating_it(
+    approval, capsys, monkeypatch, layout, reason
+):
+    children = ("queue", "attempts")
+    if layout == "missing-state":
+        children = ()
+    elif layout == "missing-attempts":
+        children = ("queue",)
+    slot = approval.make_slot(
+        approved=layout != "unapproved-foreign", children=children
+    )
+    if layout == "conflict":
+        # Equivalent parsed JSON is not an exact byte match.
+        (slot / "approval.json").write_bytes(approval.nomination.read_bytes() + b"\n")
+    elif layout == "public-state":
+        (slot / "state").chmod(0o755)
+    elif layout == "public-pin":
+        (slot / "approval.json").chmod(0o644)
+    elif layout.endswith("-foreign"):
+        (slot / "stray").touch(mode=0o600)
+    elif layout in {"intent", "foreign-state", "request", "attempt"}:
+        relative = {
+            "intent": "intent.json",
+            "foreign-state": "stray",
+            "request": f"queue/{_TASK}.json",
+            "attempt": f"attempts/{_TASK}",
+        }[layout]
+        (slot / "state" / relative).touch(mode=0o600)
+    roots = approval.inputs, approval.seed, approval.state
+    files = tuple(map(_snapshot, roots))
+    board = approval.board_snapshot()
+    monkeypatch.setattr(shadow, "target_head", _unexpected_probe)
+    monkeypatch.setattr(shadow.seed_check, "_probe", _unexpected_probe)
+
+    _refused(approval, capsys, reason)
+
+    assert tuple(map(_snapshot, roots)) == files
+    assert approval.board_snapshot() == board
+
+
+@pytest.mark.parametrize("entry", ["slot", "state", "queue", "approval.json"])
+def test_refuses_links_in_slot(approval, capsys, monkeypatch, entry):
+    slot = approval.make_slot(approved=True, children=("queue", "attempts"))
+    path = {
+        "slot": slot,
+        "state": slot / "state",
+        "queue": slot / "state" / "queue",
+        "approval.json": slot / "approval.json",
+    }[entry]
+    moved = approval.state.with_name("link target")
+    path.rename(moved)
+    path.symlink_to(moved)
+
+    monkeypatch.setattr(shadow, "target_head", _unexpected_probe)
+    _refused(approval, capsys, "cannot verify pinned approval inputs")
+    assert path.is_symlink()
+
+
+@pytest.mark.parametrize("lock_state", [False, True])
+def test_refuses_busy_slot_without_waiting(approval, capsys, monkeypatch, lock_state):
+    import fcntl
+
+    slot = approval.make_slot(approved=True, children=("queue", "attempts"))
+    directory = os.open(slot / "state" if lock_state else slot, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(shadow, "target_head", _unexpected_probe)
+        _refused(approval, capsys, "another handoff is running")
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.parametrize("change", ["new-slot", "replace-state", "pin", "queue-aba"])
+def test_refuses_slot_changes_during_probes(approval, capsys, monkeypatch, change):
+    if change == "new-slot":
+
+        def lookup(*args):
+            approval.make_slot(approved=False)
+            return approval.base
+
+        monkeypatch.setattr(shadow, "target_head", lookup)
+        monkeypatch.setattr(shadow.seed_check, "_probe", _unexpected_probe)
+    else:
+        slot = approval.make_slot(approved=True, children=("queue", "attempts"))
+        state = slot / "state"
+        pending = state / "queue" / f"{_TASK}.json"
+        if change == "queue-aba":
+            # Ensure the mutation changes the timestamp even on coarse filesystems.
+            os.utime(pending.parent, ns=(0, 0))
+
+        def probe(*args, **kwargs):
+            if change == "replace-state":
+                state.rename(approval.state.with_name("old runner state"))
+                state.mkdir(mode=0o700)
+                for name in ("queue", "attempts"):
+                    (state / name).mkdir(mode=0o700)
+            elif change == "pin":
+                pin = slot / "approval.json"
+                pin.write_bytes(approval.nomination.read_bytes() + b"\n")
+            else:
+                pending.touch(mode=0o600)
+                pending.unlink()
+
+        monkeypatch.setattr(shadow.seed_check, "_probe", probe)
+
+    _refused(approval, capsys, "changed")
 
 
 @pytest.mark.parametrize(
