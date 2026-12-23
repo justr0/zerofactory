@@ -22,7 +22,13 @@ def _require_unprivileged_linux() -> None:
         raise lane.LaneRefused("seed check requires an unprivileged Linux user")
 
 
-def _probe(seed: Path, profile: dict, *, remaining=None) -> None:
+def _probe(
+    seed: Path,
+    profile: dict,
+    *,
+    remaining=None,
+    _seed_fds: tuple[int, int] | None = None,
+) -> None:
     scratch_root = _SCRATCH_ROOT.resolve(strict=True)
     if scratch_root.is_relative_to(seed.resolve(strict=True)):
         raise lane.LaneRefused("scratch directory must be outside the seed")
@@ -30,7 +36,12 @@ def _probe(seed: Path, profile: dict, *, remaining=None) -> None:
         prefix="zerofactory-native-intake-seed-", dir=scratch_root
     ) as scratch:
         with consumer._directory(Path(scratch), private=True) as scratch_fd:
-            consumer._clone(seed, scratch_fd, profile, remaining=remaining)
+            if _seed_fds is None:
+                consumer._clone(seed, scratch_fd, profile, remaining=remaining)
+            else:
+                consumer._clone(
+                    seed, scratch_fd, profile, remaining=remaining, _seed_fds=_seed_fds
+                )
 
 
 def main(argv: list[str] | None = None) -> int:

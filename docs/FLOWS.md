@@ -449,6 +449,29 @@ live subscription, service, or timer. Do not resume production intake,
 release existing holds, lift the legacy checkout fence, or change gates
 as part of this procedure.
 
+**Report-only approval-to-submit bridge.** A trusted operator can preview
+one explicitly named, existing private v1 approval event:
+
+```bash
+python3 -m dispatcher.native_intake_approval_shadow --event ABS \
+  --approval-sha256 HEX --db ABS --profile NAME --profile-digest HEX
+```
+
+The independently supplied outer digest must match both the event's pin
+and the exact envelope bytes. The explicit board database, named profile,
+and reviewed profile digest restrict the check to one board and repository
+recipe. The preview reads task eligibility and checks the current target
+against the pinned base and verifies the offline seed. Stale, unknown, or
+mismatched inputs return `refused` with a reason and nonzero exit. A
+`would-submit` result includes `task_id`, `profile`, `base_sha`, and
+`approval_sha256`; it is a point-in-time report, not proof of approval.
+
+The bridge does not scan for work, stage an offer, launch or enroll work,
+arm a lane, enable automation, authorize publication or merge, or change
+existing holds or gates. It has no subscriptions and does not require
+event delivery. Use the [preview procedure](INTAKE_RUNBOOK.md#preview-one-approval-event-without-submitting)
+instead of invoking the delivery hook solely for a preview.
+
 **Reusable operator approval lane.** The
 [submit command](INTAKE_RUNBOOK.md#submit-through-one-operator-lane)
 takes one named envelope and its previously approved outer digest. It
