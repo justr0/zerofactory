@@ -662,6 +662,39 @@ preserve the hold and repeat only the original command with the original
 binding. Do not use **Move to Todo**, **Recover**, or a different queue or
 profile to retry.
 
+## Preflight one prospective human-held card
+
+On the trusted operator host, use the existing board database, the private
+intake request queue (not the board nomination inbox), and the operator-owned
+profiles file. Pass their absolute paths and the exact reviewed profile
+digest for the one ordinary `blocked/human` card you intend to check:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db ABS --queue ABS --profiles ABS \
+  preflight --task ID --profile NAME --profile-digest HEX
+```
+
+Unlike `report`, which evaluates saved requests, `preflight` checks the named
+card before you save a request. It saves no request, enrolls nothing, and
+leaves the card, activity, and hold unchanged.
+
+The JSON result includes `task_id`, `profile`, `base_sha` (`null` if the
+recipe could not be resolved), and `status`. `eligible` exits 0; `rejected`
+includes a `reason` and exits 1. When present, `unsupported_metadata_keys`
+lists sorted key names only, never their values. Operational failures exit
+1; incorrect command usage exits 2.
+
+A passing result is a point-in-time check, not approval to proceed or proof
+that the offline seed or target head is ready. Verify seed and target
+readiness separately for any authorized intake.
+
+When creating a native held canary, omit `dedup_key` and `target_repos`.
+If an existing held request is rejected for unsupported metadata, preserve
+the original card, request, and hold. Do not strip metadata, rewrite the
+saved request, or use **Recover** or **Move to Todo** to try again. Select a
+fresh card only with separate authorization, and preflight that card by its
+own ID.
+
 ## Read-only readiness and resume checks
 
 These checks observe the scheduled lane. Active timers are expected only

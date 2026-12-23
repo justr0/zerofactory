@@ -116,6 +116,18 @@ class IntakeQueue:
             self.profile_digest() if digest is None else digest,
         )
 
+    def preflight(self, task, *, digest=None, db=None):
+        return self.run(
+            "preflight",
+            "--task",
+            task,
+            "--profile",
+            _PROFILE,
+            "--profile-digest",
+            self.profile_digest() if digest is None else digest,
+            db=db,
+        )
+
     def report(self):
         status, output = self.run("report")
         assert status == 0, output.err
@@ -133,6 +145,141 @@ def _rejected(entry, task, reason):
     assert entry["base_sha"] == _BASE
     assert entry["status"] == "rejected"
     assert reason in entry["reason"].lower()
+
+
+def test_preflight_accepts_pristine_dashboard_hold_without_writing(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected")
+    queue.sql("UPDATE tasks SET branch_name = 'task/selected' WHERE id = 'selected'")
+    queue.sql(
+        "INSERT INTO task_activity (task_id, actor, action, details, created_at) "
+        "VALUES ('selected', 'human', 'blocked', 'No reason provided', 1)"
+    )
+    before = queue.snapshot()
+
+    status, output = queue.preflight("selected")
+
+    assert status == 0, output.err
+    assert json.loads(output.out) == {
+        "task_id": "selected",
+        "profile": _PROFILE,
+        "base_sha": _BASE,
+        "status": "eligible",
+    }
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+    assert not queue.recipe_marker.exists()
+
+
+def test_preflight_reports_unsupported_metadata_names_without_values(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected")
+    private_value = "private-deduplication-value"
+    private_repo = "private-repository-value"
+    queue.sql(
+        "UPDATE tasks SET metadata = ? WHERE id = 'selected'",
+        json.dumps(
+            {
+                "target_repos": [private_repo],
+                "dedup_key": private_value,
+                "category": "bug-fix",
+            }
+        ),
+    )
+    before = queue.snapshot()
+
+    status, output = queue.preflight("selected")
+
+    assert status == 1
+    assert private_value not in output.out + output.err
+    assert private_repo not in output.out + output.err
+    reason = "task has legacy identity, metadata, or workspace state"
+    result = json.loads(output.out)
+    _rejected(result, "selected", reason)
+    assert result["unsupported_metadata_keys"] == ["dedup_key", "target_repos"]
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+    assert queue.submit("selected")[0] == 0
+    (entry,) = queue.report()
+    _rejected(entry, "selected", reason)
+    assert "unsupported_metadata_keys" not in entry
+
+
+def test_preflight_rejects_wrong_profile_digest_without_writing(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected")
+    before = queue.snapshot()
+
+    status, output = queue.preflight("selected", digest="0" * 64)
+
+    assert status == 1
+    _rejected(json.loads(output.out), "selected", "digest does not match")
+    assert queue.snapshot() == before
+    assert not list(queue.directory.iterdir())
+
+
+def test_preflight_rejects_submit_todo_hold_without_changing_request(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected", status="todo")
+    assert queue.submit_todo("selected")[0] == 0
+    (request,) = queue.directory.iterdir()
+    original = request.read_bytes()
+    before = queue.snapshot()
+
+    status, output = queue.preflight("selected")
+
+    assert status == 1
+    _rejected(json.loads(output.out), "selected", "ordinary human-held")
+    assert queue.snapshot() == before
+    assert list(queue.directory.iterdir()) == [request]
+    assert request.read_bytes() == original
+
+
+def test_preflight_rejects_request_for_previous_task_creation(intake_queue):
+    queue = intake_queue
+    queue.create_task("selected")
+    assert queue.submit("selected")[0] == 0
+    (request,) = queue.directory.iterdir()
+    original = request.read_bytes()
+    queue.sql("DELETE FROM task_activity WHERE task_id = 'selected'")
+    queue.sql(
+        "INSERT INTO task_activity (id, task_id, actor, action, details, created_at) "
+        "VALUES (1234, 'selected', 'human', 'create', 'Task created in blocked', 1)"
+    )
+    before = queue.snapshot()
+
+    status, output = queue.preflight("selected")
+
+    assert status == 1
+    _rejected(json.loads(output.out), "selected", "saved request")
+    assert queue.snapshot() == before
+    assert list(queue.directory.iterdir()) == [request]
+    assert request.read_bytes() == original
+
+
+def test_preflight_reports_missing_db_without_creating_it(intake_queue):
+    queue = intake_queue
+    missing = queue.db.with_name("missing.db")
+
+    status, output = queue.preflight("selected", db=missing)
+
+    assert status == 1
+    result = json.loads(output.out)
+    assert result["status"] == "rejected"
+    assert "database" in result["reason"].lower()
+    assert not missing.exists()
+    assert not list(queue.directory.iterdir())
+
+
+def test_preflight_rejects_malformed_digest_as_usage_error(intake_queue):
+    queue = intake_queue
+    with pytest.raises(SystemExit) as error:
+        queue.preflight("selected", digest="invalid")
+    assert error.value.code == 2
+    output = queue.capsys.readouterr()
+    assert not output.out
+    assert "--profile-digest must be 64 lowercase hexadecimal digits" in output.err
 
 
 def test_only_explicit_submissions_are_reported_and_board_is_unchanged(intake_queue):

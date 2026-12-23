@@ -631,6 +631,27 @@ def _submit_todo(
     }
 
 
+def _diagnose(args, directory, conn, db, profiles, result: dict) -> None:
+    profile, digest = _profile(profiles, args.profile)
+    result["base_sha"] = profile["base_sha"]
+    if digest != args.profile_digest:
+        raise lane.LaneRefused(
+            "selected profile digest does not match --profile-digest"
+        )
+    request = _request(conn, db, args.task, args.profile, profile, digest)
+    if _pending_preflight(
+        conn,
+        db,
+        profiles,
+        args.task,
+        request,
+        queue_id=_queue_identity(args.queue, directory),
+    ):
+        raise lane.LaneRefused("preflight only accepts ordinary human-held tasks")
+    _exact_saved_request(directory, request, resuming=True)
+    _queue_identity(args.queue, directory)
+
+
 def _report(
     directory: int, conn, db, profiles, profile_filename: str | None, *, queue_id
 ) -> list[dict]:
@@ -682,23 +703,33 @@ def main(argv: list[str] | None = None) -> int:
     submit_todo.add_argument("--task", required=True)
     submit_todo.add_argument("--profile", required=True)
     submit_todo.add_argument("--profile-digest", required=True)
+    preflight = actions.add_parser("preflight", allow_abbrev=False)
+    preflight.add_argument("--task", required=True)
+    preflight.add_argument("--profile", required=True)
+    preflight.add_argument("--profile-digest", required=True)
     actions.add_parser("report", allow_abbrev=False)
     args = parser.parse_args(argv)
     writing_todo = args.action == "submit-todo"
-    submitting = args.action != "report"
-    if submitting and not _TASK_ID.fullmatch(args.task):
+    submitting = args.action in ("submit", "submit-todo")
+    diagnosing = args.action == "preflight"
+    if (submitting or diagnosing) and not _TASK_ID.fullmatch(args.task):
         parser.error("--task must be a filename-safe task ID")
-    if writing_todo and not _DIGEST.fullmatch(args.profile_digest):
+    if (writing_todo or diagnosing) and not _DIGEST.fullmatch(args.profile_digest):
         parser.error("--profile-digest must be 64 lowercase hexadecimal digits")
     if not args.db.is_absolute():
         parser.error("--db must be an absolute path")
 
+    diagnostic = (
+        {"task_id": args.task, "profile": args.profile, "base_sha": None}
+        if diagnosing
+        else None
+    )
     try:
         with _private_path(args.queue, directory=True) as directory:
             fcntl.flock(directory, fcntl.LOCK_EX if submitting else fcntl.LOCK_SH)
             if not os.path.samestat(os.fstat(directory), args.queue.lstat()):
                 raise lane.LaneRefused("queue directory identity changed")
-            if submitting:
+            if submitting or diagnosing:
                 _check_submission_paths(directory, args.task, args.db, args.profiles)
             profiles = _profiles(args.profiles)
             uri = args.db.as_uri() + ("?mode=rw" if writing_todo else "?mode=ro")
@@ -713,7 +744,10 @@ def main(argv: list[str] | None = None) -> int:
                     conn.execute("BEGIN")
                     info = pin.check(args.db)
                     db = [str(args.db), info.st_dev, info.st_ino]
-                    if submitting:
+                    if diagnostic is not None:
+                        _diagnose(args, directory, conn, db, profiles, diagnostic)
+                        pin.check(args.db)
+                    elif submitting:
                         profile, digest = _profile(profiles, args.profile)
                         request = _request(
                             conn, db, args.task, args.profile, profile, digest
@@ -735,10 +769,19 @@ def main(argv: list[str] | None = None) -> int:
                             queue_id=_queue_identity(args.queue, directory),
                         )
                         pin.check(args.db)
-        if writing_todo or not submitting:
+        if diagnostic is not None:
+            diagnostic["status"] = "eligible"
+            print(json.dumps(diagnostic))
+        elif writing_todo or not submitting:
             print(json.dumps(result))
     except (OSError, RuntimeError, sqlite3.Error, lane.LaneRefused) as error:
-        print(f"native_intake_queue: {error}", file=sys.stderr)
+        if diagnostic is None:
+            print(f"native_intake_queue: {error}", file=sys.stderr)
+        else:
+            diagnostic.update(status="rejected", reason=str(error))
+            if isinstance(error, lane._UnsupportedIntakeMetadata):
+                diagnostic["unsupported_metadata_keys"] = error.keys
+            print(json.dumps(diagnostic))
         return 1
     return 0
 

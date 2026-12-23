@@ -282,6 +282,23 @@ keeper, or Git refs. Neither command changes board metadata or activity,
 provisions anything, starts a service, runs the recipes, enrolls or releases
 work, publishes, or merges. They do not change any human gate.
 
+**Prospective human-held card preflight.** Before saving a request, an operator
+can check one explicitly named, ordinary `blocked/human` card against the
+reviewed profile:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db ABS --queue ABS --profiles ABS \
+  preflight --task ID --profile NAME --profile-digest HEX
+```
+
+This is a read-only check: it saves no request, enrolls nothing, and leaves
+the card and its hold unchanged. A rejection for unsupported metadata lists
+the key names, not their values. This does not verify the offline seed or
+target head, and passing is not approval. Omit `dedup_key` and `target_repos`
+for native held canaries. If a held request is rejected for unsupported
+metadata, preserve the card, hold, and request rather than repairing them;
+selection of a fresh card requires separate authorization.
+
 **Board nomination (opt-in).** **Queue for native intake** saves one durable
 `<task_id>.json` in a private operator inbox for the selected eligible Todo.
 It leaves the card and its activity unchanged. The saved nomination pins the
