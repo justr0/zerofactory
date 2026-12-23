@@ -882,7 +882,10 @@ Polls tasks matching: `pr_url` set and not `done`, OR `blocked` with a builder a
    **precommit gate** on the target repository (`repo_alias`) (§6) → conflict checks against the repository's configured `target_branch` → commit (conventional message) → merge latest
    target branch → push `task/<id>` → `gh pr create` (body carries `Fixes #N` / Jira link, reviewer assigned from repository's trusted list) →
    `todo` + `assignee=zf-reviewer` + `metadata.packaged_by` → worktree removed →
-   **issue reply** (§10). No diff vs base ("No commits between") → clear packaging flags and
+   **issue reply** (§10). Legacy packaging rechecks the task after validation and again
+   after merging the target branch, before pushing. If the task was held, recovered,
+   or otherwise changed during either step, the attempt stops before its next write.
+   No diff vs base ("No commits between") → clear packaging flags and
    retry the builder once without removing its worktree. Packaging waits for the reaper to
    reconcile the worker outcome, even after its PID exits. If the retry still produces no
    commits, park it for a human decision (`no-commits`), retain the worktree, and add a task

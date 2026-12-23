@@ -6992,6 +6992,7 @@ def test_packaging_passes_repo_target_to_precommit_slop_and_merge(tmp_path: Path
             "VALUES ('b1', 'primary', 'primary', 'main'), "
             "('b1', 'release-repo', 'release-repo', 'release')"
         )
+        conn.commit()
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         row = cursor.execute("SELECT * FROM tasks WHERE id = 'package'").fetchone()
@@ -7011,6 +7012,95 @@ def test_packaging_passes_repo_target_to_precommit_slop_and_merge(tmp_path: Path
         dispatcher.pull_and_merge_main.assert_called_once_with(
             workspace, tmp_path, default_branch="release"
         )
+
+
+@pytest.mark.parametrize(
+    ("hold_during", "expected_git_writes"),
+    [
+        ("precommit", []),
+        ("merge", ["add", "commit"]),
+    ],
+)
+def test_packaging_aborts_git_writes_after_committed_human_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold_during, expected_git_writes
+):
+    import dispatcher
+    from dispatcher.state_machine import transition_task
+
+    monkeypatch.delenv("ZEROFACTORY_SKIP_GIT", raising=False)
+    db_path = tmp_path / "test.db"
+    _init_test_db(db_path)
+    task_id = "t-packaging-hold"
+    workspace = _task_workspace(tmp_path, task_id)
+    meta = {"awaiting_pr": True}
+    _insert_packaging_task(
+        db_path, task_id, "Package", meta, workspace_path=str(workspace), pr_url=None
+    )
+
+    def hold_then_succeed(*_args, **_kwargs):
+        with closing(sqlite3.connect(db_path, timeout=0)) as other, other:
+            transition_task(
+                other,
+                task_id,
+                "blocked",
+                target_assignee="human",
+                blocked_reason="Operator pause",
+                metadata_patch={"awaiting_pr": None, "operator_pr_hold": True},
+                actor="human",
+                worker_teardown_done=True,
+            )
+        return (True, "", 0) if hold_during == "precommit" else (True, [], "")
+
+    def run_command(args, **_kwargs):
+        stdout = " M tracked.py\n" if args[:2] == ["git", "status"] else ""
+        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+    with (
+        closing(sqlite3.connect(db_path)) as conn,
+        conn,
+        _mock_packaging_git(
+            pull_and_merge_main=MagicMock(return_value=(True, [], "")),
+            git_subprocess_env=MagicMock(return_value={}),
+        ),
+        patch("dispatcher.scheduler.subprocess.run", side_effect=run_command) as run,
+    ):
+        precommit = dispatcher.run_deterministic_precommit
+        merge = dispatcher.pull_and_merge_main
+        hook = precommit if hold_during == "precommit" else merge
+        hook.side_effect = hold_then_succeed
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assert not _package_test_task(cursor, row, meta, tmp_path, db_path, 100)
+
+    precommit.assert_called_once()
+    if hold_during == "precommit":
+        merge.assert_not_called()
+    else:
+        merge.assert_called_once()
+    commands = [call.args[0] for call in run.call_args_list]
+    git_writes = [
+        args[1] for args in commands if args[0] == "git" and args[1] != "status"
+    ]
+    assert git_writes == expected_git_writes
+    assert not any(args[0] == "gh" for args in commands)
+
+    parked = _read_task(db_path, task_id)
+    assert (parked["status"], parked["assignee"], parked["blocked_reason"]) == (
+        "blocked",
+        "human",
+        "Operator pause",
+    )
+    assert parked["pr_url"] is None
+    assert json.loads(parked["metadata"]) == {
+        "blocked_reason": "Operator pause",
+        "operator_pr_hold": True,
+    }
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert [event[:3] for event in _task_activity(conn, task_id)] == [
+            ("human", "status_change", "running -> blocked"),
+            ("human", "blocked", "Operator pause"),
+        ]
 
 
 @pytest.mark.parametrize(
