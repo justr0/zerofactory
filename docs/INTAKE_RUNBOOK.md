@@ -404,6 +404,37 @@ separately authorized managed release. Existing holds, the legacy checkout
 fence, and publication and merge gates remain unchanged. A verified local
 commit does not authorize the next gate.
 
+### Submit through one operator lane
+
+On the trusted operator host, use one private lane for successive explicit
+approvals. Prepare the operator-owned lane directory and its `approvals`,
+`inbox`, and `receipts` subdirectories with mode `0700`. They must be real
+directories at absolute canonical paths. Do not share this lane with the
+board inbox, the scheduled intake lane, or the fixed-path pilot. The lane
+is paused unless it has an operator-owned `armed` regular file with
+mode `0600` and one hard link. Keep it paused unless operation is separately
+authorized.
+
+```bash
+python3 -m dispatcher.native_intake_approval_submit --lane "$lane" \
+  --approval "$approval" --approval-sha256 "$approved_envelope_sha256"
+```
+
+Name the original private envelope and the previously approved outer digest,
+not the nomination digest. The command keeps a shared lock through delivery
+and records the event and binding under `approvals/<digest>/`. Do not edit,
+move, or replace the envelope or recorded files. Removing the arm marker
+pauses future starts; it does not cancel an admitted submission or its job.
+
+Require `packaged` with `drained: true` and the matching receipt before
+taking more work. An exact completed replay reports `already-recorded`.
+On busy, timeout, interruption, or refusal, inspect the original lane and
+preserve its records. Retry only the same approval, with the same path,
+digest and wait option. Do not use a different inbox or a new approval to
+bypass an unresolved offer. This is local packaging only: no timer,
+automatic selection, publication, merge, or change to existing holds or
+gates.
+
 ### Prepare the fixed launcher wrapper without installing it
 
 The recorder and event hook expect the launcher at

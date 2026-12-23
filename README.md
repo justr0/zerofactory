@@ -566,6 +566,13 @@ automatically, advance to another event, activate production intake,
 install a service or timer, release existing holds, lift the legacy
 checkout fence, or change any gate.
 
+**Submit separately approved envelopes through one operator lane.** The
+[reusable submit command](docs/INTAKE_RUNBOOK.md#submit-through-one-operator-lane)
+records each approval in its own directory, while sharing one private inbox
+and receipt directory. It starts only the exact approval you name. A paused
+lane starts nothing; a timed-out or interrupted offer must be reconciled
+before submitting another. There is no board trigger or automatic advance.
+
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 requires an explicitly approved card creation, recipe and base. It uses a
