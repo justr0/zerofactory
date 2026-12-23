@@ -34,6 +34,12 @@ _overlap = _pins._overlap
 _runner_lock = _pins._runner_lock
 
 
+class _UnsupportedIntakeMetadata(LaneRefused):
+    def __init__(self, message: str, keys: set[str]) -> None:
+        super().__init__(message)
+        self.keys = sorted(keys)
+
+
 _ROOT = Path(__file__).resolve().parents[1]
 _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": "/nonexistent"}
 _LOG = logging.getLogger(__name__)
@@ -1122,9 +1128,10 @@ def _pristine_identity(conn: sqlite3.Connection, row: sqlite3.Row, meta) -> None
 
     task = row["id"]
     reason = row["blocked_reason"]
+    allowed_metadata = {"blocked_reason", "blocked_reason_type", "category"}
     if not (
         isinstance(meta, dict)
-        and meta.keys() <= {"blocked_reason", "blocked_reason_type", "category"}
+        and meta.keys() <= allowed_metadata
         and ("category" not in meta or meta["category"] == "bug-fix")
         and meta.get("blocked_reason_type", "human-gate") == "human-gate"
         and ("blocked_reason" not in meta or isinstance(meta["blocked_reason"], str))
@@ -1139,7 +1146,10 @@ def _pristine_identity(conn: sqlite3.Connection, row: sqlite3.Row, meta) -> None
             for key in ("workspace_path", "pr_url", "worker_pid", "started_at")
         )
     ):
-        raise LaneRefused("task has legacy identity, metadata, or workspace state")
+        message = "task has legacy identity, metadata, or workspace state"
+        if isinstance(meta, dict) and (unsupported := meta.keys() - allowed_metadata):
+            raise _UnsupportedIntakeMetadata(message, unsupported)
+        raise LaneRefused(message)
     if conn.execute(
         "SELECT 1 FROM task_links WHERE parent_id = ? OR child_id = ? LIMIT 1",
         (task, task),

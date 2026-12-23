@@ -410,6 +410,23 @@ activity, provisions a checkout or service, starts work, enrolls or releases
 a task or hold, publishes a package, or merges a PR. Actual local intake,
 publication approval, and merge approval remain separate.
 
+**Check one prospective human-held card.** Before saving a request for a
+native held canary, pass the exact task ID and reviewed profile digest:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db ABS --queue ABS --profiles ABS \
+  preflight --task ID --profile NAME --profile-digest HEX
+```
+
+This read-only check evaluates one explicitly named, ordinary `blocked/human`
+card. It saves no request, enrolls nothing, and does not change the card or
+its hold. For unsupported metadata, it reports the key names, not their
+values. It does not verify the offline seed or target head, and a passing
+result is not approval. Omit `dedup_key` and `target_repos` when creating a
+native held canary. If a held request is rejected for unsupported metadata,
+preserve it and its hold; selecting a fresh card requires separate
+authorization. See the [operator runbook](docs/INTAKE_RUNBOOK.md#preflight-one-prospective-human-held-card).
+
 **Queue for native intake (board, opt-in).** Disabled by default, this
 action saves a durable private nomination for one eligible Todo without
 changing the card, its status, or its history. Configure the dashboard
