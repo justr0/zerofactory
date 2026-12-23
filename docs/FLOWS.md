@@ -449,6 +449,17 @@ live subscription, service, or timer. Do not resume production intake,
 release existing holds, lift the legacy checkout fence, or change gates
 as part of this procedure.
 
+**Reusable operator approval lane.** The
+[submit command](INTAKE_RUNBOOK.md#submit-through-one-operator-lane)
+takes one named envelope and its previously approved outer digest. It
+serializes submissions into a shared private inbox. It reserves the lane
+durably before writing the immutable event and binding for the approved
+digest. Even an interruption before staging blocks later work until an exact
+replay verifies completion and retirement. Pausing blocks new submissions
+without stopping one already admitted. Only a trusted operator can submit;
+no nomination or timer starts the command, and local completion does not
+authorize publication.
+
 **Restart-safe native handoff (direct runner).** For one explicitly
 approved nomination, the [operator runner](INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)
 pins the original card creation and exact recipe to its private state. It may resume

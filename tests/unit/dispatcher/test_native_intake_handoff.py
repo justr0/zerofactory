@@ -221,6 +221,27 @@ def test_different_valid_approval_for_same_task_cannot_retry(handoff, monkeypatc
     assert case.pilot.enrolls == []
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["alias", "under-alias"])
+def test_seed_directory_alias_is_refused_before_creating_state(
+    handoff, monkeypatch, nested
+):
+    alias = handoff.root.parent if nested else handoff.root
+    seed_info = handoff.pilot.seed.stat()
+    stat_path = Path.stat
+
+    def stat_with_alias(path, *args, **kwargs):
+        if path == alias:
+            return seed_info
+        return stat_path(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", stat_with_alias)
+        with pytest.raises(LaneRefused, match="state root must be outside the seed"):
+            handoff.deliver()
+
+    assert not list(handoff.root.iterdir())
+
+
 def test_wrong_approval_creates_no_slot_or_board_write(handoff):
     case = handoff
     board = case.pilot.snapshot()

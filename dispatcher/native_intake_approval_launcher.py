@@ -8,9 +8,11 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic, sleep
+from typing import Protocol
 
 from . import native_intake_consumer as consumer
 from . import native_intake_handoff as handoff
@@ -24,6 +26,10 @@ from .native_lane import LaneRefused
 _DEFAULT_WAIT_SECONDS = 120
 _PROGRESS = {"enrolled", "starting", "running"}
 _SOURCE = "the approval input directory"
+
+
+class _CheckLane(Protocol):
+    def __call__(self, opened: Mapping[Path, int] | None = None) -> None: ...
 
 
 def _entries(inbox_fd: int) -> set[str]:
@@ -48,6 +54,20 @@ def launch(
     wait_seconds: int = _DEFAULT_WAIT_SECONDS,
 ) -> dict:
     """Stage the exact approved envelope and follow only that offer under the lock."""
+    return _launch(approval, approval_sha256, inbox, receipts, wait_seconds)
+
+
+def _launch(
+    approval: Path,
+    approval_sha256: str,
+    inbox: Path,
+    receipts: Path,
+    wait_seconds: int = _DEFAULT_WAIT_SECONDS,
+    *,
+    _check_lane: _CheckLane | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
+) -> dict:
     if not queue._hex(queue._DIGEST, approval_sha256):
         raise LaneRefused(
             "approval file SHA-256 must be 64 lowercase hexadecimal digits"
@@ -82,6 +102,15 @@ def launch(
         receipt_fd = stack.enter_context(
             queue._private_path(receipts, directory=True, label="receipt directory")
         )
+        opened = (
+            {inbox: inbox_fd, receipts: receipt_fd} if _check_lane is not None else None
+        )
+
+        def check_lane() -> None:
+            if _check_lane is not None:
+                _check_lane(opened)
+
+        check_lane()
         scheduled._check_receipts(receipt_fd, receipts, (inbox,))
         if provision._renameat2 is None:
             raise LaneRefused("retiring an approval requires atomic no-replace rename")
@@ -97,6 +126,7 @@ def launch(
         )
         stack.callback(os.close, parent_fd)
         parent_info = os.fstat(parent_fd)
+        check_lane()
         content, source_info = manual._read_entry(
             parent_fd, approval.name, approval_fd, location=_SOURCE
         )
@@ -104,6 +134,7 @@ def launch(
             raise LaneRefused("approval input bytes do not match --approval-sha256")
 
         def check_source() -> None:
+            check_lane()
             consumer._check_directory(inbox, inbox_fd, private=True)
             consumer._check_directory(receipts, receipt_fd, private=True)
             if approval.resolve(strict=True) != approval or not os.path.samestat(
@@ -129,7 +160,12 @@ def launch(
         db, profiles, seed, nomination, state_root, digest = args
         receipt_paths = (inbox, db, profiles, seed, nomination, state_root)
         scheduled._check_receipts(receipt_fd, receipts, receipt_paths)
-        task, base = scheduled._approved_subject(nomination, digest)
+        nomination_check = (
+            {"_check_nomination": _check_nomination}
+            if _check_nomination is not None
+            else {}
+        )
+        task, base = scheduled._approved_subject(nomination, digest, **nomination_check)
         receipt_name = f"{approval_sha256}.json"
         archive = receipts / f"{approval_sha256}.approval"
         receipt_info = None
@@ -161,6 +197,7 @@ def launch(
                 raise LaneRefused("retired envelope does not match the approved input")
             return info
 
+        check_lane()
         names = _entries(inbox_fd)
         try:
             archive_fd = os.open(
@@ -198,9 +235,11 @@ def launch(
                 check_archive,
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
+                **nomination_check,
             )
             if action.recorded is None:
                 raise LaneRefused("retired envelope has no matching completion receipt")
+            check_lane()
             os.fsync(inbox_fd)
             check_archive()
             check_receipt()
@@ -221,6 +260,7 @@ def launch(
                 checkpoint()
 
             try:
+                check_lane()
                 linked = handoff._pin_approval(inbox_fd, content, check_link)
             except FileExistsError:
                 raise LaneRefused(
@@ -284,6 +324,12 @@ def launch(
                 remaining=remaining,
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
+                **nomination_check,
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
             check_staged()
             status = result.get("status")
@@ -298,6 +344,7 @@ def launch(
                     )
                 manual._check_entry(inbox_fd, manual._APPROVAL, staged_info)
                 check_receipt()
+                check_lane()
                 provision._rename_noreplace(
                     inbox_fd, inbox / manual._APPROVAL, receipt_fd, archive
                 )

@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from selectors import EVENT_READ, PollSelector
@@ -394,6 +395,7 @@ def _consume(
     expected_paths=None,
     checkpoint=None,
     remaining=None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     uri = args.db.as_uri() + "?mode=ro"
     with (
@@ -424,7 +426,12 @@ def _consume(
             raise _Refused("approved intake queue is busy") from None
         queue_id = queue._queue_identity(args.queue, directory)
         check_expected_paths(queue_id)
-        profiles = queue._profiles(args.profiles)
+        profiles = queue._profiles(
+            args.profiles,
+            **(
+                {"_check_profile": _check_profile} if _check_profile is not None else {}
+            ),
+        )
         if set(profiles) != {args.profile}:
             raise _Refused("configure exactly the selected profile")
         profile, digest = queue._profile(profiles, args.profile)

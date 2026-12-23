@@ -34,8 +34,21 @@ def _check_receipts(directory: int, receipts: Path, paths: tuple[Path, ...]) -> 
             raise LaneRefused(f"receipt directory must not overlap {path}")
 
 
-def _approved_subject(nomination: Path, digest: str) -> tuple[str, str]:
-    content = runner._read_nomination(nomination, limit=handoff._MAX_NOMINATION_BYTES)
+def _approved_subject(
+    nomination: Path,
+    digest: str,
+    *,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+) -> tuple[str, str]:
+    content = runner._read_nomination(
+        nomination,
+        limit=handoff._MAX_NOMINATION_BYTES,
+        **(
+            {"_check_nomination": _check_nomination}
+            if _check_nomination is not None
+            else {}
+        ),
+    )
     if hashlib.sha256(content).hexdigest() != digest:
         raise LaneRefused(
             "nomination bytes do not match the separately approved digest"
@@ -56,9 +69,15 @@ def _prepare_receipt(
     *,
     bind_receipt: Callable[[os.stat_result], None] | None = None,
     begin_completion: Callable[[], None] | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
 ) -> manual._ReceiptAction:
     db, profiles, seed, nomination, state_root, nomination_digest = args
     paths = (inbox, db, profiles, seed, nomination, state_root)
+    nomination_check = (
+        {"_check_nomination": _check_nomination}
+        if _check_nomination is not None
+        else {}
+    )
     approval_digest = hashlib.sha256(approval).hexdigest()
     name = f"{approval_digest}.json"
     binding = {
@@ -88,7 +107,9 @@ def _prepare_receipt(
             receipt = json.loads(content, object_pairs_hook=queue._unique_object)
         except (ValueError, RecursionError):
             raise LaneRefused("completion receipt contains invalid JSON") from None
-        task, base = _approved_subject(nomination, nomination_digest)
+        task, base = _approved_subject(
+            nomination, nomination_digest, **nomination_check
+        )
         commit = receipt.get("commit") if isinstance(receipt, dict) else None
         if not queue._hex(queue._SHA, commit) or receipt != {
             **binding,
@@ -149,7 +170,10 @@ def _prepare_receipt(
         ).encode()
 
         def check_link() -> None:
-            if _approved_subject(nomination, nomination_digest) != (task, base):
+            approved = _approved_subject(
+                nomination, nomination_digest, **nomination_check
+            )
+            if approved != (task, base):
                 raise LaneRefused("verified package does not match the exact approval")
             check()
             if begin_completion is not None:
@@ -180,8 +204,15 @@ def _advance_locked(
     remaining: Callable[[], float] | None = None,
     bind_receipt: Callable[[os.stat_result], None] | None = None,
     begin_completion: Callable[[], None] | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     _check_receipts(directory, receipts, (inbox,))
+    nomination_check = (
+        {"_check_nomination": _check_nomination}
+        if _check_nomination is not None
+        else {}
+    )
     with ExitStack() as stack:
 
         def prepare(approval, args, active, check):
@@ -196,6 +227,7 @@ def _advance_locked(
                 check,
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
+                **nomination_check,
             )
 
         return manual._advance_locked(
@@ -205,6 +237,10 @@ def _advance_locked(
             check_offer=check_offer,
             checkpoint=checkpoint,
             remaining=remaining,
+            **nomination_check,
+            **(
+                {"_check_profile": _check_profile} if _check_profile is not None else {}
+            ),
         )
 
 

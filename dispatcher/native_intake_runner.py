@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from . import native_intake_consumer as consumer
@@ -25,12 +26,21 @@ _TEMP = _INTENT + ".tmp"
 _FIELDS = {"task_id", "profile", "profile_digest", "base_sha", "task_creation"}
 
 
-def _read_nomination(path: Path, *, limit: int | None = None) -> bytes:
+def _read_nomination(
+    path: Path,
+    *,
+    limit: int | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+) -> bytes:
     with queue._private_path(path, directory=False, label="nomination file") as fd:
         with os.fdopen(fd, "rb", closefd=False) as stream:
             if limit is None:
+                if _check_nomination is not None:
+                    _check_nomination(os.fstat(fd))
                 return stream.read()
             before = os.fstat(fd)
+            if _check_nomination is not None:
+                _check_nomination(before)
             if before.st_size > limit:
                 raise lane.LaneRefused("nomination exceeds the size limit")
             content = stream.read(before.st_size + 1)
@@ -187,8 +197,12 @@ def _advance(
     verify_only: bool = False,
     checkpoint=None,
     remaining=None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ):
     task, name, base = args.task, args.profile, nominee["base_sha"]
+    profile_check = (
+        {"_check_profile": _check_profile} if _check_profile is not None else {}
+    )
     queue._check_submission_paths(
         pending, task, args.db, args.profiles, args.nomination, args.seed
     )
@@ -233,7 +247,9 @@ def _advance(
                 raise lane.LaneRefused(
                     "queue request or attempt exists without a runner intent"
                 )
-            recipe = profile or _check_recipe(queue._profiles(args.profiles), request)
+            recipe = profile or _check_recipe(
+                queue._profiles(args.profiles, **profile_check), request
+            )
         intent = {
             "version": 1,
             "request": request,
@@ -315,7 +331,7 @@ def _advance(
         return observed
 
     request = intent["request"]
-    profiles = queue._profiles(args.profiles)
+    profiles = queue._profiles(args.profiles, **profile_check)
     profile = _check_recipe(profiles, request)
     if checkpoint is not None:
         checkpoint()
@@ -387,6 +403,7 @@ def _advance(
         expected_paths=paths,
         **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         **({"remaining": remaining} if remaining is not None else {}),
+        **profile_check,
     )
     if enrolled["status"] != "enrolled" or enrolled["task_id"] != task:
         raise lane.LaneRefused(
@@ -404,6 +421,7 @@ def _run(
     verify_only: bool = False,
     checkpoint=None,
     remaining=None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     if any(not path.is_absolute() for path in vars(args).values()):
         raise lane.LaneRefused("all path arguments must be absolute")
@@ -442,6 +460,11 @@ def _run(
                 verify_only=verify_only,
                 checkpoint=checkpoint,
                 remaining=remaining,
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
 
 

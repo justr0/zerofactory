@@ -156,6 +156,8 @@ def _advance_locked(
     check_offer: _CheckOffer | None = None,
     checkpoint: Callable[[], None] | None = None,
     remaining: Callable[[], float] | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     with ExitStack() as stack:
 
@@ -221,12 +223,31 @@ def _advance_locked(
 
         check()
         verify_only = action is not None and action.verify_only
-        if checkpoint is not None:
+        if (
+            checkpoint is not None
+            or verify_only
+            or _check_nomination is not None
+            or _check_profile is not None
+        ):
             result = handoff._advance(
-                *args, verify_only=verify_only, checkpoint=check, remaining=remaining
+                *args,
+                verify_only=verify_only,
+                **(
+                    {"checkpoint": check, "remaining": remaining}
+                    if checkpoint is not None
+                    else {}
+                ),
+                **(
+                    {"_check_nomination": _check_nomination}
+                    if _check_nomination is not None
+                    else {}
+                ),
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
-        elif verify_only:
-            result = handoff._advance(*args, verify_only=True)
         else:
             result = handoff.advance(*args)
         # A scheduled completion must be durable before retiring the pinned offer.

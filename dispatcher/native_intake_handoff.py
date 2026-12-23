@@ -97,6 +97,22 @@ def _open_state(
     return state, children
 
 
+def _check_layout(
+    db: Path, profiles: Path, seed: Path, nomination: Path, state_root: Path
+) -> None:
+    paths = (db, profiles, seed, nomination, state_root)
+    if any(not path.is_absolute() for path in paths):
+        raise LaneRefused("all path arguments must be absolute")
+    if any(path.resolve(strict=True) != path for path in paths):
+        raise LaneRefused("all path arguments must be canonical and without symlinks")
+    seed_info = seed.stat()
+    if any(
+        os.path.samestat(seed_info, path.stat())
+        for path in (state_root, *state_root.parents)
+    ):
+        raise LaneRefused("state root must be outside the seed")
+
+
 def advance(
     db: Path,
     profiles: Path,
@@ -120,19 +136,23 @@ def _advance(
     verify_only: bool = False,
     checkpoint: Callable[[], None] | None = None,
     remaining: Callable[[], float] | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     seed_check._require_unprivileged_linux()
-    paths = (db, profiles, seed, nomination, state_root)
-    if any(not path.is_absolute() for path in paths):
-        raise LaneRefused("all path arguments must be absolute")
     if not queue._hex(queue._DIGEST, expected_digest):
         raise LaneRefused("approval SHA-256 must be 64 lowercase hexadecimal digits")
-    if any(path.resolve(strict=True) != path for path in paths):
-        raise LaneRefused("all path arguments must be canonical and without symlinks")
-    if state_root.is_relative_to(seed):
-        raise LaneRefused("state root must be outside the seed")
+    _check_layout(db, profiles, seed, nomination, state_root)
 
-    content = runner._read_nomination(nomination, limit=_MAX_NOMINATION_BYTES)
+    content = runner._read_nomination(
+        nomination,
+        limit=_MAX_NOMINATION_BYTES,
+        **(
+            {"_check_nomination": _check_nomination}
+            if _check_nomination is not None
+            else {}
+        ),
+    )
     if hashlib.sha256(content).hexdigest() != expected_digest:
         raise LaneRefused(
             "nomination bytes do not match the separately approved digest"
@@ -249,6 +269,11 @@ def _advance(
                 verify_only=verify_only,
                 checkpoint=checkpoint,
                 remaining=remaining,
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
 
 

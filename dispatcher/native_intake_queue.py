@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import sys
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
@@ -86,8 +87,14 @@ def _unique_object(pairs):
     return result
 
 
-def _profiles(path: Path) -> dict:
+def _profiles(
+    path: Path,
+    *,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
+) -> dict:
     with _private_path(path, directory=False) as fd:
+        if _check_profile is not None:
+            _check_profile(os.fstat(fd))
         with os.fdopen(fd, "rb", closefd=False) as file:
             try:
                 profiles = json.load(file, object_pairs_hook=_unique_object)

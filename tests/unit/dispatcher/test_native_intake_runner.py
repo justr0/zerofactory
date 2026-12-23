@@ -123,7 +123,7 @@ class _Pilot:
         with closing(sqlite3.connect(self.db)) as conn:
             return tuple(conn.iterdump())
 
-    def target_head(self, git_url, target_branch):
+    def target_head(self, git_url, target_branch, *, timeout=None):
         assert (git_url, target_branch) == (_URL, "main")
         return self.public_base
 
