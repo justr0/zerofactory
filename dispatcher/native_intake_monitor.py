@@ -19,7 +19,7 @@ from pathlib import Path
 from . import native_intake_status
 from .native_intake_alerts import evaluate, validate_state
 from .native_intake_queue import _private_path, _unique_object
-from .native_intake_systemd import _manager_env
+from .native_intake_systemd import _manager_env, boot_id
 from .native_lane import LaneRefused
 
 _INPUTS = ("db", "queue", "profiles", "attempts")
@@ -27,7 +27,12 @@ _STATE = "monitor.json"
 _LOCK = "monitor.lock"
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _TIMER_PROPERTIES = ("ActiveEnterTimestampMonotonic", "LastTriggerUSecMonotonic")
-_CONSUMER_PROPERTIES = ("Result", "ExecMainExitTimestampMonotonic")
+_CONSUMER_PROPERTIES = (
+    "Result",
+    "ExecMainExitTimestampMonotonic",
+    "ExecMainCode",
+    "ExecMainStatus",
+)
 _NO_CONSUMER_COMPLETION = "no consumer completion has been recorded"
 _NO_CONSUMER_COMPLETION_SUFFIX = f"; {_NO_CONSUMER_COMPLETION}"
 _UNITS = {
@@ -126,7 +131,13 @@ def _show(unit: str, extra: tuple[str, ...]) -> dict[str, str] | None:
     return fields
 
 
-def _health(args: argparse.Namespace, *, consumer_alarm_active: bool) -> dict[str, str]:
+def _health(
+    args: argparse.Namespace,
+    *,
+    consumer_alarm_active: bool,
+    consumer_completed: bool,
+    consumer_failure_reason: str | None = None,
+) -> tuple[dict[str, str], bool, str | None]:
     problems = {}
     startup_grace = False
     max_age = args.max_timer_age_seconds * 1_000_000
@@ -141,19 +152,37 @@ def _health(args: argparse.Namespace, *, consumer_alarm_active: bool) -> dict[st
         elif fields["LoadState"] != "loaded":
             problems[kind] = "unit is not loaded"
         elif kind == "consumer":
+            stamp = fields["ExecMainExitTimestampMonotonic"]
+            if not re.fullmatch(r"[0-9]{1,20}", stamp):
+                raise ValueError("invalid consumer exit timestamp")
+            exited = int(stamp)
+            if exited > time.monotonic_ns() // 1_000:
+                raise ValueError("systemd monotonic timestamp is in the future")
+
             result = fields["Result"]
             if result != "success":
-                problems[kind] = (
+                consumer_failure_reason = (
                     f"last consumer result: {result}"
                     if result in _SERVICE_FAILURES
                     else "last consumer result was unsuccessful"
                 )
-            else:
-                exited = _monotonic_usec(fields["ExecMainExitTimestampMonotonic"])
-                if exited > time.monotonic_ns() // 1_000:
-                    raise ValueError("systemd monotonic timestamp is in the future")
-                if not exited and (not startup_grace or consumer_alarm_active):
-                    problems[kind] = _NO_CONSUMER_COMPLETION
+            elif fields["ActiveState"] == "failed":
+                consumer_failure_reason = "consumer unit is failed"
+            elif exited:
+                # Result may be reset independently of the main exit (CLD_EXITED=1).
+                if fields["ExecMainCode"] == "1" and fields["ExecMainStatus"] == "0":
+                    consumer_completed = True
+                    consumer_failure_reason = None
+                else:
+                    consumer_failure_reason = "last consumer result was unsuccessful"
+
+            # A zero exit during startup does not establish recovery from a failure.
+            if consumer_failure_reason is not None:
+                problems[kind] = consumer_failure_reason
+            elif not exited and (
+                consumer_alarm_active or (not consumer_completed and not startup_grace)
+            ):
+                problems[kind] = _NO_CONSUMER_COMPLETION
         elif fields["ActiveState"] != "active":
             problems[kind] = "unit is not active"
         elif kind == "timer":
@@ -173,7 +202,7 @@ def _health(args: argparse.Namespace, *, consumer_alarm_active: bool) -> dict[st
         if problem != _NO_CONSUMER_COMPLETION:
             # Keep the current failure first without dropping the completion latch.
             problems["consumer"] = problem + _NO_CONSUMER_COMPLETION_SUFFIX
-    return problems
+    return problems, consumer_completed, consumer_failure_reason
 
 
 def _read_status(args: argparse.Namespace) -> tuple[dict | None, str | None]:
@@ -249,13 +278,35 @@ def _observe(args: argparse.Namespace) -> None:
         except BlockingIOError:
             raise _MonitorBusy from None
         previous = _load_state(directory)
+        boot = boot_id()
+        prior_consumer = previous.get("consumer_observation")
+        if prior_consumer is not None and (
+            prior_consumer["boot"] != boot or prior_consumer["unit"] != args.consumer
+        ):
+            prior_consumer = None
         consumer_reason = previous.get("health", {}).get("consumer", "")
-        health = _health(
+        health, completed, failure = _health(
             args,
             consumer_alarm_active=(
                 consumer_reason == _NO_CONSUMER_COMPLETION
                 or consumer_reason.endswith(_NO_CONSUMER_COMPLETION_SUFFIX)
             ),
+            consumer_completed=(
+                prior_consumer["completed"] if prior_consumer is not None else False
+            ),
+            consumer_failure_reason=(
+                prior_consumer["failure"] if prior_consumer is not None else None
+            ),
+        )
+        consumer_observation = (
+            {
+                "boot": boot,
+                "unit": args.consumer,
+                "completed": completed,
+                "failure": failure,
+            }
+            if completed or failure is not None
+            else None
         )
         report, status_error = _read_status(args)
         if status_error:
@@ -267,6 +318,7 @@ def _observe(args: argparse.Namespace) -> None:
             time.time(),
             args.grace_seconds,
             scope=tuple(map(str, inputs)),
+            consumer_observation=consumer_observation,
         )
         _check_private_file(directory, _LOCK, lock)
         if not os.path.samestat(os.fstat(directory), args.state.lstat()):

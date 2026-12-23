@@ -10,6 +10,8 @@ import pytest
 
 from dispatcher import native_intake_monitor as monitor
 
+_BOOT = "11111111-1111-1111-1111-111111111111"
+
 
 class MonitorRun:
     def __init__(self, tmp_path, monkeypatch, capsys):
@@ -32,6 +34,7 @@ class MonitorRun:
         self.entered = 800_000_000
         self.trigger = "24min 50s"
         self.consumer_result = "success"
+        self.consumer_exit_timestamp = 200_000_000
         self.consumer_load = "loaded"
         self.dispatcher_active = "active"
         self.probe_calls = []
@@ -41,6 +44,7 @@ class MonitorRun:
         self.invalid_unit_output = False
         monkeypatch.setattr(monitor.native_intake_status, "_report", self.read_report)
         monkeypatch.setattr(monitor.subprocess, "run", self.systemctl)
+        monkeypatch.setattr(monitor, "boot_id", lambda: _BOOT)
         monkeypatch.setattr(
             monitor,
             "time",
@@ -81,7 +85,9 @@ class MonitorRun:
             if self.consumer_load == "loaded":
                 output += (
                     f"Result={self.consumer_result}\n"
-                    "ExecMainExitTimestampMonotonic=200000000\n"
+                    f"ExecMainExitTimestampMonotonic={self.consumer_exit_timestamp}\n"
+                    "ExecMainCode=1\n"
+                    f"ExecMainStatus={0 if self.consumer_result == 'success' else 1}\n"
                 )
         else:
             assert cmd[-1] == "fixture-dispatcher.service"
@@ -163,6 +169,7 @@ def test_consumer_failure_and_missed_timer_alert_once_then_resolve(observe):
 
     observe.trigger = "25min 59s"
     observe.consumer_result = "success"
+    observe.consumer_exit_timestamp = observe.uptime * 1_000_000
     observe.dispatcher_active = "active"
     assert set(_events(observe.run())) == {
         ("resolved", "timer"),
@@ -187,7 +194,7 @@ def test_initial_trigger_has_grace_but_missing_consumer_is_unhealthy(observe):
     }
 
 
-def test_recent_host_uptime_is_grace_when_timer_has_no_timestamps(observe):
+def test_timer_without_timestamps_ages_from_host_uptime(observe):
     observe.uptime = 299
     observe.entered = 0
     observe.trigger = "0"
@@ -225,6 +232,7 @@ def test_legacy_checkpoint_learns_scope_only_after_successful_report(observe):
     assert set(_events(observe.run())) == {("alert", "held")}
     legacy = json.loads(observe.saved.read_text())
     del legacy["scope"]
+    del legacy["consumer_observation"]
     observe.saved.write_text(json.dumps(legacy))
 
     observe.status_failure = True
@@ -340,6 +348,7 @@ def test_malformed_probe_cannot_checkpoint_over_prior_state(observe, malformed):
     assert set(_events(observe.run())) == {("alert", "consumer")}
     before = observe.saved.stat().st_ino, observe.saved.read_bytes()
     observe.consumer_result = "success"
+    observe.consumer_exit_timestamp = observe.uptime * 1_000_000
     if malformed == "report":
         observe.report["profiles"] = "not an array"
     else:
@@ -369,6 +378,40 @@ def test_invalid_state_never_truncates_old_file_or_observes_inputs(observe, unsa
     before = state.stat().st_ino, state.read_bytes()
     assert observe.run(code=1) == []
     assert (state.stat().st_ino, state.read_bytes()) == before
+    assert observe.probe_calls == [] and observe.report_reads == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"boot": "invalid"},
+        {"unit": None},
+        {"completed": 1},
+        {"failure": []},
+        {"completed": False},
+        {"extra": True},
+    ],
+)
+def test_invalid_consumer_evidence_is_rejected_before_observing(
+    observe, invalid_fields
+):
+    initial = {
+        "health": {},
+        "requests": {},
+        "profiles": {},
+        "consumer_observation": {
+            "boot": _BOOT,
+            "unit": "fixture-consumer.service",
+            "completed": True,
+            "failure": None,
+            **invalid_fields,
+        },
+    }
+    observe.saved.write_text(json.dumps(initial))
+    observe.saved.chmod(0o600)
+    before = observe.saved.stat().st_ino, observe.saved.read_bytes()
+    assert observe.run(code=1) == []
+    assert (observe.saved.stat().st_ino, observe.saved.read_bytes()) == before
     assert observe.probe_calls == [] and observe.report_reads == 0
 
 

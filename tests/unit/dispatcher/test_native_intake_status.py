@@ -186,10 +186,21 @@ def test_monitor_recovery_drill_observes_attempt_then_hold_then_drain(
     attempt = status.reserve(task)
     state = tmp_path / "monitor"
     state.mkdir(mode=0o700)
+
+    def healthy(
+        _,
+        *,
+        consumer_alarm_active=False,
+        consumer_completed=False,
+        consumer_failure_reason=None,
+    ):
+        return {}, False, None
+
     now = 1_000
     monkeypatch.setattr(native_intake_status, "target_head", lambda *_: _BASE)
+    monkeypatch.setattr(native_intake_monitor, "_health", healthy)
     monkeypatch.setattr(
-        native_intake_monitor, "_health", lambda _, *, consumer_alarm_active: {}
+        native_intake_monitor, "boot_id", lambda: "11111111-1111-1111-1111-111111111111"
     )
     monkeypatch.setattr(
         native_intake_monitor, "time", SimpleNamespace(time=lambda: now)

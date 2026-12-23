@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from os.path import isabs
 
+from .native_intake_systemd import _BOOT
+
 _HEALTH = {"timer", "consumer", "dispatcher", "status"}
 _TIMEOUTS = {
     "queued": "request remained queued past the observation grace period",
@@ -17,6 +19,7 @@ _BASE_BINDING = ("target_branch", "base_sha")
 _IDLE_REQUESTS = {"running", "packaged", "cancelled", "retired"}
 _BASE_STATUSES = {"current", "unchecked", "stale", "unknown"}
 _STATE_FIELDS = {"health", "requests", "profiles"}
+_OPTIONAL_STATE_FIELDS = {"scope", "consumer_observation"}
 
 
 def _text(value):
@@ -79,14 +82,38 @@ def _valid_scope(scope):
     )
 
 
+def _valid_consumer_observation(observation):
+    if not isinstance(observation, dict) or observation.keys() != {
+        "boot",
+        "unit",
+        "completed",
+        "failure",
+    }:
+        return False
+    boot = observation["boot"]
+    return (
+        isinstance(boot, str)
+        and bool(_BOOT.fullmatch(boot))
+        and bool(boot.strip("0-"))
+        and _text(observation["unit"])
+        and type(observation["completed"]) is bool
+        and _optional_text(observation["failure"])
+        and (observation["completed"] or observation["failure"] is not None)
+    )
+
+
 def validate_state(state):
     """Reject a malformed persisted checkpoint rather than silently resetting it."""
     if not (
         isinstance(state, dict)
-        and _STATE_FIELDS <= state.keys() <= _STATE_FIELDS | {"scope"}
+        and _STATE_FIELDS <= state.keys() <= _STATE_FIELDS | _OPTIONAL_STATE_FIELDS
         and (
             "scope" not in state
             or (isinstance(state["scope"], list) and _valid_scope(state["scope"]))
+        )
+        and (
+            "consumer_observation" not in state
+            or _valid_consumer_observation(state["consumer_observation"])
         )
         and _health_valid(state["health"])
         and _valid_entries(
@@ -219,7 +246,16 @@ def _alarms(state):
     return alarms
 
 
-def evaluate(previous, report, health, now, grace_seconds, *, scope=None):
+def evaluate(
+    previous,
+    report,
+    health,
+    now,
+    grace_seconds,
+    *,
+    scope=None,
+    consumer_observation=None,
+):
     """Return a JSON-compatible checkpoint and lifecycle events for one observation.
 
     An empty previous dict starts a new watch. A missing report is not a healthy
@@ -228,6 +264,7 @@ def evaluate(previous, report, health, now, grace_seconds, *, scope=None):
     and binding, not the age of a task or the time since a monitor invocation.
     Scope identifies the DB, queue, profiles and attempts paths, in that order.
     A legacy checkpoint learns its scope from the first successful report.
+    Consumer observation evidence is supplied separately from its current alarm.
     """
     if previous != {}:
         validate_state(previous)
@@ -236,6 +273,10 @@ def evaluate(previous, report, health, now, grace_seconds, *, scope=None):
         and _timestamp(now)
         and _timestamp(grace_seconds)
         and (scope is None or _valid_scope(scope))
+        and (
+            consumer_observation is None
+            or _valid_consumer_observation(consumer_observation)
+        )
     ):
         raise ValueError("invalid native intake observation")
     requests = previous.get("requests", {})
@@ -261,6 +302,8 @@ def evaluate(previous, report, health, now, grace_seconds, *, scope=None):
     state = {"health": dict(health), "requests": requests, "profiles": profiles}
     if saved_scope is not None:
         state["scope"] = saved_scope
+    if consumer_observation is not None:
+        state["consumer_observation"] = consumer_observation
     before, after = _alarms(previous), _alarms(state)
     events = []
     for (kind, subject), reason in sorted(before.items()):

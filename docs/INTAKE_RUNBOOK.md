@@ -729,7 +729,8 @@ after separately authorized resumption; leave a paused timer disabled.
      zerofactory-native-intake-one.timer zerofactory-intake-monitor.timer \
      zerofactory-intake-delivery.timer
    systemctl --user show --no-pager \
-     -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus \
+     -p LoadState -p ActiveState -p SubState -p Result \
+     -p ExecMainCode -p ExecMainStatus \
      -p ExecMainExitTimestamp -p ExecMainExitTimestampMonotonic \
      -p ExecStart -p TriggeredBy \
      zerofactory-native-intake-one.service zerofactory-intake-monitor.service \
@@ -745,13 +746,19 @@ after separately authorized resumption; leave a paused timer disabled.
    status with actual completion timestamps or journal entries, not just
    default result values for services that have never run. A quiet monitor or
    delivery cycle can succeed without emitting an alert or notification line.
-   A consumer failure alerts immediately. For a consumer reporting success
-   without a recorded exit, the monitor defers the first “no consumer
-   completion has been recorded” alert only during startup grace:
-   `--max-timer-age-seconds` from when the loaded timer became active, with
-   a recorded activation time. An open alert needs a recorded successful
-   consumer completion to resolve. A timer trigger, restart, or in-progress
-   run is not completion. This health check does not authorize or block intake.
+   A consumer failure alerts immediately. For the consumer, a successful
+   completion requires a positive recorded exit time no later than now,
+   `ExecMainCode=1` (normal exit), `ExecMainStatus=0`, `Result=success`, and
+   an `ActiveState` other than `failed`. The monitor retains its last observed
+   success for the current boot and consumer unit, so an absent exit during
+   a later run is not evidence that the consumer has never completed.
+   Retained success does not mask a later failure. Without an observed
+   success, the monitor defers the first “no consumer completion has been
+   recorded” alert only during startup grace: `--max-timer-age-seconds` from
+   the loaded timer's recorded activation. An open alert resolves only when
+   the monitor observes a successful consumer completion. A service reset or
+   activation, timer trigger or restart, or in-progress run is not recovery
+   evidence. This health check does not authorize or block intake.
 3. **Read the two existing checkpoints and journal, not the jobs.** Take
    each `--state` directory from its own loaded service command.
    `monitor.json` records the current health problems and request/profile
