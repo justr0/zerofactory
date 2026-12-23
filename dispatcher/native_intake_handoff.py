@@ -120,6 +120,7 @@ def _advance(
     verify_only: bool = False,
     checkpoint: Callable[[], None] | None = None,
     remaining: Callable[[], float] | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     seed_check._require_unprivileged_linux()
     paths = (db, profiles, seed, nomination, state_root)
@@ -132,7 +133,15 @@ def _advance(
     if state_root.is_relative_to(seed):
         raise LaneRefused("state root must be outside the seed")
 
-    content = runner._read_nomination(nomination, limit=_MAX_NOMINATION_BYTES)
+    content = runner._read_nomination(
+        nomination,
+        limit=_MAX_NOMINATION_BYTES,
+        **(
+            {"_check_nomination": _check_nomination}
+            if _check_nomination is not None
+            else {}
+        ),
+    )
     if hashlib.sha256(content).hexdigest() != expected_digest:
         raise LaneRefused(
             "nomination bytes do not match the separately approved digest"

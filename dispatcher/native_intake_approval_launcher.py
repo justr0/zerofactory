@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic, sleep
@@ -65,6 +65,7 @@ def _launch(
     wait_seconds: int = _DEFAULT_WAIT_SECONDS,
     *,
     _check_lane: _CheckLane | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     if not queue._hex(queue._DIGEST, approval_sha256):
         raise LaneRefused(
@@ -158,7 +159,12 @@ def _launch(
         db, profiles, seed, nomination, state_root, digest = args
         receipt_paths = (inbox, db, profiles, seed, nomination, state_root)
         scheduled._check_receipts(receipt_fd, receipts, receipt_paths)
-        task, base = scheduled._approved_subject(nomination, digest)
+        nomination_check = (
+            {"_check_nomination": _check_nomination}
+            if _check_nomination is not None
+            else {}
+        )
+        task, base = scheduled._approved_subject(nomination, digest, **nomination_check)
         receipt_name = f"{approval_sha256}.json"
         archive = receipts / f"{approval_sha256}.approval"
         receipt_info = None
@@ -228,6 +234,7 @@ def _launch(
                 check_archive,
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
+                **nomination_check,
             )
             if action.recorded is None:
                 raise LaneRefused("retired envelope has no matching completion receipt")
@@ -316,6 +323,7 @@ def _launch(
                 remaining=remaining,
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
+                **nomination_check,
             )
             check_staged()
             status = result.get("status")

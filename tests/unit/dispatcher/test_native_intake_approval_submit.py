@@ -8,7 +8,7 @@ import select
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -381,6 +381,39 @@ def test_refused_submission_does_not_record_or_deliver(lane, tmp_path, condition
     assert not list(lane.receipts.iterdir())
 
 
+@pytest.mark.parametrize("inside", [False, True], ids=["receipts", "inside-receipts"])
+def test_receipt_overlap_is_refused_without_reserving_lane(
+    lane, handoff, tmp_path, capsys, inside
+):
+    scratch = _Inbox(tmp_path / "approval inputs", handoff, capsys)
+    state_root = lane.receipts
+    existing_receipt_entries = []
+    if inside:
+        state_root /= "state root"
+        state_root.mkdir(mode=0o700)
+        existing_receipt_entries.append(state_root)
+    valid = scratch.stage()
+    scratch.envelope["state_root"] = str(state_root)
+    rejected_digest = hashlib.sha256(scratch.stage()).hexdigest()
+
+    child = lane.run(scratch.approval, rejected_digest, fault="no-launch")
+    _refusal(child)
+    assert "receipt directory must not overlap" in child.stderr
+    assert not lane.pending.exists()
+    assert not list(lane.approvals.iterdir())
+    assert not list(lane.inbox.iterdir())
+    assert list(lane.receipts.rglob("*")) == existing_receipt_entries
+    assert handoff.pilot.sql("SELECT task_id FROM native_jobs") == []
+
+    digest = hashlib.sha256(scratch.stage(valid)).hexdigest()
+    result = _result(lane.run(scratch.approval, digest, base=handoff.pilot.base))
+    assert (result["task_id"], result["status"]) == (_TASK, "packaged")
+    assert not lane.pending.exists()
+    assert not lane.event(rejected_digest).parent.exists()
+    assert not list(lane.inbox.iterdir())
+    assert (lane.receipts / f"{digest}.approval").read_bytes() == valid
+
+
 @pytest.mark.parametrize("use_alias", [False, True], ids=["path", "hardlink"])
 def test_armed_marker_is_never_read_as_approval(
     lane, approved, tmp_path, monkeypatch, capsys, use_alias
@@ -423,6 +456,65 @@ def test_armed_marker_is_never_used_as_nomination(lane, handoff, tmp_path, capsy
     assert not list(lane.receipts.iterdir())
     assert _record(lane.armed) == armed
     assert lane.armed.stat().st_mode == mode
+
+
+def test_nested_nomination_swap_does_not_read_armed_marker(
+    lane, handoff, tmp_path, monkeypatch, capsys
+):
+    scratch = _Inbox(tmp_path / "approval inputs", handoff, capsys)
+    nested = scratch.path / "nominations"
+    nested.mkdir(mode=0o700)
+    nomination = nested / "nomination.json"
+    _write_private(nomination, handoff.content)
+    scratch.envelope["nomination"] = str(nomination)
+    digest = hashlib.sha256(scratch.stage()).hexdigest()
+    _write_private(lane.armed, handoff.content)
+    marker = lane.armed.stat()
+
+    launch = launcher._launch
+    read_nomination = runner._read_nomination
+    fdopen = os.fdopen
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("nomination reader tried to read the armed marker's bytes")
+
+    def watch_marker_reads(fd, *args, **kwargs):
+        if os.path.samestat(os.fstat(fd), marker):
+            return nullcontext(SimpleNamespace(read=unexpected_read))
+        return fdopen(fd, *args, **kwargs)
+
+    def unexpected_stage(*args, **kwargs):
+        pytest.fail("the substituted nomination must be refused before inbox staging")
+
+    def swap_then_read(path, *args, **kwargs):
+        assert path == nomination
+        assert lane.pending.is_file()
+        event = lane.event(digest)
+        assert event.is_file()
+        assert event.with_name("event.json.binding.json").is_file()
+        nested.rename(nested.with_name("displaced nominations"))
+        nested.mkdir(mode=0o700)
+        # Move rather than hard-link so the marker still meets the reader's
+        # private single-link requirement as the substituted nomination.
+        lane.armed.rename(nomination)
+        return read_nomination(path, *args, **kwargs)
+
+    def launch_with_swap(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(runner, "_read_nomination", swap_then_read)
+            patch.setattr(os, "fdopen", watch_marker_reads)
+            patch.setattr(launcher.handoff, "_pin_approval", unexpected_stage)
+            return launch(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_launch", launch_with_swap)
+    assert submit.main(lane.arguments(scratch.approval, digest)) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "armed" in captured.err
+    assert os.path.samestat(nomination.stat(), marker)
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert handoff.pilot.sql("SELECT task_id FROM native_jobs") == []
 
 
 def test_interrupted_delivery_reserves_lane_for_exact_original_request(

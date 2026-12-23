@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from . import native_intake_consumer as consumer
@@ -25,12 +26,21 @@ _TEMP = _INTENT + ".tmp"
 _FIELDS = {"task_id", "profile", "profile_digest", "base_sha", "task_creation"}
 
 
-def _read_nomination(path: Path, *, limit: int | None = None) -> bytes:
+def _read_nomination(
+    path: Path,
+    *,
+    limit: int | None = None,
+    _check_nomination: Callable[[os.stat_result], None] | None = None,
+) -> bytes:
     with queue._private_path(path, directory=False, label="nomination file") as fd:
         with os.fdopen(fd, "rb", closefd=False) as stream:
             if limit is None:
+                if _check_nomination is not None:
+                    _check_nomination(os.fstat(fd))
                 return stream.read()
             before = os.fstat(fd)
+            if _check_nomination is not None:
+                _check_nomination(before)
             if before.st_size > limit:
                 raise lane.LaneRefused("nomination exceeds the size limit")
             content = stream.read(before.st_size + 1)

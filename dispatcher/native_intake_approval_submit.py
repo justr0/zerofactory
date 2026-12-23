@@ -21,6 +21,8 @@ from . import native_intake_consumer as consumer
 from . import native_intake_handoff as handoff
 from . import native_intake_manual_consumer as manual
 from . import native_intake_queue as queue
+from . import native_intake_scheduled_runner as scheduled
+from . import worktree_provision as provision
 from .native_lane import LaneRefused
 
 
@@ -30,20 +32,21 @@ _SOURCE_LOCATION = "the approval input directory"
 _CheckLane = Callable[[Mapping[Path, int] | None], None]
 
 
+def _reject_armed_alias(info: os.stat_result, marker: os.stat_result) -> None:
+    if os.path.samestat(info, marker):
+        raise LaneRefused("approval input aliases the armed marker")
+
+
 def _verify_approval(
     stack: ExitStack, approval: Path, digest: str, marker: os.stat_result
 ) -> tuple[bytes, Callable[[], None]]:
-    def reject_alias(info: os.stat_result) -> None:
-        if os.path.samestat(info, marker):
-            raise LaneRefused("approval input aliases the armed marker")
-
-    reject_alias(approval.lstat())
+    _reject_armed_alias(approval.lstat(), marker)
     fd = stack.enter_context(
         queue._private_path(approval, directory=False, label="approval input")
     )
     directory = os.open(approval.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stack.callback(os.close, directory)
-    reject_alias(os.fstat(fd))
+    _reject_armed_alias(os.fstat(fd), marker)
     content, info = manual._read_entry(
         directory, approval.name, fd, location=_SOURCE_LOCATION
     )
@@ -201,25 +204,57 @@ def _submit(args: argparse.Namespace) -> int:
             raise LaneRefused("approval input must be outside the inbox and receipts")
         marker = _require_armed(lane_fd)
         # Removing the marker pauses new invocations, not this delivery.
-        content, check_source = _verify_approval(stack, approval, digest, marker)
-        db, profiles, seed, nomination, state_root, _ = manual._approval_args(
-            inbox, inbox_fd, content
+        content, check_envelope = _verify_approval(stack, approval, digest, marker)
+        db, profiles, seed, nomination, state_root, nomination_digest = (
+            manual._approval_args(inbox, inbox_fd, content)
         )
+        inputs: dict[Path, os.stat_result] = {}
+
+        def check_input_identity(path: Path, info: os.stat_result) -> None:
+            _reject_armed_alias(info, marker)
+            if not os.path.samestat(info, inputs[path]):
+                raise LaneRefused(f"approval input identity changed: {path}")
+
         for path in (db, profiles, seed, nomination, state_root):
-            if path == marker_path or os.path.samestat(path.stat(), marker):
+            if path == marker_path:
                 raise LaneRefused("approval input aliases the armed marker")
+            if path in inputs:
+                continue
+            info = path.lstat()
+            _reject_armed_alias(info, marker)
+            inputs[path] = info
+            # Keep the admitted inode from being recycled without freezing its
+            # data (the database and state root change during delivery).
+            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            check_input_identity(path, os.fstat(fd))
+
+        def check_nomination(info: os.stat_result) -> None:
+            check_input_identity(nomination, info)
+
+        def check_source() -> None:
+            check_envelope()
+            for path in inputs:
+                check_input_identity(path, path.lstat())
+                if path.resolve(strict=True) != path:
+                    raise LaneRefused(f"approval input canonical path changed: {path}")
 
         if pending_fd is None:
-            inbox_identity, receipt_identity = identities[inbox], identities[receipts]
-            if (inbox_identity[0], inbox_identity[2]) != (
-                receipt_identity[0],
-                receipt_identity[2],
-            ):
+            if provision._renameat2 is None:
                 raise LaneRefused(
-                    "inbox and receipts must be on the same filesystem mount"
+                    "retiring an approval requires atomic no-replace rename"
                 )
             check_directories()
             check_source()
+            scheduled._check_receipts(
+                receipt_fd,
+                receipts,
+                (inbox, db, profiles, seed, nomination, state_root),
+            )
+            approval_record._delivery_roots(inbox, inbox_fd, receipts, receipt_fd)
+            scheduled._approved_subject(
+                nomination, nomination_digest, _check_nomination=check_nomination
+            )
             check_unreserved()
             mask = os.umask(0o077)
             try:
@@ -299,6 +334,7 @@ def _submit(args: argparse.Namespace) -> int:
                 if args.wait_seconds is not None
                 else approval_launcher._DEFAULT_WAIT_SECONDS,
                 _check_lane=check_recorded_delivery,
+                _check_nomination=check_nomination,
             )
             return 0
 
