@@ -105,7 +105,11 @@ def _check_layout(
         raise LaneRefused("all path arguments must be absolute")
     if any(path.resolve(strict=True) != path for path in paths):
         raise LaneRefused("all path arguments must be canonical and without symlinks")
-    if state_root.is_relative_to(seed):
+    seed_info = seed.stat()
+    if any(
+        os.path.samestat(seed_info, path.stat())
+        for path in (state_root, *state_root.parents)
+    ):
         raise LaneRefused("state root must be outside the seed")
 
 
