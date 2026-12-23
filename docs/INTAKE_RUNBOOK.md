@@ -886,10 +886,26 @@ Keep the profile name and inbox unchanged. If the configuration is loaded
 at service startup, wait for dashboard-owned work to drain before restarting
 only the dashboard. Do not start the intake consumer or an approval hook.
 
-Afterward, compare the dashboard process's effective profile path and digest
-against the reviewed recipe, and confirm its full base matches the current
-reviewed target head. Use an authenticated read-only nomination `GET` to
-confirm the action is still available; it reports availability, not the pin.
-Do not submit a nomination just to check configuration. Verify existing
-nomination files, holds, activation settings, and publication and merge gates
-are unchanged.
+After cutover, read the effective profile path, name and configured digest
+from the running dashboard. Using its service account and mount namespace,
+open that exact path read-only; do not rely on a host-side file check.
+Verify it is an absolute path without symlinks and opens the
+expected service-owned regular file with mode `0600` and one hard link.
+Verify the file contains only the reviewed named profile. Recompute the
+canonical digest (SHA-256 of that profile object as sorted, compact ASCII
+JSON) and compare it with both the reviewed digest and the running
+configuration. Confirm the full pinned base matches the reviewed recipe and
+current reviewed target head.
+
+Keep the reviewed staging manifests immutable, including any record marked
+as offline staging. In separate live cutover evidence, record the effective
+active profile path, profile name, full base SHA, canonical digest, cutover
+timestamp and operator. Exclude the active profile and its containing
+directory from staging cleanup for as long as the running dashboard or its
+loaded configuration references that path.
+
+Only after the file check, use an authenticated read-only nomination `GET`
+to confirm the action is available. It checks environment availability only;
+it does not open the profile or verify the pin. Do not submit a nomination
+just to check configuration. Verify existing nomination files, holds,
+activation settings, and publication and merge gates are unchanged.
