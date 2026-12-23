@@ -121,9 +121,12 @@ def _inspect_slot(
         if approved and children != expected:
             raise LaneRefused("approved slot is missing runner state")
         for name in handoff._CHILDREN:
-            if name in children and runner._fresh_directory_entries(
-                open_directory(state, name)
-            ):
+            if name not in children:
+                continue
+            child = open_directory(state, name)
+            if name == "queue":
+                lock(child, "runner queue")
+            if runner._fresh_directory_entries(child):
                 raise LaneRefused("task slot already has a runner request or attempt")
     elif approved:
         raise LaneRefused("approved slot is missing runner state")

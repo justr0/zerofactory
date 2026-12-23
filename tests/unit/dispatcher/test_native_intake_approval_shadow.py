@@ -10,8 +10,11 @@ from shutil import copytree
 
 import pytest
 
-from dispatcher import native_intake_approval_shadow as shadow
-from tests.unit.test_native_pipeline import _git
+if sys.platform != "linux" or os.geteuid() == 0:
+    pytest.skip("native intake requires unprivileged Linux", allow_module_level=True)
+
+from dispatcher import native_intake_approval_shadow as shadow  # noqa: E402
+from tests.unit.test_native_pipeline import _git  # noqa: E402
 
 _TASK = "nominated"
 _PROFILE = "native-canary"
@@ -167,8 +170,6 @@ class _Approval:
 
 @pytest.fixture
 def approval(tmp_path, initialized_db, git_repo, monkeypatch):
-    if sys.platform != "linux" or os.geteuid() == 0:
-        pytest.skip("native intake requires unprivileged Linux")
     seed = tmp_path / "offline seed"
     _git(tmp_path, "clone", "--quiet", "--no-local", str(git_repo), str(seed))
     record = _Approval(tmp_path, initialized_db, seed)
@@ -301,16 +302,21 @@ def test_refuses_links_in_slot(approval, capsys, monkeypatch, entry):
     assert path.is_symlink()
 
 
-@pytest.mark.parametrize("lock_state", [False, True])
-def test_refuses_busy_slot_without_waiting(approval, capsys, monkeypatch, lock_state):
+@pytest.mark.parametrize(
+    ("relative", "label"),
+    [(".", "task slot"), ("state", "runner state"), ("state/queue", "runner queue")],
+)
+def test_refuses_busy_slot_without_waiting(
+    approval, capsys, monkeypatch, relative, label
+):
     import fcntl
 
     slot = approval.make_slot(approved=True, children=("queue", "attempts"))
-    directory = os.open(slot / "state" if lock_state else slot, os.O_RDONLY)
+    directory = os.open(slot / relative, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         monkeypatch.setattr(shadow, "target_head", _unexpected_probe)
-        _refused(approval, capsys, "another handoff is running")
+        _refused(approval, capsys, f"another handoff is running for this {label}")
     finally:
         os.close(directory)
 
