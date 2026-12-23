@@ -11,8 +11,9 @@ from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 
-from checkout_handoff import CheckoutHandoff, Generation, HandoffRefused
+from checkout_handoff import TERMINAL_ROLE, CheckoutHandoff, Generation, HandoffRefused
 from native_worker import (
+    _PACKAGER_ROLE,
     _WRITER,
     _Broker,
     _open_stream,
@@ -164,8 +165,8 @@ class _Pipeline:
             with suppress(FileNotFoundError):
                 os.unlink(temp, dir_fd=self.state_fd)
 
-    def _advance(self, generation: Generation) -> Generation:
-        successor = self.broker.advance(generation)
+    def _advance(self, generation: Generation, *, role: str) -> Generation:
+        successor = self.broker.advance(generation, role=role)
         if successor != replace(generation, number=generation.number + 1):
             raise HandoffRefused(
                 "broker did not grant the exact next pipeline generation"
@@ -226,7 +227,7 @@ class _Pipeline:
                 "packaging requires an exact successful builder receipt and an unused packager"
             )
         if generation.number == 1:
-            generation = self._advance(generation)
+            generation = self._advance(generation, role=_PACKAGER_ROLE)
         _ordinary_checkout(self.broker.workspace.fd)
         return generation
 
@@ -243,13 +244,13 @@ class _Pipeline:
         if generation.number == 1:
             if code:
                 self._record(generation, "build_failed")
-                self._advance(generation)
+                self._advance(generation, role=TERMINAL_ROLE)
                 raise HandoffRefused(
                     f"builder exited with status {code}; no build receipt"
                 )
             self._record(generation, "build_ok")
             return generation, "built"
-        successor = self._advance(generation)
+        successor = self._advance(generation, role=TERMINAL_ROLE)
         if code:
             raise HandoffRefused(
                 f"packager exited with status {code}; no package receipt"
@@ -269,7 +270,7 @@ class _Pipeline:
                 raise HandoffRefused("pipeline is already cancelled and drained")
         else:
             self._record(generation, "cancelled")
-        return self._advance(generation)
+        return self._advance(generation, role=TERMINAL_ROLE)
 
 
 def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
