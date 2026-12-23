@@ -569,15 +569,14 @@ observed, such as the timer returning to health, is `resolved`.
 
 Investigate timer, consumer, dispatcher, and status-read failures separately.
 Consumer failures alert immediately. A successful consumer completion requires
-a recorded normal exit with status zero, a successful service result, and no
-failed service state. The monitor retains its last observed successful
-completion for the current boot and consumer unit, even while a later run is
-in progress, unavailable, or failing. That history does not mask a failure.
-Without a prior success, a missing exit opens a no-completion alert unless
-the loaded timer is within `--max-timer-age-seconds` of its recorded
-activation. An open alert resolves only when the monitor observes a successful
-consumer completion. A service reset or activation, timer trigger or restart,
-or in-progress run is not recovery evidence.
+a recorded normal exit with status zero and a successful service result after
+the consumer has finished starting. The monitor retains the last observed
+success for the current boot and consumer unit, even while a later run is in
+progress, unavailable, or failing. That history does not mask a failure.
+Without a prior success, a no-completion alert opens unless the loaded timer
+is within `--max-timer-age-seconds` of its recorded activation. An observed
+failure clears only after a newer successful exit. A service reset, an
+in-progress activation, or a timer trigger or restart is not recovery evidence.
 
 A held request is an immediate alert with a reason; for an ambiguous
 attempt, preserve the original checkout and keeper if present. A stalled

@@ -749,16 +749,17 @@ after separately authorized resumption; leave a paused timer disabled.
    A consumer failure alerts immediately. For the consumer, a successful
    completion requires a positive recorded exit time no later than now,
    `ExecMainCode=1` (normal exit), `ExecMainStatus=0`, `Result=success`, and
-   an `ActiveState` other than `failed`. The monitor retains its last observed
+   an `ActiveState` of `active` or `inactive`. A main process can exit before
+   the service finishes starting. The monitor retains its last observed
    success for the current boot and consumer unit, so an absent exit during
    a later run is not evidence that the consumer has never completed.
    Retained success does not mask a later failure. Without an observed
    success, the monitor defers the first “no consumer completion has been
    recorded” alert only during startup grace: `--max-timer-age-seconds` from
-   the loaded timer's recorded activation. An open alert resolves only when
-   the monitor observes a successful consumer completion. A service reset or
-   activation, timer trigger or restart, or in-progress run is not recovery
-   evidence. This health check does not authorize or block intake.
+   the loaded timer's recorded activation. After an observed failure, recovery
+   requires a newer successful exit. A service reset, an in-progress
+   activation, or a timer trigger or restart is not recovery evidence. This
+   health check does not authorize or block intake.
 3. **Read the two existing checkpoints and journal, not the jobs.** Take
    each `--state` directory from its own loaded service command.
    `monitor.json` records the current health problems and request/profile

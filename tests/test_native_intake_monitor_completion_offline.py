@@ -212,6 +212,84 @@ class NativeIntakeMonitorCompletionOffline(unittest.TestCase):
         self.set_consumer_exit()
         self.assert_observation(event="resolved", reason="condition cleared")
 
+    def test_activating_main_exit_does_not_resolve_missing_completion(self):
+        self.uptime = 111
+        self.timer["LastTriggerUSecMonotonic"] = "1min 50s"
+        self.assert_observation(
+            event="alert", reason=_NO_COMPLETION, consumer_problem=_NO_COMPLETION
+        )
+
+        self.uptime = 112
+        self.set_consumer_exit()
+        for state in ("activating", "deactivating"):
+            with self.subTest(state=state):
+                self.consumer["ActiveState"] = state
+                self.assert_observation(consumer_problem=_NO_COMPLETION)
+
+        self.uptime = 113
+        self.consumer["ActiveState"] = "inactive"
+        self.assert_observation(event="resolved", reason="condition cleared")
+        self.assert_observation()
+
+    def test_failed_post_start_requires_a_newer_successful_main_exit(self):
+        self.uptime = 111
+        self.timer["LastTriggerUSecMonotonic"] = "1min 50s"
+        self.set_consumer_exit()
+        self.consumer["ActiveState"] = "activating"
+        self.assert_observation(
+            event="alert", reason=_NO_COMPLETION, consumer_problem=_NO_COMPLETION
+        )
+
+        self.uptime = 112
+        # ExecStartPost failed; the main process's successful exit is unchanged.
+        self.consumer.update(ActiveState="failed", Result="exit-code")
+        failure = f"{_FAILED_EXIT}; {_NO_COMPLETION}"
+        self.assert_observation(consumer_problem=failure)
+        self.consumer.update(ActiveState="inactive", Result="success")
+        self.assert_observation(consumer_problem=failure)
+
+        self.uptime = 113
+        self.set_consumer_exit()
+        self.consumer["ActiveState"] = "activating"
+        self.assert_observation(consumer_problem=failure)
+        self.consumer["ActiveState"] = "active"
+        self.assert_observation(event="resolved", reason="condition cleared")
+
+    def assert_reset_failed_requires_newer_exit(self, result, *, resets_timestamp):
+        self.uptime = 111
+        self.timer["LastTriggerUSecMonotonic"] = "1min 50s"
+        self.set_consumer_exit()
+        self.assert_observation()
+
+        self.uptime = 112
+        if resets_timestamp:
+            self.set_consumer_no_exit()
+        self.consumer.update(ActiveState="failed", Result=result)
+        failure = f"last consumer result: {result}"
+        self.assert_observation(event="alert", reason=failure, consumer_problem=failure)
+
+        self.uptime = 113
+        self.consumer.update(ActiveState="inactive", Result="success")
+        self.assert_observation(consumer_problem=failure)
+        # Neither an older sample nor the pre-failure successful exit proves recovery.
+        self.consumer.update(ExecMainCode="1", ExecMainStatus="0")
+        for timestamp in ("110000000", "111000000"):
+            with self.subTest(timestamp=timestamp):
+                self.consumer["ExecMainExitTimestampMonotonic"] = timestamp
+                self.assert_observation(consumer_problem=failure)
+
+        self.set_consumer_exit()
+        self.assert_observation(event="resolved", reason="condition cleared")
+        self.assert_observation()
+
+    def test_start_limit_failure_cannot_reuse_prior_successful_exit(self):
+        self.assert_reset_failed_requires_newer_exit(
+            "start-limit-hit", resets_timestamp=False
+        )
+
+    def test_setup_failure_cannot_erase_prior_successful_exit(self):
+        self.assert_reset_failed_requires_newer_exit("resources", resets_timestamp=True)
+
     def test_success_survives_recurring_activation_but_failure_requires_success(self):
         self.uptime = 111
         self.timer["LastTriggerUSecMonotonic"] = "1min 50s"
@@ -221,6 +299,10 @@ class NativeIntakeMonitorCompletionOffline(unittest.TestCase):
         self.uptime = 120
         self.timer["LastTriggerUSecMonotonic"] = "2min"
         self.set_consumer_no_exit(active_state="activating")
+        self.assert_observation()
+
+        self.set_consumer_exit()
+        self.consumer["ActiveState"] = "activating"
         self.assert_observation()
 
         self.units["intake.service"] = None

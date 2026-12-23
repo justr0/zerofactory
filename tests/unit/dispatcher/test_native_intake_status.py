@@ -193,8 +193,9 @@ def test_monitor_recovery_drill_observes_attempt_then_hold_then_drain(
         consumer_alarm_active=False,
         consumer_completed=False,
         consumer_failure_reason=None,
+        consumer_exit_usec=0,
     ):
-        return {}, False, None
+        return {}, False, None, 0
 
     now = 1_000
     monkeypatch.setattr(native_intake_status, "target_head", lambda *_: _BASE)

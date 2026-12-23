@@ -137,7 +137,8 @@ def _health(
     consumer_alarm_active: bool,
     consumer_completed: bool,
     consumer_failure_reason: str | None = None,
-) -> tuple[dict[str, str], bool, str | None]:
+    consumer_exit_usec: int = 0,
+) -> tuple[dict[str, str], bool, str | None, int]:
     problems = {}
     startup_grace = False
     max_age = args.max_timer_age_seconds * 1_000_000
@@ -160,27 +161,40 @@ def _health(
                 raise ValueError("systemd monotonic timestamp is in the future")
 
             result = fields["Result"]
+            active = fields["ActiveState"]
+            failure = None
             if result != "success":
-                consumer_failure_reason = (
+                failure = (
                     f"last consumer result: {result}"
                     if result in _SERVICE_FAILURES
                     else "last consumer result was unsuccessful"
                 )
-            elif fields["ActiveState"] == "failed":
-                consumer_failure_reason = "consumer unit is failed"
-            elif exited:
-                # Result may be reset independently of the main exit (CLD_EXITED=1).
-                if fields["ExecMainCode"] == "1" and fields["ExecMainStatus"] == "0":
-                    consumer_completed = True
-                    consumer_failure_reason = None
-                else:
-                    consumer_failure_reason = "last consumer result was unsuccessful"
+            elif active == "failed":
+                failure = "consumer unit is failed"
+            elif exited and (
+                fields["ExecMainCode"] != "1" or fields["ExecMainStatus"] != "0"
+            ):
+                failure = "last consumer result was unsuccessful"
 
-            # A zero exit during startup does not establish recovery from a failure.
+            if failure is not None:
+                consumer_failure_reason = failure
+                consumer_exit_usec = max(consumer_exit_usec, exited)
+            elif (
+                exited
+                and active in {"active", "inactive"}
+                and (consumer_failure_reason is None or exited > consumer_exit_usec)
+            ):
+                # A main exit is provisional until the service settles. A failure
+                # can retain an earlier zero exit even after Result is reset.
+                consumer_completed = True
+                consumer_failure_reason = None
+                consumer_exit_usec = max(consumer_exit_usec, exited)
+                continue
+
             if consumer_failure_reason is not None:
                 problems[kind] = consumer_failure_reason
-            elif not exited and (
-                consumer_alarm_active or (not consumer_completed and not startup_grace)
+            elif consumer_alarm_active or (
+                not consumer_completed and not startup_grace
             ):
                 problems[kind] = _NO_CONSUMER_COMPLETION
         elif fields["ActiveState"] != "active":
@@ -202,7 +216,7 @@ def _health(
         if problem != _NO_CONSUMER_COMPLETION:
             # Keep the current failure first without dropping the completion latch.
             problems["consumer"] = problem + _NO_CONSUMER_COMPLETION_SUFFIX
-    return problems, consumer_completed, consumer_failure_reason
+    return problems, consumer_completed, consumer_failure_reason, consumer_exit_usec
 
 
 def _read_status(args: argparse.Namespace) -> tuple[dict | None, str | None]:
@@ -285,7 +299,7 @@ def _observe(args: argparse.Namespace) -> None:
         ):
             prior_consumer = None
         consumer_reason = previous.get("health", {}).get("consumer", "")
-        health, completed, failure = _health(
+        health, completed, failure, exit_usec = _health(
             args,
             consumer_alarm_active=(
                 consumer_reason == _NO_CONSUMER_COMPLETION
@@ -297,6 +311,9 @@ def _observe(args: argparse.Namespace) -> None:
             consumer_failure_reason=(
                 prior_consumer["failure"] if prior_consumer is not None else None
             ),
+            consumer_exit_usec=(
+                prior_consumer["exit_usec"] if prior_consumer is not None else 0
+            ),
         )
         consumer_observation = (
             {
@@ -304,6 +321,7 @@ def _observe(args: argparse.Namespace) -> None:
                 "unit": args.consumer,
                 "completed": completed,
                 "failure": failure,
+                "exit_usec": exit_usec,
             }
             if completed or failure is not None
             else None

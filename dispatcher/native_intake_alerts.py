@@ -88,6 +88,7 @@ def _valid_consumer_observation(observation):
         "unit",
         "completed",
         "failure",
+        "exit_usec",
     }:
         return False
     boot = observation["boot"]
@@ -98,6 +99,8 @@ def _valid_consumer_observation(observation):
         and _text(observation["unit"])
         and type(observation["completed"]) is bool
         and _optional_text(observation["failure"])
+        and type(observation["exit_usec"]) is int
+        and observation["exit_usec"] >= 0
         and (observation["completed"] or observation["failure"] is not None)
     )
 

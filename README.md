@@ -690,15 +690,14 @@ reason; queued requests, ambiguous attempts, and stalled enrollment or startup a
 after `--grace-seconds` (default: 600). A stale base alerts immediately; two
 consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
 (default: 300) above the timer's normal interval. Consumer failures alert
-immediately. A successful completion requires a recorded exit from the
-consumer's main process with status zero, a successful service result, and
-no failed service state. The monitor remembers the last observed success
-for the current boot and consumer unit, but still reports later failures.
-Without that evidence, a missing exit opens a no-completion alert unless the
-loaded timer is within that interval of its recorded activation. Once open,
-the alert resolves only when the monitor observes a successful consumer
-completion. Resetting the service's failed state, activating it, or
-restarting the timer is not recovery evidence.
+immediately. A successful completion requires a recorded normal exit with
+status zero and a successful service result after the consumer has finished
+starting. The monitor remembers the last observed success for the current
+boot and consumer unit, but still reports later failures. Without that
+evidence, a no-completion alert opens unless the loaded timer is within
+that interval of its recorded activation. An observed failure clears only
+after a newer successful exit. A service reset, an in-progress activation,
+or a timer restart is not recovery evidence.
 Only monitor state is written. Nothing is retried, released, enrolled,
 published, or merged.
 

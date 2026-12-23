@@ -389,6 +389,10 @@ def test_invalid_state_never_truncates_old_file_or_observes_inputs(observe, unsa
         {"completed": 1},
         {"failure": []},
         {"completed": False},
+        {"exit_usec": -1},
+        {"exit_usec": True},
+        {"exit_usec": 1.5},
+        {"exit_usec": "200000000"},
         {"extra": True},
     ],
 )
@@ -404,6 +408,7 @@ def test_invalid_consumer_evidence_is_rejected_before_observing(
             "unit": "fixture-consumer.service",
             "completed": True,
             "failure": None,
+            "exit_usec": 200_000_000,
             **invalid_fields,
         },
     }
