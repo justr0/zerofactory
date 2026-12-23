@@ -95,7 +95,8 @@ def _submit(args: argparse.Namespace) -> int:
     if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 300:
         raise LaneRefused("wait seconds must be an integer between 1 and 300")
     lane = approval_event._canonical_path(args.lane, "approval lane")
-    if Path(args.approval) == lane / "armed":
+    marker_path = lane / "armed"
+    if Path(args.approval) == marker_path:
         raise LaneRefused("approval input aliases the armed marker")
     approval = approval_event._canonical_path(args.approval, "approval input")
     approvals = lane / "approvals"
@@ -117,6 +118,7 @@ def _submit(args: argparse.Namespace) -> int:
                 consumer._directory(path, private=True, at=lane_fd)
             )
         approvals_fd = directories[approvals]
+        inbox_fd, receipt_fd = directories[inbox], directories[receipts]
         identities = {path: _directory_identity(fd) for path, fd in directories.items()}
 
         def require_distinct() -> None:
@@ -200,6 +202,12 @@ def _submit(args: argparse.Namespace) -> int:
         marker = _require_armed(lane_fd)
         # Removing the marker pauses new invocations, not this delivery.
         content, check_source = _verify_approval(stack, approval, digest, marker)
+        db, profiles, seed, nomination, state_root, _ = manual._approval_args(
+            inbox, inbox_fd, content
+        )
+        for path in (db, profiles, seed, nomination, state_root):
+            if path == marker_path or os.path.samestat(path.stat(), marker):
+                raise LaneRefused("approval input aliases the armed marker")
 
         if pending_fd is None:
             inbox_identity, receipt_identity = identities[inbox], identities[receipts]
@@ -210,7 +218,6 @@ def _submit(args: argparse.Namespace) -> int:
                 raise LaneRefused(
                     "inbox and receipts must be on the same filesystem mount"
                 )
-            manual._approval_args(inbox, directories[inbox], content)
             check_directories()
             check_source()
             check_unreserved()
@@ -230,6 +237,14 @@ def _submit(args: argparse.Namespace) -> int:
         )
         if len(record) > manual._MAX_APPROVAL_BYTES:
             raise LaneRefused("pending reservation exceeds the size limit")
+        record_args = argparse.Namespace(
+            approval=str(approval),
+            approval_sha256=digest,
+            event=str(record_dir / "event.json"),
+            inbox=str(inbox),
+            receipts=str(receipts),
+            wait_seconds=args.wait_seconds,
+        )
 
         resuming = pending_fd is not None
         if pending_fd is None:
@@ -240,6 +255,9 @@ def _submit(args: argparse.Namespace) -> int:
                 check_unreserved()
 
             check_create()
+            approval_record._check_existing_delivery(
+                record_args, record_fd, inbox_fd, receipt_fd
+            )
             os.fsync(record_fd)
             os.fsync(approvals_fd)
             pending_info = handoff._pin_approval(
@@ -285,14 +303,7 @@ def _submit(args: argparse.Namespace) -> int:
             return 0
 
         status = approval_record._record_and_deliver(
-            argparse.Namespace(
-                approval=str(approval),
-                approval_sha256=digest,
-                event=str(record_dir / "event.json"),
-                inbox=str(inbox),
-                receipts=str(receipts),
-                wait_seconds=args.wait_seconds,
-            ),
+            record_args,
             _check_lane=check_lane,
             _deliver=deliver,
         )

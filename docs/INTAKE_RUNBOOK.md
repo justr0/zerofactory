@@ -427,9 +427,9 @@ checkout without invoking the fixed pilot wrapper.
 ```
 
 Name the original private envelope and the previously approved outer digest,
-not the nomination digest. The envelope cannot be the arm marker. The
-command locks the lane through delivery and durably reserves it in
-`pending.json` before writing the event and binding under
+not the nomination digest. Neither the envelope nor any path it names may
+be the arm marker. The command locks the lane through delivery and durably
+reserves it in `pending.json` before writing the event and binding under
 `approvals/<digest>/`. Do not edit, move, or replace the lane, envelope, or
 recorded files. Removing the arm marker pauses future starts; it does not
 cancel an admitted submission or its job.

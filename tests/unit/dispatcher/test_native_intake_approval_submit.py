@@ -214,9 +214,14 @@ def _result(child):
     return json.loads(child.stdout)
 
 
-def test_packages_two_distinct_approvals_and_replays_without_new_receipt(
-    lane, approved, pilot
-):
+def test_conflicting_completed_replays_do_not_reserve_the_lane(lane, approved, pilot):
+    def check_unchanged(record_dir, delivery, recorded, board):
+        assert not lane.pending.exists()
+        assert not list(lane.inbox.iterdir())
+        assert {path: _record(path) for path in lane.receipts.iterdir()} == recorded
+        assert {path: _record(path) for path in record_dir.iterdir()} == delivery
+        assert pilot.snapshot() == board
+
     receipts = set()
     heads = set()
     for task, (source, digest) in approved.items():
@@ -251,27 +256,31 @@ def test_packages_two_distinct_approvals_and_replays_without_new_receipt(
         )
         receipts.update((receipt, archive))
         assert set(lane.receipts.iterdir()) == receipts
+        board = pilot.snapshot()
+        recorded = {path: _record(path) for path in receipts}
+        record_dir = lane.event(digest).parent
+        delivery = {path: _record(path) for path in record_dir.iterdir()}
+
+        if task == _TASK:
+            copied_source = source.with_name("copied envelope.json")
+            _write_private(copied_source, original[1])
+            for replay_source, wait_seconds in ((source, 11), (copied_source, 10)):
+                child = lane.run(
+                    replay_source, digest, wait_seconds=wait_seconds, fault="no-launch"
+                )
+                _refusal(child)
+                check_unchanged(record_dir, delivery, recorded, board)
+
+        assert _result(lane.run(source, digest, base=pilot.base)) == {
+            "task_id": task,
+            "status": "already-recorded",
+        }
+        check_unchanged(record_dir, delivery, recorded, board)
 
     assert len(heads) == 2
     assert pilot.sql(
         "SELECT task_id, phase, drained FROM native_jobs ORDER BY task_id"
     ) == [(task, "packaged", 1) for task in sorted(approved)]
-    board = pilot.snapshot()
-    recorded = {path: _record(path) for path in receipts}
-    events = {
-        event: _record(event)
-        for event in (lane.event(digest) for _, digest in approved.values())
-    }
-    for task, (source, digest) in approved.items():
-        assert _result(lane.run(source, digest, base=pilot.base)) == {
-            "task_id": task,
-            "status": "already-recorded",
-        }
-        assert not lane.pending.exists()
-    assert {path: _record(path) for path in lane.receipts.iterdir()} == recorded
-    assert {path: _record(path) for path in events} == events
-    assert not list(lane.inbox.iterdir())
-    assert pilot.snapshot() == board
 
 
 def test_lane_lock_covers_delivery_and_pause_does_not_interrupt_active_approval(
@@ -395,6 +404,25 @@ def test_armed_marker_is_never_read_as_approval(
     assert not list(lane.approvals.iterdir())
     assert not list(lane.inbox.iterdir())
     assert not list(lane.receipts.iterdir())
+
+
+def test_armed_marker_is_never_used_as_nomination(lane, handoff, tmp_path, capsys):
+    scratch = _Inbox(tmp_path / "approval inputs", handoff, capsys)
+    _write_private(lane.armed, handoff.content)
+    armed = _record(lane.armed)
+    mode = lane.armed.stat().st_mode
+    scratch.envelope["nomination"] = str(lane.armed)
+    digest = hashlib.sha256(scratch.stage()).hexdigest()
+
+    child = lane.run(scratch.approval, digest, fault="no-launch")
+    _refusal(child)
+    assert "armed" in child.stderr
+    assert not lane.pending.exists()
+    assert not list(lane.approvals.iterdir())
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert _record(lane.armed) == armed
+    assert lane.armed.stat().st_mode == mode
 
 
 def test_interrupted_delivery_reserves_lane_for_exact_original_request(
