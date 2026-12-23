@@ -20,11 +20,20 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
-from checkout_handoff import CheckoutHandoff, Generation, HandoffRefused, Seal
+from checkout_handoff import (
+    TERMINAL_ROLE,
+    CheckoutHandoff,
+    Generation,
+    HandoffRefused,
+    Seal,
+    SealConflict,
+    SuccessorIntent,
+)
 
 
 _BACKEND = "native-linux"
 _WRITER = "command"
+_PACKAGER_ROLE = "packager"
 _LOCK = "broker.lock"
 _LEDGER = "handoff.sqlite3"
 _BINDING = "binding.json"
@@ -583,6 +592,22 @@ class _Broker:
                 "the delegated cgroup must be unpopulated with only its binding anchor"
             )
 
+    def _successor_intent(
+        self, generation: Generation, number: int, role: str
+    ) -> SuccessorIntent:
+        if self.mode == "pipeline":
+            if (number, role) not in (
+                (2, _PACKAGER_ROLE),
+                (2, TERMINAL_ROLE),
+                (3, TERMINAL_ROLE),
+            ):
+                raise HandoffRefused("invalid role for this pipeline generation")
+        elif role != _WRITER:
+            raise HandoffRefused("stand-alone successors must have the command role")
+        return SuccessorIntent(
+            _BACKEND, role, f"{self.mode}:{generation.incarnation}:{number}"
+        )
+
     def launch(
         self,
         generation: Generation,
@@ -595,6 +620,10 @@ class _Broker:
             raise HandoffRefused(
                 "a command has already been admitted for this generation"
             )
+        intent = None
+        if generation.number != 1:
+            role = _PACKAGER_ROLE if self.mode == "pipeline" else _WRITER
+            intent = self._successor_intent(generation, generation.number, role)
         _workspace_files(self.workspace.path, self.state.fd)
         group_name = _group_name(generation)
         with ExitStack() as stack:
@@ -614,7 +643,7 @@ class _Broker:
                 not in _read_control(group, "cgroup.events").splitlines()
             ):
                 raise HandoffRefused("unregistered generation cgroup is not empty")
-            self.ledger.begin_writer(generation, _WRITER)
+            self.ledger.begin_writer(generation, _WRITER, intent=intent)
             sandbox = [
                 _BWRAP,
                 "--unshare-all",
@@ -670,8 +699,17 @@ class _Broker:
                 bufsize=0,
             )
 
-    def advance(self, generation: Generation) -> Generation:
-        seal = self.ledger.seal(generation, _BACKEND)
+    def advance(self, generation: Generation, *, role: str = _WRITER) -> Generation:
+        number = generation.number + 1
+        intent = self._successor_intent(generation, number, role)
+        try:
+            seal = self.ledger.seal(generation, intent)
+        except SealConflict:
+            if self.mode != "pipeline" or number != 2 or role != TERMINAL_ROLE:
+                raise
+            # Cancellation can interrupt package preparation before grant.
+            packager = self._successor_intent(generation, number, _PACKAGER_ROLE)
+            seal = self.ledger.seal(generation, intent, supersede=packager)
         self._kill_and_remove(_group_name(generation))
         if self.ledger.writer_registered(generation, _WRITER):
             self.ledger.finish_writer(generation, _WRITER)

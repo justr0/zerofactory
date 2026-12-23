@@ -511,7 +511,7 @@ def test_packaging_refuses_live_builder_then_cancel_drains_it(
         assert _call(cli, "package", *builder, *_PROBE).returncode != 0
         assert worker.poll() is None
 
-        def drain_interrupted(*_):
+        def drain_interrupted(*_, **__):
             raise OSError("interrupted before draining")
 
         with monkeypatch.context() as interrupted:
@@ -530,7 +530,10 @@ def test_packaging_refuses_live_builder_then_cancel_drains_it(
     assert not (workspace / "late-predecessor-write").exists()
 
 
-def test_cancel_successful_builder_before_packaging_revokes_its_receipt(pipeline):
+@pytest.mark.parametrize("interrupt_packaging", [False, True])
+def test_cancel_successful_builder_before_packaging_revokes_its_receipt(
+    pipeline, monkeypatch, interrupt_packaging
+):
     workspace, cli, builder = pipeline
     baseline = _git(workspace, "rev-parse", "HEAD")
     _success(
@@ -538,6 +541,17 @@ def test_cancel_successful_builder_before_packaging_revokes_its_receipt(pipeline
             cli, "dispatch", *builder, "--", "/usr/bin/sh", "-ec", "echo edit > result"
         )
     )
+    if interrupt_packaging:
+
+        def drain_interrupted(*_):
+            raise OSError("interrupted before draining")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(
+                native_pipeline._Broker, "_kill_and_remove", drain_interrupted
+            )
+            assert native_pipeline.main([*cli[2:], "package", *builder, *_PROBE]) == 1
+        assert _state(cli)["phase"] == "built"
     _success(_call(cli, "cancel", *_ticket(_state(cli))))
     assert _state(cli)["phase"] == "cancelled"
     assert _call(cli, "package", *builder, *_PROBE).returncode != 0
