@@ -568,6 +568,12 @@ queue and attempts for inspection. A condition that clears while still
 observed, such as the timer returning to health, is `resolved`.
 
 Investigate timer, consumer, dispatcher, and status-read failures separately.
+Consumer failures alert immediately. Reported success without a recorded exit
+opens a no-completion alert unless the loaded timer is within
+`--max-timer-age-seconds` of its recorded activation. An open alert resolves
+only after a recorded successful consumer completion, not on a timer trigger,
+restart, or in-progress run.
+
 A held request is an immediate alert with a reason; for an ambiguous
 attempt, preserve the original checkout and keeper if present. A stalled
 enrollment or startup calls for checking dispatcher and keeper health,

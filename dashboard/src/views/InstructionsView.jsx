@@ -1290,6 +1290,8 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
             "Use a separate private state directory (mode 0700). The monitor prints a JSON line for each alert, recovery, or handoff. An unwatched event means the old condition left the monitored inputs, not that it cleared. Hand off open alerts before changing inputs and preserve the old queue and attempts. The monitor never retries work or changes a hold or gate."),
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "Consumer failures alert immediately. Reported success without a recorded exit opens a no-completion alert unless the loaded timer is within --max-timer-age-seconds (default: 300) of its recorded activation. Once open, the alert resolves only after a recorded successful consumer completion, not a timer restart."),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
             "A separate delivery job can forward monitor alerts, recoveries, and handoffs to the local desktop and warn about missed monitor runs. A watchdog alert resolves only after a recent successful monitor completion; startup grace is not recovery. Give delivery its own private state directory. External heartbeat is deferred; these local checks cannot detect a host or user service manager outage while it is down."),
           React.createElement("h3", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300 m-0" }, "Single-Profile Scheduled Native Intake"),
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },

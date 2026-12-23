@@ -27,6 +27,9 @@ _STATE = "monitor.json"
 _LOCK = "monitor.lock"
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _TIMER_PROPERTIES = ("ActiveEnterTimestampMonotonic", "LastTriggerUSecMonotonic")
+_CONSUMER_PROPERTIES = ("Result", "ExecMainExitTimestampMonotonic")
+_NO_CONSUMER_COMPLETION = "no consumer completion has been recorded"
+_NO_CONSUMER_COMPLETION_SUFFIX = f"; {_NO_CONSUMER_COMPLETION}"
 _UNITS = {
     "timer": "zerofactory-native-intake-one.timer",
     "consumer": "zerofactory-native-intake-one.service",
@@ -123,11 +126,13 @@ def _show(unit: str, extra: tuple[str, ...]) -> dict[str, str] | None:
     return fields
 
 
-def _health(args: argparse.Namespace) -> dict[str, str]:
+def _health(args: argparse.Namespace, *, consumer_alarm_active: bool) -> dict[str, str]:
     problems = {}
+    startup_grace = False
+    max_age = args.max_timer_age_seconds * 1_000_000
     for kind, properties in (
         ("timer", _TIMER_PROPERTIES),
-        ("consumer", ("Result",)),
+        ("consumer", _CONSUMER_PROPERTIES),
         ("dispatcher", ()),
     ):
         fields = _show(getattr(args, kind), properties)
@@ -143,6 +148,12 @@ def _health(args: argparse.Namespace) -> dict[str, str]:
                     if result in _SERVICE_FAILURES
                     else "last consumer result was unsuccessful"
                 )
+            else:
+                exited = _monotonic_usec(fields["ExecMainExitTimestampMonotonic"])
+                if exited > time.monotonic_ns() // 1_000:
+                    raise ValueError("systemd monotonic timestamp is in the future")
+                if not exited and (not startup_grace or consumer_alarm_active):
+                    problems[kind] = _NO_CONSUMER_COMPLETION
         elif fields["ActiveState"] != "active":
             problems[kind] = "unit is not active"
         elif kind == "timer":
@@ -153,8 +164,15 @@ def _health(args: argparse.Namespace) -> dict[str, str]:
             anchor = max(entered, last)
             if anchor > now:
                 raise ValueError("systemd monotonic timestamp is in the future")
-            if now - anchor > args.max_timer_age_seconds * 1_000_000:
+            # A trigger can refresh timer health, but only the timer's start
+            # grants grace for a consumer that has never completed.
+            startup_grace = entered > 0 and now - entered <= max_age
+            if now - anchor > max_age:
                 problems[kind] = "timer has not triggered within the maximum age"
+    if consumer_alarm_active and (problem := problems.get("consumer")):
+        if problem != _NO_CONSUMER_COMPLETION:
+            # Keep the current failure first without dropping the completion latch.
+            problems["consumer"] = problem + _NO_CONSUMER_COMPLETION_SUFFIX
     return problems
 
 
@@ -231,7 +249,14 @@ def _observe(args: argparse.Namespace) -> None:
         except BlockingIOError:
             raise _MonitorBusy from None
         previous = _load_state(directory)
-        health = _health(args)
+        consumer_reason = previous.get("health", {}).get("consumer", "")
+        health = _health(
+            args,
+            consumer_alarm_active=(
+                consumer_reason == _NO_CONSUMER_COMPLETION
+                or consumer_reason.endswith(_NO_CONSUMER_COMPLETION_SUFFIX)
+            ),
+        )
         report, status_error = _read_status(args)
         if status_error:
             health["status"] = status_error
@@ -276,7 +301,10 @@ def main(argv: list[str] | None = None) -> int:
         "--max-timer-age-seconds",
         type=int,
         default=300,
-        help="maximum seconds without an intake timer trigger (default: 300)",
+        help=(
+            "maximum seconds without an intake timer trigger and startup grace "
+            "for a first consumer completion (default: 300)"
+        ),
     )
     for kind, unit in _UNITS.items():
         parser.add_argument(f"--{kind}", default=unit)

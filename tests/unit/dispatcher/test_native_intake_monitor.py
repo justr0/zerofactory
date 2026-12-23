@@ -79,7 +79,10 @@ class MonitorRun:
         elif cmd[-1] == "fixture-consumer.service":
             output = f"LoadState={self.consumer_load}\nActiveState=inactive\n"
             if self.consumer_load == "loaded":
-                output += f"Result={self.consumer_result}\n"
+                output += (
+                    f"Result={self.consumer_result}\n"
+                    "ExecMainExitTimestampMonotonic=200000000\n"
+                )
         else:
             assert cmd[-1] == "fixture-dispatcher.service"
             output = f"LoadState=loaded\nActiveState={self.dispatcher_active}\n"

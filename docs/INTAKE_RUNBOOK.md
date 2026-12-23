@@ -725,11 +725,13 @@ after separately authorized resumption; leave a paused timer disabled.
      zerofactory-intake-delivery.timer
    systemctl --user show --no-pager \
      -p LoadState -p ActiveState -p SubState -p LastTriggerUSec -p Triggers \
+     -p ActiveEnterTimestampMonotonic \
      zerofactory-native-intake-one.timer zerofactory-intake-monitor.timer \
      zerofactory-intake-delivery.timer
    systemctl --user show --no-pager \
      -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus \
-     -p ExecMainExitTimestamp -p ExecStart -p TriggeredBy \
+     -p ExecMainExitTimestamp -p ExecMainExitTimestampMonotonic \
+     -p ExecStart -p TriggeredBy \
      zerofactory-native-intake-one.service zerofactory-intake-monitor.service \
      zerofactory-intake-delivery.service
    journalctl --user --no-pager -n 60 \
@@ -743,6 +745,13 @@ after separately authorized resumption; leave a paused timer disabled.
    status with actual completion timestamps or journal entries, not just
    default result values for services that have never run. A quiet monitor or
    delivery cycle can succeed without emitting an alert or notification line.
+   A consumer failure alerts immediately. For a consumer reporting success
+   without a recorded exit, the monitor defers the first “no consumer
+   completion has been recorded” alert only during startup grace:
+   `--max-timer-age-seconds` from when the loaded timer became active, with
+   a recorded activation time. An open alert needs a recorded successful
+   consumer completion to resolve. A timer trigger, restart, or in-progress
+   run is not completion. This health check does not authorize or block intake.
 3. **Read the two existing checkpoints and journal, not the jobs.** Take
    each `--state` directory from its own loaded service command.
    `monitor.json` records the current health problems and request/profile
@@ -780,9 +789,10 @@ after separately authorized resumption; leave a paused timer disabled.
 
 Use the thresholds from the loaded commands. The defaults are monitor
 `--grace-seconds 600` (since first observing the same phase and binding),
-monitor `--max-timer-age-seconds 300` (intake timer trigger age), and delivery
-`--max-silence-seconds 360` (time without a monitor completion). If the relevant
-evidence is missing or stale, report the gap rather than declaring readiness.
+monitor `--max-timer-age-seconds 300` (intake timer trigger age and consumer
+startup grace), and delivery `--max-silence-seconds 360` (time without a
+monitor completion). If the evidence is missing or stale, report the gap
+rather than declaring readiness.
 
 Record the check time, duty operator, profile and pin, latest scheduled
 completions, active alerts or lack of them, and packaged/drained receipts or

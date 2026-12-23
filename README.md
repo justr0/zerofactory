@@ -689,8 +689,13 @@ consumer, and dispatcher. Held requests alert immediately with the recorded
 reason; queued requests, ambiguous attempts, and stalled enrollment or startup alert
 after `--grace-seconds` (default: 600). A stale base alerts immediately; two
 consecutive unknown head checks alert separately. Set `--max-timer-age-seconds`
-(default: 300) above the timer's normal interval. Only monitor state is
-written. Nothing is retried, released, enrolled, published, or merged.
+(default: 300) above the timer's normal interval. Consumer failures alert
+immediately. Reported success without a recorded exit opens a no-completion
+alert unless the loaded timer is within that interval of its recorded
+activation. Once open, the alert resolves only after a recorded successful
+consumer completion; a timer restart does not clear it.
+Only monitor state is written. Nothing is retried, released, enrolled,
+published, or merged.
 
 **Desktop alert delivery.** Run the separate
 `python3 -m dispatcher.native_intake_delivery --state "$delivery_state"`
