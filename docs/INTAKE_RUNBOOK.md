@@ -471,6 +471,43 @@ separately authorized managed release; retain the prior wrapper and its
 target release for rollback. Rendering, reviewing, or installing the
 wrapper does not implicitly activate anything.
 
+## Preview one approval event without submitting
+
+On the trusted operator host, supply one existing private approval event
+matching the [canonical v1 event format](#hand-off-one-recorded-approval-event).
+Use an operator-owned regular file (mode `0600`, one hard link) and
+absolute canonical paths. Use only files from the trusted operator
+context, not nominations, advisory reports, or events from other sources.
+
+Pass the outer SHA-256 independently from the trusted operator record. It
+must match both the event's `approval_sha256` and the exact original
+envelope bytes, including whitespace. It is neither the digest of the event
+itself nor the inner nomination digest. Do not take the CLI digest from
+the event or recompute it to accept changes. Name the intended board
+database explicitly, along with the reviewed profile name and its exact
+digest. These pins restrict the check to one board and repository recipe
+rather than trusting the event to choose either.
+
+```bash
+python3 -m dispatcher.native_intake_approval_shadow --event "$event" \
+  --approval-sha256 "$approved_envelope_sha256" --db "$db" \
+  --profile "$profile" --profile-digest "$profile_digest"
+```
+
+The bridge checks current task eligibility without writing to the board,
+compares the current target head with the pinned base, and verifies the
+offline seed. It returns one JSON object: `status: would-submit` with
+`task_id`, `profile`, `base_sha`, and `approval_sha256`, or `status: refused`
+with `reason` and a nonzero exit. A stale or unknown target head, an
+unverified seed, or mismatched inputs cannot pass.
+
+A passing report is advisory, not proof of authorization or a reservation.
+It does not stage an offer, launch or enroll work, arm an operator lane,
+enable automation, authorize publication or merge, or change existing
+holds or gates. There are no subscriptions. Do not run the recorder or
+delivery hook solely to get a preview; they can hand off work for local
+packaging.
+
 ## Hand off one recorded approval event
 
 This lower-level hook remains available on the trusted operator host for

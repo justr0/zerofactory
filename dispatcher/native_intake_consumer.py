@@ -180,11 +180,24 @@ def _check_seed_config(git_dir: int, *, remaining=None) -> None:
         os.close(fd)
 
 
-def _clone(seed: Path, attempt_fd: int, profile: dict, *, remaining=None) -> None:
+def _clone(
+    seed: Path,
+    attempt_fd: int,
+    profile: dict,
+    *,
+    remaining=None,
+    _seed_fds: tuple[int, int] | None = None,
+) -> None:
     with (
         _directory(seed, private=False) as seed_fd,
         _directory(seed / ".git", private=False, at=seed_fd) as git_dir,
     ):
+        # Compare what the clone actually opened, not a later pathname lookup.
+        if _seed_fds is not None and not all(
+            os.path.samestat(os.fstat(actual), os.fstat(held))
+            for actual, held in zip((seed_fd, git_dir), _seed_fds, strict=True)
+        ):
+            raise _Refused("seed or .git directory identity changed")
         lane._ordinary_workspace(seed)
         _check_seed_config(git_dir, remaining=remaining)
         # The local upload-pack follows the inherited Git directory fd, not

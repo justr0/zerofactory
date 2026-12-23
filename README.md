@@ -566,6 +566,29 @@ automatically, advance to another event, activate production intake,
 install a service or timer, release existing holds, lift the legacy
 checkout fence, or change any gate.
 
+**Preview one approval event without submitting.** On the trusted operator
+host, point the report-only bridge at one existing private, canonical v1
+approval event and supply the independently recorded outer envelope digest:
+
+```bash
+python3 -m dispatcher.native_intake_approval_shadow --event ABS \
+  --approval-sha256 HEX --db ABS --profile NAME --profile-digest HEX
+```
+
+The outer digest must match the event's pin and the exact envelope bytes.
+The explicit database, profile name, and reviewed profile digest bind the
+check to one board and repository recipe. The bridge checks current task
+eligibility, pinned target base, and offline seed. It returns JSON with
+`status: would-submit`, `task_id`, `profile`, `base_sha`, and
+`approval_sha256`, or `status: refused` with a reason and a nonzero exit
+for stale, unknown, or mismatched inputs. See the
+[preview procedure](docs/INTAKE_RUNBOOK.md#preview-one-approval-event-without-submitting).
+
+`would-submit` is advisory, not proof of approval. The bridge does not
+stage an offer, launch or enroll work, arm a lane, enable automation,
+authorize publication or merge, or change holds or gates. It subscribes
+to nothing; do not deliver an event solely to preview it.
+
 **Submit separately approved envelopes through one operator lane.** The
 [reusable submit command](docs/INTAKE_RUNBOOK.md#submit-through-one-operator-lane)
 records each approval in its own directory, while sharing one private inbox
