@@ -149,6 +149,20 @@ Rules of thumb:
 | Nothing dispatches at all | capacity / env | `hermes zerofactory check-stuck`, board `max_concurrent_running`, `ZEROFACTORY_*` env, gateway restart |
 | Badges/UI look wrong | UI derivation | Badges derive from `status`/`assignee`/`metadata` only — if one shows stale state, the bug is in the derivation, never in titles |
 
+### Scheduled native intake still points to the old base after deploy
+
+A healthy, running dispatcher and an empty request queue do not prove that
+scheduled native intake is ready. Run the read-only
+`~/.local/bin/zerofactory-intake-status --check-base` and compare the scheduled
+profile's full pinned `base_sha` with the trusted current target head. A mismatch
+means the scheduled binding is stale; `unknown` or `unchecked` is not evidence
+that it is current.
+
+Preserve the old nomination and its binding unchanged. Do not rerun it or
+replay its approval against the new head. Prepare a separate seed and reviewed
+profile for the new base; follow the [reviewed base rotation runbook](INTAKE_RUNBOOK.md#reviewed-base-rotation)
+only with separate authorization.
+
 ---
 
 ## 4. Layer 2 — verify physically (don't trust the DB alone)
