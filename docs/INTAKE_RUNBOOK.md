@@ -415,25 +415,35 @@ is paused unless it has an operator-owned `armed` regular file with
 mode `0600` and one hard link. Keep it paused unless operation is separately
 authorized.
 
+Run from the reviewed release checkout using the dedicated runtime and a
+clean environment. The submit command uses the launcher from that same
+checkout without invoking the fixed pilot wrapper.
+
 ```bash
-python3 -m dispatcher.native_intake_approval_submit --lane "$lane" \
+/usr/bin/env -i HOME="$HOME" PATH=/usr/bin \
+  "$HOME/.local/share/zerofactory/runtime/venv/bin/python3" -E -s -B \
+  -m dispatcher.native_intake_approval_submit --lane "$lane" \
   --approval "$approval" --approval-sha256 "$approved_envelope_sha256"
 ```
 
 Name the original private envelope and the previously approved outer digest,
-not the nomination digest. The command keeps a shared lock through delivery
-and records the event and binding under `approvals/<digest>/`. Do not edit,
-move, or replace the envelope or recorded files. Removing the arm marker
-pauses future starts; it does not cancel an admitted submission or its job.
+not the nomination digest. The envelope cannot be the arm marker. The
+command locks the lane through delivery and durably reserves it in
+`pending.json` before writing the event and binding under
+`approvals/<digest>/`. Do not edit, move, or replace the lane, envelope, or
+recorded files. Removing the arm marker pauses future starts; it does not
+cancel an admitted submission or its job.
 
-Require `packaged` with `drained: true` and the matching receipt before
-taking more work. An exact completed replay reports `already-recorded`.
-On busy, timeout, interruption, or refusal, inspect the original lane and
-preserve its records. Retry only the same approval, with the same path,
-digest and wait option. Do not use a different inbox or a new approval to
-bypass an unresolved offer. This is local packaging only: no timer,
-automatic selection, publication, merge, or change to existing holds or
-gates.
+Take more work only after `packaged` with `drained: true` and the matching
+receipt, or an exact replay that reports `already-recorded` and verifies the
+matching receipt and completed retirement. Use that replay if the original
+completion output was lost. On busy, timeout, interruption, or refusal,
+preserve the original lane and its records. While the lane is armed, retry
+only the same approval with the same path, digest, and wait option. Do not
+delete `pending.json`, use a different inbox, or submit a new approval to
+bypass unresolved work.
+This is local packaging only: no timer, automatic selection, publication,
+merge, or change to existing holds or gates.
 
 ### Prepare the fixed launcher wrapper without installing it
 

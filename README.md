@@ -570,8 +570,9 @@ checkout fence, or change any gate.
 [reusable submit command](docs/INTAKE_RUNBOOK.md#submit-through-one-operator-lane)
 records each approval in its own directory, while sharing one private inbox
 and receipt directory. It starts only the exact approval you name. A paused
-lane starts nothing; a timed-out or interrupted offer must be reconciled
-before submitting another. There is no board trigger or automatic advance.
+lane starts nothing; a timed-out or interrupted submission reserves its lane
+until the exact approval is reconciled. There is no board trigger or automatic
+advance.
 
 **Run the lower-level runner directly.** The
 [one-nomination runner](docs/INTAKE_RUNBOOK.md#run-one-restart-safe-handoff)

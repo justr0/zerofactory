@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -82,7 +82,12 @@ def _durable_record(
     return info
 
 
-def _record_and_deliver(args: argparse.Namespace) -> int:
+def _record_and_deliver(
+    args: argparse.Namespace,
+    *,
+    _check_lane: launcher._CheckLane | None = None,
+    _deliver: Callable[[launcher._CheckLane], int] | None = None,
+) -> int:
     if not queue._hex(queue._DIGEST, args.approval_sha256):
         raise LaneRefused(
             "approval file SHA-256 must be 64 lowercase hexadecimal digits"
@@ -123,6 +128,17 @@ def _record_and_deliver(args: argparse.Namespace) -> int:
         directory = stack.enter_context(consumer._directory(event.parent, private=True))
         inbox_fd = stack.enter_context(consumer._directory(inbox, private=True))
         receipt_fd = stack.enter_context(consumer._directory(receipts, private=True))
+        opened_dirs = (
+            {event.parent: directory, inbox: inbox_fd, receipts: receipt_fd}
+            if _check_lane is not None
+            else None
+        )
+
+        def check_lane() -> None:
+            if _check_lane is not None:
+                _check_lane(opened_dirs)
+
+        check_lane()
         inbox_info, receipt_info = os.fstat(inbox_fd), os.fstat(receipt_fd)
         if inbox_info.st_dev != receipt_info.st_dev or launcher._mount_id(
             inbox_fd
@@ -163,6 +179,7 @@ def _record_and_deliver(args: argparse.Namespace) -> int:
         source = os.open(approval.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, source)
         parent_info = os.fstat(source)
+        check_lane()
         content, approval_info = manual._read_entry(
             source, approval.name, approval_fd, location=_SOURCE
         )
@@ -172,6 +189,7 @@ def _record_and_deliver(args: argparse.Namespace) -> int:
         roots = (inbox_info, receipt_info)
 
         def check_inputs() -> None:
+            check_lane()
             consumer._check_directory(inbox, inbox_fd, private=True)
             consumer._check_directory(receipts, receipt_fd, private=True)
             consumer._check_directory(event.parent, directory, private=True)
@@ -216,11 +234,16 @@ def _record_and_deliver(args: argparse.Namespace) -> int:
         check_delivery()
         event_info = _durable_record(stack, directory, event, record, check_delivery)
 
-        def check_recorded_delivery() -> None:
+        def check_recorded_delivery(opened: Mapping[Path, int] | None = None) -> None:
             check_delivery()
             _check_record(directory, event, event_info)
+            # Check both sets of descriptors; the launcher reopens the same paths.
+            if opened is not None and _check_lane is not None:
+                _check_lane(opened)
 
         check_recorded_delivery()
+        if _deliver is not None:
+            return _deliver(check_recorded_delivery)
         return approval_event.main(
             command,
             _recorded=approval_event._RecordedDelivery(

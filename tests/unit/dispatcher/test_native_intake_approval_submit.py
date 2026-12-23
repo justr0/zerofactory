@@ -9,11 +9,18 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from dispatcher import native_intake_approval_launcher as launcher
+from dispatcher import native_intake_approval_record as approval_record
+from dispatcher import native_intake_approval_submit as submit
+from dispatcher import native_intake_consumer as consumer
+from dispatcher import native_intake_manual_consumer as manual
+from dispatcher import native_intake_runner as runner
 from native_pipeline import PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.test_native_intake_approval_launcher import _write_private
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
@@ -37,12 +44,11 @@ class _Lane:
         self.inbox = self.path / "inbox"
         self.receipts = self.path / "receipts"
         self.armed = self.path / "armed"
+        self.pending = self.path / "pending.json"
         for path in (self.path, self.approvals, self.inbox, self.receipts):
             path.mkdir(mode=0o700)
         _write_private(self.armed, b"")
         home = root / "disposable home"
-        self.installed = home / ".local/bin/zerofactory-intake-approval-launcher"
-        self.installed.parent.mkdir(parents=True)
         self.process_env = {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
@@ -53,31 +59,39 @@ class _Lane:
             "GIT_CONFIG_GLOBAL": os.devnull,
         }
 
-    def install(self, script):
-        self.installed.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
-        self.installed.chmod(0o700)
+    def command(self, approval, digest, *, base=None, fault=None, wait_seconds=10):
+        if base is None and fault is None:
+            command = [sys.executable, "-m", "dispatcher.native_intake_approval_submit"]
+        else:
+            command = [
+                sys.executable,
+                "-c",
+                "from tests.unit.dispatcher.test_native_intake_approval_submit "
+                "import _child_submit; "
+                f"raise SystemExit(_child_submit({str(self.path)!r}, {digest!r}, "
+                f"base={base!r}, fault={fault!r}))",
+            ]
+        return command + self.arguments(approval, digest, wait_seconds=wait_seconds)
 
-    def command(self, approval, digest):
-        return [
-            sys.executable,
-            "-m",
-            "dispatcher.native_intake_approval_submit",
+    def arguments(self, approval, digest, *, wait_seconds=10):
+        args = [
             "--lane",
             str(self.path),
             "--approval",
             str(approval),
             "--approval-sha256",
             digest,
-            "--wait-seconds",
-            "10",
         ]
+        if wait_seconds is not None:
+            args.extend(("--wait-seconds", str(wait_seconds)))
+        return args
 
     def event(self, digest):
         return self.approvals / digest / "event.json"
 
-    def run(self, approval, digest):
+    def run(self, approval, digest, **options):
         return subprocess.run(
-            self.command(approval, digest),
+            self.command(approval, digest, **options),
             cwd=_REPO,
             env=self.process_env,
             stdin=subprocess.DEVNULL,
@@ -117,24 +131,58 @@ def _package_at_broker_boundary(args, *, queue_guard, expected_base, base, pause
     return result
 
 
-def _install_launcher(lane, base, *, pause=False):
-    # Replace only the remote-head lookup and keeper boundary. In particular, run
-    # the real inbox, handoff, enrollment guard, Git verifier and receipt code.
-    lane.install(
-        "from functools import partial\n"
-        "from dispatcher import native_intake_approval_launcher as launcher\n"
-        "from dispatcher import native_intake_consumer as consumer\n"
-        "from dispatcher import native_intake_runner as runner\n"
-        "from tests.unit.dispatcher.test_native_intake_approval_submit "
-        "import _package_at_broker_boundary\n"
-        "def target_head(url, branch, *, timeout=None):\n"
-        f"    assert (url, branch) == ({_URL!r}, 'main')\n"
-        f"    return {base!r}\n"
-        "runner.target_head = target_head\n"
-        "consumer._intake = partial(_package_at_broker_boundary, "
-        f"base={base!r}, pause={pause!r})\n"
-        "raise SystemExit(launcher.main())\n"
-    )
+def _displaced_lane(path):
+    return path.with_name("displaced lane")
+
+
+def _swap_lane(path, digest):
+    path.rename(_displaced_lane(path))
+    for directory in (path, path / "approvals", path / "inbox", path / "receipts"):
+        directory.mkdir(mode=0o700)
+    (path / "approvals" / digest).mkdir(mode=0o700)
+    _write_private(path / "armed", b"")
+
+
+def _child_submit(lane, digest, *, base, fault):
+    if base is not None:
+        # Replace only the remote lookup and keeper boundary, not the verifier.
+        def target_head(url, branch, *, timeout=None):
+            assert (url, branch) == (_URL, "main")
+            return base
+
+        runner.target_head = target_head
+        consumer._intake = partial(
+            _package_at_broker_boundary, base=base, pause=fault == "pause"
+        )
+
+    if fault == "swap-before-record":
+        real_record = approval_record._record_and_deliver
+
+        def swap_then_record(*args, **kwargs):
+            _swap_lane(Path(lane), digest)
+            return real_record(*args, **kwargs)
+
+        approval_record._record_and_deliver = swap_then_record
+    elif fault in {"swap-before-launch", "interrupt", "lose-completion", "no-launch"}:
+        real_launch = launcher._launch
+
+        def inject_at_launch(*args, **kwargs):
+            if fault == "no-launch":
+                print("unexpected launcher invocation", flush=True)
+                raise AssertionError("refused submission must not launch")
+            if fault == "interrupt":
+                raise KeyboardInterrupt("before staging")
+            if fault == "swap-before-launch":
+                _swap_lane(Path(lane), digest)
+            result = real_launch(*args, **kwargs)
+            if fault == "lose-completion":
+                assert result["status"] == "packaged"
+                raise KeyboardInterrupt("after retirement")
+            return result
+
+        launcher._launch = inject_at_launch
+
+    return submit.main()
 
 
 @pytest.fixture
@@ -169,12 +217,12 @@ def _result(child):
 def test_packages_two_distinct_approvals_and_replays_without_new_receipt(
     lane, approved, pilot
 ):
-    _install_launcher(lane, pilot.base)
     receipts = set()
     heads = set()
     for task, (source, digest) in approved.items():
         original = _record(source)
-        result = _result(lane.run(source, digest))
+        result = _result(lane.run(source, digest, base=pilot.base))
+        assert not lane.pending.exists()
         assert (result["task_id"], result["status"], result["base_sha"]) == (
             task,
             "packaged",
@@ -215,23 +263,23 @@ def test_packages_two_distinct_approvals_and_replays_without_new_receipt(
         for event in (lane.event(digest) for _, digest in approved.values())
     }
     for task, (source, digest) in approved.items():
-        assert _result(lane.run(source, digest)) == {
+        assert _result(lane.run(source, digest, base=pilot.base)) == {
             "task_id": task,
             "status": "already-recorded",
         }
+        assert not lane.pending.exists()
     assert {path: _record(path) for path in lane.receipts.iterdir()} == recorded
     assert {path: _record(path) for path in events} == events
     assert not list(lane.inbox.iterdir())
     assert pilot.snapshot() == board
 
 
-def test_lane_lock_survives_exec_and_pause_does_not_interrupt_active_approval(
+def test_lane_lock_covers_delivery_and_pause_does_not_interrupt_active_approval(
     lane, approved, pilot
 ):
-    _install_launcher(lane, pilot.base, pause=True)
     first, second = approved.values()
     with subprocess.Popen(
-        lane.command(*first),
+        lane.command(*first, base=pilot.base, fault="pause"),
         cwd=_REPO,
         env=lane.process_env,
         stdin=subprocess.PIPE,
@@ -241,10 +289,16 @@ def test_lane_lock_survives_exec_and_pause_does_not_interrupt_active_approval(
     ) as child:
         try:
             ready, _, _ = select.select([child.stdout], [], [], 8)
-            assert ready, "the installed launcher never reached the broker boundary"
+            assert ready, "the in-process launcher never reached the broker boundary"
             assert child.stdout.readline() == f"{child.pid}\n"
             pinned = {path: _record(path) for path in lane.inbox.iterdir()}
             assert {path.name for path in pinned} == {"active.json", "approval.json"}
+            fd = os.open(lane.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
 
             _refusal(lane.run(*second))
             assert not lane.event(second[1]).parent.exists()
@@ -263,6 +317,7 @@ def test_lane_lock_survives_exec_and_pause_does_not_interrupt_active_approval(
     assert child.returncode == 0, stderr
     result = json.loads(stdout)
     assert (result["task_id"], result["status"]) == (_TASK, "packaged")
+    assert not lane.pending.exists()
     assert not list(lane.inbox.iterdir())
     assert set(lane.receipts.iterdir()) == {
         lane.receipts / f"{first[1]}.json",
@@ -285,8 +340,6 @@ def test_lane_lock_survives_exec_and_pause_does_not_interrupt_active_approval(
     ],
 )
 def test_refused_submission_does_not_record_or_deliver(lane, tmp_path, condition):
-    invoked = tmp_path / "launcher invoked"
-    lane.install(f"from pathlib import Path\nPath({str(invoked)!r}).touch()\n")
     source = tmp_path / "approval envelope.json"
     content = b'{"opaque-to-the-recorder": true}\n'
     _write_private(source, content)
@@ -308,12 +361,190 @@ def test_refused_submission_does_not_record_or_deliver(lane, tmp_path, condition
     try:
         if condition == "busy":
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _refusal(lane.run(source, digest))
+        _refusal(lane.run(source, digest, fault="no-launch"))
     finally:
         os.close(fd)
 
-    assert not invoked.exists()
     assert _record(source) == original
+    assert not lane.pending.exists()
     assert not list(lane.approvals.iterdir())
     assert not list(lane.inbox.iterdir())
     assert not list(lane.receipts.iterdir())
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["path", "hardlink"])
+def test_armed_marker_is_never_read_as_approval(
+    lane, approved, tmp_path, monkeypatch, capsys, use_alias
+):
+    source, digest = approved[_TASK]
+    _write_private(lane.armed, source.read_bytes())
+    marker = lane.armed
+    if use_alias:
+        marker = tmp_path / "marker alias"
+        os.link(lane.armed, marker)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("the armed marker must be rejected before reading approval bytes")
+
+    monkeypatch.setattr(manual, "_read_entry", unexpected_read)
+    assert submit.main(lane.arguments(marker, digest)) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "armed" in captured.err
+    assert not lane.pending.exists()
+    assert not list(lane.approvals.iterdir())
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+
+
+def test_interrupted_delivery_reserves_lane_for_exact_original_request(
+    lane, approved, pilot
+):
+    first, second = approved.values()
+    child = lane.run(*first, base=pilot.base, fault="interrupt")
+    _refusal(child)
+    assert "KeyboardInterrupt: before staging" in child.stderr
+    event = lane.event(first[1])
+    binding = event.with_name("event.json.binding.json")
+    recorded = {path: _record(path) for path in (lane.pending, event, binding)}
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert pilot.sql("SELECT task_id FROM native_jobs") == []
+
+    copied_source = first[0].with_name("copied envelope.json")
+    _write_private(copied_source, first[0].read_bytes())
+    for args, options in (
+        (second, {}),
+        (first, {"wait_seconds": None}),
+        (first, {"wait_seconds": 11}),
+        ((copied_source, first[1]), {}),
+    ):
+        refused = lane.run(*args, **options)
+        _refusal(refused)
+        assert "reserved for a different pending submission" in refused.stderr
+
+    original_inbox = lane.inbox.rename(lane.path / "original inbox")
+    lane.inbox.mkdir(mode=0o700)
+    _refusal(lane.run(*first, fault="no-launch"))
+    lane.inbox.rmdir()
+    original_inbox.rename(lane.inbox)
+
+    assert not lane.event(second[1]).parent.exists()
+    assert {path: _record(path) for path in recorded} == recorded
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert pilot.sql("SELECT task_id FROM native_jobs") == []
+
+    lane.armed.unlink()
+    _refusal(lane.run(*first, base=pilot.base, fault="no-launch"))
+    assert _record(lane.pending) == recorded[lane.pending]
+    _write_private(lane.armed, b"")
+    result = _result(lane.run(*first, base=pilot.base))
+    assert (result["task_id"], result["status"]) == (_TASK, "packaged")
+    assert not lane.pending.exists()
+    assert {path: _record(path) for path in (event, binding)} == {
+        path: recorded[path] for path in (event, binding)
+    }
+    assert not lane.event(second[1]).parent.exists()
+    assert pilot.sql("SELECT task_id, phase, drained FROM native_jobs") == [
+        (_TASK, "packaged", 1)
+    ]
+
+
+@pytest.mark.parametrize("boundary", ["swap-before-record", "swap-before-launch"])
+def test_lane_swap_does_not_authorize_substituted_directories(
+    lane, approved, pilot, boundary
+):
+    source, digest = approved[_TASK]
+    original = _record(source)
+    _refusal(lane.run(source, digest, base=pilot.base, fault=boundary))
+
+    displaced = _displaced_lane(lane.path)
+    assert (displaced / lane.pending.name).is_file()
+    records = displaced / lane.event(digest).parent.relative_to(lane.path)
+    assert {path.name for path in records.iterdir()} == (
+        {"event.json", "event.json.binding.json"}
+        if boundary == "swap-before-launch"
+        else set()
+    )
+    assert not list((displaced / "inbox").iterdir())
+    assert not list((displaced / "receipts").iterdir())
+    assert not lane.pending.exists()
+    assert not list(lane.event(digest).parent.iterdir())
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert _record(source) == original
+    assert pilot.sql("SELECT task_id FROM native_jobs") == []
+
+
+def test_lost_completion_result_replays_from_verified_retirement(lane, approved, pilot):
+    first, second = approved.values()
+    source, digest = first
+    child = lane.run(*first, base=pilot.base, fault="lose-completion")
+    _refusal(child)
+    assert "KeyboardInterrupt: after retirement" in child.stderr
+    pending = _record(lane.pending)
+    receipt = lane.receipts / f"{digest}.json"
+    archive = receipt.with_suffix(".approval")
+    archived = _record(archive)
+    assert archived[1] == source.read_bytes()
+    assert not list(lane.inbox.iterdir())
+    board = pilot.snapshot()
+
+    _refusal(lane.run(*second))
+    assert not lane.event(second[1]).parent.exists()
+    assert _record(lane.pending) == pending
+    recorded = _record(receipt)
+    _write_private(archive, b"not the approved envelope")
+    _refusal(lane.run(*first, base=pilot.base))
+    assert _record(lane.pending) == pending
+    _write_private(archive, archived[1])
+
+    assert _result(lane.run(*first, base=pilot.base)) == {
+        "task_id": _TASK,
+        "status": "already-recorded",
+    }
+    assert not lane.pending.exists()
+    assert {path: _record(path) for path in lane.receipts.iterdir()} == {
+        receipt: recorded,
+        archive: archived,
+    }
+    assert not list(lane.inbox.iterdir())
+    assert pilot.snapshot() == board
+
+
+def test_busy_staged_inbox_keeps_reservation_until_retirement(lane, approved, pilot):
+    first, second = approved.values()
+    staged = lane.inbox / "approval.json"
+    _write_private(staged, first[0].read_bytes())
+    pinned = _record(staged)
+
+    fd = os.open(lane.inbox, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert _result(lane.run(*first, base=pilot.base)) == {"status": "busy"}
+        pending = _record(lane.pending)
+        assert _record(staged) == pinned
+        assert not list(lane.receipts.iterdir())
+    finally:
+        os.close(fd)
+
+    _refusal(lane.run(*second))
+    assert not lane.event(second[1]).parent.exists()
+    assert _record(lane.pending) == pending
+    assert _record(staged) == pinned
+    assert pilot.sql("SELECT task_id FROM native_jobs") == []
+    _write_private(staged, second[0].read_bytes())
+    foreign = _record(staged)
+    _refusal(lane.run(*first, base=pilot.base))
+    assert _record(staged) == foreign
+    assert _record(lane.pending) == pending
+    assert not lane.event(second[1]).parent.exists()
+    assert not list(lane.receipts.iterdir())
+
+    _write_private(staged, pinned[1])
+    result = _result(lane.run(*first, base=pilot.base))
+    assert (result["task_id"], result["status"]) == (_TASK, "packaged")
+    assert not lane.pending.exists()
+    assert not list(lane.inbox.iterdir())
+    assert _record(lane.receipts / f"{first[1]}.approval") == pinned
