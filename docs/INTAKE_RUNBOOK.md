@@ -791,6 +791,55 @@ notifications cannot detect a host or user service manager outage while it is
 down; on resume, the duty operator checks all three schedules, the checkpoints,
 and the journal across the gap before declaring readiness.
 
+### Verify the loaded desktop delivery release
+
+Check delivery independently of the scheduled consumer and monitor. They can
+already point to the new release while delivery still runs from an older
+checkout. A successful exit and a clear watchdog do not prove release parity.
+In addition to the timer and journal checks above, inspect the user manager's
+effective delivery service:
+
+```bash
+systemctl --user show --no-pager \
+  -p LoadState -p NeedDaemonReload -p ExecStart -p WorkingDirectory \
+  -p TriggeredBy -p Result -p ExecMainCode -p ExecMainStatus \
+  -p ExecMainStartTimestamp -p ExecMainExitTimestamp \
+  zerofactory-intake-delivery.service
+```
+
+Compare both `ExecStart` and `WorkingDirectory` with the approved deployment
+record. Verify the resolved executable, any wrapper or module it selects,
+and the working directory without invoking the command. With a shared
+interpreter, verify the release checkout that supplies the code, not just
+the interpreter path. Record the full commit of that checkout and match it
+to the intended reviewed release; a directory name or the unit file on
+disk is not proof. Record any stale path or `NeedDaemonReload=yes` as drift,
+even if the timer is healthy. Replacement and rollback use the separately
+authorized managed deployment procedure; this check does not authorize
+either one.
+
+After an authorized managed reload, record its completion time, the
+verified loaded settings, and the timer's `LastTriggerUSec`. Read the
+existing `delivery.json` from the effective `--state` directory as a
+baseline. Observe a later natural trigger of the loaded timer and use
+the service properties and journal to tie it to a start and exit after
+the reload. Require `Result=success`, a normal exit with `ExecMainStatus=0`,
+and actual start and exit timestamps for that run. Record those timestamps
+and confirm the loaded settings and release paths did not change between
+the observations. Do not count a run that started before the reload or
+one you cannot tie to the timer and that release.
+
+Re-read the source unit, cursor and outage flag in the checkpoint and check
+the delivery service journal for that run. A quiet success can leave the
+checkpoint unchanged, and a cursor can advance over ordinary journal lines
+without a notification. Record a successful run with no notification as
+idle, not as proof of desktop delivery. For a real delivered event, record
+the matching `native_intake_delivery: delivered ... id=...` acknowledgement
+from that run; it proves desktop-daemon acceptance, not that somebody saw
+it. If the evidence is missing, report what remains unverified. Do not
+generate a test alert, manually start a job, reset a checkpoint, or change
+a hold, timer setting, or gate to obtain evidence.
+
 ## Verify the local package and its parent
 
 Use the exact task ID and reviewed pin from the recorded intake binding.
