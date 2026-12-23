@@ -232,6 +232,9 @@ def _submit(args: argparse.Namespace) -> int:
         def check_nomination(info: os.stat_result) -> None:
             check_input_identity(nomination, info)
 
+        def check_profile(info: os.stat_result) -> None:
+            check_input_identity(profiles, info)
+
         def check_source() -> None:
             check_envelope()
             for path in inputs:
@@ -246,6 +249,7 @@ def _submit(args: argparse.Namespace) -> int:
                 )
             check_directories()
             check_source()
+            handoff._check_layout(db, profiles, seed, nomination, state_root)
             scheduled._check_receipts(
                 receipt_fd,
                 receipts,
@@ -335,6 +339,7 @@ def _submit(args: argparse.Namespace) -> int:
                 else approval_launcher._DEFAULT_WAIT_SECONDS,
                 _check_lane=check_recorded_delivery,
                 _check_nomination=check_nomination,
+                _check_profile=check_profile,
             )
             return 0
 

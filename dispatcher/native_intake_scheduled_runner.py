@@ -205,6 +205,7 @@ def _advance_locked(
     bind_receipt: Callable[[os.stat_result], None] | None = None,
     begin_completion: Callable[[], None] | None = None,
     _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     _check_receipts(directory, receipts, (inbox,))
     nomination_check = (
@@ -237,6 +238,9 @@ def _advance_locked(
             checkpoint=checkpoint,
             remaining=remaining,
             **nomination_check,
+            **(
+                {"_check_profile": _check_profile} if _check_profile is not None else {}
+            ),
         )
 
 

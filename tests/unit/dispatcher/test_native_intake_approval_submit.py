@@ -20,6 +20,7 @@ from dispatcher import native_intake_approval_record as approval_record
 from dispatcher import native_intake_approval_submit as submit
 from dispatcher import native_intake_consumer as consumer
 from dispatcher import native_intake_manual_consumer as manual
+from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
 from native_pipeline import PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.test_native_intake_approval_launcher import _write_private
@@ -414,6 +415,43 @@ def test_receipt_overlap_is_refused_without_reserving_lane(
     assert (lane.receipts / f"{digest}.approval").read_bytes() == valid
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["seed", "inside-seed"])
+def test_state_root_in_seed_is_refused_without_reserving_lane(
+    lane, handoff, tmp_path, capsys, nested
+):
+    scratch = _Inbox(tmp_path / "approval inputs", handoff, capsys)
+    pilot = handoff.pilot
+    state_root = pilot.seed
+    if nested:
+        state_root /= "state root"
+        state_root.mkdir(mode=0o700)
+    else:
+        state_root.chmod(0o700)
+    valid = scratch.stage()
+    scratch.envelope["state_root"] = str(state_root)
+    rejected_digest = hashlib.sha256(scratch.stage()).hexdigest()
+    board = pilot.snapshot()
+
+    child = lane.run(scratch.approval, rejected_digest, fault="no-launch")
+    _refusal(child)
+    assert "state root must be outside the seed" in child.stderr
+    assert not lane.pending.exists()
+    assert not list(lane.approvals.iterdir())
+    assert not list(lane.inbox.iterdir())
+    assert not list(lane.receipts.iterdir())
+    assert not list(handoff.root.iterdir())
+    assert not (state_root / _TASK).exists()
+    assert pilot.snapshot() == board
+
+    digest = hashlib.sha256(scratch.stage(valid)).hexdigest()
+    result = _result(lane.run(scratch.approval, digest, base=pilot.base))
+    assert (result["task_id"], result["status"]) == (_TASK, "packaged")
+    assert not lane.pending.exists()
+    assert not lane.event(rejected_digest).parent.exists()
+    assert not list(lane.inbox.iterdir())
+    assert (lane.receipts / f"{digest}.approval").read_bytes() == valid
+
+
 @pytest.mark.parametrize("use_alias", [False, True], ids=["path", "hardlink"])
 def test_armed_marker_is_never_read_as_approval(
     lane, approved, tmp_path, monkeypatch, capsys, use_alias
@@ -515,6 +553,63 @@ def test_nested_nomination_swap_does_not_read_armed_marker(
     assert not list(lane.inbox.iterdir())
     assert not list(lane.receipts.iterdir())
     assert handoff.pilot.sql("SELECT task_id FROM native_jobs") == []
+
+
+@pytest.mark.parametrize(
+    "profile_read", [1, 2, 3], ids=["runner-inspect", "runner-preflight", "consumer"]
+)
+def test_profile_open_rejects_substituted_armed_marker_before_read(
+    lane, approved, pilot, monkeypatch, capsys, profile_read
+):
+    source, digest = approved[_TASK]
+    profiles = pilot.profiles
+    marker = lane.armed.stat()
+    read_profiles = queue._profiles
+    open_file = os.open
+    fdopen = os.fdopen
+    reads = 0
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("profile reader tried to read the armed marker's bytes")
+
+    def watch_marker_reads(fd, *args, **kwargs):
+        if os.path.samestat(os.fstat(fd), marker):
+            return nullcontext(SimpleNamespace(read=unexpected_read))
+        return fdopen(fd, *args, **kwargs)
+
+    def swap_at_open(path, *args, **kwargs):
+        if os.fspath(path) != os.fspath(profiles):
+            return open_file(path, *args, **kwargs)
+        assert lane.pending.is_file()
+        assert lane.event(digest).is_file()
+        assert (lane.inbox / "approval.json").is_file()
+        profiles.rename(profiles.with_name("displaced profiles.json"))
+        # Rename keeps the substituted file private and single-link.
+        lane.armed.rename(profiles)
+        return open_file(path, *args, **kwargs)
+
+    def read_with_swap(path, *args, **kwargs):
+        nonlocal reads
+        assert path == profiles
+        reads += 1
+        if reads != profile_read:
+            return read_profiles(path, *args, **kwargs)
+        # Scope the swap to the data open, not the earlier profile path checks.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", swap_at_open)
+            patch.setattr(os, "fdopen", watch_marker_reads)
+            return read_profiles(path, *args, **kwargs)
+
+    monkeypatch.setattr(queue, "_profiles", read_with_swap)
+    assert submit.main(lane.arguments(source, digest)) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "armed" in captured.err
+    assert os.path.samestat(profiles.stat(), marker)
+    assert not list(lane.receipts.iterdir())
+    assert not pilot.attempt.exists()
+    assert pilot.enrolls == []
+    assert pilot.sql("SELECT task_id FROM native_jobs") == []
 
 
 def test_interrupted_delivery_reserves_lane_for_exact_original_request(

@@ -197,8 +197,12 @@ def _advance(
     verify_only: bool = False,
     checkpoint=None,
     remaining=None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ):
     task, name, base = args.task, args.profile, nominee["base_sha"]
+    profile_check = (
+        {"_check_profile": _check_profile} if _check_profile is not None else {}
+    )
     queue._check_submission_paths(
         pending, task, args.db, args.profiles, args.nomination, args.seed
     )
@@ -243,7 +247,9 @@ def _advance(
                 raise lane.LaneRefused(
                     "queue request or attempt exists without a runner intent"
                 )
-            recipe = profile or _check_recipe(queue._profiles(args.profiles), request)
+            recipe = profile or _check_recipe(
+                queue._profiles(args.profiles, **profile_check), request
+            )
         intent = {
             "version": 1,
             "request": request,
@@ -325,7 +331,7 @@ def _advance(
         return observed
 
     request = intent["request"]
-    profiles = queue._profiles(args.profiles)
+    profiles = queue._profiles(args.profiles, **profile_check)
     profile = _check_recipe(profiles, request)
     if checkpoint is not None:
         checkpoint()
@@ -397,6 +403,7 @@ def _advance(
         expected_paths=paths,
         **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         **({"remaining": remaining} if remaining is not None else {}),
+        **profile_check,
     )
     if enrolled["status"] != "enrolled" or enrolled["task_id"] != task:
         raise lane.LaneRefused(
@@ -414,6 +421,7 @@ def _run(
     verify_only: bool = False,
     checkpoint=None,
     remaining=None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     if any(not path.is_absolute() for path in vars(args).values()):
         raise lane.LaneRefused("all path arguments must be absolute")
@@ -452,6 +460,11 @@ def _run(
                 verify_only=verify_only,
                 checkpoint=checkpoint,
                 remaining=remaining,
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
 
 

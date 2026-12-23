@@ -66,6 +66,7 @@ def _launch(
     *,
     _check_lane: _CheckLane | None = None,
     _check_nomination: Callable[[os.stat_result], None] | None = None,
+    _check_profile: Callable[[os.stat_result], None] | None = None,
 ) -> dict:
     if not queue._hex(queue._DIGEST, approval_sha256):
         raise LaneRefused(
@@ -324,6 +325,11 @@ def _launch(
                 bind_receipt=bind_receipt,
                 begin_completion=begin_completion,
                 **nomination_check,
+                **(
+                    {"_check_profile": _check_profile}
+                    if _check_profile is not None
+                    else {}
+                ),
             )
             check_staged()
             status = result.get("status")
