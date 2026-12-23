@@ -148,6 +148,10 @@ handled before new builder work starts and still counts toward the PR's review
 cap. If the head advanced while held, the release queues a fresh review instead
 of replaying the old verdict.
 
+In legacy packaging, if the task is held, recovered, or otherwise changed
+during validation, the attempt stops before staging or committing. If the task
+changes during the target branch merge, the attempt stops before pushing.
+
 Task detail's **Discussion & Activity** shows the total stored comment count and
 opens with the newest 99 comments, displayed oldest first. Use **Load older
 comments** to prepend earlier pages without losing the latest messages. The

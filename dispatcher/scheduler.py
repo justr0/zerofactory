@@ -11436,6 +11436,10 @@ def _package_and_open_pr(
             text=True,
             timeout=5,
         )
+        # Compare the committed row, including any retry metadata cleared above.
+        if not _owns_committed_snapshot(conn, *_review_poll_snapshot(row)):
+            steps.end("skip", "task changed during packaging")
+            return False
         if status_res.stdout.strip() or is_merging:
             subprocess.run(
                 ["git", "add", "."],
@@ -11511,6 +11515,9 @@ def _package_and_open_pr(
             )
             return False
 
+        if not _owns_committed_snapshot(conn, *_review_poll_snapshot(row)):
+            steps.end("skip", "task changed during packaging")
+            return False
         steps.start("package.push")
         push_cmd = ["git", "push", "-u", "origin", f"task/{task_id}"]
         push_res = subprocess.run(
