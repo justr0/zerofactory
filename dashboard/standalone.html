@@ -5,8 +5,22 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Zero Factory</title>
   <link rel="stylesheet" href="/assets/style.css">
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #020617;
+      color: #e2e8f0;
+    }
+
+    @layer standalone-base {
+      #root button {
+        background-color: transparent;
+        border: 0 solid;
+      }
+    }
+  </style>
 </head>
-<body class="bg-slate-950">
+<body>
   <button id="health-toggle" type="button" style="position:fixed;right:1rem;bottom:1rem;z-index:1000">Health / Reaper</button>
   <aside id="health-panel" hidden style="position:fixed;right:1rem;bottom:4rem;z-index:1000;max-width:32rem;max-height:70vh;overflow:auto;background:#111827;color:#e5e7eb;padding:1rem;border:1px solid #475569;border-radius:.75rem">
     <h2>Dispatcher health</h2><button id="health-refresh" type="button">Refresh status</button>

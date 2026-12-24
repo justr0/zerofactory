@@ -272,6 +272,117 @@ def test_standalone_ui_create_task_invokes_api_and_renders_result(
         thread.join(timeout=5)
 
 
+def test_standalone_shell_contrast_is_independent_of_os_preference(
+    initialized_db, default_board
+):
+    sync_api = pytest.importorskip("playwright.sync_api")
+
+    from dashboard.standalone import app
+    from tests.e2e.test_dashboard_ui_playwright import (
+        _find_chromium_executable,
+        _start_http_bridge,
+    )
+
+    httpd, thread, port = _start_http_bridge(app)
+    origin = f"http://127.0.0.1:{port}"
+    try:
+        with sync_api.sync_playwright() as playwright:
+            launch_options = {"headless": True}
+            chromium = _find_chromium_executable()
+            if chromium:
+                launch_options["executable_path"] = chromium
+            browser = playwright.chromium.launch(**launch_options)
+            try:
+                for preference in ("light", "dark"):
+                    page = browser.new_page(color_scheme=preference)
+                    page.route(
+                        "**/*",
+                        lambda route: (
+                            route.continue_()
+                            if route.request.url.startswith(f"{origin}/")
+                            and route.request.method == "GET"
+                            else route.abort()
+                        ),
+                    )
+                    response = page.goto(f"{origin}/")
+                    assert response is not None and response.ok
+                    heading = page.get_by_role("heading", name="Todo", exact=True)
+                    heading.wait_for()
+                    tab = page.get_by_role("button", name="Activities")
+                    colors = heading.or_(tab).evaluate_all(
+                        """labels => {
+                            // Let Chromium convert CSS colors (including OKLCH) to
+                            // sRGB and composite translucent layers over the canvas.
+                            const canvas = document.createElement('canvas');
+                            canvas.width = canvas.height = 1;
+                            const pixel = canvas.getContext('2d');
+                            const paint = color => {
+                                pixel.fillStyle = color;
+                                pixel.fillRect(0, 0, 1, 1);
+                            };
+                            const sample = () => pixel.getImageData(0, 0, 1, 1).data;
+                            const luminance = ([r, g, b]) => {
+                                const linear = byte => {
+                                    const s = byte / 255;
+                                    return s <= 0.04045 ? s / 12.92
+                                        : ((s + 0.055) / 1.055) ** 2.4;
+                                };
+                                return 0.2126 * linear(r) + 0.7152 * linear(g)
+                                    + 0.0722 * linear(b);
+                            };
+                            const contrast = background => {
+                                const foreground = luminance(sample());
+                                return (Math.max(background, foreground) + 0.05)
+                                    / (Math.min(background, foreground) + 0.05);
+                            };
+
+                            const root = getComputedStyle(document.documentElement);
+                            const body = getComputedStyle(document.body);
+                            paint(root.backgroundColor);
+                            paint(body.backgroundColor);
+                            const shell = sample();
+                            const canvasLuminance = luminance(shell);
+                            paint(body.color);
+                            const shellContrast = contrast(canvasLuminance);
+
+                            function labelContrast(label) {
+                                const ancestors = [];
+                                for (let node = label; node; node = node.parentElement) {
+                                    ancestors.push(node);
+                                }
+                                pixel.clearRect(0, 0, 1, 1);
+                                for (const node of ancestors.reverse()) {
+                                    paint(getComputedStyle(node).backgroundColor);
+                                }
+                                const labelBackground = luminance(sample());
+                                paint(getComputedStyle(label).color);
+                                return contrast(labelBackground);
+                            }
+
+                            return {
+                                scheme: root.colorScheme,
+                                canvasAlpha: shell[3],
+                                canvasLuminance,
+                                shellContrast,
+                                labelContrasts: labels.map(labelContrast),
+                            };
+                        }"""
+                    )
+                    assert colors["scheme"] == "dark", (preference, colors)
+                    assert colors["canvasAlpha"] == 255, (preference, colors)
+                    assert colors["canvasLuminance"] < 0.1, (preference, colors)
+                    assert colors["shellContrast"] >= 4.5, (preference, colors)
+                    assert len(colors["labelContrasts"]) == 2, (preference, colors)
+                    assert min(colors["labelContrasts"]) >= 4.5, (preference, colors)
+                    page.close()
+            finally:
+                browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
 def test_standalone_cli_smoke_without_external_network(initialized_db):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

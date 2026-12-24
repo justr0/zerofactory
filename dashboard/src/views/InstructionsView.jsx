@@ -43,7 +43,7 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
             {
               icon: "🔒",
               title: "Standalone Dashboard CSRF Boundary",
-              desc: "Standalone rejects cross-site/same-site browser mutations, validates Host as localhost/loopback, and requires any supplied Origin to match the request scheme, host, and port. Headerless API clients remain supported, so standalone mode is not authentication; GitHub issue sync is POST-only."
+              desc: "The standalone page always uses a dark background and readable light text, regardless of your browser theme. The embedded dashboard keeps its existing colors. Standalone rejects cross-site/same-site browser mutations, validates Host as localhost/loopback, and requires any supplied Origin to match the request scheme, host, and port. Headerless API clients remain supported, so standalone mode is not authentication; GitHub issue sync is POST-only."
             },
             {
               icon: "⚠️",

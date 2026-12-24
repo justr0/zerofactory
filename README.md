@@ -201,8 +201,12 @@ Older review workers can safely defer under the legacy checkout guard.
 The API and a lightweight task dashboard can run without the Hermes dashboard:
 `python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires the project's
 FastAPI and Uvicorn runtime dependencies). The standalone page is available at `/`
-and the REST API at `/api/plugins/zerofactory`. Standalone mode only binds to a
-loopback IP address; non-loopback `--host` values are rejected because the API
+and the REST API at `/api/plugins/zerofactory`. The standalone page always uses
+a dark background and readable light text, regardless of your browser theme.
+The embedded dashboard keeps its existing colors.
+
+Standalone mode only binds to a loopback IP address; non-loopback `--host` values
+are rejected because the API
 does not provide authentication. For state-changing browser requests, standalone
 mode rejects cross-site/same-site Fetch Metadata, validates the HTTP Host as
 `localhost` or a loopback IP, and requires any supplied `Origin` to be a valid
