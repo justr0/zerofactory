@@ -1281,6 +1281,8 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
             "Queued is a valid pending request; rejected includes a reason. Status and the consumer both refuse malformed requests, including JSON with duplicate keys. Attempted means a durable attempt marker exists without a native enrollment record; it is not proof of failure. Native rows report enrolled (native phase queued), starting, running, held, packaged, cancelled, or retired, plus drained and a reason when available."),
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
+            "The daily metrics report lists starting and running native jobs under Native Intake In Flight, not Active Blockers. The task’s board hold and column, board column counts, and publication and merge gates are unchanged."),
+          React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
             "Offline by default, base status is unchecked. Opt in with --check-base to compare the pinned base with the configured public GitHub target branch head over HTTPS without credentials. A match is current; a mismatch is stale. Unknown means the head could not be checked, not that the base is current."),
           React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" },
             "Staleness is advisory. After main advances, rotate the pinned seed and profile to the reviewed new base and update the timer’s fixed profile digest before accepting new work. Status changes no approvals or gates."),

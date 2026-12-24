@@ -662,6 +662,10 @@ a native enrollment record; it is not proof of failure. Native rows show
 `packaged`, `cancelled`, or `retired`, plus `drained` and a reason when
 available.
 
+The daily metrics report lists `starting` and `running` native jobs under
+**Native Intake In Flight**, not **Active Blockers**. The task's board hold
+and column, board column counts, and publication and merge gates are unchanged.
+
 By default the command is offline and every profile's base is `unchecked`.
 Add `--check-base` to compare each pinned `base_sha` with the head of its
 configured target branch on public GitHub over HTTPS without credentials.
