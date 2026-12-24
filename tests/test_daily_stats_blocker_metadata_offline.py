@@ -3,6 +3,7 @@
 import io
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
@@ -75,6 +76,34 @@ class DailyStatsBlockerMetadataOffline(unittest.TestCase):
                 ("boolean", "No detail", "false", None, "unspecified"),
             )
         )
+
+    def test_metadata_decode_errors_use_fallback_reasons(self):
+        get_limit = getattr(sys, "get_int_max_str_digits", None)
+        if get_limit is not None:
+            original_limit = get_limit()
+            if original_limit == 0 or original_limit >= 5000:
+                self.addCleanup(sys.set_int_max_str_digits, original_limit)
+                sys.set_int_max_str_digits(4300)
+
+        cases = (
+            (
+                "invalid-utf8",
+                "Corrupt metadata",
+                sqlite3.Binary(b'{"reason":"\xff"}'),
+                "Recover task details",
+                "Recover task details",
+            ),
+            (
+                "oversized-int",
+                "Oversized metadata integer",
+                '{"count":' + "9" * 5000 + "}",
+                None,
+                "unspecified",
+            ),
+        )
+        for case in cases:
+            with self.subTest(task=case[0]):
+                self.assert_blocker_rows((case,))
 
     def test_object_precedence_and_malformed_or_absent_fallbacks(self):
         self.assert_blocker_rows(

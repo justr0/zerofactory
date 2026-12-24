@@ -186,7 +186,7 @@ def run_daily_stats() -> int:
             if bt.get("metadata"):
                 try:
                     parsed = json.loads(bt["metadata"])
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     pass
                 else:
                     if isinstance(parsed, dict):
