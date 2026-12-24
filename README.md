@@ -717,9 +717,21 @@ recent successful monitor completion; startup grace is not recovery.
 This same-host check cannot notify during host or user-manager outages,
 and desktop delivery requires a running notification daemon.
 
-**External heartbeat is deferred.** The local monitor and desktop delivery
-do not provide off-host outage detection. This release does not ship or
-activate an external heartbeat sender or monitor integration.
+**Optional off-host heartbeat.** The standalone sender template
+`ops/systemd/user/zerofactory-intake-heartbeat.service` and the monitor's
+`ops/systemd/user/zerofactory-intake-monitor.service.d/heartbeat.conf`
+`OnSuccess=` drop-in ship dormant: neither is installed or enabled by
+default. They leave the existing monitor unit and timer intact and add no
+timer, board, hold, or gate changes. The sender is not started by hand: it
+sends one empty HTTPS GET only after the monitor completes an observation
+successfully, even if that observation reports alerts. A received ping is
+evidence of host and user service manager reachability and monitor
+completion, not of task health. Pin the sender to the reviewed release and
+use systemd `LoadCredential=` with an owner-only URL file (mode `0400` or
+`0600`) in a private directory (mode `0700`). Treat the URL path as a secret:
+never paste the URL and share only nonsecret diagnostics. Get separate
+approval for an isolated off-host recipient test and, after that test,
+explicit approval for production activation. See `docs/INTAKE_RUNBOOK.md`.
 
 **Opt in to scheduled intake for one profile.** Submit and report remain
 report-only. An authorized operator can run a separate one-shot consumer
