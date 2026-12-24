@@ -606,9 +606,22 @@ through startup grace and resolves only after delivery observes a recent
 successful monitor completion. This check cannot detect a stopped host or
 user service manager while either is down.
 
-**External heartbeat is deferred.** Off-host outage detection is not part
-of this release. No heartbeat sender, service, or monitor drop-in ships or
-is activated by the local monitoring procedure.
+**Optional off-host heartbeat.** The standalone
+`ops/systemd/user/zerofactory-intake-heartbeat.service` and
+`ops/systemd/user/zerofactory-intake-monitor.service.d/heartbeat.conf`
+templates ship but are not installed or enabled by default. The `OnSuccess=`
+drop-in attaches to the existing monitor without replacing its main unit or
+changing its timer, other triggers, board state, holds, or gates. No new
+timer is needed. Do not start the sender manually. After a successful monitor
+observation, the sender makes one empty HTTPS GET to an approved off-host
+endpoint. An observation can succeed while reporting alerts: the heartbeat
+tests host and user service manager reachability and monitor completion,
+not intake or task health. Use a pinned reviewed release and an original URL
+file (mode `0400` or `0600`) in a private directory (mode `0700`) via systemd
+`LoadCredential=`. Keep the secret URL path out of pasted output and share only
+nonsecret diagnostics. Both the isolated off-host test and any later
+production activation require separate approval. See `docs/INTAKE_RUNBOOK.md`
+for the recipient check and scoped rollback.
 
 **Single-profile scheduled intake (operator opt-in).**
 

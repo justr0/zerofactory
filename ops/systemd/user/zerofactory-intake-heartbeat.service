@@ -1,0 +1,11 @@
+[Unit]
+Description=Send the ZeroFactory intake monitor success heartbeat
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/state/zerofactory-intake-heartbeat/release
+LoadCredential=heartbeat-url:%h/.local/state/zerofactory-intake-heartbeat/heartbeat-url
+ExecStart=%h/.local/share/zerofactory/runtime/venv/bin/python3 -E -B -m dispatcher.native_intake_heartbeat_ping --credential-file %d/heartbeat-url
+TimeoutStartSec=15s
+UMask=0077

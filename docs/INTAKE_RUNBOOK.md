@@ -841,10 +841,65 @@ rather than declaring readiness.
 
 Record the check time, duty operator, profile and pin, latest scheduled
 completions, active alerts or lack of them, and packaged/drained receipts or
-in-flight exceptions. External heartbeat is deferred. These local checks and
-notifications cannot detect a host or user service manager outage while it is
-down; on resume, the duty operator checks all three schedules, the checkpoints,
-and the journal across the gap before declaring readiness.
+in-flight exceptions. These local checks and notifications cannot detect a
+host or user service manager outage while it is down. On resume, check all
+three schedules, the checkpoints, and the journal across the gap before
+declaring readiness. Unless the opt-in off-host check below has been
+separately activated, outage checks and notifications remain local.
+
+### Qualify an optional off-host heartbeat
+
+The standalone sender `ops/systemd/user/zerofactory-intake-heartbeat.service`
+and `ops/systemd/user/zerofactory-intake-monitor.service.d/heartbeat.conf`
+`OnSuccess=` drop-in are templates only, not installed or enabled by default.
+They leave the existing monitor's main unit and triggers intact and add no
+timer or board, hold, or gate changes. The sender refuses manual starts.
+It sends one empty HTTPS GET only after the monitor successfully completes
+an observation, including observations that produce intake alerts. Receipt
+means the host and user service manager were reachable and the monitor
+completed; it does not mean the intake, tasks, or gates are healthy.
+
+1. Get explicit approval for an isolated test using a disposable off-host
+   endpoint and an agreed notification recipient. In a disposable systemd
+   user environment, attach the sender and drop-in to a scheduled test
+   monitor named `zerofactory-intake-monitor.service`. The sender checks that
+   name and a successful exit before it reads the URL. Do not start the
+   sender by hand or interrupt or manually run the live monitor. Pin the
+   sender's working directory to the exact reviewed release. Use systemd
+   `LoadCredential=` to load the original URL file, owned by the service
+   user, mode `0400` or `0600`,
+   in a private directory (mode `0700`). The URL path contains a secret:
+   do not paste the URL into commands, unit bodies, logs, tickets, or chat.
+   Share only nonsecret diagnostics.
+2. Record receipt of one baseline ping from a scheduled successful test
+   completion. Withhold subsequent completions **only in the disposable
+   test environment** until the recipient receives a missed-ping alert.
+   Resume the test schedule and verify that the same recipient receives a
+   recovery notification after a successful test completion. Record
+   nonsecret receipt and notification times and check for duplicate alerts
+   or recoveries in that test episode. For the current 120-second monitor
+   cadence, start with a recommendation of 360 seconds of total silence
+   since the last accepted ping; this is not a sender setting or a provider
+   default. Check how the test provider counts silence before using it.
+3. Before ending the test schedule, pause or retire the exact disposable
+   check at the receiver, with explicit authorization for that change.
+   Verify at the receiver that the check can no longer send notifications
+   before stopping the disposable pings. The test does not authorize an
+   installation, recipient, or production ping. Seek separate explicit
+   authorization for production activation only after qualification passes.
+   Until authorized, leave production unchanged and rely on local observations
+   and notifications.
+
+**Rollback an authorized installation:** With explicit authorization for
+the receiver change, pause or retire the exact production heartbeat check
+and verify at the receiver that it can no longer send notifications. Before
+that verification, do not stop pings as part of a planned rollback. Then
+remove only the monitor's `heartbeat.conf` drop-in and reload the user
+manager so future scheduled completions no longer invoke the sender. Stop
+the heartbeat sender if it is still running, then remove only its unit and
+reload again. Leave the monitor's main unit, other triggers, timers, local
+checkpoints, and journal intact; local observation and desktop delivery
+continue.
 
 ### Verify the loaded desktop delivery release
 
