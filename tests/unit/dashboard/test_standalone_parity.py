@@ -217,10 +217,16 @@ def test_standalone_legacy_root_tasks_contract_and_static_assets():
 
 
 def test_standalone_ui_create_task_invokes_api_and_renders_result(
-    initialized_db, default_board
+    initialized_db, default_board, monkeypatch
 ):
     sync_api = pytest.importorskip("playwright.sync_api")
     from pathlib import Path
+
+    import profile_manager
+
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
 
     repo_root = Path(__file__).resolve().parents[3]
     react_umd = repo_root / "node_modules/react/umd/react.production.min.js"
@@ -273,16 +279,20 @@ def test_standalone_ui_create_task_invokes_api_and_renders_result(
 
 
 def test_standalone_shell_contrast_is_independent_of_os_preference(
-    initialized_db, default_board
+    initialized_db, default_board, monkeypatch
 ):
     sync_api = pytest.importorskip("playwright.sync_api")
 
+    import profile_manager
     from dashboard.standalone import app
     from tests.e2e.test_dashboard_ui_playwright import (
         _find_chromium_executable,
         _start_http_bridge,
     )
 
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
     httpd, thread, port = _start_http_bridge(app)
     origin = f"http://127.0.0.1:{port}"
     try:
