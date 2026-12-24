@@ -62,6 +62,10 @@ flowchart TD
 
 ### Standalone Dashboard Request Boundary
 
+The standalone page always uses a dark background and readable light text,
+regardless of your browser theme. The embedded dashboard keeps its existing
+colors.
+
 The optional `dashboard.standalone` server binds only to a loopback IP. For
 state-changing browser requests, it rejects cross-site/same-site Fetch Metadata,
 validates the HTTP Host as `localhost` or a loopback IP (including `::1`), and
