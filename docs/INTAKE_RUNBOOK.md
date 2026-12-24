@@ -881,17 +881,25 @@ completed; it does not mean the intake, tasks, or gates are healthy.
    cadence, start with a recommendation of 360 seconds of total silence
    since the last accepted ping; this is not a sender setting or a provider
    default. Check how the test provider counts silence before using it.
-3. Only after those checks pass, seek separate explicit authorization for
-   production activation. The test does not authorize an installation,
-   recipient, or production ping. Until authorized, leave production
-   unchanged and rely on local observations and notifications.
+3. Before ending the test schedule, pause or retire the exact disposable
+   check at the receiver, with explicit authorization for that change.
+   Verify at the receiver that the check can no longer send notifications
+   before stopping the disposable pings. The test does not authorize an
+   installation, recipient, or production ping. Seek separate explicit
+   authorization for production activation only after qualification passes.
+   Until authorized, leave production unchanged and rely on local observations
+   and notifications.
 
-**Rollback an authorized installation:** Remove only the monitor's
-`heartbeat.conf` drop-in and reload the user manager so future scheduled
-completions no longer invoke the sender. Stop the heartbeat sender if it
-is still running, then remove only its unit and reload again. Leave the
-monitor's main unit, other triggers, timers, local checkpoints, and journal
-intact; local observation and desktop delivery continue.
+**Rollback an authorized installation:** With explicit authorization for
+the receiver change, pause or retire the exact production heartbeat check
+and verify at the receiver that it can no longer send notifications. Before
+that verification, do not stop pings as part of a planned rollback. Then
+remove only the monitor's `heartbeat.conf` drop-in and reload the user
+manager so future scheduled completions no longer invoke the sender. Stop
+the heartbeat sender if it is still running, then remove only its unit and
+reload again. Leave the monitor's main unit, other triggers, timers, local
+checkpoints, and journal intact; local observation and desktop delivery
+continue.
 
 ### Verify the loaded desktop delivery release
 
