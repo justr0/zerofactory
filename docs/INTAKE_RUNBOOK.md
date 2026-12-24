@@ -695,6 +695,43 @@ saved request, or use **Recover** or **Move to Todo** to try again. Select a
 fresh card only with separate authorization, and preflight that card by its
 own ID.
 
+### Submit that verified held canary
+
+After preflight passes, obtain separate approval to submit that exact fresh
+`blocked/human` card and binding. Keep the same task ID, board database,
+private queue, name and exact profile file bytes used for preflight. Record
+the approved profile digest, full base pin and verified offline seed.
+Before submitting, follow the [readiness checks below](#read-only-readiness-and-resume-checks):
+confirm the target is still current and the active timer's loaded consumer
+command uses that database, queue, profiles file, fixed profile name and
+digest, and verified seed. Stop if the binding differs or the lane is paused;
+do not change the configuration or start a timer to make it match.
+
+From the trusted operator host, submit the same held card:
+
+```bash
+python3 -m dispatcher.native_intake_queue --db "$db" --queue "$queue" \
+  --profiles "$profiles" submit --task "$task_id" --profile "$profile"
+```
+
+`submit` has no `--profile-digest` option. It computes the selected profile's
+canonical digest from the unchanged file and records it in the request; the
+consumer admits only its fixed profile and digest. Do not use `submit-todo`
+or the board nomination action for this card.
+
+A successful `submit` saves the request without changing the hold or enrolling
+the task. Observe the status for that ID and let the already active timer
+consume the request on a natural pass; do not run the consumer by hand.
+`queued` means only that a request is saved; `enrolled` is not completion.
+Require `packaged` with `drained: true` and
+[verify the local package and parent](#verify-the-local-package-and-its-parent)
+for the same attempt. If the outcome is unclear or the request is rejected,
+follow the [triage guidance](#triage-and-authorized-pause). Preserve the
+original card, request, binding and any attempt evidence; do not reset the
+hold or resubmit to get around the outcome. Leave existing holds, the legacy
+fence and approval gates unchanged. A local package does not authorize
+publication or merge.
+
 ## Read-only readiness and resume checks
 
 These checks observe the scheduled lane. Active timers are expected only
