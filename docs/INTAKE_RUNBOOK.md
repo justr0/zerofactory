@@ -639,6 +639,57 @@ attempt, and card. Do not move the card back to Todo, clear the attempt marker,
 or give the same nomination a different state directory. This command does
 not schedule itself or authorize publication or merge.
 
+## Recover an interrupted native operation
+
+Start with the original task ID, database, job directory, checkout, and
+keeper unit. Use read-only observations first: record the command's exit or
+lost output, the current boot, and `systemctl --user show UNIT` for the
+recorded unit. Keep the original `request.json`, `keeper.json`,
+`init-start.json`, `release-start.json`, and broker state if present. These
+are private operator evidence: a matching filename or unit name is not
+proof. Do not copy, edit, remove, or recreate them to make a command pass.
+
+### Direct local intake
+
+The following applies to `dispatcher.native_intake`, not the scheduled
+consumer, which never retries a reserved attempt. An exact retry uses the
+same boot, database, task creation, checkout, job directory, and builder and
+checker arguments.
+
+| What happened | What to do |
+| --- | --- |
+| Intake returned `another native reservation is in progress`. | Rerun the exact original command. It reuses the recorded keeper if one was already provisioned. |
+| The command exited before reporting success, but the original request and keeper were durably recorded. | Rerun the exact original command so intake can verify both bindings. If initialization had started, it checks the existing broker and never runs initialization again. An authenticated generation-1 `ready` broker can still be enrolled. If the job was already enrolled, intake returns its current phase. |
+| The keeper binding is missing or changed, the boot changed, or intake cannot authenticate the existing broker. | Leave the task on human hold and preserve the original evidence. Do not kill or recreate the keeper, reclaim its cgroup, or recreate the broker state. |
+| You want to abandon the request before initialization. | Append `--release` to the exact original command. It requires the recorded request and original keeper, with no initialization record or unexplained broker state. It can still work after deletion of the original dashboard card. |
+| You are keeping no package for publication and want to release an initialized job's keeper. | Explicitly retire the drained job to finalize and archive its exact broker result. Then append `--release` to the exact original command. An initialized request that never enrolled has no archived job and cannot be released this way. |
+| The package is awaiting publication. | Do not retire the job. Publication needs the active job and, when separately authorized and successfully routed for review, archives it. Preparation alone does not archive it. Keep the original keeper until the job is archived, then use the exact `--release` command. |
+
+Release does not change the board database, tasks, or checkout reservations.
+If the release command is interrupted after recording intent, retry only the
+exact release command while the original keeper can still be verified. If
+the keeper is already gone, the command refuses rather than claiming a
+second release.
+
+### Automated runner start
+
+Observe the original task with
+`python3 -m dispatcher.native_lane status --db ABS --task ID`. A `starting`
+job can still admit its one original runner during the acknowledgement
+window. A lost or ambiguous launch response does not permit resending it.
+After the window the dispatcher can record
+`runner_start_unconfirmed` only if it can acquire and authenticate the same
+recorded runner lock. If the lock is missing, replaced, or still held, keep
+the job unresolved and preserve the start intent, lock, and original
+keeper. Do not recreate the lock or requeue the card.
+
+For `native_previous_boot`, preserve the held task and its evidence rather
+than trying to recreate the old keeper. A local bundle, if any, does not
+authorize publication or resuming intake. If migration 0007 refuses repair
+because native jobs are `starting` or `running`, quiesce and reconcile under
+the original code before attempting repair. Do not force the migration or
+roll back native writers to bypass the hold.
+
 ## Submit one fresh Todo card
 
 This is separate from the board nomination action. After checking readiness,

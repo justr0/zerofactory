@@ -887,31 +887,22 @@ executables to continue native work on the migrated board. Do not roll back
 native writers, reverse the migration in place, or retry unconfirmed attempts;
 leave them on human hold.
 
-For direct local intake, if it explicitly reports `another native reservation
-is in progress`, it is safe to rerun the exact original command on the same
-boot. The scheduled consumer does not retry a reserved attempt. If local intake
-already has a verified keeper for the request, it reuses that keeper rather
-than starting a second one.
+For direct local intake, an explicit `another native reservation is in
+progress` refusal permits an exact retry on the same boot. If the intake
+command exited before reporting success, a durable request and the original
+verified keeper can also support an exact retry. Once initialization has
+started, the retry can continue only by authenticating the existing broker
+state; it never reruns initialization. A lost or replaced keeper, a changed
+request, or broker state that cannot be authenticated means leave the task on
+human hold. The scheduled consumer never retries a reserved attempt.
 
-Do not treat an uncertain keeper launch or broker initialization as a busy
-refusal. A saved request without a durable original keeper binding refuses
-retry even if a unit with the same name exists. If launch or initialization
-is uncertain, the keeper is lost or replaced, or the host rebooted, leave
-the task on human hold. Do not kill or recreate the keeper, reclaim its
-cgroup, or recreate broker state to force recovery.
-
-**Keeper release is explicit.** Keep the original keeper, checkout, and
-private job directory in place through retirement or finalization. Append
-`--release` to the exact original intake command to stop the verified,
-quiescent keeper only after the job is archived as retired or finalized and
-its broker is proven drained, or to abandon a request with the exact
-recorded keeper and proof that broker initialization never began. That
-pre-initialization release also works if the original Dashboard task was
-deleted, provided the original request and keeper can still be verified.
-Release refuses active jobs, lost or replaced keepers, and partial or
-uncertain initialization. It does not change the board database, tasks, or
-checkout reservations. Neither retirement nor finalization shuts down the
-keeper automatically.
+**Keeper release is explicit.** Append `--release` to the exact original
+intake command only after the drained job was archived, or to abandon a
+verified request before initialization began. Keep packages awaiting
+publication active until authorized publication archives the job; preparing
+a package for publication does not archive it. An initialized but
+unenrolled broker is not an abandonment case.
+[See the native intake recovery runbook](docs/INTAKE_RUNBOOK.md#recover-an-interrupted-native-operation).
 
 **Manual enrollment remains available.** Prepare a separate private state
 directory and delegated cgroup as described above, initialize the pipeline

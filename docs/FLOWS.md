@@ -712,26 +712,16 @@ owns enrollment and can also be invoked directly when independently authorized:
    same `user@UID.service` cgroup subtree as the keeper, for example as a
    persistent `systemd --user` service. An ordinary SSH session scope outside
    that subtree does not work, even for the same account.
-4. For direct local intake, if it explicitly reports `another native reservation
-   is in progress`, it is safe to rerun the exact original command on the same
-   boot. The scheduled consumer does not retry a reserved attempt. Local intake
-   reuses a verified keeper for the request rather than starting a second
-   one. An uncertain keeper launch or broker initialization is not a busy
-   refusal. A saved request without a durable original keeper binding
-   refuses retry even if a unit with the same name exists. If launch or
-   initialization is uncertain, the keeper is lost or replaced, or the host
-   rebooted, leave the task on human hold. Do not kill or recreate the
-   keeper, reclaim its cgroup, or recreate broker state to force recovery.
-5. The keeper is not shut down automatically. Keep the original keeper, job
-   directory, and checkout in place through retirement or finalization.
-   Append `--release` to the exact original command to stop the verified,
-   quiescent keeper after the job is archived as retired or finalized and its
-   broker is proven drained. The same command can abandon a request with the
-   exact recorded keeper if broker initialization is proven never to have
-   started, even after deletion of the original Dashboard task, provided
-   the request and keeper can still be verified. Release refuses active jobs,
-   lost or replaced keepers, and partial or uncertain initialization. It
-   leaves the board database, tasks, and checkout reservations unchanged.
+4. An interrupted direct command can resume only the exact request. If
+   initialization began, intake authenticates the existing broker; it does not
+   initialize it again. See the [recovery runbook](INTAKE_RUNBOOK.md#recover-an-interrupted-native-operation)
+   for the distinction between an exact retry and an unresolved hold. A
+   scheduled consumer does not retry a reserved attempt.
+5. Keeper release is a separate operator action. It requires either an
+   archived, drained native job or a verified request that never began
+   initialization. A package awaiting publication must stay active until
+   separately authorized publication archives the job. Otherwise retire the
+   drained job explicitly. Archiving never stops the keeper automatically.
 
 For each job enrolled through automated intake, the dispatcher records one
 launch attempt before asking user systemd to start a runner in a transient
