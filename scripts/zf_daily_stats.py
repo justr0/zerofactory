@@ -185,9 +185,12 @@ def run_daily_stats() -> int:
             meta = {}
             if bt.get("metadata"):
                 try:
-                    meta = json.loads(bt["metadata"])
-                except Exception:
+                    parsed = json.loads(bt["metadata"])
+                except json.JSONDecodeError:
                     pass
+                else:
+                    if isinstance(parsed, dict):
+                        meta = parsed
             reason = (
                 meta.get("blocked_reason")
                 or meta.get("reason")
