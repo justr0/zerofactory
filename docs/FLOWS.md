@@ -544,6 +544,10 @@ explicitly saved requests appear:
   as `starting`, `running`, `held`, `packaged`, `cancelled`, or `retired`.
   Native rows include a `drained` boolean and a reason when available.
 
+The daily metrics report lists `starting` and `running` native jobs under
+**Native Intake In Flight**, not **Active Blockers**. The task's board hold
+and column, board column counts, and publication and merge gates are unchanged.
+
 The command is offline by default (`base_status: unchecked`). With
 `--check-base`, it reads the configured target branch head from public
 GitHub over HTTPS without credentials: `current` means it matches the

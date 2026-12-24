@@ -93,11 +93,29 @@ def run_daily_stats() -> int:
             )
             completed_24h = [dict(r) for r in cursor.fetchall()]
 
-            # Blocked tasks
+            # Native executions can be active while their board cards remain blocked.
+            native_in_flight = []
+            if cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'native_jobs'"
+            ).fetchone():
+                native_in_flight = cursor.execute(
+                    """
+                    SELECT t.id, t.title, n.phase
+                    FROM native_jobs n
+                    JOIN tasks t ON t.id = n.task_id
+                    WHERE n.phase IN ('starting', 'running')
+                    ORDER BY n.created_at, n.task_id
+                    """
+                ).fetchall()
+            native_in_flight_ids = {r["id"] for r in native_in_flight}
+
+            # Blocked tasks, excluding the native executions reported separately.
             cursor.execute(
                 "SELECT id, title, assignee, description, metadata, board_slug FROM tasks WHERE status = 'blocked' ORDER BY priority ASC, updated_at DESC"
             )
-            blocked_tasks = [dict(r) for r in cursor.fetchall()]
+            blocked_tasks = [
+                dict(r) for r in cursor if r["id"] not in native_in_flight_ids
+            ]
 
             # Active running tasks
             cursor.execute(
@@ -188,6 +206,12 @@ def run_daily_stats() -> int:
             print(
                 f"- `{rt['id']}` ({rt['assignee']}): {rt['title']} (active for {elapsed}m)"
             )
+        print()
+
+    if native_in_flight:
+        print(f"#### Native Intake In Flight ({len(native_in_flight)} tasks):")
+        for job in native_in_flight:
+            print(f"- `{job['id']}`: {job['title']} (phase: `{job['phase']}`)")
         print()
 
     print(f"#### Active Boards: {len(boards)}")
