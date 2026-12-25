@@ -1214,9 +1214,27 @@ def _native_intake_nomination_config() -> tuple[str, str, str, str] | None:
     return None
 
 
+def _load_native_intake_queue():
+    try:
+        from ...dispatcher import native_intake_queue
+    except ImportError:
+        from dispatcher import native_intake_queue
+    return native_intake_queue
+
+
 @router.get("/tasks/{task_id}/native-intake-nomination")
 def get_native_intake_nomination(task_id: str):
-    return {"enabled": _native_intake_nomination_config() is not None}
+    config = _native_intake_nomination_config()
+    if config is None:
+        return {"enabled": False}
+
+    queue = _load_native_intake_queue()
+    inbox, profiles, profile, digest = config
+    try:
+        queue._check_nomination_readiness(Path(inbox), Path(profiles), profile, digest)
+    except (OSError, ValueError, RuntimeError):
+        return {"enabled": False}
+    return {"enabled": True}
 
 
 @router.post("/tasks/{task_id}/native-intake-nomination")
@@ -1226,11 +1244,7 @@ def queue_native_intake_nomination(task_id: str):
         raise HTTPException(404, detail="Native intake nomination is disabled.")
     if _automation_actor(_spec_actor(None)):
         raise HTTPException(403, detail="Only operators can queue native intake.")
-    try:
-        from ...dispatcher import native_intake_queue as queue
-    except ImportError:
-        from dispatcher import native_intake_queue as queue
-
+    queue = _load_native_intake_queue()
     inbox, profiles, profile, digest = config
     try:
         queue._nominate_todo(
