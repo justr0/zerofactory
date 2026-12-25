@@ -87,9 +87,10 @@ def run_daily_stats() -> int:
                 WHERE a.action = 'status_change'
                   AND a.details LIKE '% -> done'
                   AND a.created_at >= ?
+                  AND a.created_at <= ?
                 ORDER BY a.created_at DESC
                 """,
-                (one_day_ago,),
+                (one_day_ago, now),
             )
             completed_24h = [dict(r) for r in cursor.fetchall()]
 

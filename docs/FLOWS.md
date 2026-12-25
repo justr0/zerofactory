@@ -561,6 +561,8 @@ explicitly saved requests appear:
 The daily metrics report lists `starting` and `running` native jobs under
 **Native Intake In Flight**, not **Active Blockers**. The task's board hold
 and column, board column counts, and publication and merge gates are unchanged.
+The last-24-hour completion count includes completions exactly 24 hours
+before the report and excludes completions timestamped after the report time.
 
 The command is offline by default (`base_status: unchecked`). With
 `--check-base`, it reads the configured target branch head from public
