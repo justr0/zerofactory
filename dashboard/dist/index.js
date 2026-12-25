@@ -950,6 +950,58 @@ var ZeroFactoryDashboard = (function(exports) {
 		}, toast.message);
 	}
 	//#endregion
+	//#region dashboard/src/components/modalStack.mjs
+	var documentStacks = /* @__PURE__ */ new WeakMap();
+	function topModal(modals) {
+		let top;
+		for (const modal of modals) {
+			const { backdrop } = modal;
+			if (!backdrop.isConnected) continue;
+			if (!top || top.backdrop.compareDocumentPosition(backdrop) & backdrop.DOCUMENT_POSITION_FOLLOWING) top = modal;
+		}
+		return top;
+	}
+	function registerModal(backdrop, onDismiss) {
+		const { ownerDocument } = backdrop;
+		let state = documentStacks.get(ownerDocument);
+		if (!state) {
+			const modals = /* @__PURE__ */ new Set();
+			const style = ownerDocument.body.style;
+			const previousOverflow = style.overflow;
+			const handleKeyDown = (event) => {
+				if (event.key === "Escape" && !event.repeat) {
+					const dismiss = topModal(modals)?.onDismiss;
+					dismiss?.();
+				}
+			};
+			style.overflow = "hidden";
+			ownerDocument.addEventListener("keydown", handleKeyDown);
+			state = {
+				modals,
+				release() {
+					ownerDocument.removeEventListener("keydown", handleKeyDown);
+					style.overflow = previousOverflow;
+					documentStacks.delete(ownerDocument);
+				}
+			};
+			documentStacks.set(ownerDocument, state);
+		}
+		const { modals, release } = state;
+		const modal = {
+			backdrop,
+			onDismiss
+		};
+		modals.add(modal);
+		return {
+			dismiss() {
+				if (topModal(modals) === modal) onDismiss();
+			},
+			unregister() {
+				if (modals.delete(modal) && modals.size === 0) release();
+			}
+		};
+	}
+	//#endregion
 	//#region dashboard/src/components/Modal.jsx
 	/**
 	* Standard reusable Modal dialog for Zero Factory Dashboard.
@@ -957,23 +1009,28 @@ var ZeroFactoryDashboard = (function(exports) {
 	*/
 	function Modal(props) {
 		const { isOpen = true, onClose, title, subtitle, icon, iconBg, header, headerExtra, subHeader, footer, maxWidth = "max-w-4xl", children, className = "", bodyClassName = "p-4 sm:p-6 space-y-4 overflow-y-auto zfk-scrollbar flex-1", footerClassName = "flex flex-wrap items-center justify-end gap-2 sm:gap-2.5 px-4 sm:px-6 py-3 sm:py-3.5 border-t border-slate-800 bg-slate-900/50 shrink-0", onSubmit } = props;
+		const backdropRef = useRef(null);
+		const registrationRef = useRef(null);
+		const onCloseRef = useRef(onClose);
+		useEffect(() => {
+			onCloseRef.current = onClose;
+		}, [onClose]);
 		useEffect(() => {
 			if (!isOpen) return;
-			const prevOverflow = document.body.style.overflow;
-			document.body.style.overflow = "hidden";
-			const handleKeyDown = (e) => {
-				if (e.key === "Escape" && onClose) onClose();
-			};
-			window.addEventListener("keydown", handleKeyDown);
+			const registration = registerModal(backdropRef.current, () => {
+				onCloseRef.current?.();
+			});
+			registrationRef.current = registration;
 			return () => {
-				document.body.style.overflow = prevOverflow;
-				window.removeEventListener("keydown", handleKeyDown);
+				registrationRef.current = null;
+				registration.unregister();
 			};
-		}, [isOpen, onClose]);
+		}, [isOpen]);
 		if (!isOpen) return null;
 		return React.createElement("div", {
+			ref: backdropRef,
 			className: "fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-2.5 sm:p-4 overflow-y-auto",
-			onClick: () => onClose && onClose()
+			onClick: () => registrationRef.current?.dismiss()
 		}, React.createElement(onSubmit ? "form" : "div", {
 			role: "dialog",
 			"aria-modal": "true",
@@ -1779,7 +1836,7 @@ var ZeroFactoryDashboard = (function(exports) {
 			].map((card, idx) => React.createElement("div", {
 				key: idx,
 				className: "bg-slate-900/80 border border-slate-700/80 rounded-xl p-5 space-y-2 hover:border-slate-600 transition-colors shadow-sm"
-			}, React.createElement("div", { className: "text-2xl mb-1" }, card.icon), React.createElement("h3", { className: "text-sm font-bold text-white m-0 tracking-wide" }, card.title), React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0 font-normal" }, card.desc)))), React.createElement("div", { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-6 shadow-md" }, React.createElement("div", { className: "flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-slate-800" }, React.createElement("h3", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300 m-0 flex items-center gap-2" }, "🏗️ High-Level Architecture & Workflow"), React.createElement("span", { className: "text-xs font-mono text-indigo-100 bg-indigo-900/80 px-3 py-1 rounded-md border border-indigo-500/70 font-semibold shadow-xs" }, "4 Actor Columns • 13 Stages • 4 Specialist Agents • HITL Gates")), React.createElement("div", { className: "space-y-3" }, React.createElement("div", { className: "text-xs font-bold text-slate-200 uppercase tracking-wider" }, "4 Actor-Based Kanban Columns & 13 Stages"), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs" }, [
+			}, React.createElement("div", { className: "text-2xl mb-1" }, card.icon), React.createElement("h3", { className: "text-sm font-bold text-white m-0 tracking-wide" }, card.title), React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0 font-normal" }, card.desc)))), React.createElement("p", { className: "text-xs text-slate-200 leading-relaxed m-0" }, "Escape closes only the frontmost dialog, leaving any draft in the dialog underneath intact. Page scrolling resumes after the last dialog closes."), React.createElement("div", { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-6 shadow-md" }, React.createElement("div", { className: "flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-slate-800" }, React.createElement("h3", { className: "text-sm font-bold uppercase tracking-wider text-indigo-300 m-0 flex items-center gap-2" }, "🏗️ High-Level Architecture & Workflow"), React.createElement("span", { className: "text-xs font-mono text-indigo-100 bg-indigo-900/80 px-3 py-1 rounded-md border border-indigo-500/70 font-semibold shadow-xs" }, "4 Actor Columns • 13 Stages • 4 Specialist Agents • HITL Gates")), React.createElement("div", { className: "space-y-3" }, React.createElement("div", { className: "text-xs font-bold text-slate-200 uppercase tracking-wider" }, "4 Actor-Based Kanban Columns & 13 Stages"), React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs" }, [
 				{
 					step: "1. Human",
 					color: "bg-rose-950/80 border-rose-500/70 text-rose-100",

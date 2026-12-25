@@ -574,6 +574,129 @@ def playwright_dashboard(request):
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize(
+    "playwright_dashboard,viewport",
+    [
+        ("standalone", {"width": 1440, "height": 900}),
+        ("standalone", {"width": 390, "height": 844}),
+    ],
+    indirect=["playwright_dashboard"],
+    ids=["standalone-desktop", "standalone-narrow"],
+)
+def test_nested_board_confirmation_escape_playwright(
+    api_client, git_repo, playwright_dashboard, viewport
+):
+    slug = "modal-escape-fixture"
+    api_client.post(
+        "/api/plugins/zerofactory/boards",
+        json={"slug": slug, "git_url": git_repo.as_uri()},
+    ).raise_for_status()
+
+    page, expect, url = playwright_dashboard
+    page.set_viewport_size(viewport)
+    mutations = []
+
+    def allow_fixture_reads(route):
+        request = route.request
+        if request.method != "GET":
+            mutations.append((request.method, request.url))
+        if request.method == "GET" and request.url.startswith(url):
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/*", allow_fixture_reads)
+    page.goto(url)
+    body = page.locator("body")
+    original_overflow = body.evaluate("(body) => body.style.overflow")
+    page.locator('button[aria-haspopup="listbox"]').click()
+    page.get_by_text(slug, exact=True).click()
+    page.get_by_role("button", name="Edit Board").click()
+
+    dialogs = page.get_by_role("dialog")
+    edit = dialogs.get_by_role("heading", name=f"Edit Project Board: {slug}")
+    confirmation = dialogs.get_by_role("heading", name="Delete Board", exact=True)
+    expect(edit).to_be_visible()
+    expect(body).to_have_css("overflow", "hidden")
+    description = dialogs.get_by_placeholder("Short description of this board's scope")
+    draft = "Unsaved board description"
+    description.fill(draft)
+    dialogs.get_by_role("button", name="Remove Board").click()
+    expect(confirmation).to_be_visible()
+    expect(dialogs).to_have_count(2)
+
+    page.keyboard.press("Escape")
+    expect(confirmation).to_have_count(0)
+    expect(edit).to_be_visible()
+    expect(description).to_have_value(draft)
+    expect(dialogs).to_have_count(1)
+    expect(body).to_have_css("overflow", "hidden")
+
+    page.keyboard.press("Escape")
+    expect(dialogs).to_have_count(0)
+    assert body.evaluate("(body) => body.style.overflow") == original_overflow
+    assert mutations == []
+
+
+@pytest.mark.parametrize(
+    "playwright_dashboard,dismissal",
+    [
+        pytest.param("standalone", "backdrop", id="standalone-backdrop"),
+        pytest.param("standalone", "escape", id="standalone-escape"),
+    ],
+    indirect=["playwright_dashboard"],
+)
+def test_settings_stays_above_delayed_task_detail_playwright(
+    make_dashboard_task, playwright_dashboard, dismissal
+):
+    title = "Delayed task detail"
+    task_id = make_dashboard_task(title)
+    page, expect, url = playwright_dashboard
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    def allow_fixture_reads(route):
+        if route.request.method == "GET" and route.request.url.startswith(url):
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/*", allow_fixture_reads)
+    dialogs = _open_paused_dashboard(page, url)
+    body = page.locator("body")
+    original_overflow = body.evaluate("(body) => body.style.overflow")
+    task_card = page.get_by_role("button", name=f"Open task {task_id}: {title}")
+    held = _hold_response(page, f"**/tasks/{task_id}", task_card.click)
+
+    settings = page.get_by_role("dialog", name="Zero Factory Global Settings")
+    task = dialogs.filter(has=page.get_by_role("heading", name=title, exact=True))
+    page.get_by_role("button", name="Settings").click()
+    expect(settings).to_be_visible()
+    expect(task).to_have_count(0)
+    expect(body).to_have_css("overflow", "hidden")
+
+    _release_response(page, held)
+    expect(task).to_be_visible()
+    expect(dialogs).to_have_count(2)
+
+    # Hit-test a corner outside both dialog panels, then use a real pointer press.
+    assert settings.evaluate(
+        "(dialog) => document.elementFromPoint(1, 1) === dialog.parentElement"
+    )
+    if dismissal == "backdrop":
+        page.mouse.click(1, 1)
+    else:
+        page.keyboard.press("Escape")
+
+    expect(settings).to_have_count(0)
+    expect(task).to_be_visible()
+    expect(dialogs).to_have_count(1)
+    expect(body).to_have_css("overflow", "hidden")
+
+    page.keyboard.press("Escape")
+    expect(dialogs).to_have_count(0)
+    assert body.evaluate("(body) => body.style.overflow") == original_overflow
+
+
 @pytest.fixture
 def make_dashboard_task(api_client, default_board):
     def create(title, **fields):

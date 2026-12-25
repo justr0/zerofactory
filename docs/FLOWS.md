@@ -116,6 +116,10 @@ or merge readiness; **Check PR** asks the operator to verify GitHub state.
 
 ### Dashboard Discussion and Interview Reads
 
+In dashboard dialogs, **Escape** closes only the frontmost dialog, leaving any
+draft in the dialog underneath intact. Page scrolling resumes after the last
+dialog closes.
+
 The embedded and standalone dashboards share the same task router.
 `GET /tasks/{task_id}` returns the newest comment page inside `task`.
 `GET /tasks/{task_id}/comments` returns that page at the top level or seeks strictly

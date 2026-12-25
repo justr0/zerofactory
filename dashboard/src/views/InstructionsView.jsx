@@ -61,6 +61,11 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           )
         ),
         React.createElement(
+          "p",
+          { className: "text-xs text-slate-200 leading-relaxed m-0" },
+          "Escape closes only the frontmost dialog, leaving any draft in the dialog underneath intact. Page scrolling resumes after the last dialog closes."
+        ),
+        React.createElement(
           "div",
           { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-6 shadow-md" },
           React.createElement(

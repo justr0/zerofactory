@@ -121,6 +121,9 @@ hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
 
+**Escape** closes only the frontmost dialog, leaving any draft in the dialog
+underneath intact. Page scrolling resumes after the last dialog closes.
+
 In Hermes Webapp and Desktop, failed requests show the API's error detail first.
 If the API provides no message, the dashboard shows the HTTP reason or code
 instead of the raw response. Connection errors still show what went wrong.
