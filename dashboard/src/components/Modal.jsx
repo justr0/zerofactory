@@ -1,4 +1,5 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
+import { registerModal } from "./modalStack.mjs";
 
 /**
  * Standard reusable Modal dialog for Zero Factory Dashboard.
@@ -24,29 +25,34 @@ export function Modal(props) {
     onSubmit
   } = props;
 
+  const backdropRef = useRef(null);
+  const registrationRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     if (!isOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const handleKeyDown = (e) => {
-      if (e.key === "Escape" && onClose) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
+    const registration = registerModal(backdropRef.current, () => {
+      onCloseRef.current?.();
+    });
+    registrationRef.current = registration;
     return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", handleKeyDown);
+      registrationRef.current = null;
+      registration.unregister();
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   return React.createElement(
     "div",
     {
+      ref: backdropRef,
       className: "fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-2.5 sm:p-4 overflow-y-auto",
-      onClick: () => onClose && onClose()
+      onClick: () => registrationRef.current?.dismiss()
     },
     React.createElement(
       onSubmit ? "form" : "div",
