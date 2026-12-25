@@ -10,9 +10,9 @@ import os
 import re
 import sqlite3
 import tempfile
-import time as _time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -59,8 +59,8 @@ class TestZfDailyStatsUnit(unittest.TestCase):
         }
         self.assertEqual(self.mod._resolve_running_since(rt_c, now), now - 999)
 
-    def test_daily_stats_inflight_duration_uses_started_at(self):
-        """In-flight duration derives from metadata.started_at and clamps clock skew."""
+    def test_daily_stats_inflight_and_completion_window(self):
+        """Report in-flight duration and include only completions within 24 hours."""
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "stats.db"
             conn = sqlite3.connect(str(db_path))
@@ -78,7 +78,7 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                 " id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, actor TEXT NOT NULL,"
                 " action TEXT NOT NULL, details TEXT NOT NULL, created_at INTEGER NOT NULL);"
             )
-            real_now = int(_time.time())
+            now = 2_000_000_000
             conn.execute(
                 "INSERT INTO boards (slug, created_at, updated_at) VALUES (?,1,1)",
                 ("stats-board",),
@@ -93,9 +93,9 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "Long build",
                     "running",
                     "zf-builder",
-                    json.dumps({"started_at": real_now - 47 * 60, "worker_pid": 1234}),
-                    real_now - 47 * 60,
-                    real_now - 5,
+                    json.dumps({"started_at": now - 47 * 60, "worker_pid": 1234}),
+                    now - 47 * 60,
+                    now - 5,
                 ),
             )
             # Task B: clock skew — started_at in the future; must clamp to 0m (never negative)
@@ -108,12 +108,12 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "Skewed task",
                     "running",
                     "zf-builder",
-                    json.dumps({"started_at": real_now + 600}),
-                    real_now - 5,
-                    real_now - 5,
+                    json.dumps({"started_at": now + 600}),
+                    now - 5,
+                    now - 5,
                 ),
             )
-            # An edit refreshes updated_at, but must not turn an old completion into new velocity.
+            # A later edit must not count a completion one second outside the window.
             conn.execute(
                 "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?)",
@@ -123,8 +123,8 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "Old completion",
                     "done",
                     "human",
-                    real_now - 3 * 86400,
-                    real_now - 5,
+                    now - 3 * 86400,
+                    now - 5,
                 ),
             )
             conn.execute(
@@ -135,9 +135,10 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "human",
                     "status_change",
                     "running -> done",
-                    real_now - 2 * 86400,
+                    now - 86401,
                 ),
             )
+            # A completion exactly at the cutoff still counts.
             conn.execute(
                 "INSERT INTO tasks (id, board_slug, title, status, assignee, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?)",
@@ -147,8 +148,8 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "Recent completion",
                     "done",
                     "human",
-                    real_now - 3600,
-                    real_now - 5,
+                    now - 86400,
+                    now - 5,
                 ),
             )
             conn.execute(
@@ -159,7 +160,7 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "human",
                     "status_change",
                     "todo -> done",
-                    real_now - 3600,
+                    now - 86400,
                 ),
             )
             # Reopening a completed task is not a completion; its later transition back to done is.
@@ -172,8 +173,8 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                     "Recompleted task",
                     "done",
                     "human",
-                    real_now - 3 * 86400,
-                    real_now - 5,
+                    now - 3 * 86400,
+                    now - 5,
                 ),
             )
             conn.executemany(
@@ -185,21 +186,21 @@ class TestZfDailyStatsUnit(unittest.TestCase):
                         "human",
                         "status_change",
                         "running -> done",
-                        real_now - 2 * 86400,
+                        now - 2 * 86400,
                     ),
                     (
                         "zf-done-recompleted",
                         "human",
                         "status_change",
                         "done -> triage",
-                        real_now - 3 * 3600,
+                        now - 3 * 3600,
                     ),
                     (
                         "zf-done-recompleted",
                         "human",
                         "status_change",
                         "triage -> done",
-                        real_now - 2 * 3600,
+                        now - 2 * 3600,
                     ),
                 ],
             )
@@ -210,8 +211,9 @@ class TestZfDailyStatsUnit(unittest.TestCase):
             os.environ["ZEROFACTORY_DB"] = str(db_path)
             buf = io.StringIO()
             try:
-                with contextlib.redirect_stdout(buf):
-                    rc = self.mod.run_daily_stats()
+                with patch.object(self.mod.time, "time", return_value=now):
+                    with contextlib.redirect_stdout(buf):
+                        rc = self.mod.run_daily_stats()
             finally:
                 if old_db is None:
                     os.environ.pop("ZEROFACTORY_DB", None)
