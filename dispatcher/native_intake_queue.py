@@ -479,6 +479,27 @@ def _nomination_exists(directory: int, name: str, expected: dict) -> bool:
     return True
 
 
+def _nomination_profile(
+    profiles_path: Path, profile_name: str, approved_digest: str
+) -> tuple[dict, str]:
+    profiles = _profiles(profiles_path)
+    if profiles.keys() != {profile_name}:
+        raise lane.LaneRefused("configure exactly one reviewed native intake profile")
+    profile, digest = _profile(profiles, profile_name)
+    if not _hex(_DIGEST, approved_digest) or digest != approved_digest:
+        raise lane.LaneRefused("configured native intake profile digest does not match")
+    return profile, digest
+
+
+def _check_nomination_readiness(
+    inbox: Path, profiles_path: Path, profile_name: str, approved_digest: str
+) -> None:
+    _nomination_profile(profiles_path, profile_name, approved_digest)
+    with _private_path(inbox, directory=True, label="nomination inbox") as fd:
+        if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+            raise lane.LaneRefused("nomination inbox is on a read-only mount")
+
+
 def _nominate_todo(
     db: Path,
     task_id: str,
@@ -489,12 +510,7 @@ def _nominate_todo(
 ) -> None:
     if not _hex(_TASK_ID, task_id):
         raise lane.LaneRefused("invalid native intake task ID")
-    profiles = _profiles(profiles_path)
-    if profiles.keys() != {profile_name}:
-        raise lane.LaneRefused("configure exactly one reviewed native intake profile")
-    profile, digest = _profile(profiles, profile_name)
-    if not _hex(_DIGEST, approved_digest) or digest != approved_digest:
-        raise lane.LaneRefused("configured native intake profile digest does not match")
+    profile, digest = _nomination_profile(profiles_path, profile_name, approved_digest)
 
     name = f"{task_id}.json"
     uri = db.as_uri() + "?mode=ro"

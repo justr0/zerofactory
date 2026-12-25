@@ -441,8 +441,13 @@ server with `ZEROFACTORY_NATIVE_NOMINATIONS` (absolute private inbox,
 mode `0700`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILES` (absolute private
 profiles JSON file, mode `0600`), `ZEROFACTORY_NATIVE_NOMINATION_PROFILE`
 (the one reviewed profile name), and `ZEROFACTORY_NATIVE_NOMINATION_DIGEST`
-(its exact lowercase 64-hex digest). Keep the inbox separate from any
-intake queue. Each immutable `<task_id>.json` pins the reviewed profile,
+(its exact lowercase 64-hex digest). Keep the inbox on a writable (not
+read-only) mount, separate from any intake queue. The board offers the action
+on a Todo only if the private
+inbox path and the single pinned reviewed profile pass the dashboard's
+read-only configuration check when the card is opened. The check does not
+establish task eligibility or grant approval; submission checks the
+configuration again. Each immutable `<task_id>.json` pins the reviewed profile,
 base, and original card creation timestamp and event ID. Nothing consumes
 this inbox automatically. The action does not schedule work, run base or
 seed preflight, call `submit-todo`, or change any hold or approval gate.
