@@ -705,6 +705,54 @@ def _intake_board_dump():
         return tuple(conn.iterdump())
 
 
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "valid",
+        "missing-profile",
+        "malformed-profile",
+        "stale-digest",
+        "wrong-profile-name",
+        "non-private-profile",
+        "missing-inbox",
+        "non-private-inbox",
+        "inbox-file",
+    ],
+)
+def test_native_intake_nomination_readiness_is_read_only(
+    api_client, native_intake_nomination, monkeypatch, tmp_path, binding
+):
+    intake = native_intake_nomination
+    if binding == "missing-profile":
+        intake.profiles.unlink()
+    elif binding == "malformed-profile":
+        intake.profiles.write_text("{", encoding="utf-8")
+    elif binding == "stale-digest":
+        monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATION_DIGEST", "0" * 64)
+    elif binding == "wrong-profile-name":
+        monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATION_PROFILE", "unreviewed")
+    elif binding == "non-private-profile":
+        intake.profiles.chmod(0o644)
+    elif binding == "missing-inbox":
+        monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATIONS", str(tmp_path / "absent"))
+    elif binding == "non-private-inbox":
+        intake.inbox.chmod(0o755)
+    elif binding == "inbox-file":
+        monkeypatch.setenv("ZEROFACTORY_NATIVE_NOMINATIONS", str(intake.profiles))
+    before = _intake_board_dump()
+
+    missing_db = tmp_path / "missing.db"
+    with monkeypatch.context() as unavailable:
+        unavailable.setenv("ZEROFACTORY_DB", str(missing_db))
+        readiness = api_client.get(intake.url)
+
+    assert readiness.raise_for_status().json() == {"enabled": binding == "valid"}
+    assert not missing_db.exists()
+    assert not (tmp_path / "absent").exists()
+    assert list(intake.inbox.iterdir()) == []
+    assert _intake_board_dump() == before
+
+
 def test_native_intake_nomination_pins_original_card_without_writing_board(
     api_client, native_intake_nomination
 ):
@@ -769,6 +817,7 @@ def test_native_intake_nomination_rejects_ineligible_cards_and_profiles(
     api_client, create_task, native_intake_nomination, change, detail
 ):
     intake = native_intake_nomination
+    assert api_client.get(intake.url).raise_for_status().json() == {"enabled": True}
     with get_db_conn() as conn, conn:
         if change == "legacy-metadata":
             conn.execute(
@@ -809,6 +858,9 @@ def test_native_intake_nomination_rejects_ineligible_cards_and_profiles(
             )
     before = _intake_board_dump()
 
+    assert api_client.get(intake.url).raise_for_status().json() == {
+        "enabled": change not in {"stale-digest", "extra-profile"}
+    }
     rejected = api_client.post(intake.url)
     assert rejected.status_code == 409, rejected.text
     assert detail in rejected.json()["detail"]
@@ -836,6 +888,9 @@ def test_native_intake_nomination_refuses_symlinks(
         symlink.symlink_to(target, target_is_directory=alias == "inbox")
         monkeypatch.setenv(env, str(symlink))
 
+    assert api_client.get(intake.url).raise_for_status().json() == {
+        "enabled": alias not in {"inbox", "profiles"}
+    }
     assert api_client.post(intake.url).status_code == 409
     if alias == "nomination":
         assert target.read_text(encoding="utf-8") == "not a nomination"

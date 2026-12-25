@@ -29,6 +29,13 @@ use paths without symlinks. Use the [reviewed recipe format](../README.md#native
 including the full pinned base. Leave the inbox variable unset to keep the
 action disabled.
 
+The board offers nomination on a Todo only when the authenticated,
+read-only GET finds that the dashboard can use the configured private inbox
+path and load the single reviewed profile matching the configured name and
+digest. This is configuration readiness at the time of the check, not task
+eligibility or approval. POST repeats configuration validation and checks
+task eligibility before saving.
+
 On an eligible, pristine, unlinked Todo, the action writes a private
 `<task_id>.json` file (mode `0600`) in the inbox. The durable record is an
 immutable nomination, not a queue request. It contains `task_id`, `profile`,
@@ -1115,7 +1122,9 @@ directory from staging cleanup for as long as the running dashboard or its
 loaded configuration references that path.
 
 Only after the file check, use an authenticated read-only nomination `GET`
-to confirm the action is available. It checks environment availability only;
-it does not open the profile or verify the pin. Do not submit a nomination
-just to check configuration. Verify existing nomination files, holds,
-activation settings, and publication and merge gates are unchanged.
+to confirm that the dashboard sees the inbox path and pinned profile as usable
+at that moment. A positive result does not replace checking the effective
+loaded configuration and exact profile file, and does not establish task
+eligibility or grant approval. Do not submit a nomination just to check
+configuration. Verify existing nomination files, holds, activation settings,
+and publication and merge gates are unchanged.

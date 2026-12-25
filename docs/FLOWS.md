@@ -316,6 +316,11 @@ Set `ZEROFACTORY_NATIVE_NOMINATIONS` to the absolute private inbox path,
 `ZEROFACTORY_NATIVE_NOMINATION_PROFILES` to the absolute private profiles
 file, and `ZEROFACTORY_NATIVE_NOMINATION_PROFILE` and
 `ZEROFACTORY_NATIVE_NOMINATION_DIGEST` to the exact reviewed profile and digest.
+When a Todo is opened, the board offers nomination only if the read-only GET
+finds the private inbox path and the single pinned reviewed profile usable by
+the dashboard at that moment. GET reports configuration readiness, not task
+eligibility or approval. POST checks the configuration again before saving
+and separately checks the card's eligibility.
 This is not `submit-todo`: there is no hold, enrollment, schedule, or consumer.
 The [operator handoff](INTAKE_RUNBOOK.md#capture-a-board-nomination) keeps
 target-base and seed preflight separate from capture and requires separate
