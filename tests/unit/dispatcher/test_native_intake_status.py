@@ -129,16 +129,16 @@ class IntakeStatus:
             reason,
         )
 
-    def retire(self, task):
+    def retire(self, task, broker_phase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "INSERT INTO native_retired_jobs (task_id, board_slug, workspace, state, "
                 "cgroup, incarnation, generation, builder_argv, check_argv, phase, "
                 "cancel_requested, drained, reason, created_at, runner_start_deadline_ns, "
                 "runner_start_lock, runner_admission_version, broker_number, broker_phase, "
-                "retired_at) SELECT native_jobs.*, 3, 'packaged', 3 "
+                "retired_at) SELECT native_jobs.*, 3, ?, 3 "
                 "FROM native_jobs WHERE task_id = ?",
-                (task,),
+                (broker_phase, task),
             )
             conn.execute("DELETE FROM native_jobs WHERE task_id = ?", (task,))
 
@@ -303,7 +303,9 @@ def test_default_status_is_offline_and_only_reports_saved_requests(
         ("held", "held", False, "build_failed"),
         ("packaged", "packaged", True, None),
         ("cancelled", "cancelled", True, None),
+        ("held", "retired", True, "incomplete"),
         ("packaged", "retired", True, None),
+        ("cancelled", "retired", True, None),
     ],
 )
 def test_reports_exact_owned_native_lifecycle(
@@ -315,18 +317,19 @@ def test_reports_exact_owned_native_lifecycle(
         "owned", status.reserve("owned"), phase, reason=reason, drained=drained
     )
     if expected == "retired":
-        status.retire("owned")
+        status.retire("owned", "incomplete" if phase == "held" else phase)
     if expected in {"running", "retired"}:
         status.write_profiles({})
 
     (entry,) = status.report()["requests"]
 
-    assert entry.pop("drained") is drained
+    fields = {"drained": drained}
     if reason:
-        assert entry.pop("reason")
-    else:
-        entry.pop("reason", None)
-    assert entry == _request("owned", expected)
+        fields["reason"] = reason
+    if expected == "retired":
+        fields["retired_phase"] = phase
+    assert entry["drained"] is drained
+    assert entry == _request("owned", expected, **fields)
 
 
 @pytest.mark.parametrize("mismatch", ["no-marker", "wrong-workspace", "wrong-state"])

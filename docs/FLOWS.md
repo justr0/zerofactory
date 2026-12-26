@@ -557,6 +557,9 @@ explicitly saved requests appear:
 - `enrolled`: exact native phase `queued`. Other native phases are reported
   as `starting`, `running`, `held`, `packaged`, `cancelled`, or `retired`.
   Native rows include a `drained` boolean and a reason when available.
+- `retired`: only these rows also include `retired_phase`, the archived
+  phase (`held`, `packaged`, or `cancelled`). The field does not verify
+  publication, a packaged commit, or keeper release.
 
 The daily metrics report lists `starting` and `running` native jobs under
 **Native Intake In Flight**, not **Active Blockers**. The task's board hold

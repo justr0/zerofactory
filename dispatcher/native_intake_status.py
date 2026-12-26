@@ -135,6 +135,8 @@ def _attempt_status(conn, db, recipes, task_id, request, attempt_path):
         raise lane.LaneRefused("invalid native enrollment state")
     status = "retired" if job["retired"] else "enrolled" if phase == "queued" else phase
     result = {"status": status, "drained": bool(drained)}
+    if job["retired"]:
+        result["retired_phase"] = phase
     if reason:
         result["reason"] = reason
     return result
