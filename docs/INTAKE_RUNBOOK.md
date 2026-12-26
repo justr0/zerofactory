@@ -878,9 +878,12 @@ after separately authorized resumption; leave a paused timer disabled.
    local successes by task ID with `status: packaged` and `drained: true`.
    Those fields report local completion, not publication or commit identity.
    Use the preserved package evidence below to verify the commit and parent;
-   do not use a missing or null `package_commit` field. Account for terminal
-   cancellations or retirements and investigate unexpected rejections even
-   if no monitor alert exists. Status and the consumer both refuse malformed
+   do not use a missing or null `package_commit` field. A saved queue request
+   with `status: retired` also reports the archived job phase in
+   `retired_phase`: `held`, `packaged`, or `cancelled`. The field does not
+   verify publication, the package commit, or keeper release. Account for
+   terminal cancellations or retirements and investigate unexpected rejections
+   even if no monitor alert exists. Status and the consumer both refuse malformed
    request files, including JSON with duplicate keys. Preserve the original
    file and reason for diagnosis rather than editing it in place. Do not
    give an unqualified ready result with an unresolved request. Report

@@ -672,7 +672,9 @@ duplicate keys. `attempted` means a durable attempt marker exists without
 a native enrollment record; it is not proof of failure. Native rows show
 `enrolled` (native phase `queued`), `starting`, `running`, `held`,
 `packaged`, `cancelled`, or `retired`, plus `drained` and a reason when
-available.
+available. Only rows with `status: retired` include `retired_phase`. It
+reports the archived phase (`held`, `packaged`, or `cancelled`) and does not
+verify publication, a packaged commit, or keeper release.
 
 The daily metrics report lists `starting` and `running` native jobs under
 **Native Intake In Flight**, not **Active Blockers**. The task's board hold
