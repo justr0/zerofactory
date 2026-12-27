@@ -1091,6 +1091,75 @@ If the canary fails, preserve the attempt and follow the authorized pause
 procedure instead of retrying. Do not publish or merge the canary, release
 existing holds, enable auto-merge, or change any approval gate.
 
+### Rotate the fixed approval recorder and launcher together
+
+The fixed approval pilot has two release pins of its own. The dispatcher,
+scheduled intake, and board pins do not update them.
+
+1. Inspect the loaded recorder without starting it:
+
+   ```bash
+   systemctl --user show zerofactory-intake-approved-start.service \
+     -p LoadState -p FragmentPath -p DropInPaths -p NeedDaemonReload \
+     -p Type -p WorkingDirectory -p ExecStart -p EnvironmentFiles \
+     -p ActiveState -p SubState -p Job -p UnitFileState -p TriggeredBy -p Triggers
+   busctl --user get-property org.freedesktop.systemd1 \
+     /org/freedesktop/systemd1/unit/zerofactory_2dintake_2dapproved_2dstart_2eservice \
+     org.freedesktop.systemd1.Unit Conditions
+   ```
+
+   Verify `LoadState=loaded` and compare `FragmentPath` and `ExecStart`
+   with the trusted install record. Require no drop-ins or pending daemon
+   reload. Confirm `Type=oneshot`, `ActiveState=inactive`, `SubState=dead`,
+   `UnitFileState=static`, and empty `Job`, `TriggeredBy`, and `Triggers`.
+   Require exactly one loaded condition: `ConditionPathExists` for the
+   operator's absolute `~/.local/state/zerofactory-intake-approved-start/armed`
+   path, with both the trigger and negate flags false.
+
+   Read the `cd -P --` target in
+   `~/.local/bin/zerofactory-intake-approval-launcher` as text. Verify it
+   matches the loaded `WorkingDirectory`. Do not run or source the launcher.
+   For the installed and proposed release directories, compare the full
+   commit and tree with the respective trusted release records using
+   `git -C "$release_tree" rev-parse HEAD 'HEAD^{tree}'`. Compare the index
+   and the actual tracked files, including bytes and Git modes, against
+   each reviewed commit. Refuse any drift. Inspect all untracked and ignored
+   entries. Allow only expected ignored caches known not to alter execution.
+   Use `cmp` to compare the installed launcher with trusted renderer output
+   for its release directory.
+
+   Verify that both commands use the trusted executable at
+   `~/.local/share/zerofactory/runtime/venv/bin/python3`. From each verified
+   release directory, check that the dedicated interpreter can run the
+   recorder and launcher modules with `--help` only, using their respective
+   installed Python flags in a clean environment. Do not start the unit.
+2. Check `~/.local/state/zerofactory-intake-approved-start` read-only.
+   Stop if `armed` or `pending.json` exists, if `inbox` is not empty
+   (including any `active.json`), or if any approval is unacknowledged.
+   Verify that `EnvironmentFiles` names only the required `approval.env`
+   in this directory. Read it as text without sourcing it. If an event is
+   retained, require its `approval_sha256`, the SHA-256 of the exact retained
+   `approval.json` bytes, and the sole `ZEROFACTORY_APPROVAL_SHA256`
+   assignment in `approval.env` to match. Verify the event's original
+   delivery binding, matching receipt, and byte-identical archived envelope.
+   Stop on any mismatch. Do not replay an event to establish readiness.
+3. Save both installed files byte-for-byte, along with their modes, and
+   retain the prior release. Stage copies outside the installed paths.
+   Change only the unit's `WorkingDirectory=` and the launcher's `cd -P --`
+   target. Verify both resolve to the same reviewed release. Do not change
+   recorder arguments, approval state, or any other pin.
+4. Obtain separate authorization for the paired install and its rollback.
+   Repeat the read-only checks and keep the pilot quiescent throughout.
+   Install both files with the original modes before running
+   `systemctl --user daemon-reload`.
+   Compare installed bytes with the staged files and repeat the loaded
+   binding and dormancy checks. Confirm the heartbeat remains disabled and
+   the legacy fence, holds, and approval, publication, and merge gates are
+   unchanged. Record live install evidence separately from staging. If the
+   pair fails verification, restore both saved files and modes, reload,
+   and verify the prior binding and dormancy the same way. Do not start or
+   enable the service or create a trigger during install or rollback.
+
 ### Rotate a separate board nomination profile
 
 The scheduled lane's rotation does not update the dashboard's nomination
