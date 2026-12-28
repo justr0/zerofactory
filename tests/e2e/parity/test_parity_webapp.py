@@ -9,6 +9,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -506,6 +507,8 @@ def test_webapp_driver_lifecycle_starts_waits_and_terminates(
 
     class Browser:
         urls: list[str] = []
+        deferred_provider = False
+        onboarding_hidden = False
 
         def new_context(self, *, storage_state, **_kwargs):
             assert storage_state["cookies"] == []
@@ -525,6 +528,23 @@ def test_webapp_driver_lifecycle_starts_waits_and_terminates(
         def wait_for_url(self, url, **_kwargs):
             assert self.urls == [f"{origin}/webapp/launch#ticket={'w' * 43}"]
             assert url == f"{origin}/"
+
+        def get_by_role(self, role, *, name, exact):
+            assert exact
+            if role == "button":
+                assert name == "I'll choose a provider later"
+                return SimpleNamespace(click=self.defer_provider)
+            assert (role, name) == ("heading", "Let's set up your agent")
+            return SimpleNamespace(wait_for=self.wait_for_onboarding)
+
+        def defer_provider(self):
+            assert self.urls == [f"{origin}/webapp/launch#ticket={'w' * 43}"]
+            self.deferred_provider = True
+
+        def wait_for_onboarding(self, *, state):
+            assert state == "hidden"
+            assert self.deferred_provider
+            self.onboarding_hidden = True
 
     try:
         assert handle.name == "webapp"
@@ -549,6 +569,7 @@ def test_webapp_driver_lifecycle_starts_waits_and_terminates(
             browser = Browser()
             handle.open_page(browser, traffic)
             assert browser.urls == [f"{origin}/webapp/launch#ticket={'w' * 43}"]
+            assert browser.onboarding_hidden
     finally:
         driver.stop(handle)
     assert handle.process.poll() == 0
