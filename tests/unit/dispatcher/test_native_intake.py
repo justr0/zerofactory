@@ -17,7 +17,7 @@ from dispatcher import native_intake as intake
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_lane as lane
 from dispatcher.worktree import _checkout_file_lock, _task_checkout_lock_path
-from tests.unit.test_native_pipeline import _git
+from tests.unit.native_test_support import _git
 
 
 @pytest.fixture

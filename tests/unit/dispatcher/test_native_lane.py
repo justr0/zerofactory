@@ -28,8 +28,9 @@ from migrations.runner import run_migrations
 from native_broker_registry import _read_owner, _registry, _workspace_key
 from native_pipeline import _RECEIPT, PACKAGE_BUNDLE_NAME
 from tests.unit.dispatcher.native_lane_wait import wait_for_package
+from tests.unit.native_test_support import _git
 from tests.unit.test_migrations import _install_native_0006_draft
-from tests.unit.test_native_pipeline import _call, _git, _state, _ticket
+from tests.unit.test_native_pipeline import _call, _state, _ticket
 from tests.unit.test_native_worker import _populated
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
 from tests.unit.test_native_worker import native_broker_pins as native_broker_pins

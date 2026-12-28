@@ -14,7 +14,7 @@ if sys.platform != "linux" or os.geteuid() == 0:
     pytest.skip("native intake requires unprivileged Linux", allow_module_level=True)
 
 from dispatcher import native_intake_approval_shadow as shadow  # noqa: E402
-from tests.unit.test_native_pipeline import _git  # noqa: E402
+from tests.unit.native_test_support import _git  # noqa: E402
 
 _TASK = "nominated"
 _PROFILE = "native-canary"

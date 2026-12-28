@@ -14,16 +14,12 @@ from dispatcher import native_intake_approval_launcher as launcher
 from dispatcher import native_intake_consumer as consumer
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
+from tests.unit.dispatcher.native_intake_fixture_support import _TASK, _write_private
 from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
-from tests.unit.dispatcher.test_native_intake_runner import _TASK, pilot as pilot
+from tests.unit.dispatcher.test_native_intake_runner import pilot as pilot
 from tests.unit.dispatcher.test_native_intake_scheduled_runner import _ScheduledInbox
-from tests.unit.test_native_pipeline import _git
-
-
-def _write_private(path, content):
-    path.touch(mode=0o600, exist_ok=True)
-    path.write_bytes(content)
+from tests.unit.native_test_support import _git
 
 
 class _ApprovalEvent(_ScheduledInbox):

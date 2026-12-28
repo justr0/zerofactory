@@ -14,7 +14,8 @@ from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
 from dispatcher.native_intake_handoff import advance
 from dispatcher.native_lane import LaneRefused
-from tests.unit.dispatcher.test_native_intake_runner import _TASK, pilot as pilot
+from tests.unit.dispatcher.native_intake_fixture_support import _TASK
+from tests.unit.dispatcher.test_native_intake_runner import pilot as pilot
 
 
 class _Handoff:

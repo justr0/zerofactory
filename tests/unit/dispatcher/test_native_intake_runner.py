@@ -12,19 +12,17 @@ import pytest
 from dispatcher import native_intake_consumer as consumer
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
-from dispatcher import native_lane as lane
 from native_pipeline import PACKAGE_BUNDLE_NAME
-from tests.unit.test_native_pipeline import _git
+from tests.unit.dispatcher.native_intake_fixture_support import (
+    _INCARNATION,
+    _TASK,
+    _URL,
+    _enroll_job,
+    _private_json,
+)
+from tests.unit.native_test_support import _git
 
-_TASK = "nominated"
 _PROFILE = "native-canary"
-_URL = "https://github.com/example/intake.git"
-_INCARNATION = "c" * 32
-
-
-def _private_json(path, record):
-    path.touch(mode=0o600, exist_ok=True)
-    path.write_text(json.dumps(record), encoding="utf-8")
 
 
 class _Pilot:
@@ -128,28 +126,13 @@ class _Pilot:
         return self.public_base
 
     def enroll_job(self, args, *, queue_guard, expected_base):
-        assert args.job_dir == self.attempt / "job"
-        assert _git(args.workspace, "rev-parse", "HEAD") == expected_base == self.base
-        state = args.job_dir / "state"
-        state.mkdir(mode=0o700)
-        with closing(lane._connect(args.db)) as conn, lane._write(conn):
-            info = args.db.stat()
-            queue_guard(conn, [str(args.db), info.st_dev, info.st_ino])
-            conn.execute(
-                "INSERT INTO native_jobs (task_id, board_slug, workspace, state, cgroup, "
-                "incarnation, generation, builder_argv, check_argv, phase, created_at) "
-                "VALUES (?, 'test', ?, ?, ?, ?, 1, ?, ?, 'queued', 2)",
-                (
-                    args.task,
-                    str(args.workspace),
-                    str(state),
-                    str(self.attempt / "cgroup"),
-                    _INCARNATION if args.task == _TASK else "b" * len(_INCARNATION),
-                    json.dumps(args.builder_argv),
-                    json.dumps(args.check_argv),
-                ),
-            )
-        return {"phase": "queued", "unit": "disposable-native-intake.service"}
+        return _enroll_job(
+            args,
+            attempt=self.attempt,
+            base=self.base,
+            queue_guard=queue_guard,
+            expected_base=expected_base,
+        )
 
     def run(self):
         status = runner.main(

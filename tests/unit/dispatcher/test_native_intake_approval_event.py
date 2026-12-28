@@ -9,12 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.unit.dispatcher.test_native_intake_approval_launcher import (
-    _write_private,
-    event as event,
-)
+from tests.unit.dispatcher.native_intake_fixture_support import _TASK, _write_private
+from tests.unit.dispatcher.test_native_intake_approval_launcher import event as event
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
-from tests.unit.dispatcher.test_native_intake_runner import _TASK, pilot as pilot
+from tests.unit.dispatcher.test_native_intake_runner import pilot as pilot
 
 _REPO = Path(__file__).resolve().parents[3]
 _TYPE = "zerofactory.native-intake.approved.v1"

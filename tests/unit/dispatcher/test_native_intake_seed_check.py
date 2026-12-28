@@ -6,7 +6,7 @@ import json
 import pytest
 
 from dispatcher import native_intake_seed_check as seed_check
-from tests.unit.test_native_pipeline import _git
+from tests.unit.native_test_support import _git
 
 _PROFILE = "rotation-check"
 

@@ -13,15 +13,15 @@ import pytest
 from dispatcher import native_intake_manual_consumer as manual
 from dispatcher import native_intake_queue as queue
 from native_pipeline import PACKAGE_BUNDLE_NAME
-from tests.unit.dispatcher.native_intake_test_support import require_fcntl
-from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
-from tests.unit.dispatcher.test_native_intake_runner import (
+from tests.unit.dispatcher.native_intake_fixture_support import (
     _INCARNATION,
     _TASK,
     _private_json,
-    pilot as pilot,
 )
-from tests.unit.test_native_pipeline import _git
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
+from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
+from tests.unit.dispatcher.test_native_intake_runner import pilot as pilot
+from tests.unit.native_test_support import _git
 
 
 class _Inbox:
