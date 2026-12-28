@@ -72,7 +72,7 @@ export function KanbanBoard(props) {
                             },
                             React.createElement(
                               "div",
-                              { className: "flex items-center justify-between px-1.5 py-1 select-none" },
+                              { className: "flex items-center justify-between px-1.5 py-1 select-none rounded-lg bg-slate-900" },
                               React.createElement(
                                 "div",
                                 { className: "flex items-center gap-2 min-w-0" },

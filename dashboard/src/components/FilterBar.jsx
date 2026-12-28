@@ -24,12 +24,12 @@ export function FilterBar(props) {
                       { className: "flex flex-wrap items-center justify-between gap-3 bg-slate-900/40 backdrop-blur-sm border border-slate-800/70 p-3 rounded-xl" },
                       React.createElement(
                         "div",
-                        { className: "flex items-center gap-2 bg-slate-950/60 border border-slate-800 focus-within:border-indigo-500/80 focus-within:ring-1 focus-within:ring-indigo-500/40 rounded-lg px-3 py-1.5 min-w-[240px] md:w-80 transition-all" },
+                        { className: "flex items-center gap-2 bg-slate-950 border border-slate-800 focus-within:border-indigo-500/80 focus-within:ring-1 focus-within:ring-indigo-500/40 rounded-lg px-3 py-1.5 min-w-[240px] md:w-80 transition-all" },
                         React.createElement("span", { className: "text-xs text-slate-500 shrink-0" }, "🔍"),
                         React.createElement("input", {
                           type: "text",
                           "aria-label": "Search tasks",
-                          className: "bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none w-full",
+                          className: "bg-transparent text-xs text-slate-100 placeholder-slate-400 outline-none w-full",
                           placeholder: "Search tasks by title, description, ID or PR...",
                           value: searchQuery,
                           onChange: (e) => setSearchQuery(e.target.value)
