@@ -37,7 +37,7 @@ export default {
     ctx.register({
       id: "board-nav",
       area: SIDEBAR_NAV_AREA,
-      data: { path: "/zerofactory", label: "Zero Factory", codicon: "kanban" },
+      data: { path: "/zerofactory", label: "Zero Factory", codicon: "checklist" },
     });
 
     // Untracked DOM (elements a previous live copy added) survives disable
