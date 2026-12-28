@@ -2,11 +2,12 @@ import React, { useState } from "react";
 import { timeAgo } from "../utils/formatters.js";
 import { AGENT_META, API_BASE } from "../constants.js";
 import { fetchJSON } from "../sdk.js";
+import { chatLink } from "../host/chatLink.mjs";
 
 export function SessionsView(props) {
   const {
     selectedBoard,
-    sessionsList = [],
+    sessionsResult,
     sessionsLoading,
     sessionsAgentFilter,
     setSessionsAgentFilter,
@@ -49,8 +50,9 @@ export function SessionsView(props) {
     loadBoards = () => {}
   } = props;
 
+      const { sessions, connectionId } = sessionsResult;
       // Filter sessions by selected board first (if not 'all')
-      const boardFilteredSessions = sessionsList.filter((s) => {
+      const boardFilteredSessions = sessions.filter((s) => {
         if (!selectedBoard || selectedBoard === "all") return true;
         if (s.board_slug) return s.board_slug === selectedBoard;
         const cwdOrTitle = (s.cwd || "") + " " + (s.title || "");
@@ -526,12 +528,7 @@ export function SessionsView(props) {
                     }
                   }
 
-                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
-                    ? window.__HERMES_BASE_PATH__
-                    : null;
-                  const chatUrl = basePath !== null
-                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(s.session_id) + (s.agent ? "&profile=" + encodeURIComponent(s.agent) : ""))
-                    : null;
+                  const openChat = chatLink({ sessionId: s.session_id, profile: s.agent, connectionId });
 
                   return React.createElement(
                     "div",
@@ -695,11 +692,11 @@ export function SessionsView(props) {
                           "• updated " + lastUpdateStr
                         )
                       ),
-                      chatUrl &&
+                      openChat &&
                       React.createElement(
                         "a",
                         {
-                          href: chatUrl,
+                          ...openChat,
                           className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/90 hover:bg-indigo-600 text-white transition-colors cursor-pointer shadow-xs shrink-0"
                         },
                         "Open Chat"

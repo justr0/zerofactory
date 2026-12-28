@@ -16,8 +16,11 @@ link href cannot resolve.
 
 from __future__ import annotations
 
+import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -84,9 +87,20 @@ HOST_HTML = r"""<!doctype html>
     window.__HERMES_PLUGIN_SDK__ = {
       ROUTES_AREA: "routes",
       SIDEBAR_NAV_AREA: "sidebar.nav",
+      host: {
+        activeConnectionId: () => window.__ZF_TEST__.connections.active,
+        state: {
+          focusedSessionOwner: { get: () => window.__ZF_TEST__.connections.focused },
+        },
+        navigate(path) {
+          window.__ZF_TEST__.navigations.push(path);
+        },
+      },
     };
     window.__ZF_TEST__ = {
       restCalls: [],
+      navigations: [],
+      connections: window.__ZF_TEST_CONNECTIONS__ ?? { active: "local", focused: null },
       contributions: [],
       disposers: [],
       plugin: null,
@@ -257,7 +271,8 @@ HOST_HTML = r"""<!doctype html>
         },
         async rest(path, opts = {}) {
           const method = (opts.method || "GET").toUpperCase();
-          record.restCalls.push({ path, method, body: opts.body, timeoutMs: opts.timeoutMs });
+          const connectionId = record.connections.focused?.connectionId ?? record.connections.active;
+          record.restCalls.push({ path, method, connectionId, body: opts.body, timeoutMs: opts.timeoutMs });
           // Model the host deadline without delaying the browser or bridge.
           const elapsedMs = record.restElapsedMs?.[`${method} ${path}`] ?? 0;
           if (elapsedMs > (opts.timeoutMs ?? 30_000)) {
@@ -408,6 +423,7 @@ def _test_record(page):
     return page.evaluate(
         """() => ({
             restCalls: window.__ZF_TEST__.restCalls,
+            navigations: window.__ZF_TEST__.navigations,
             contributions: window.__ZF_TEST__.contributions.map((c) => ({
                 id: c.id,
                 area: c.area,
@@ -606,6 +622,164 @@ def test_desktop_plugin_slow_actions_use_scoped_deadlines_playwright(monkeypatch
             ordinary_reads = [call for call in calls if call["method"] == "GET"]
             assert any(call["path"] == "/boards" for call in ordinary_reads)
             assert all(call.get("timeoutMs") is None for call in ordinary_reads)
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("entry", ["sessions-view", "task-modal"])
+def test_desktop_open_chat_retains_session_gateway_playwright(
+    api_client, default_board, monkeypatch, entry
+):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    expect = sync_api.expect
+    if not PLUGIN_JS.is_file():
+        pytest.skip("desktop/plugin.js not built (run npm run build:desktop)")
+
+    monkeypatch.setenv("ZEROFACTORY_DISABLE_DISPATCHER", "1")
+    import profile_manager
+
+    monkeypatch.setattr(
+        profile_manager, "check_gh_auth_status", lambda use_cache=True: True
+    )
+    session = {
+        "session_id": "desktop/review +42",
+        "agent": "zf-reviewer",
+        "board_slug": default_board,
+        "status": "finished",
+    }
+    title = "Desktop session link"
+    if entry == "task-modal":
+        from dashboard.routes import tasks
+
+        task_id = (
+            api_client.post(
+                "/api/plugins/zerofactory/tasks",
+                json={
+                    "title": title,
+                    "board_slug": default_board,
+                    "status": "todo",
+                    "assignee": "zf-builder",
+                },
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        monkeypatch.setattr(
+            tasks,
+            "resolve_task_session_progress",
+            lambda *args, **kwargs: {"has_session": True, "sessions": [session]},
+        )
+        initial_path = f"/tasks/{task_id}"
+        refresh_path = f"{initial_path}/session"
+        connections = {"active": "lab-gateway", "focused": None}
+    else:
+        initial_path = refresh_path = "/sessions"
+        connections = {
+            "active": "other-gateway",
+            "focused": {"connectionId": "lab-gateway", "profile": "default"},
+        }
+
+    local_destination = "/desktop%2Freview%20%2B42?profile=zf-reviewer"
+    remote_destination = (
+        "/desktop%2Freview%20%2B42?connection=lab-gateway&profile=zf-reviewer"
+    )
+
+    httpd, thread, port = _start_http_bridge(_build_desktop_host_app())
+    url = f"http://127.0.0.1:{port}/desktop"
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, executable_path=_find_chromium_executable()
+            )
+            page = browser.new_page()
+            page.add_init_script(
+                f"window.__ZF_TEST_CONNECTIONS__ = {json.dumps(connections)};"
+            )
+            if entry == "sessions-view":
+                page.route(
+                    lambda candidate: (
+                        urlparse(candidate).path == "/api/plugins/zerofactory/sessions"
+                    ),
+                    lambda route: route.fulfill(
+                        json={"ok": True, "sessions": [session]}
+                    ),
+                )
+
+            # Keep background polling from replacing the data before the click.
+            at = datetime.now(timezone.utc) + timedelta(seconds=1)
+            page.clock.install(time=at - timedelta(seconds=1))
+            page.clock.pause_at(at)
+            page.goto(url)
+
+            if entry == "task-modal":
+                page.get_by_role("button", name=f"Open task {task_id}: {title}").click()
+                scope = page.get_by_role("dialog")
+                refresh = scope.get_by_title("Refresh session status", exact=True)
+            else:
+                page.get_by_role("button", name="🤖 Agents").click()
+                scope = page
+                refresh = scope.get_by_role("button", name="🔄 Refresh", exact=True)
+
+            link = scope.get_by_role("link", name="Open Chat", exact=True)
+            expect(link).to_have_attribute("href", f"#{remote_destination}")
+            expect(refresh).to_be_enabled()
+            reads = _test_record(page)["restCalls"]
+            assert any(
+                call["path"].partition("?")[0] == initial_path
+                and call["connectionId"] == "lab-gateway"
+                for call in reads
+            )
+
+            page.evaluate(
+                "(connections) => { window.__ZF_TEST__.connections = connections; }",
+                {"active": "local", "focused": None},
+            )
+            if entry == "task-modal":
+                scope.get_by_placeholder("Write a note or comment...").fill("Draft")
+            else:
+                scope.get_by_placeholder("Search sessions, models, tasks...").fill(
+                    session["session_id"]
+                )
+            expect(link).to_have_attribute("href", f"#{remote_destination}")
+
+            page.evaluate(
+                """() => window.addEventListener('click', event => {
+                    window.__zfModifiedClick = event;
+                }, { capture: true, once: true })"""
+            )
+            link.click(modifiers=["ControlOrMeta"])
+            assert page.evaluate(
+                """() => ({
+                    modified: window.__zfModifiedClick.ctrlKey || window.__zfModifiedClick.metaKey,
+                    prevented: window.__zfModifiedClick.defaultPrevented,
+                })"""
+            ) == {
+                "modified": True,
+                "prevented": False,
+            }
+            expect(page).to_have_url(url)
+            assert _test_record(page)["navigations"] == []
+
+            link.click()
+            assert _test_record(page)["navigations"] == [remote_destination]
+            expect(page).to_have_url(url)
+
+            refresh.click()
+            expect(link).to_have_attribute("href", f"#{local_destination}")
+            reads = _test_record(page)["restCalls"]
+            assert any(
+                call["path"].partition("?")[0] == refresh_path
+                and call["connectionId"] == "local"
+                for call in reads
+            )
+            link.click()
+            assert _test_record(page)["navigations"] == [
+                remote_destination,
+                local_destination,
+            ]
             browser.close()
     finally:
         httpd.shutdown()

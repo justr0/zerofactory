@@ -66,6 +66,12 @@ export function InstructionsView({ instructionTab, setInstructionTab, setActiveV
           "Escape closes only the frontmost dialog, leaving any draft in the dialog underneath intact. Page scrolling resumes after the last dialog closes."
         ),
         React.createElement(
+          "p",
+          { className: "text-xs text-slate-200 leading-relaxed m-0" },
+          React.createElement("strong", null, "Open Chat"),
+          " opens the session on its original machine and profile in Hermes Webapp and Desktop. In the legacy Hermes dashboard, the link opens in the same tab. The standalone dashboard does not offer the link."
+        ),
+        React.createElement(
           "div",
           { className: "bg-slate-900/70 border border-slate-700/80 rounded-2xl p-4 sm:p-6 space-y-6 shadow-md" },
           React.createElement(

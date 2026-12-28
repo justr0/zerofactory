@@ -4,6 +4,7 @@ import { renderPrIcon } from "../utils/icons.js";
 import { API_BASE, COLUMNS } from "../constants.js";
 import { PipelineStatus, usePipelineStatus } from "../components/PipelineStatus.jsx";
 import { fetchJSON } from "../sdk.js";
+import { chatLink } from "../host/chatLink.mjs";
 import { Modal } from "../components/Modal.jsx";
 import { GrillInterviewPanel } from "../components/GrillInterviewPanel.jsx";
 
@@ -727,13 +728,13 @@ export function TaskDetailModal(props) {
                   const agentIcon = currentSession.agent_icon || (agentRole === "zf-reviewer" ? "🔍" : agentRole === "zf-orchestrator" ? "🧭" : "🔨");
                   const agentLabel = currentSession.agent_label || (agentRole === "zf-reviewer" ? "Reviewer" : agentRole === "zf-orchestrator" ? "Orchestrator" : "Builder");
 
-                  const basePath = typeof window !== "undefined" && typeof window.__HERMES_BASE_PATH__ === "string"
-                    ? window.__HERMES_BASE_PATH__
-                    : null;
                   const curSid = currentSession.session_id;
-                  const chatUrl = curSid && basePath !== null
-                    ? ((basePath ? "/" + basePath.replace(/^\/|\/$/g, "") : "") + "/chat?resume=" + encodeURIComponent(curSid) + (agentRole ? "&profile=" + encodeURIComponent(agentRole) : ""))
-                    : null;
+                  const openChat = chatLink({
+                    sessionId: curSid,
+                    profile: currentSession.agent || prog?.assignee,
+                    connectionId: selectedTask.sessionConnectionId,
+                    legacyProfile: agentRole,
+                  });
 
                   return React.createElement(
                     "div",
@@ -809,11 +810,11 @@ export function TaskDetailModal(props) {
                       React.createElement(
                         "div",
                         { className: "flex items-center gap-2" },
-                        chatUrl &&
+                        openChat &&
                         React.createElement(
                           "a",
                           {
-                            href: chatUrl,
+                            ...openChat,
                             className: "inline-flex items-center px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-xs",
                             title: "Open session in Hermes Chat"
                           },
