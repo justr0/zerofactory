@@ -1,7 +1,6 @@
 """Exercise the approval-event entry point with disposable SQLite and Git state."""
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +14,7 @@ from dispatcher import native_intake_approval_launcher as launcher
 from dispatcher import native_intake_consumer as consumer
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
 from tests.unit.dispatcher.test_native_intake_runner import _TASK, pilot as pilot
 from tests.unit.dispatcher.test_native_intake_scheduled_runner import _ScheduledInbox
@@ -181,6 +181,7 @@ def test_invalid_wait_never_stages_an_offer(event, seconds):
 
 
 def test_busy_event_cannot_stage_in_someone_elses_locked_inbox(event):
+    fcntl = require_fcntl()
     board = event.pilot.snapshot()
     source = _record(event.source)
     fd = os.open(event.path, os.O_RDONLY | os.O_DIRECTORY)
@@ -199,6 +200,7 @@ def test_busy_event_cannot_stage_in_someone_elses_locked_inbox(event):
 def test_registered_offer_refuses_pending_queue_contention_without_enrolling(
     event, monkeypatch
 ):
+    fcntl = require_fcntl()
     submit = queue._submit
 
     def interrupt_after_registration(*args, **kwargs):

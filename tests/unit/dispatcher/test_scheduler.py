@@ -9549,6 +9549,18 @@ def test_no_diff_preserves_worktree_when_worker_stop_is_unconfirmed(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     metadata = {"awaiting_pr": True, "packaging_retries": 2}
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[:2] in (["git", "status"], ["git", "push"]):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[:3] == ["gh", "pr", "create"]:
+            raise subprocess.CalledProcessError(
+                1, cmd, stderr="No commits between main and task/t-no-diff"
+            )
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute(
@@ -9557,41 +9569,17 @@ def test_no_diff_preserves_worktree_when_worker_stop_is_unconfirmed(
             "VALUES ('t-no-diff', 'No diff', 'running', 'zf-builder', ?, ?)",
             (json.dumps(metadata), str(workspace)),
         )
+        conn.commit()
         cursor = conn.cursor()
         row = cursor.execute("SELECT * FROM tasks WHERE id = 't-no-diff'").fetchone()
         with (
-            patch.object(dispatcher, "clean_stale_git_locks"),
-            patch.object(dispatcher, "get_git_dir", return_value=None),
-            patch.object(dispatcher, "get_status_files", return_value=([], [])),
-            patch.object(
-                dispatcher,
-                "check_unresolved_conflicts_safe",
-                return_value=(True, [], ""),
-            ),
-            patch.object(
-                dispatcher, "run_deterministic_precommit", return_value=(True, "", 0)
-            ),
-            patch.object(
-                dispatcher, "run_deterministic_slop_gate", return_value=(True, "", 0)
-            ),
-            patch.object(
-                dispatcher,
-                "format_conventional_message",
-                return_value=("feat: empty", ""),
-            ),
-            patch.object(
-                dispatcher,
-                "pull_and_merge_main",
-                side_effect=subprocess.CalledProcessError(
-                    1, ["git", "merge"], stderr="No commits between"
-                ),
+            _mock_packaging_git(
+                format_conventional_message=MagicMock(return_value=("feat: empty", "")),
+                pull_and_merge_main=MagicMock(return_value=(True, [], "")),
             ),
             patch.object(dispatcher, "stop_task_worker", return_value=False) as stop,
             patch.object(dispatcher, "_remove_worktree") as remove_worktree,
-            patch(
-                "dispatcher.scheduler.subprocess.run",
-                return_value=MagicMock(returncode=0, stdout=""),
-            ),
+            patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run),
         ):
             assert not _package_and_open_pr(
                 conn,
@@ -9685,54 +9673,39 @@ def test_no_diff_requires_confirmed_reap_without_unresolved_outcomes(
             "VALUES ('t-no-diff-reaped', 'No diff', 'running', 'zf-builder', ?, ?)",
             (json.dumps(metadata), str(workspace)),
         )
+        conn.commit()
         cursor = conn.cursor()
         row = cursor.execute(
             "SELECT * FROM tasks WHERE id = 't-no-diff-reaped'"
         ).fetchone()
 
-        def no_diff_with_optional_pending_outcome(*_args, **_kwargs):
-            if raced_metadata is not None:
-                conn.execute(
-                    "UPDATE tasks SET worker_pid = ?, metadata = ? "
-                    "WHERE id = 't-no-diff-reaped'",
-                    (pid, json.dumps(raced_metadata)),
+        def fake_run(cmd, **_kwargs):
+            if cmd[:2] in (["git", "status"], ["git", "push"]):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 1)
+            if cmd[:3] == ["gh", "pr", "create"]:
+                if raced_metadata is not None:
+                    with closing(sqlite3.connect(db_path)) as writer, writer:
+                        writer.execute(
+                            "UPDATE tasks SET worker_pid = ?, metadata = ? "
+                            "WHERE id = 't-no-diff-reaped'",
+                            (pid, json.dumps(raced_metadata)),
+                        )
+                raise subprocess.CalledProcessError(
+                    1, cmd, stderr="No commits between main and task/t-no-diff-reaped"
                 )
-            raise subprocess.CalledProcessError(
-                1, ["git", "merge"], stderr="No commits between"
-            )
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
 
         with (
-            patch.object(dispatcher, "clean_stale_git_locks"),
-            patch.object(dispatcher, "get_git_dir", return_value=None),
-            patch.object(dispatcher, "get_status_files", return_value=([], [])),
-            patch.object(
-                dispatcher,
-                "check_unresolved_conflicts_safe",
-                return_value=(True, [], ""),
-            ),
-            patch.object(
-                dispatcher, "run_deterministic_precommit", return_value=(True, "", 0)
-            ),
-            patch.object(
-                dispatcher, "run_deterministic_slop_gate", return_value=(True, "", 0)
-            ),
-            patch.object(
-                dispatcher,
-                "format_conventional_message",
-                return_value=("feat: empty", ""),
-            ),
-            patch.object(
-                dispatcher,
-                "pull_and_merge_main",
-                side_effect=no_diff_with_optional_pending_outcome,
+            _mock_packaging_git(
+                format_conventional_message=MagicMock(return_value=("feat: empty", "")),
+                pull_and_merge_main=MagicMock(return_value=(True, [], "")),
             ),
             patch.object(dispatcher, "stop_task_worker", return_value=True) as stop,
             patch.object(dispatcher, "_remove_worktree") as remove_worktree,
             patch.object(dispatcher, "_worker_log_path", return_value=log_path),
-            patch(
-                "dispatcher.scheduler.subprocess.run",
-                return_value=MagicMock(returncode=0, stdout=""),
-            ),
+            patch("dispatcher.scheduler.subprocess.run", side_effect=fake_run),
         ):
             assert not _package_and_open_pr(
                 conn,

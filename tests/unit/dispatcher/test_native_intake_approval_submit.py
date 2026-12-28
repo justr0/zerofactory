@@ -1,6 +1,5 @@
 """Exercise the operator submission command with a disposable lane and launcher."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -23,6 +22,7 @@ from dispatcher import native_intake_manual_consumer as manual
 from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_runner as runner
 from native_pipeline import PACKAGE_BUNDLE_NAME
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 from tests.unit.dispatcher.test_native_intake_approval_launcher import _write_private
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
 from tests.unit.dispatcher.test_native_intake_manual_consumer import _Inbox
@@ -287,6 +287,7 @@ def test_conflicting_completed_replays_do_not_reserve_the_lane(lane, approved, p
 def test_lane_lock_covers_delivery_and_pause_does_not_interrupt_active_approval(
     lane, approved, pilot
 ):
+    fcntl = require_fcntl()
     first, second = approved.values()
     with subprocess.Popen(
         lane.command(*first, base=pilot.base, fault="pause"),
@@ -370,6 +371,7 @@ def test_refused_submission_does_not_record_or_deliver(lane, tmp_path, condition
     fd = os.open(lane.path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         if condition == "busy":
+            fcntl = require_fcntl()
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _refusal(lane.run(source, digest, fault="no-launch"))
     finally:
@@ -729,6 +731,7 @@ def test_lost_completion_result_replays_from_verified_retirement(lane, approved,
 
 
 def test_busy_staged_inbox_keeps_reservation_until_retirement(lane, approved, pilot):
+    fcntl = require_fcntl()
     first, second = approved.values()
     staged = lane.inbox / "approval.json"
     _write_private(staged, first[0].read_bytes())
