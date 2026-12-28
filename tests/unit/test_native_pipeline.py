@@ -11,6 +11,7 @@ import pytest
 import native_broker_registry
 import native_pipeline
 from dispatcher import native_lane
+from tests.unit.native_test_support import _git
 from tests.unit.test_native_worker import _assert_unprovisioned, _populated
 from tests.unit.test_native_worker import disposable_cgroup as disposable_cgroup
 from tests.unit.test_native_worker import native_broker_pins as native_broker_pins
@@ -53,21 +54,6 @@ def _state(cli, operation="status"):
 
 def _ticket(state):
     return state["incarnation"], str(state["number"])
-
-
-def _git(workspace, *args):
-    return subprocess.check_output(
-        ["/usr/bin/git", *args],
-        cwd=workspace,
-        env={
-            "PATH": os.defpath,
-            "LANG": "C",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-        },
-        text=True,
-        timeout=_TIMEOUT,
-    ).strip()
 
 
 @pytest.fixture

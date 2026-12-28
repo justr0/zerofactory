@@ -17,7 +17,7 @@ from dispatcher import (
     native_intake_status,
     native_lane,
 )
-from tests.unit.test_native_pipeline import _git
+from tests.unit.native_test_support import _git
 
 _PROFILE = "native-packaging-canary"
 _URL = "https://example.invalid/code.git"

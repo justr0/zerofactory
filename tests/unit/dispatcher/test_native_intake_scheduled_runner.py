@@ -17,16 +17,16 @@ from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_scheduled_runner as scheduled
 from dispatcher import native_lane as lane
 from native_pipeline import _Pipeline, PACKAGE_BUNDLE_NAME
-from tests.unit.dispatcher.native_intake_test_support import require_fcntl
-from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
-from tests.unit.dispatcher.test_native_intake_manual_consumer import _Inbox
-from tests.unit.dispatcher.test_native_intake_runner import (
+from tests.unit.dispatcher.native_intake_fixture_support import (
     _INCARNATION,
     _TASK,
     _private_json,
-    pilot as pilot,
 )
-from tests.unit.test_native_pipeline import _git
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
+from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
+from tests.unit.dispatcher.test_native_intake_manual_consumer import _Inbox
+from tests.unit.dispatcher.test_native_intake_runner import pilot as pilot
+from tests.unit.native_test_support import _git
 
 
 class _ScheduledInbox(_Inbox):

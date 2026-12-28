@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.unit.dispatcher.test_native_intake_approval_launcher import _write_private
+from tests.unit.dispatcher.native_intake_fixture_support import _write_private
 
 _REPO = Path(__file__).resolve().parents[3]
 _RECORDER = "dispatcher.native_intake_approval_record"

@@ -10,7 +10,7 @@ import pytest
 
 from dispatcher import native_intake_queue, native_intake_selector
 from tests.unit.dispatcher.test_native_intake_status import _files_at
-from tests.unit.test_native_pipeline import _git
+from tests.unit.native_test_support import _git
 
 _PROFILE = "local-check"
 _URL = "https://github.com/example/code.git"
