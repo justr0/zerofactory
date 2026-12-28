@@ -1,7 +1,6 @@
 """Exercise the one-shot scheduler with disposable SQLite, inboxes and Git bundles."""
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +17,7 @@ from dispatcher import native_intake_queue as queue
 from dispatcher import native_intake_scheduled_runner as scheduled
 from dispatcher import native_lane as lane
 from native_pipeline import _Pipeline, PACKAGE_BUNDLE_NAME
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
 from tests.unit.dispatcher.test_native_intake_manual_consumer import _Inbox
 from tests.unit.dispatcher.test_native_intake_runner import (
@@ -302,6 +302,7 @@ def test_scheduled_recovers_queue_and_reports_one_verified_package(inbox, monkey
 
 
 def test_shared_inbox_lock_yields_busy_without_advancing(inbox):
+    fcntl = require_fcntl()
     inbox.stage()
     operator_record = _record(inbox.approval)
     board = inbox.pilot.snapshot()

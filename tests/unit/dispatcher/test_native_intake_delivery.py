@@ -1,6 +1,5 @@
 """Exercise the local notification relay with a disposable checkpoint."""
 
-import fcntl
 import json
 import os
 import subprocess
@@ -9,6 +8,7 @@ import pytest
 
 from dispatcher import native_intake_delivery as delivery
 from dispatcher import native_intake_heartbeat as heartbeat
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 
 _UNIT = "disposable-intake-monitor.service"
 _SECRET = "private diagnostic that must not reach the journal"
@@ -352,6 +352,7 @@ def test_existing_state_rejects_rebinding_before_external_calls(relay):
 
 
 def test_lock_conflict_cannot_probe_read_or_notify(relay):
+    fcntl = require_fcntl()
     relay.add("s=1;i=1", _event("alert"))
     fd = os.open(relay.state / "delivery.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:

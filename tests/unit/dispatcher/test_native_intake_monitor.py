@@ -1,6 +1,5 @@
 """Exercise the monitor CLI against disposable paths and mocked observations."""
 
-import fcntl
 import json
 import os
 import subprocess
@@ -9,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from dispatcher import native_intake_monitor as monitor
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 
 _BOOT = "11111111-1111-1111-1111-111111111111"
 
@@ -431,6 +431,7 @@ def test_monitor_never_uses_an_input_as_state_directory(observe, target):
 
 
 def test_lock_conflict_never_runs_a_duplicate_observation(observe):
+    fcntl = require_fcntl()
     lock = observe.state / "monitor.lock"
     lock.touch(mode=0o600)
     with lock.open() as stream:

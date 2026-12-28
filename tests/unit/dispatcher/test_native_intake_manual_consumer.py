@@ -1,7 +1,6 @@
 """Exercise the manual inbox against the disposable handoff and runner pilot."""
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ import pytest
 from dispatcher import native_intake_manual_consumer as manual
 from dispatcher import native_intake_queue as queue
 from native_pipeline import PACKAGE_BUNDLE_NAME
+from tests.unit.dispatcher.native_intake_test_support import require_fcntl
 from tests.unit.dispatcher.test_native_intake_handoff import _record, handoff as handoff
 from tests.unit.dispatcher.test_native_intake_runner import (
     _INCARNATION,
@@ -217,6 +217,7 @@ def test_approval_fifo_is_refused_without_waiting_for_a_writer(inbox):
 
 
 def test_locked_inbox_cannot_submit(inbox):
+    fcntl = require_fcntl()
     board = inbox.pilot.snapshot()
     inbox.stage()
     fd = os.open(inbox.path, os.O_RDONLY | os.O_DIRECTORY)
