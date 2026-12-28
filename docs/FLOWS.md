@@ -114,6 +114,14 @@ error. Recover also cannot override the legacy checkout guard.
 Existing lanes, session history and auto-merge badges do not prove activity
 or merge readiness; **Check PR** asks the operator to verify GitHub state.
 
+### Open Chat
+
+In Hermes Webapp and Desktop, **Open Chat** uses the machine and profile that
+provided the session, even if you switch machines before opening the link.
+In the legacy Hermes dashboard, **Open Chat** opens in the same tab, where the
+dashboard sign-in is available. The standalone dashboard does not offer
+**Open Chat**.
+
 ### Dashboard Discussion and Interview Reads
 
 In dashboard dialogs, **Escape** closes only the frontmost dialog, leaving any

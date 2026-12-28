@@ -6,3 +6,5 @@ export const SDK = (typeof window !== "undefined" && window.__HERMES_PLUGIN_SDK_
 };
 export const fetchJSON = SDK.fetchJSON;
 export const utils = SDK.utils || {};
+export const getRequestConnectionId = () => null;
+export const navigate = null;

@@ -4,7 +4,15 @@
 // plugin SDK namespace, and it is captured during module evaluation — before
 // `register(ctx)` runs. So unlike `sdk.js`, this module does not read the
 // global: `fetchJSON` is bound to `ctx.rest` inside `register(ctx)`.
+import * as pluginSdk from "@hermes/plugin-sdk";
 import { API_BASE } from "./constants.js";
+
+const host = pluginSdk.host;
+
+export const navigate = host?.navigate;
+export const getRequestConnectionId = () =>
+  // Plugin REST uses the focused session's owner before ambient gateway scope.
+  host?.state?.focusedSessionOwner?.get()?.connectionId || host?.activeConnectionId?.() || null;
 
 let rest = null;
 

@@ -121,6 +121,10 @@ hermes dashboard
 ```
 Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
 
+In Hermes Webapp and Desktop, **Open Chat** opens the session on the machine
+and profile it came from. In the legacy Hermes dashboard, **Open Chat** opens
+in the same tab. The standalone dashboard does not offer **Open Chat**.
+
 **Escape** closes only the frontmost dialog, leaving any draft in the dialog
 underneath intact. Page scrolling resumes after the last dialog closes.
 

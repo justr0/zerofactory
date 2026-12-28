@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { fetchJSON } from "./sdk.js";
+import { fetchJSON, getRequestConnectionId } from "./sdk.js";
 import { API_BASE, COLUMNS, NEXT_STATUS_MAP, STAGE_META } from "./constants.js";
 import { computeGitSlug } from "./utils/formatters.js";
 import { Header } from "./components/Header.jsx";
@@ -108,7 +108,7 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
     const [selectedSessionIdx, setSelectedSessionIdx] = useState(0);
 
     // AI Sessions View State
-    const [sessionsList, setSessionsList] = useState([]);
+    const [sessionsResult, setSessionsResult] = useState({ sessions: [], connectionId: null });
     const [sessionsLoading, setSessionsLoading] = useState(false);
     const [sessionsAgentFilter, setSessionsAgentFilter] = useState("all");
     const [sessionsStatusFilter, setSessionsStatusFilter] = useState("all");
@@ -944,9 +944,10 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
       try {
         setSessionsLoading(true);
         const query = (bSlug && bSlug !== "all") ? ("?limit=15&board_slug=" + encodeURIComponent(bSlug)) : "?limit=15";
+        const connectionId = getRequestConnectionId();
         const res = await fetchJSON(API_BASE + "/sessions" + query);
         if (res && res.ok && res.sessions) {
-          setSessionsList(res.sessions);
+          setSessionsResult({ sessions: res.sessions, connectionId });
         }
       } catch (err) {
         console.error("Failed to load AI sessions:", err);
@@ -1427,10 +1428,16 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
       setCommentPageBusy(true);
       try {
         const pipelineStatusRequestedAt = performance.now();
+        const connectionId = getRequestConnectionId();
         const res = await fetchJSON(API_BASE + "/tasks/" + taskId);
         if (detailRequestRef.current === request && res?.task) {
           setSelectedSessionIdx(0);
-          setSelectedTask({ ...res.task, pipelineStatusRequestedAt, comments: [...res.task.comments].reverse() });
+          setSelectedTask({
+            ...res.task,
+            sessionConnectionId: res.task.session_progress ? connectionId : null,
+            pipelineStatusRequestedAt,
+            comments: [...res.task.comments].reverse(),
+          });
           setDetailVersion(version => version + 1);
         }
       } catch (err) {
@@ -1483,12 +1490,15 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
       request.readingSession = true;
       try {
         let task;
+        let connectionId;
         let pipelineStatusRequestedAt = performance.now();
         try {
+          connectionId = getRequestConnectionId();
           task = await fetchJSON(API_BASE + "/tasks/" + taskId + "/session");
         } catch (err) {
           if (detailRequestRef.current !== request) return false;
           pipelineStatusRequestedAt = performance.now();
+          connectionId = getRequestConnectionId();
           task = (await fetchJSON(API_BASE + "/tasks/" + taskId))?.task;
         }
         if (!task || detailRequestRef.current !== request) return false;
@@ -1500,7 +1510,7 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
             interview_question_id, pipeline_status, pipelineStatusRequestedAt, spec_approval_open, spec_approval_required,
             sessionVersion: (prev.sessionVersion ?? 0) + 1
           } : {}),
-          session_progress: session_progress || prev.session_progress,
+          ...(session_progress ? { session_progress, sessionConnectionId: connectionId } : {}),
         } : prev);
         return Boolean(session_progress);
       } finally {
@@ -1975,7 +1985,7 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
         activeView,
         setActiveView,
         hasActiveAgents,
-        sessionsList,
+        sessionsList: sessionsResult.sessions,
         agentsList,
         boards,
         selectedBoard,
@@ -2044,7 +2054,7 @@ export function ZeroFactoryKanbanApp({ hostLayout } = {}) {
           : (activeView === "sessions" || activeView === "agents")
             ? React.createElement(SessionsView, {
                 selectedBoard,
-                sessionsList,
+                sessionsResult,
                 sessionsLoading,
                 sessionsAgentFilter,
                 setSessionsAgentFilter,
