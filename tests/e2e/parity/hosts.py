@@ -102,6 +102,15 @@ class HostHandle:
                 raise RuntimeError(
                     "the scratch Webapp browser handoff did not complete"
                 ) from None
+
+            # A fresh Webapp profile has no provider. Use the normal first-run
+            # exit so the board remains clickable across scenario navigations.
+            page.get_by_role(
+                "button", name="I'll choose a provider later", exact=True
+            ).click()
+            page.get_by_role(
+                "heading", name="Let's set up your agent", exact=True
+            ).wait_for(state="hidden")
         elif self._session_token is not None:
             encoded_origin = json.dumps(origin)
             token = json.dumps(self._session_token)
