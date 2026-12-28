@@ -2864,6 +2864,9 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
+.placeholder-slate-400::placeholder {
+  color: var(--color-slate-400);
+}
 .placeholder-slate-500::placeholder {
   color: var(--color-slate-500);
 }
