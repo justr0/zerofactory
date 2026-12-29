@@ -62,11 +62,13 @@ hermes plugins install hotcode-dev/zerofactory
 # 2. Verify or pre-create the zf-* profiles (bootstraps on first run, inheriting
 #    the default LLM settings from ~/.hermes/config.yaml)
 hermes zerofactory setup
-
-# 3. Open the Kanban dashboard
-hermes dashboard
-# → open http://localhost:9119/zerofactory
 ```
+
+### Open the board
+
+In Hermes Webapp or Hermes Desktop, enable **Zero Factory** under
+**Runs in the app** if needed, then select it in the sidebar. For the legacy
+or standalone dashboard, follow [Open the board in the README](../README.md#open-the-board).
 
 ## Add a codebase board
 
