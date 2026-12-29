@@ -1062,18 +1062,47 @@ a hold, timer setting, or gate to obtain evidence.
 
 Use the task ID, original request, reviewed base, and preserved attempt.
 Match the board database, checkout, state, and job incarnation. A path or
-task ID alone does not identify a job. For a runner-managed attempt, follow
-the replay procedure for the original handoff. Do not switch entry points
-or use an execution command as a probe for an ambiguous attempt.
-
-The runner requires a packaged, drained job and a `pipeline.json` receipt
-with the same incarnation and generation `3`. Expect `package_ok` for an
-active job. For an archived package, expect `finalized:packaged` and a
-matching generation-3 `packaged` broker result in the archived job row.
-A scheduled `already-recorded` result with no active pin validates the
+task ID alone does not identify a job. Do not use an execution command as a
+probe. A runner's `already-recorded` result with no active pin validates the
 saved receipt, not the current artifact.
 
-The runner requires the original `.git/zf-native-export.bundle` to export
+For a scheduled canary, use the status check for the original request to
+confirm the attempt binding and a packaged, drained result. The attempt is
+the directory named for the task under the original `--attempts` directory.
+Get the base from the saved request and confirm it against the reviewed pin.
+Read the incarnation from the matching `native_jobs` or `native_retired_jobs`
+row, not from `pipeline.json`. Confirm the row names that attempt's `checkout`
+and `job/state`, with `phase=packaged` and `drained=1`. For a retired job,
+also require `broker_number=3` and `broker_phase=packaged`.
+
+With those inputs, run this read-only check from the pinned ZeroFactory
+checkout. Set `python` to the absolute interpreter path from the original
+intake runtime. The check writes only to a temporary Git repository.
+
+```bash
+# Set receipt_kind to active or retired from the matched database row.
+"$python" -B - "$attempt" "$base_sha" "$incarnation" "$receipt_kind" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from dispatcher.native_intake_package_check import verify_package
+
+attempt, base, incarnation, kind = sys.argv[1:]
+if kind not in {"active", "retired"}:
+    raise SystemExit("expected active or retired receipt kind")
+print(json.dumps(verify_package(
+    Path(attempt), base, incarnation=incarnation, retired=kind == "retired",
+)))
+PY
+```
+
+The verifier matches the receipt to the incarnation and broker generation `3`.
+Use `active` for an unfinalized job with `package_ok`, and `retired` only for
+a verified archive with `finalized:packaged`. Do not choose the mode based on
+the receipt alone.
+
+The verifier requires the original `.git/zf-native-export.bundle` to export
 only the recorded checkout's `HEAD` and list only the reviewed base as a
 prerequisite. It loads only the base's object graph into a fresh bare Git
 repository, strictly imports the bundle there, and checks that the exported
@@ -1084,12 +1113,16 @@ in that checkout can hide a bundle that is missing objects.
 Record the verified commit, base, and bundle path together. If the evidence
 does not match or verification refuses, preserve the attempt and report the
 gap. For an active package intended for publication, follow the existing
-[`native_publication prepare` procedure](../README.md#native-tasks-on-the-zero-factory-board).
-It checks and finalizes the exact packaged broker generation and verifies
-the bundle in an isolated repository. Preparation neither archives the job
-nor contacts GitHub. Compare its reported base, head, and artifact digest
-with the exact artifact under review. Neither package verification nor
-preparation authorizes publication.
+[`native_publication prepare` procedure](../README.md#native-tasks-on-the-zero-factory-board)
+only after read-only verification. Preparation changes broker state: it can
+write `finalized:packaged` while leaving the job active, even if subsequent
+bundle verification fails. It neither archives the job nor contacts GitHub.
+If preparation has already run, inspect the original job and preparation
+result. Do not replay the runner or use `retired` mode to make the check pass.
+An active row with a finalized receipt does not prove preparation succeeded
+or retirement occurred. Compare a successful preparation's reported base,
+head, and artifact digest with the exact artifact under review. Neither
+package verification nor preparation authorizes publication.
 
 ### Separate board policy from GitHub merge state
 
