@@ -120,6 +120,26 @@ heads, and unverified seeds cannot be selected. `eligible` is advisory: the
 selector never changes task rows or queue entries, reserves work, executes a
 recipe, or authorizes publication or merge.
 
+### Compare an advisory shadow pilot across a cycle
+
+1. Before the next independently authorized dispatcher cycle, save the
+   selector report for the fixed snapshot. If you are previewing an existing
+   approval event instead, save the [approval shadow report](#preview-one-approval-event-without-submitting).
+   Record the time, exact inputs, and any refusals.
+2. Take a read-only baseline of the nominated cards and their activity,
+   saved queue requests and attempts, native jobs and retirements, and the
+   effective holds, approval gates, and timer state. Keep the original
+   nomination and any existing approval event unchanged.
+3. After the observed cycle, repeat the same report and observations with
+   the same inputs. Compare each candidate's outcome and reason. Account for
+   differences against the cycle journal and independently authorized work.
+   A report can change when the board, target head, or seed changes.
+   Investigate unexplained changes to cards, requests, attempts, jobs, or controls.
+
+Do not start a cycle or enable a timer for this check. If no authorized
+cycle occurs, record that you have a baseline only. Neither `eligible` nor
+`would-submit` reserves work or authorizes execution, publication, or merge.
+
 ## Run one approved inbox handoff
 
 On the trusted operator host, review one original board nomination and
@@ -656,6 +676,33 @@ recorded unit. Keep the original `request.json`, `keeper.json`,
 are private operator evidence: a matching filename or unit name is not
 proof. Do not copy, edit, remove, or recreate them to make a command pass.
 
+### Distinguish cancellation, drain, and retirement
+
+Use `python3 -m dispatcher.native_lane status --db "$db" --task "$task_id"`
+to observe the original job. With separate authorization to stop that job,
+use `cancel` with the same arguments. Interpret the original job's evidence
+before taking another action:
+
+- **Requested.** `phase=held` with `reason=cancel_pending` records the request,
+  not a drained cancellation. Keep the task on human hold.
+- **Settled.** `phase=cancelled` with `drained=1` records settlement against
+  the exact broker incarnation and a terminal cancellation receipt. If the
+  broker instead proves the job already packaged or drained without a package,
+  `cancel` can refuse and record that distinct result. Do not record it as
+  a cancellation.
+- **Retired.** When closing a drained job you will not publish, use
+  `python3 -m dispatcher.native_lane retire --db "$db" --task "$task_id"`.
+  Retirement requires the original broker to finalize the exact matching
+  terminal result. It archives the job and leaves the card on human hold.
+  It does not release the keeper or the checkout reservation.
+
+If observations disagree, preserve the original job row, broker receipts,
+state, checkout, and keeper and cgroup evidence. Do not resolve the conflict
+with a command's exit zero, `package_ok` alone, or a missing or empty cgroup.
+Those observations do not prove the exact broker incarnation reached a
+matching terminal result. Do not retire, release, publish, or start another
+attempt while the conflict is unresolved.
+
 ### Direct local intake
 
 The following applies to `dispatcher.native_intake`, not the scheduled
@@ -1013,27 +1060,47 @@ a hold, timer setting, or gate to obtain evidence.
 
 ## Verify the local package and its parent
 
-Use the exact task ID and reviewed pin from the recorded intake binding.
-Match the task to its preserved attempt: the read-only `native_jobs` row
-must name that attempt's checkout and state directory, with `phase=packaged`
-and `drained=1`. In the state directory, `pipeline.json` must report
-`phase=package_ok`. Use the bundle and checkout from that same attempt,
-not a branch tip or a newly recreated checkout.
+Use the task ID, original request, reviewed base, and preserved attempt.
+Match the board database, checkout, state, and job incarnation. A path or
+task ID alone does not identify a job. For a runner-managed attempt, follow
+the replay procedure for the original handoff. Do not switch entry points
+or use an execution command as a probe for an ambiguous attempt.
 
-```bash
-# checkout is the absolute workspace path recorded for this task.
-bundle="$checkout/.git/zf-native-export.bundle"
-GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git -C "$checkout" bundle verify "$bundle"
-git -C "$checkout" bundle list-heads "$bundle"
-# package_commit is the single exported commit shown by list-heads.
-GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git -C "$checkout" \
-  rev-list --parents -n 1 "$package_commit"
-```
+The runner requires a packaged, drained job and a `pipeline.json` receipt
+with the same incarnation and generation `3`. Expect `package_ok` for an
+active job. For an archived package, expect `finalized:packaged` and a
+matching generation-3 `packaged` broker result in the archived job row.
+A scheduled `already-recorded` result with no active pin validates the
+saved receipt, not the current artifact.
 
-Record the exported commit and require exactly two fields in the `rev-list`
-output: that commit and the reviewed pin as its sole parent. If the receipt,
-bundle, or commit cannot be verified, report the gap and preserve the attempt.
-Package verification is read-only and does not authorize publication.
+The runner requires the original `.git/zf-native-export.bundle` to export
+only the recorded checkout's `HEAD` and list only the reviewed base as a
+prerequisite. It loads only the base's object graph into a fresh bare Git
+repository, strictly imports the bundle there, and checks that the exported
+commit has the reviewed base as its sole parent. `git bundle verify` and
+`rev-list` in the original checkout are not substitutes. Unrelated objects
+in that checkout can hide a bundle that is missing objects.
+
+Record the verified commit, base, and bundle path together. If the evidence
+does not match or verification refuses, preserve the attempt and report the
+gap. For an active package intended for publication, follow the existing
+[`native_publication prepare` procedure](../README.md#native-tasks-on-the-zero-factory-board).
+It checks and finalizes the exact packaged broker generation and verifies
+the bundle in an isolated repository. Preparation neither archives the job
+nor contacts GitHub. Compare its reported base, head, and artifact digest
+with the exact artifact under review. Neither package verification nor
+preparation authorizes publication.
+
+### Separate board policy from GitHub merge state
+
+Native intake refuses when the board's **Auto-Merge Approved PRs** setting
+is on. Native publication also requires that board setting off. This is
+a local policy check, not a report about a GitHub PR. Do not change the board
+setting to get past a refusal. To route a published PR for review, publication
+must independently verify the exact open, non-draft PR at the approved head,
+with no GitHub auto-merge request and no merge queue entry. An off board
+setting does not prove any of those GitHub facts. A linked PR, a passing
+check, and a verified local package do not authorize a merge.
 
 ## Triage and authorized pause
 

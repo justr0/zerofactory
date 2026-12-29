@@ -115,11 +115,21 @@ auxiliary profiles such as `zf-gatekeeper`). If the dashboard itself is running
 under a `zf-*` profile, `POST /dispatch/run` skips the shared board without
 changing tasks and returns `skipped: true` with reason `dispatcher_disabled`.
 
-Workers run with normal profile approval settings by default (`allow_unattended_approvals: false`). Start the Hermes Gateway or dashboard in another terminal:
-```bash
-hermes dashboard
-```
-Open **`http://localhost:9119/zerofactory`** in your browser to view your boards, drag-and-drop tasks, and track agent progress.
+Workers run with normal profile approval settings by default
+(`allow_unattended_approvals: false`).
+
+#### Open the board
+
+- **Hermes Webapp and Hermes Desktop.** Zero Factory runs inside the app.
+  Run `hermes webapp` or open Hermes Desktop. Use the Hermes home where you
+  installed Zero Factory. In the app's plugin settings, enable **Zero Factory**
+  under **Runs in the app** if it is not already enabled there. Then select
+  **Zero Factory** in the sidebar.
+- **Legacy Hermes dashboard.** Run `hermes dashboard` and open
+  `http://localhost:9119/zerofactory` in your browser.
+- **Standalone dashboard.** Start the [standalone dashboard](#standalone-dashboard-and-external-worker-adapter)
+  and open `http://127.0.0.1:9119/` in your browser. Use `/`, not
+  `/zerofactory`.
 
 In Hermes Webapp and Desktop, **Open Chat** opens the session on the machine
 and profile it came from. In the legacy Hermes dashboard, **Open Chat** opens
@@ -136,9 +146,9 @@ The dashboard waits up to 2 minutes 30 seconds for **Test Clone**, and up to
 These limits only change how long the dashboard waits for a response, not
 backend time limits or cancellation behavior. Other requests keep their defaults.
 
-Board cards and task details in both dashboards show the same pipeline status,
-reason, and suggested next action. The Running lane does not prove that a
-worker is active, and expired worker or packaging activity becomes unconfirmed.
+Board cards and task details show the same pipeline status, reason, and
+suggested next action. The Running lane does not prove that a worker is active,
+and expired worker or packaging activity becomes unconfirmed.
 A generic linked hold or explicit human hold normally shows **Human action
 required** with **Inspect the task activity.** An explicit approval park shows
 **Waiting for Merge** only when fresh, trusted GitHub evidence for the current
@@ -205,16 +215,20 @@ Older review workers can safely defer under the legacy checkout guard.
 
 ### Standalone dashboard and external worker adapter
 
-The API and a lightweight task dashboard can run without the Hermes dashboard:
-`python -m dashboard.standalone --host 127.0.0.1 --port 9119` (requires the project's
-FastAPI and Uvicorn runtime dependencies). The standalone page is available at `/`
-and the REST API at `/api/plugins/zerofactory`. The standalone page always uses
-a dark background and readable light text, regardless of your browser theme.
-The embedded dashboard keeps its existing colors.
+The API and a lightweight task dashboard can run without the Hermes dashboard.
+With FastAPI and Uvicorn installed, run this command from the repository root:
 
-Standalone mode only binds to a loopback IP address; non-loopback `--host` values
-are rejected because the API
-does not provide authentication. For state-changing browser requests, standalone
+```bash
+python -m dashboard.standalone --host 127.0.0.1 --port 9119
+```
+
+Open `http://127.0.0.1:9119/`. The dashboard is at `/` and the REST API is at
+`/api/plugins/zerofactory`. The standalone page always uses a dark background
+and readable light text, regardless of your browser theme. The embedded
+dashboard keeps its existing colors.
+
+Standalone mode has no login and accepts only loopback IP addresses for
+`--host`. For state-changing browser requests, standalone
 mode rejects cross-site/same-site Fetch Metadata, validates the HTTP Host as
 `localhost` or a loopback IP, and requires any supplied `Origin` to be a valid
 origin matching the request scheme, host, and port. Headerless non-browser API
